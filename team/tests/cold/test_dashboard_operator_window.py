@@ -712,7 +712,7 @@ def test_operator_column_panes_send_visibility_column_commands() -> None:
     agents_cmd = re.search(r'^OP_AGENTS_CMD="([^"]*)"\s*$', content, re.MULTILINE)
     assert agents_cmd is not None, "OP_AGENTS_CMD is not defined in create.sh"
     assert agents_cmd.group(1).startswith(
-        "${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- "
+        "${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- "
     ), agents_cmd.group(1)
     assert "--label AGENTS --column-type agents" in agents_cmd.group(1), agents_cmd.group(1)
 
@@ -852,7 +852,11 @@ def test_operator_shell_pane_reorders_shell_env_after_bashrc() -> None:
 
     # A follow-up "source .../shell-env" (re-sourcing shell-env) must appear
     # AFTER the guarded bashrc source, so kanban env is applied last.
-    reshell_env_pattern = re.compile(r'"source\s+\$\{KANBAN_ROOT\}/shell-env"')
+    # The shell-env path is typed shell-quoted: q_env is printf %q of
+    # ${KANBAN_ROOT}/shell-env (shell_env).
+    assert 'local shell_env="${KANBAN_ROOT}/shell-env"' in operator_section
+    assert 'q_env="$(printf \'%q\' "$shell_env")"' in operator_section
+    reshell_env_pattern = re.compile(r'"source\s+\$\{q_env\}"')
     reshell_env_match = reshell_env_pattern.search(operator_section, pos=guard_pos)
     assert reshell_env_match is not None, (
         "dashboard_init_operator_shell does not re-source shell-env after the "

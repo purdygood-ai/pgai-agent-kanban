@@ -17,7 +17,8 @@ that describes what create.sh builds:
   (b) The per-window pane tables in docs/DASHBOARD-PANES.md (between
       `<!-- CENSUS-GENERATED:BEGIN window=N variant=V -->` /
       `<!-- ...END window=N variant=V -->` marker pairs, one pair per
-      window/variant the census declares).
+      window/variant the census declares). Each table row also carries
+      the pane's redraw class from its C (cadence) record.
   (c) The window-by-window tour in docs/dashboard.md (between the
       `<!-- CENSUS-GENERATED:BEGIN window-tour -->` / `<!-- ...END
       window-tour -->` marker pair) -- one entry per census W row, in
@@ -26,7 +27,8 @@ that describes what create.sh builds:
       detail. The tour orients; it does not repeat the pane tables.
 
 All three surfaces are regenerated from `team/pgai_agent_kanban.dashboard.
-window_census.load_census()` — the one Python reader for the census file.
+window_census.load_census()` (and `load_pane_cadence()` for the redraw
+column) — the one Python reader for the census file.
 Neither this script nor any downstream consumer hand-parses the census a
 second time.
 
@@ -80,10 +82,13 @@ if _team_str not in sys.path:
     sys.path.insert(0, _team_str)
 
 from pgai_agent_kanban.dashboard.window_census import (  # noqa: E402
+    REDRAW_NONE,
     CensusFormatError,
+    PaneCadence,
     Window,
     default_census_path,
     load_census,
+    load_pane_cadence,
 )
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.lib.doc_markers import (  # noqa: E402
@@ -190,27 +195,50 @@ def _md_cell(text: str) -> str:
     return f"`{text}`"
 
 
-def render_pane_table(window: Window) -> str:
+def _redraw_cell(record: PaneCadence | None) -> str:
+    """Render a pane's redraw value: a class name code-formatted, "-" (no
+    refresh loop) plain, and an empty cell when the census declares none
+    (window_census.pane_redraw_findings reports that pane).
+    """
+    if record is None or record.redraw is None:
+        return ""
+    if record.redraw == REDRAW_NONE:
+        return REDRAW_NONE
+    return f"`{record.redraw}`"
+
+
+def render_pane_table(window: Window, cadences: dict[tuple[int, str, int], PaneCadence] | None = None) -> str:
     """Render one window's pane table as GitHub-flavored markdown.
 
+    Args:
+        window: The census window whose panes the table lists.
+        cadences: The census C records (load_pane_cadence()); a pane with
+            no record gets an empty Redraw cell.
+
     Returns:
-        A 3-column pipe table: "Pane position | Populating script |
-        Standalone command", one row per pane in pane_seq order (the order
-        panes already appear in the census, which is pane_seq order by
-        construction of the census file).
+        A 4-column pipe table: "Pane position | Populating script |
+        Standalone command | Redraw", one row per pane in pane_seq order
+        (the order panes already appear in the census, which is pane_seq
+        order by construction of the census file).
     """
-    lines = ["| Pane position | Populating script | Standalone command |"]
-    lines.append("|---|---|---|")
+    cadences = cadences or {}
+    lines = ["| Pane position | Populating script | Standalone command | Redraw |"]
+    lines.append("|---|---|---|---|")
     for pane in window.panes:
-        lines.append(f"| {pane.position} | {_md_cell(pane.script)} | {_md_cell(pane.standalone_cmd)} |")
+        redraw = _redraw_cell(cadences.get((pane.tmux_index, pane.variant, pane.pane_seq)))
+        lines.append(
+            f"| {pane.position} | {_md_cell(pane.script)} | {_md_cell(pane.standalone_cmd)} | {redraw} |"
+        )
     return "\n".join(lines)
 
 
-def render_dashboard_panes_marker_block(window: Window) -> str:
+def render_dashboard_panes_marker_block(
+    window: Window, cadences: dict[tuple[int, str, int], PaneCadence] | None = None
+) -> str:
     """Render one <!-- CENSUS-GENERATED:BEGIN ... --> ... END --> block."""
     begin = f"<!-- CENSUS-GENERATED:BEGIN window={window.tmux_index} variant={window.variant} -->"
     end = f"<!-- CENSUS-GENERATED:END window={window.tmux_index} variant={window.variant} -->"
-    return "\n".join([begin, render_pane_table(window), end])
+    return "\n".join([begin, render_pane_table(window, cadences), end])
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +263,11 @@ def _render_create_sh(windows: list[Window], create_sh_path: pathlib.Path) -> tu
     return current, rendered
 
 
-def _render_dashboard_panes(windows: list[Window], dashboard_panes_path: pathlib.Path) -> tuple[str, str]:
+def _render_dashboard_panes(
+    windows: list[Window],
+    dashboard_panes_path: pathlib.Path,
+    cadences: dict[tuple[int, str, int], PaneCadence] | None = None,
+) -> tuple[str, str]:
     """Return (current_content, rendered_content) for docs/DASHBOARD-PANES.md.
 
     Raises:
@@ -246,7 +278,7 @@ def _render_dashboard_panes(windows: list[Window], dashboard_panes_path: pathlib
     for window in windows:
         begin = f"<!-- CENSUS-GENERATED:BEGIN window={window.tmux_index} variant={window.variant} -->"
         end = f"<!-- CENSUS-GENERATED:END window={window.tmux_index} variant={window.variant} -->"
-        new_block = render_dashboard_panes_marker_block(window)
+        new_block = render_dashboard_panes_marker_block(window, cadences)
         try:
             rendered = _replace_between_markers(rendered, begin, end, new_block)
         except MarkerNotFoundError:
@@ -325,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         windows = load_census(census_path)
+        cadences = load_pane_cadence(census_path)
     except FileNotFoundError:
         print(f"generate_window_docs: census file not found: {census_path}", file=sys.stderr)
         return 2
@@ -334,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         create_sh_current, create_sh_rendered = _render_create_sh(windows, create_sh_path)
-        panes_current, panes_rendered = _render_dashboard_panes(windows, dashboard_panes_path)
+        panes_current, panes_rendered = _render_dashboard_panes(windows, dashboard_panes_path, cadences)
         dashboard_md_current, dashboard_md_rendered = _render_dashboard_md(windows, dashboard_md_path)
     except MarkerNotFoundError as exc:
         print(f"generate_window_docs: {exc}", file=sys.stderr)

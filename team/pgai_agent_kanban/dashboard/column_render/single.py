@@ -17,9 +17,10 @@ modification time first.
   around the first file targeting the active RC, with "... (N more
   above)" / "... (N more below)" marker rows for the hidden sides.  With no
   active file the newest *rows* files are shown, without markers.
-* Otherwise, when there are more files than *max_rows*: the newest
-  ``max_rows - 1`` files and a "... and N more" row.
-* Otherwise: the newest ``min(rows, max_rows)`` files.
+* Otherwise, when there are more files than ``min(rows, max_rows)``: the
+  newest ``min(rows, max_rows) - 1`` files and a "... and N more" row, N
+  being the files not shown.
+* Otherwise: every file.
 
 A requirements row shows its vX.Y.Z, with " [active]" for the active RC,
 and an open requirement the project's version ceilings stop carries
@@ -34,10 +35,11 @@ Queue column
 Every queue line (``- [m] <TASK-ID> ...``, old ``CLAUDE-AGENT-...`` and new
 ``AGENT-...`` IDs) is an item, newest (date, sequence) first.  Its state is
 the task's ``status.md`` ``## State`` under *tasks_dir*, or the queue
-marker's state when there is no status.md.  At most ``min(rows, 13)`` rows
-are chosen by ``cells.middle_position_window``; when the backlog holds more
-than *max_rows* items the window is cut to ``max_rows - 1`` rows and a
-"... and N more" row follows.  Each row is the item's ``YYYYMMDD-NNN``.
+marker's state when there is no status.md.  The pane holds at most
+``min(rows, 13, max_rows)`` rows, chosen by ``cells.middle_position_window``;
+when the backlog holds more items than that, one row fewer is chosen and a
+"... and N more" row follows, N being the items not shown.  Each row is the
+item's ``YYYYMMDD-NNN``.
 """
 
 from __future__ import annotations
@@ -195,11 +197,12 @@ def render_input_column(
             lines += [row(p) for p in files[start:end]]
             if end < total:
                 lines.append(truncate_ansi(f"... ({total - end} more below)", width, palette))
-    elif total > max_rows:
-        lines = [row(p) for p in files[: max_rows - 1]]
-        lines.append(truncate_ansi(f"... and {total - (max_rows - 1)} more", width, palette))
+    elif total > min(rows, max_rows):
+        n_show = max(0, min(rows, max_rows) - 1)
+        lines = [row(p) for p in files[:n_show]]
+        lines.append(truncate_ansi(f"... and {total - n_show} more", width, palette))
     else:
-        lines = [row(p) for p in files[: min(rows, max_rows)]]
+        lines = [row(p) for p in files]
     return lines or list(_EMPTY)
 
 
@@ -247,11 +250,13 @@ def render_queue_column(
     if not items:
         return list(_EMPTY)
 
-    window = middle_position_window(items, lambda e: e["state"], min(rows, QUEUE_MAX_ROWS))
+    limit = min(rows, QUEUE_MAX_ROWS, max_rows)
     n_more = 0
-    if len(items) > max_rows:
-        window = window[: max_rows - 1]
+    if len(items) > limit:
+        window = middle_position_window(items, lambda e: e["state"], max(0, limit - 1))
         n_more = len(items) - len(window)
+    else:
+        window = middle_position_window(items, lambda e: e["state"], limit)
 
     lines = []
     for item in window:

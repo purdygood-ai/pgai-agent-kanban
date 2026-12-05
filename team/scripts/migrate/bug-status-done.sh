@@ -44,14 +44,17 @@
 #
 # Exit codes:
 #   0 — success (or --help)
-#   1 — unknown argument, kanban root not found, or a missing helper library
+#   1 — unknown argument, no kanban root resolved (the shared bootstrap error
+#       from lib/env_bootstrap.sh), kanban root not found, or a missing
+#       helper library
 #
 # Dependencies:
 #   - python3: each project's requirements directory is processed by
 #     pgai_agent_kanban.cm.shipped_bundle_items, run through pp_run_ops from
 #     this script's own tree
 #   - git (for tag existence checks)
-#   - PGAI_AGENT_KANBAN_ROOT_PATH (or defaults to ~/pgai_agent_kanban)
+#   - PGAI_AGENT_KANBAN_ROOT_PATH, else the root this script is installed in
+#     (<root>/scripts/migrate/), read from <root>/shell-env
 #   - The project's project.cfg must contain a valid dev_tree_path entry;
 #     its branch_prefix (optional) is read by pp_branch_prefix
 
@@ -72,7 +75,10 @@ for arg in "$@"; do
 done
 
 # --- Resolve kanban root ---
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+# After argument parsing, so --help answers without a root.
+# shellcheck source=../lib/env_bootstrap.sh
+source "$_SCRIPT_DIR/../lib/env_bootstrap.sh"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
 if [[ ! -d "$KANBAN_ROOT" ]]; then
   echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2

@@ -30,6 +30,7 @@
 #   deploy_flagged_providers <label> <kind> <configured> <claude_flag> <codex_flag>
 #   deploy_provider_wrappers <provider> <source_dir> <state_file> <force> <dry_run> <name>...
 #   deploy_remove_obsolete_wrappers <state_file> <agents_dir> <provider> <dry_run> <name>...
+#   deploy_wrapper_record_names <state_file> <name>...
 #   deploy_wrapper_record_write <state_file> <writer> <name>...
 #   deploy_provider_skills <provider> <kanban_root> [dry_run]
 #
@@ -57,7 +58,9 @@ _PGAI_SUBAGENT_DEPLOY_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]
 #   claude  $CLAUDE_CONFIG_DIR/<kind> when CLAUDE_CONFIG_DIR is set and
 #           non-empty (the directory Claude Code reads its config from),
 #           otherwise $HOME/.claude/<kind>.
-#   other   $HOME/.<provider>/<kind> (e.g. $HOME/.codex/skills).
+#   codex   $CODEX_HOME/<kind> when CODEX_HOME is set and non-empty,
+#           otherwise $HOME/.codex/<kind>.
+#   other   $HOME/.<provider>/<kind>.
 #
 # Arguments:
 #   provider  Provider name as listed in kanban.cfg [providers] available.
@@ -87,7 +90,8 @@ provider_home_dir() {
 provider_agents_dir() { provider_home_dir "$1" agents; }
 
 # provider_skills_dir <provider> — the provider skill home, e.g.
-# $CLAUDE_CONFIG_DIR/skills (default $HOME/.claude/skills), $HOME/.codex/skills.
+# $CLAUDE_CONFIG_DIR/skills (default $HOME/.claude/skills), $CODEX_HOME/skills
+# (default $HOME/.codex/skills).
 provider_skills_dir() { provider_home_dir "$1" skills; }
 
 # ---------------------------------------------------------------------------
@@ -507,6 +511,47 @@ _deploy_load_safe_overwrite() {
   declare -F safe_overwrite_file >/dev/null 2>&1
 }
 
+# _deploy_wrapper_without_prompt — one wrapper of deploy_provider_wrappers'
+# loop for a caller whose safe_overwrite_file never prompts
+# (DEPLOY_WRAPPERS_PROMPTS=false). Reads the loop's provider, name, src, dst,
+# force and dry_run; narrates what it did, or in a dry run what a run would
+# do; adds the file to the caller's written, same or left tally (a failed
+# copy counts in none of them).
+_deploy_wrapper_without_prompt() {
+  if [[ -f "$dst" ]] && cmp -s "$src" "$dst" 2>/dev/null; then
+    [[ "$dry_run" == "true" ]] && info "[dry-run] subagent unchanged (identical): $provider/$name"
+    same=$((same + 1))
+    return 0
+  fi
+  if [[ "$dry_run" == "true" ]]; then
+    if [[ ! -e "$dst" ]]; then
+      info "[dry-run] would install subagent: $provider/$name"
+      written=$((written + 1))
+    elif [[ "$force" == "true" ]]; then
+      info "[dry-run] would overwrite subagent: $provider/$name"
+      written=$((written + 1))
+    else
+      info "[dry-run] would leave changed subagent as is (differs; --force overwrites it): $provider/$name"
+      left=$((left + 1))
+    fi
+    return 0
+  fi
+  if [[ "$force" == "true" ]]; then
+    if cp "$src" "$dst"; then
+      ok "Installed/upgraded: $provider/$name"
+      written=$((written + 1))
+    fi
+    return 0
+  fi
+  rc=0
+  safe_overwrite_file "$src" "$dst" || rc=$?
+  case "$rc" in
+    0) written=$((written + 1)) ;;
+    2) left=$((left + 1)) ;;
+  esac
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # deploy_provider_wrappers <provider> <source_dir> <state_file> <force> <dry_run> <name>...
 #
@@ -523,6 +568,17 @@ _deploy_load_safe_overwrite() {
 #   4. deploy_remove_obsolete_wrappers removes each wrapper <state_file>
 #      records that the current names no longer list.
 #
+# A caller whose safe_overwrite_file never prompts (install-agents.sh) sets
+# DEPLOY_WRAPPERS_PROMPTS=false before the call. Its safe_overwrite_file
+# returns 0 when the target is current, 1 when the copy failed and 2 when a
+# differing file was left as is. The dry-run plan then reads "would
+# install", "would overwrite" (with <force>) or "would leave as is" (a
+# differing file without <force>), never "would prompt", and the count line
+# names only the files the home holds the staged copy of afterwards:
+# "deployed N of M wrapper(s) (W written, S already the same, L left as
+# is)", prefixed "[dry-run] would have" in a dry run. Unset or any other
+# value keeps the prompting wording above.
+#
 # Returns:
 #   0 — deployed.
 #   1 — the agents directory could not be resolved or created (err() named
@@ -532,7 +588,10 @@ _deploy_load_safe_overwrite() {
 deploy_provider_wrappers() {
   local provider="$1" source_dir="$2" state_file="$3" force="$4" dry_run="$5"
   shift 5
-  local agents_dir name src dst count=0 have_prompt=true
+  local agents_dir name src dst count=0 have_prompt=true rc
+  local prompts="${DEPLOY_WRAPPERS_PROMPTS:-true}"
+  # Non-prompting tallies: written, already the same, left as is.
+  local written=0 same=0 left=0
 
   info "Provider-agent wrapper deployment: provider=$provider"
   # Codex CLI may be absent on hosts running claude only, and vice versa.
@@ -554,6 +613,11 @@ deploy_provider_wrappers() {
     fi
     count=$((count + 1))
 
+    if [[ "$prompts" == "false" ]]; then
+      _deploy_wrapper_without_prompt
+      continue
+    fi
+
     if [[ "$dry_run" == "true" ]]; then
       if [[ ! -f "$dst" ]]; then
         info "[dry-run] would prompt to install subagent: $provider/$name"
@@ -574,7 +638,16 @@ deploy_provider_wrappers() {
       warn "Left unchanged: $provider/$name differs from $src (safe_overwrite.sh is missing beside $_PGAI_SUBAGENT_DEPLOY_LIB_DIR/subagent_deploy.sh, so there is no overwrite prompt); re-run with --force to overwrite it"
     fi
   done
-  ok "deployed ${count} wrapper(s)"
+  if [[ "$prompts" == "false" ]]; then
+    local summary="$((written + same)) of ${count} wrapper(s) (${written} written, ${same} already the same, ${left} left as is)"
+    if [[ "$dry_run" == "true" ]]; then
+      info "[dry-run] would have deployed ${summary}"
+    else
+      ok "deployed ${summary}"
+    fi
+  else
+    ok "deployed ${count} wrapper(s)"
+  fi
 
   deploy_remove_obsolete_wrappers "$state_file" "$agents_dir" "$provider" "$dry_run" "$@"
   ok "Provider-agent wrapper deployment complete for: $provider"
@@ -614,24 +687,62 @@ deploy_remove_obsolete_wrappers() {
 }
 
 # ---------------------------------------------------------------------------
+# deploy_wrapper_record_names <state_file> <name>...
+#
+# Prints, one per line, the names the record should hold after a deploy of
+# the current <name>s: each <name>, then each name <state_file> already
+# records that the <name>s no longer list while any provider's agents
+# directory (provider_agents_dir claude and codex) still holds its
+# <name>.md. One record serves every provider home, so a name stays in it
+# until every home is cleaned of the file: a deploy to one provider never
+# forgets the obsolete file still sitting in another's home. A home that
+# cannot be resolved counts as still holding the file. Never writes
+# anything.
+# ---------------------------------------------------------------------------
+deploy_wrapper_record_names() {
+  local state_file="$1"
+  shift
+  local prev current still_shipped provider dir
+  [[ "$#" -gt 0 ]] && printf '%s\n' "$@"
+  while IFS= read -r prev; do
+    still_shipped=false
+    for current in "$@"; do
+      [[ "$prev" == "$current" ]] && { still_shipped=true; break; }
+    done
+    [[ "$still_shipped" == "true" ]] && continue
+    for provider in claude codex; do
+      if ! dir="$(provider_agents_dir "$provider" 2>/dev/null)" || [[ -f "${dir}/${prev}.md" ]]; then
+        printf '%s\n' "$prev"
+        break
+      fi
+    done
+  done < <(deploy_read_names "$state_file")
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # deploy_wrapper_record_write <state_file> <writer> <name>...
 #
 # Records the wrapper names just deployed in <state_file>
 # (.installed-subagents), under a "#" header naming <writer> (install.sh,
 # upgrade.sh), so the next run's deploy_remove_obsolete_wrappers can remove
-# a wrapper the manifest drops. Returns 1, after err(), when the file cannot
-# be written.
+# a wrapper the manifest drops. A name the record already holds that the
+# manifest dropped is kept while a provider home still holds its file
+# (deploy_wrapper_record_names), so a later deploy to that provider removes
+# it. Returns 1, after err(), when the file cannot be written.
 # ---------------------------------------------------------------------------
 deploy_wrapper_record_write() {
   local state_file="$1" writer="$2"
   shift 2
+  local -a record_names=()
+  mapfile -t record_names < <(deploy_wrapper_record_names "$state_file" "$@")
   if ! {
     echo "# pgai-agent-kanban: subagents installed by ${writer}"
     echo "# This file is managed automatically. Deleting it is safe — the next"
     echo "# install will rebuild it (and will NOT delete any existing agents,"
     echo "# because it cannot prove ownership). Do not edit by hand."
     echo "# Last updated: $(date -Iseconds)"
-    printf '%s\n' "$@"
+    printf '%s\n' "${record_names[@]}"
   } > "$state_file" 2>/dev/null; then
     err "Failed to write $state_file"
     return 1

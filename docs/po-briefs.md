@@ -279,13 +279,35 @@ scripts/close.sh --project my-app --key HUMAN-APPROVE-v1.8.0-042
 
 ### Rejecting the release
 
-If the RC should not ship, retire the gate with `wontdo.sh`. The
-CM-release task's prerequisite is never satisfied, so the release does
-not proceed.
+If the RC should not ship, retire the gate with `wontdo.sh`:
 
 ```bash
 scripts/wontdo.sh --project my-app --key HUMAN-APPROVE-v1.8.0-042
 ```
+
+A rejected (`WONT-DO`) gate is never a met prerequisite: only `DONE`
+releases CM-release. What follows:
+
+- **The release task stays `WAITING`.** The wake never dispatches it,
+  whether the release runs as a CM agent or as the scripted path.
+- **`release.sh` refuses if run anyway.** Run by hand or by any caller,
+  it stops before the squash with `cm-release.approval-gate-not-done`,
+  naming the gate and its state; the RC branch, main and the tags are
+  left as they were.
+- **`why.sh` names the rejection.** `scripts/why.sh --project my-app`
+  reports the waiting task, the rejected gate, and the cancel command.
+
+The next step is to cancel the RC:
+
+```bash
+scripts/cm/cancel-rc.sh --project my-app --key v1.8.0
+```
+
+`cancel-rc.sh` deletes the RC branch and resets `release-state.md`. It
+leaves task folders alone and lists the RC's pending tasks; retire them,
+the waiting release task included, with `wontdo.sh`. To unwind task
+folders, queues and bundled items in one pass instead, see "Cancelling
+an in-flight RC" in `docs/OPERATIONS.md`.
 
 After rejection, decide what to do next: file bugs against the RC,
 open a new PRIORITY item, or reset feature tasks and iterate. The gate

@@ -39,7 +39,7 @@
 # particular is called throughout the rest of release.sh (Steps 5-16) and
 # from team/scripts/lib/cm/release_ship_policy.sh (which also calls
 # _cm_record_operator_override_event from its _cm_apply_matrix_trigger
-# helper; release_finalize.sh's Step 12 post-write block appends the
+# helper; release_close.sh's Step 12 post-write block appends the
 # recorded event to release-state.md, same as the auto-resolve log), and
 # _cm_autoresolve_ud_conflicts is called from release.sh's Step 6 squash.
 # They are defined at source time (available as soon as this file is sourced,
@@ -84,7 +84,8 @@ fi
 # cm_release_cleanup_on_exit
 #
 # The script's single EXIT trap (registered by cm_release_preflight below).
-# Rollback guard (verify-before-destroy): if the script exits non-zero after
+# Rollback guard (verify-before-destroy): if the script exits non-zero (a
+# failed step, or INT/TERM/HUP routed to 130/143/129 by release.sh) after
 # main has already received local commits (MAIN_SHA is set at Step 6, before
 # the squash) but BEFORE all verification completed (_CM_VERIFICATION_COMPLETE
 # is set once the pre-tag hook chain, the pre-tag VERSION gate, and the tag
@@ -101,8 +102,11 @@ cm_release_cleanup_on_exit() {
   # "git merge --abort" when no merge is in progress, an unset scratch variable,
   # etc.) short-circuit the function under `set -e` — that would silently skip
   # the rollback guard below and reintroduce the exact stranding failure mode
-  # this trap exists to prevent.
+  # this trap exists to prevent. A further INT, TERM or HUP while it runs is
+  # absorbed (release.sh routes the first one here), and a write to a gone
+  # stderr reader fails instead of raising SIGPIPE, so the rollback finishes.
   set +e
+  trap ':' INT TERM HUP; trap '' PIPE
   jobs -p 2>/dev/null | xargs -r kill 2>/dev/null
   wait 2>/dev/null
 
@@ -110,11 +114,15 @@ cm_release_cleanup_on_exit() {
   [[ -n "${_cl_buf:-}" ]] && rm -f "$_cl_buf" 2>/dev/null
   # Scratch release-notes copy a decide-only run reads (release_decide_only.sh).
   [[ -n "${_CM_DECIDE_ONLY_SCRATCH:-}" ]] && rm -rf "$_CM_DECIDE_ONLY_SCRATCH" 2>/dev/null
+  # A hook materialized from the RC branch (cm_resolve_and_enforce_hook) that
+  # a failing hook step exited before removing.
+  [[ "${CM_RESOLVED_HOOK_IS_TEMP:-0}" == "1" && -n "${CM_RESOLVED_HOOK_PATH:-}" ]] \
+    && rm -f "$CM_RESOLVED_HOOK_PATH" 2>/dev/null
 
   if [[ $exit_code -ne 0 && "${_CM_VERIFICATION_COMPLETE:-0}" != "1" \
         && -n "${MAIN_SHA:-}" && -n "${REPO_ROOT:-}" && -n "${MAIN_BRANCH:-}" ]]; then
     echo "" >&2
-    echo "[cm-release] Gate failure before verification completed — rolling back local ${MAIN_BRANCH} to its pre-release commit ($(echo "$MAIN_SHA" | cut -c1-7))." >&2
+    echo "[cm-release] Stopped (exit ${exit_code}) before verification completed — rolling back local ${MAIN_BRANCH} to its pre-release commit ($(echo "$MAIN_SHA" | cut -c1-7))." >&2
     git -C "$REPO_ROOT" merge --abort >/dev/null 2>&1
     git -C "$REPO_ROOT" reset --hard "$MAIN_SHA" >/dev/null 2>&1
     echo "[cm-release] Rollback complete: ${MAIN_BRANCH} restored to its pre-release state. RC branch and release-state.md were never touched." >&2
@@ -128,7 +136,7 @@ cm_release_cleanup_on_exit() {
 # RELEASE_STATE, or "none" (lib/cm/common.sh).
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-# cm_release_stop_inbox_entry, which cm_halt --inbox calls (release_stop_inbox.sh).
+# cm_release_stop_inbox_entry, which every cm_halt calls (release_stop_inbox.sh).
 # shellcheck source=release_stop_inbox.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_stop_inbox.sh"
 
@@ -209,25 +217,27 @@ EOF
   echo "[cm-release] HALT Event appended to release-state.md"
 }
 
-# Helper: full HALT procedure — write halt file, append event to release-state, exit 1.
-# Usage: cm_halt <error_key> <message> <remedy> [--inbox]
+# Helper: full HALT procedure — write halt file, append event to release-state, exit 1 (7 under --detailed-exit).
+# Usage: cm_halt <error_key> <message> <remedy> [--inbox|--no-inbox]
 #   error_key — stable machine key matching the trigger/gate/check id documented
 #               in team/roles/CM.md "HALT triggers" (greppable, resolution-matrix-
 #               addressable; e.g. "cm-release.trigger-5.squash-conflict").
 #   message   — what stopped and why, in a stranger's words (no bare internal
 #               identifier without a plain-language explanation).
 #   remedy    — what to do next, verbatim-runnable where possible.
-#   --inbox   — after the HALT file and HALT Event, also write the triple to
-#               the operator inbox (release_stop_inbox.sh). The integrity stops
-#               pass it; every other HALT writes no entry.
+# After the HALT file and HALT Event, every HALT writes the triple to the
+# operator inbox (release_stop_inbox.sh; once per stop, never fatal).
+#   --inbox    — accepted and ignored: the entry is written either way.
+#   --no-inbox — skip the entry; only for a stop whose own inbox entry the
+#                caller has already written.
 # This is the single exit point for all HALT conditions. Emits the dual-channel
 # error contract (team/scripts/lib/error_contract.sh) to stderr, the HALT file,
 # and the release-state.md HALT Event — all three carry the same triple.
 # The closing footer says whether the release shipped: once the finalize
 # stage has cut RELEASE_TAG and set _CM_VERIFICATION_COMPLETE=1 (past the
-# rollback guard in cm_release_cleanup_on_exit, so nothing undoes the tag),
-# a HALT names the tag and warns against cancelling instead of saying
-# nothing shipped.
+# rollback guard in cm_release_cleanup_on_exit), it names the tag and warns
+# against cancelling; before that, it names a dev-tree file a stage rewrote
+# and has not committed yet (_CM_HALT_UNCOMMITTED_FILE: Step 4e's notes).
 cm_halt() {
   local error_key="$1"
   local message="$2"
@@ -243,7 +253,7 @@ cm_halt() {
   pgai_emit_error_contract "$error_key" "$message" "$remedy"
   write_halt_file "$error_key" "$message" "$remedy"
   append_halt_event_to_release_state "$error_key" "$message" "$remedy"
-  if [[ "$inbox" == "--inbox" ]]; then
+  if [[ "$inbox" != "--no-inbox" ]]; then
     cm_release_stop_inbox_entry "$error_key" "$message" "$remedy" yes
   fi
   echo "" >&2
@@ -252,7 +262,9 @@ cm_halt() {
     echo "The tag and every step completed before this HALT are kept for operator inspection." >&2
   else
     echo "HALT: scripts/cm/release.sh stopped. The release has NOT been shipped." >&2
-    echo "The dev tree, branches, and RC state are unchanged for operator inspection." >&2
+    local tree_line="The dev tree, branches, and RC state are unchanged for operator inspection."
+    [[ -z "${_CM_HALT_UNCOMMITTED_FILE:-}" ]] || tree_line="Branches and RC state are unchanged for operator inspection; the dev tree is not: ${_CM_HALT_UNCOMMITTED_FILE} was modified by the release and is left uncommitted."
+    echo "$tree_line" >&2
   fi
   echo "Resolve the issue above, then run: $(printf '%q' "${KANBAN_ROOT}/scripts/unhalt.sh") --project $(printf '%q' "$PROJECT_NAME") (removes $PROJECT_HALT_FILE and resumes this project's chain)." >&2
   echo "(This HALT is scoped to project '$PROJECT_NAME' only; sibling projects' chains are unaffected.)" >&2
@@ -260,6 +272,7 @@ cm_halt() {
   # cm/release.sh HALT trigger routes through -- error_key varies per
   # caller, so this one physical exit is named by anchor token.
   # CENSUS-ANCHOR: release-preflight-halt-01
+  [[ "${_CM_DETAILED_EXIT:-false}" == "true" ]] && cm_release_halt_detailed_exit  # exit 7 (detailed_exit.sh)
   exit 1
 }
 
@@ -282,7 +295,7 @@ append_autoresolve_note_to_release_state() {
 Timestamp: ${timestamp}
 Squash: ${squash_desc}
 CM Task: scripts/cm/release.sh (automated)
-Action: Auto-resolved modify/delete (UD/DU) conflicts by taking main's side.
+Action: Auto-resolved modify/delete (UD/DU) conflicts by taking the RC branch's side.
 Resolved Paths:
 ${paths_resolved}
 EOF
@@ -290,8 +303,8 @@ EOF
 }
 
 # Helper: record an Operator Override event, to be appended to the
-# project-scoped release-state.md AFTER release_finalize.sh's Step 12
-# rewrites that file wholesale ('cat > $RELEASE_STATE').
+# project-scoped release-state.md AFTER release_close.sh's Step 12
+# updates that file's fields in place (write_rc_state.py release-state).
 # Usage: _cm_record_operator_override_event <version> <stop_error_key> <reason>
 # Called only from team/scripts/lib/cm/release_operator_override.sh's
 # _cm_apply_matrix_trigger, when cm/release.sh --force passes one of the
@@ -301,9 +314,9 @@ EOF
 #
 # Deferred write, same pattern _cm_autoresolve_ud_conflicts already uses for
 # _CM_AUTORESOLVE_LOG: the ship-policy stage (where --force is resolved)
-# runs well before Step 12's release-state.md rewrite, so writing directly
-# here would be silently erased by that rewrite. Sets the
-# _CM_OPERATOR_OVERRIDE_LOG global instead; release_finalize.sh's Step 12
+# runs well before Step 12's release-state.md field update, and the event
+# belongs after it with the release's other events. Sets the
+# _CM_OPERATOR_OVERRIDE_LOG global instead; release_close.sh's Step 12
 # post-write block appends it, mirroring the auto-resolve log's own
 # post-write append immediately beside it — one append-after-rewrite
 # convention, not two.
@@ -352,8 +365,8 @@ _cm_record_operator_override_event() {
 # Side effects on exit 0:
 #   - All UD/DU paths have been staged (git rm or git add as appropriate).
 #   - Each resolution is logged to stdout with the exact line:
-#       cm-release: auto-resolved modify/delete: <path> (took main's deletion)
-#       cm-release: auto-resolved modify/delete: <path> (took main's version)
+#       cm-release: auto-resolved modify/delete: <path> (took <source_branch_label>'s deletion)
+#       cm-release: auto-resolved modify/delete: <path> (took <source_branch_label>'s version)
 #   - DOES NOT commit — the caller is responsible for the commit step.
 #
 # Side effects on exit 1 or 2:
@@ -389,14 +402,14 @@ _cm_autoresolve_ud_conflicts() {
         ;;
       UD)
         # Our side (HEAD/target branch) updated, their side (source branch) deleted.
-        # Taking source branch's (main's) side = delete the file.
+        # Taking the source branch's (the RC's) side = delete the file.
         has_ud=1
         ud_paths+=("$_path")
         ud_actions+=("delete")
         ;;
       DU)
         # Our side (HEAD/target branch) deleted, their side (source branch) updated.
-        # Taking source branch's (main's) side = keep main's version.
+        # Taking the source branch's (the RC's) side = keep the RC's version.
         has_ud=1
         ud_paths+=("$_path")
         ud_actions+=("keep")
@@ -428,7 +441,7 @@ _cm_autoresolve_ud_conflicts() {
     return 1
   fi
 
-  # Pure UD/DU case: auto-resolve each path by taking main's side.
+  # Pure UD/DU case: auto-resolve each path by taking the source branch's side.
   echo "[cm-release] All conflicts are modify/delete (UD/DU); auto-resolving by taking ${source_branch_label}'s side..."
   local _resolved_paths_log=""
   local i
@@ -438,14 +451,14 @@ _cm_autoresolve_ud_conflicts() {
     if [[ "$_action" == "delete" ]]; then
       # Their (source branch's) side deleted the file — take the deletion.
       git -C "$repo_root" rm --force -- "$_p" >/dev/null 2>&1
-      echo "cm-release: auto-resolved modify/delete: ${_p} (took main's deletion)"
-      _resolved_paths_log="${_resolved_paths_log}  - ${_p} (took main's deletion)"$'\n'
+      echo "cm-release: auto-resolved modify/delete: ${_p} (took ${source_branch_label}'s deletion)"
+      _resolved_paths_log="${_resolved_paths_log}  - ${_p} (took ${source_branch_label}'s deletion)"$'\n'
     else
       # Their (source branch's) side kept/modified the file — take their version.
       git -C "$repo_root" checkout --theirs -- "$_p"
       git -C "$repo_root" add -- "$_p"
-      echo "cm-release: auto-resolved modify/delete: ${_p} (took main's version)"
-      _resolved_paths_log="${_resolved_paths_log}  - ${_p} (took main's version)"$'\n'
+      echo "cm-release: auto-resolved modify/delete: ${_p} (took ${source_branch_label}'s version)"
+      _resolved_paths_log="${_resolved_paths_log}  - ${_p} (took ${source_branch_label}'s version)"$'\n'
     fi
   done
 
@@ -462,8 +475,8 @@ _cm_autoresolve_ud_conflicts() {
   local _n="${#ud_paths[@]}"
   echo "[cm-release] Auto-resolve complete: ${_n} modify/delete path(s) resolved for squash: ${squash_label}"
 
-  # Store resolved paths for later recording in release-state.md after Step 15.
-  # Step 15 overwrites release-state.md with 'cat >', so we must append AFTER it.
+  # Store resolved paths for later recording in release-state.md: Step 12
+  # updates its fields in place, and the event is appended after that update.
   # _CM_AUTORESOLVE_LOG is a script-level accumulator; each squash site appends here.
   _CM_AUTORESOLVE_LOG="${_CM_AUTORESOLVE_LOG:-}--- ${squash_label} ---"$'\n'"${_resolved_paths_log}"
 
@@ -581,7 +594,7 @@ cm_release_preflight() {
   RELEASE_STATE="$(pp_release_state "$PROJECT_NAME")"
 
   # Accumulator for auto-resolved UD/DU paths (set by _cm_autoresolve_ud_conflicts).
-  # Appended to release-state.md after Step 15 (which overwrites the file with 'cat >').
+  # Appended to release-state.md after Step 12's in-place field update.
   _CM_AUTORESOLVE_LOG=""
 
   # Accumulator for an Operator Override event (set by
@@ -627,6 +640,7 @@ cm_release_preflight() {
   mapfile -t RC_BRANCHES < <(git -C "$REPO_ROOT" branch --list "$_RC_GLOB" --format='%(refname:short)' 2>/dev/null || true)
 
   if [[ ${#RC_BRANCHES[@]} -eq 0 ]]; then
+    cm_release_resume_close  # release_resume.sh: finishes a tagged release's interrupted close, else returns
     echo "ERROR: no local ${_RC_GLOB} branch found." >&2
     echo "There is no active release candidate to close." >&2
     # BLOCK-WORTHY: cm/release.sh cannot ship a release with no RC branch
@@ -650,8 +664,7 @@ cm_release_preflight() {
 
   echo "  Found RC branch: $RC_BRANCH"
 
-  # --- Step 3: Validate RC branch exists locally and on the remote ---
-  # Gated by push_to_remote flag:
+  # --- Step 3: Validate RC branch exists locally and on the remote (gated by push_to_remote) ---
   #   push_to_remote=true  — validate the RC branch exists on the remote (original behavior).
   #     Idempotency path A: remote RC already absent AND local tag exists → Step 13 already
   #       ran in a prior partial run; continue without re-pushing.
@@ -660,9 +673,10 @@ cm_release_preflight() {
   #       the remote from the known-good local ref and continue (avoids manual recovery push).
   #   push_to_remote=false — RC was never pushed to the remote (cm/open-rc.sh honored the
   #     flag and kept the RC local). Validate locally via refs/heads/ instead.
-  #   decide-only — validated locally like push_to_remote=false: the decision
-  #     never contacts the remote, and path B's re-push is a write it must not make.
-  if [[ "$_CM_PUSH_TO_REMOTE" == "true" && "${_CM_DECIDE_ONLY:-false}" != "true" ]]; then
+  #   decide-only, or a non-CM PGAI_AGENT_ROLE (its skip narrated) — validated locally like
+  #     push_to_remote=false: neither contacts the remote, nor makes path B's re-push.
+  if [[ "$_CM_PUSH_TO_REMOTE" == "true" && "${_CM_DECIDE_ONLY:-false}" != "true" ]] && \
+     pp_agent_role_may_contact_remote "[Step 3]" "git ls-remote --heads ${_pf_remote} ${RC_BRANCH}"; then
     echo "[Step 3] Validating $RC_BRANCH exists locally and on ${_pf_remote}..."
     if ! git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$RC_BRANCH" >/dev/null 2>&1; then
       echo "ERROR: branch '$RC_BRANCH' does not exist locally" >&2
@@ -703,7 +717,7 @@ cm_release_preflight() {
     # push_to_remote=false: RC was kept local by cm/open-rc.sh; validate locally only.
     if [[ "${_CM_DECIDE_ONLY:-false}" == "true" ]]; then
       echo "[Step 3] decide-only — validating $RC_BRANCH exists locally (no ${_pf_remote} check)..."
-    else
+    elif [[ "$_CM_PUSH_TO_REMOTE" != "true" ]]; then
       echo "[Step 3] push_to_remote=false — validating $RC_BRANCH exists locally (no ${_pf_remote} check)..."
     fi
     if ! git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$RC_BRANCH" >/dev/null 2>&1; then
@@ -713,7 +727,7 @@ cm_release_preflight() {
       # CENSUS-ANCHOR: release-preflight-branch-missing-local-unpushed-01
       exit 1
     fi
-    echo "  Confirmed: $RC_BRANCH exists locally$([[ "${_CM_DECIDE_ONLY:-false}" == "true" ]] || echo " (local-only install, ${_pf_remote} check skipped)")."
+    echo "  Confirmed: $RC_BRANCH exists locally$([[ "${_CM_DECIDE_ONLY:-false}" == "true" || "$_CM_PUSH_TO_REMOTE" == "true" ]] || echo " (local-only install, ${_pf_remote} check skipped)")."
   fi
 
   # --- Step 4: Read Active RC from project-scoped release-state.md ---

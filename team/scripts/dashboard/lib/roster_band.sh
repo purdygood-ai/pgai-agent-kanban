@@ -48,8 +48,14 @@ _PGAI_ROSTER_BAND_SH_LOADED=1
 #                           (weekly/infrequent, day+time hint) per entry,
 #                           same lockstep indexing.
 #
-# Both arrays are reset (emptied) on every call, including when the parser
+#   ROSTER_BAND_READ_FAILED — "true" when roster_entries.py was run and
+#                           exited non-zero, so the empty arrays mean "the
+#                           roster could not be read", not "no entries";
+#                           "false" otherwise.
+#
+# The arrays are reset (emptied) on every call, including when the parser
 # produces no entries (an empty roster is a valid, non-error result).
+# Always returns 0.
 # ---------------------------------------------------------------------------
 roster_band_fetch_entries() {
   local roster_entries_py="$1" cron_parser_lib="$2" crontab_text="$3" now_ts="$4"
@@ -57,12 +63,16 @@ roster_band_fetch_entries() {
   ROSTER_BAND_DISPLAY=()
   ROSTER_BAND_AGENTS=()
   ROSTER_BAND_KINDS=()
+  ROSTER_BAND_READ_FAILED=false
 
   [[ -z "$roster_entries_py" ]] && return 0
   [[ ! -f "$roster_entries_py" ]] && return 0
 
   local raw_output=""
-  raw_output="$(python3 "$roster_entries_py" "$crontab_text" "$cron_parser_lib" "$now_ts" 2>/dev/null || true)"
+  if ! raw_output="$(python3 "$roster_entries_py" "$crontab_text" "$cron_parser_lib" "$now_ts" 2>/dev/null)"; then
+    ROSTER_BAND_READ_FAILED=true
+    return 0
+  fi
   [[ -z "$raw_output" ]] && return 0
 
   local kind agent rest

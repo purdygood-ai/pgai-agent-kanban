@@ -416,8 +416,8 @@ def load_workflow(workflow_name: str, kanban_root=None) -> WorkflowDefinition:
         Name of the workflow (the type string). E.g. 'release', 'document'.
     kanban_root:
         Override for the kanban root directory. Defaults to
-        PGAI_AGENT_KANBAN_ROOT_PATH (canonical) /
-        ~/pgai_agent_kanban.
+        PGAI_AGENT_KANBAN_ROOT_PATH; with neither, the shared env.py
+        RuntimeError is raised (there is no fallback root).
 
     Returns
     -------
@@ -491,8 +491,8 @@ def list_workflows(kanban_root=None) -> list:
     ----------
     kanban_root:
         Override for the kanban root directory. Defaults to
-        PGAI_AGENT_KANBAN_ROOT_PATH (canonical) /
-        ~/pgai_agent_kanban.
+        PGAI_AGENT_KANBAN_ROOT_PATH; with neither, the shared env.py
+        RuntimeError is raised (there is no fallback root).
 
     Returns
     -------

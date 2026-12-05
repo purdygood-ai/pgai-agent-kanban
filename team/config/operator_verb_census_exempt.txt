@@ -168,6 +168,9 @@ container-down.sh
 # operator-only container lifecycle; deliberately CLI-only, never exposed over the API
 container-status.sh
 # ---------------------------------------------------------------------------
+# operator-only container lifecycle; deliberately CLI-only, never exposed over the API
+container-build.sh
+# ---------------------------------------------------------------------------
 # ===========================================================================
 # Route entries for routes with no operator script behind them. Each is a
 # read the API serves in process for an HTTP caller (the dashboard's own
@@ -211,4 +214,41 @@ GET /approvals
 # ---------------------------------------------------------------------------
 # OVERWATCH auto-resolution ledger entries as JSON.
 GET /auto-resolutions
+# ---------------------------------------------------------------------------
+# Further routes of an already-censused verb, not gaps: code-graph's census
+# row twins GET /projects/{name}/codegraph/status. Each question below is
+# the same verb's subcommand of that name, read-only and in process through
+# the function of the same name in pgai_agent_kanban.codegraph.query (search
+# through pgai_agent_kanban.codegraph.search.search, impact
+# through pgai_agent_kanban.codegraph.impact.impact, extractors through
+# pgai_agent_kanban.codegraph.extractor_listing.list_extractors, map through
+# pgai_agent_kanban.codegraph.repomap.repo_map, pack through
+# pgai_agent_kanban.codegraph.pack.pack, docs-for through
+# pgai_agent_kanban.codegraph.docs_for.docs_for; health returns the record the
+# subcommand wrote, through pgai_agent_kanban.codegraph.health.recorded_health,
+# and never runs the check); the manifest carries one REST twin per row.
+# code-graph.sh search TEXT [--kind KIND]... [--limit N] --json, through search.search.
+GET /projects/{name}/codegraph/search
+# code-graph.sh where SYMBOL --json, through query.where.
+GET /projects/{name}/codegraph/where
+# code-graph.sh callers SYMBOL --json, through query.callers.
+GET /projects/{name}/codegraph/callers
+# code-graph.sh callees SYMBOL --json, through query.callees.
+GET /projects/{name}/codegraph/callees
+# code-graph.sh file PATH --json, through query.file.
+GET /projects/{name}/codegraph/file
+# code-graph.sh tests-for SYMBOL --json, through query.tests_for.
+GET /projects/{name}/codegraph/tests-for
+# code-graph.sh impact [--changed PATH...] --json, through impact.impact.
+GET /projects/{name}/codegraph/impact
+# code-graph.sh extractors --json, through extractor_listing.list_extractors.
+GET /projects/{name}/codegraph/extractors
+# code-graph.sh map [--budget-lines N] --json, through repomap.repo_map.
+GET /projects/{name}/codegraph/map
+# code-graph.sh pack [--symbol NAME]... [--file PATH]... --json, through pack.pack.
+GET /projects/{name}/codegraph/pack
+# code-graph.sh health --json's record, read from health.json through health.recorded_health.
+GET /projects/{name}/codegraph/health
+# code-graph.sh docs-for SYMBOL|--file PATH|--for-changes|--unresolved --json, through docs_for.docs_for.
+GET /projects/{name}/codegraph/docs-for
 # ---------------------------------------------------------------------------

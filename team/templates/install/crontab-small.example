@@ -5,8 +5,8 @@
 # Tier: small
 # Design choice: three separate tier files (small/medium/large) rather than a
 #   parameterized template.  Each file is self-contained and flows through the
-#   existing __KANBAN_ROOT__ / __CLAUDE_PATH__ substitution and
-#   safe_overwrite_crontab mechanism in install-crontab.sh unchanged.
+#   existing placeholder substitution (kanban root, python folder, claude
+#   folder) and safe_overwrite_crontab mechanism in install-crontab.sh unchanged.
 #   Install with: team/scripts/install-crontab.sh  (after pointing it at this
 #   file, or by substituting manually as shown below).
 #
@@ -22,29 +22,38 @@
 # Maximum agent-to-agent handoff latency: ~5 minutes.
 # Recommended for: single-core VMs, shared CI runners, low-budget hosts.
 #
-# IMPORTANT: Replace __KANBAN_ROOT__ and __CLAUDE_PATH__ with real values
-# before installing.  install-crontab.sh performs these substitutions
-# automatically.
+# IMPORTANT: the kanban root, the directory holding a python3 of version
+# 3.12+ and the directory holding the claude CLI are placeholders in the
+# template and must carry real values before installing. install-crontab.sh
+# fills them in automatically; in an installed crontab they already hold them.
+# Every job line double-quotes the root where it names a path, so a root
+# holding a space works.
 #
 # Manual install:
 #   sed -e "s|__KANBAN_ROOT__|/your/kanban/root|g" \
+#       -e "s|__PYTHON_PATH__|/your/python3.12/bin|g" \
 #       -e "s|__CLAUDE_PATH__|/usr/local/bin|g" \
 #     team/templates/install/crontab-small.example | crontab -
 
 # --- Environment ---
 # PGAI_AGENT_KANBAN_ROOT_PATH — the kanban root every job below acts on,
 #   exported to each job. No default: install-crontab.sh writes the
-#   installed root on the line below. Because it is exported,
-#   entry points other than the wake (overwatch-sweep.sh, cleanup.sh) do not
-#   source shell-env or claude-env: anything they need must be on the PATH
-#   line below.
-# PATH — cron's own PATH is minimal. This one must reach the claude CLI, a
-#   python3 of version 3.12+, and the codex CLI when that provider is
-#   active. Default: the directory holding `claude` when install-crontab.sh
-#   runs (/usr/local/bin when claude is not on its PATH), followed by
-#   /usr/local/bin:/usr/bin:/bin.
+#   installed root on the line below. Exported or not, entry points other
+#   than the wake (overwatch-sweep.sh and the cleanup scripts) source this
+#   root's shell-env and then claude-env first, through
+#   scripts/lib/env_bootstrap.sh, keeping this root: a python3 shell-env
+#   puts first on PATH is the one they run, else the first one the PATH line
+#   below reaches, and one older than 3.12 is still refused with a FATAL
+#   line.
+# PATH — cron's own PATH is minimal. This one must reach a python3 of
+#   version 3.12+, the claude CLI, and the codex CLI when that provider is
+#   active. Default: the folder of the 3.12+ python3 on install-crontab.sh's
+#   own PATH (left off, with a warning, when it finds none), then the
+#   directory holding `claude` (/usr/local/bin when claude is not on its
+#   PATH), then /usr/local/bin:/usr/bin:/bin. To change the interpreter,
+#   re-run install-crontab.sh with the one the wake uses active.
 PGAI_AGENT_KANBAN_ROOT_PATH=__KANBAN_ROOT__
-PATH=__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
+PATH=__PYTHON_PATH__:__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
 
 # =============================================================================
 # SMALL-TIER PATTERN — every-5-minutes with integer-minute phase offsets
@@ -54,35 +63,35 @@ PATH=__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
 
 # --- Release-phase agents: PM, CM, TESTER ---
 # PM fires at :00 past every 5 minutes
-*/5 * * * * __KANBAN_ROOT__/scripts/wake-batch.sh --agent=pm     --sleep=0  >> __KANBAN_ROOT__/logs/cron-pm.log 2>&1
+*/5 * * * * "__KANBAN_ROOT__/scripts/wake-batch.sh" --agent=pm     --sleep=0  >> "__KANBAN_ROOT__/logs/cron-pm.log" 2>&1
 
 # CM fires at :01 past every 5 minutes (1-minute offset)
-1-59/5 * * * * __KANBAN_ROOT__/scripts/wake-batch.sh --agent=cm     --sleep=0  >> __KANBAN_ROOT__/logs/cron-cm.log 2>&1
+1-59/5 * * * * "__KANBAN_ROOT__/scripts/wake-batch.sh" --agent=cm     --sleep=0  >> "__KANBAN_ROOT__/logs/cron-cm.log" 2>&1
 
 # TESTER fires at :02 past every 5 minutes (2-minute offset)
-2-59/5 * * * * __KANBAN_ROOT__/scripts/wake-batch.sh --agent=tester --sleep=0  >> __KANBAN_ROOT__/logs/cron-tester.log 2>&1
+2-59/5 * * * * "__KANBAN_ROOT__/scripts/wake-batch.sh" --agent=tester --sleep=0  >> "__KANBAN_ROOT__/logs/cron-tester.log" 2>&1
 
 # --- Work-producer agents: CODER, WRITER ---
 # CODER fires at :03 past every 5 minutes (3-minute offset)
-3-59/5 * * * * __KANBAN_ROOT__/scripts/wake-batch.sh --agent=coder  --sleep=0  >> __KANBAN_ROOT__/logs/cron-coder.log 2>&1
+3-59/5 * * * * "__KANBAN_ROOT__/scripts/wake-batch.sh" --agent=coder  --sleep=0  >> "__KANBAN_ROOT__/logs/cron-coder.log" 2>&1
 
 # WRITER fires at :04 past every 5 minutes (4-minute offset)
-4-59/5 * * * * __KANBAN_ROOT__/scripts/wake-batch.sh --agent=writer --sleep=0  >> __KANBAN_ROOT__/logs/cron-writer.log 2>&1
+4-59/5 * * * * "__KANBAN_ROOT__/scripts/wake-batch.sh" --agent=writer --sleep=0  >> "__KANBAN_ROOT__/logs/cron-writer.log" 2>&1
 
 # --- Cleanup Script (weekly, Sundays at 4:00 AM) ---
 # With no --project, cleanup.sh runs once per project registered in
 # projects.cfg (one result line per project in the log). Add
 # --project <name> to clean a single project instead.
-0 4 * * 0 __KANBAN_ROOT__/scripts/cleanup/cleanup.sh >> __KANBAN_ROOT__/logs/cron-cleanup.log 2>&1
+0 4 * * 0 "__KANBAN_ROOT__/scripts/cleanup/cleanup.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup.log" 2>&1
 
 # --- Trivial-log purge (daily at 04:15, opt-in) ---
 # Uncomment to enable daily purge of small stale batch logs. Like the
 # weekly line above it needs no --project; the purge is framework-wide.
-# 15 4 * * * __KANBAN_ROOT__/scripts/cleanup/cleanup.sh --trivial-only >> __KANBAN_ROOT__/logs/cron-cleanup-trivial.log 2>&1
+# 15 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup.sh" --trivial-only >> "__KANBAN_ROOT__/logs/cron-cleanup-trivial.log" 2>&1
 
 # --- Weekly coverage run (Sundays at 05:00, opt-in) ---
 # The operator's weekly coverage run of the unit suite (PGAI_TESTING_COVERAGE=1 lets --coverage collect while kanban.cfg [testing] coverage stays false); to enable, replace /path/to/dev-tree with your dev tree checkout and uncomment:
-# 0 5 * * 0 PGAI_TESTING_COVERAGE=1 /path/to/dev-tree/team/scripts/run-unit-tests.sh --coverage >> __KANBAN_ROOT__/logs/cron-coverage.log 2>&1
+# 0 5 * * 0 PGAI_TESTING_COVERAGE=1 /path/to/dev-tree/team/scripts/run-unit-tests.sh --coverage >> "__KANBAN_ROOT__/logs/cron-coverage.log" 2>&1
 
 # --- OVERWATCH Tier-1 sweep (hourly at :30) ---
 # Fires once per hour at minute 30 — distinct from the 5-minute agent slots
@@ -92,7 +101,11 @@ PATH=__CLAUDE_PATH__:/usr/local/bin:/usr/bin:/bin
 # agent timing is remapped to include it.
 # Cadence is operator-adjustable: change the second field from * to */2
 # for every-2-hours, etc.
-30 * * * * __KANBAN_ROOT__/scripts/overwatch-sweep.sh >> __KANBAN_ROOT__/logs/cron-overwatch-sweep.log 2>&1
+30 * * * * "__KANBAN_ROOT__/scripts/overwatch-sweep.sh" >> "__KANBAN_ROOT__/logs/cron-overwatch-sweep.log" 2>&1
 
 # --- Log Cleanup (daily at 04:30) ---
-30 4 * * * __KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh >> __KANBAN_ROOT__/logs/cron-cleanup-logs.log 2>&1
+# Prunes small stale agent logs, then runs the temp purge (cleanup.sh
+# --temp-only), so a sweep the weekly run skipped for a held lock is retried
+# the next day; seven skipped install-wide sweeps in a row write one
+# operator inbox entry.
+30 4 * * * "__KANBAN_ROOT__/scripts/cleanup/cleanup_logs.sh" >> "__KANBAN_ROOT__/logs/cron-cleanup-logs.log" 2>&1

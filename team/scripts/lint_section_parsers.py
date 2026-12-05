@@ -33,7 +33,9 @@ under ``team/scripts``. A file is a test file, and is skipped, when any
 directory between its scan directory and the file is named ``tests`` or
 ``test``, or its name is ``conftest.py``, ``test_*.py`` or ``*_test.py``.
 
-Two files are exempt by design and never scanned: the reader itself,
+Three files are exempt by design and never scanned: the reader itself,
+``team/pgai_agent_kanban/lib/md_sections.py``, the status writer that
+re-exports it and shares its section pattern,
 ``team/pgai_agent_kanban/task_status.py``, and its bash library,
 ``team/scripts/lib/md_field.sh``.
 
@@ -178,9 +180,11 @@ DEFAULT_ALLOWLIST = "team/config/section-parser-allowlist.txt"
 RUN_COMMAND = "python3 team/scripts/lint_section_parsers.py"
 TEST_DIR_NAMES = frozenset({"tests", "test"})
 
-#: Files never scanned: the reader and its bash library (repository-relative).
+#: Files never scanned: the reader, the status writer that re-exports it, and
+#: its bash library (repository-relative).
 EXEMPT_FILES = frozenset(
     {
+        "team/pgai_agent_kanban/lib/md_sections.py",
         "team/pgai_agent_kanban/task_status.py",
         "team/scripts/lib/md_field.sh",
     }

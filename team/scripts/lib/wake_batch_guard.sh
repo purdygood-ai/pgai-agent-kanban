@@ -12,13 +12,18 @@
 # and nothing else.
 #
 #   wake_batch_guard_agent <args...>
-#       Echo the agent a wake-batch.sh argument list names, read the way
-#       the provider wake scripts (wake/<provider>.sh) read it: --agent=X,
-#       --agent X or -a X anywhere, the last one winning, or else the
-#       legacy positional word. The value-taking options --sleep / -s and
-#       --max-tasks consume their value in the space-separated form, so
+#       Echo the agent a wake-batch.sh argument list names, read by the
+#       reader the provider wake entry uses (wake_agent_from_args,
+#       wake_agents.sh): --agent=X, --agent X or -a X anywhere, the last
+#       one winning, or else the one legacy positional word wherever it
+#       stands. The value-taking options --sleep / -s and --max-tasks
+#       consume their value in the space-separated form, so
 #       `-s 21 --agent=coder` names coder, not 21. Echoes nothing when the
-#       list names no agent, or one that is not a plain role name.
+#       list names no agent -- two positional words, or an --agent with no
+#       value, included -- or one the wake entry does not run
+#       (WAKE_VALID_AGENTS, wake_agents.sh -- the list lib/wake_entry.sh
+#       validates --agent against), so a mistyped --agent=codr is refused
+#       before any guard file is written.
 #
 #   wake_batch_guard_take <kanban_root> <agent> <project> <pid>
 #       Claim the (<project>, <agent>) guard for <pid> -- the pid of the
@@ -28,8 +33,9 @@
 #       when an earlier batch of <agent> for <project> is still running
 #       (sets WAKE_BATCH_GUARD_HOLDER_PID and WAKE_BATCH_GUARD_HOLDER_AGE,
 #       and writes nothing), 2 when the guard could not be read or written,
-#       or <project> is not a plain project name (the caller runs unguarded
-#       rather than not at all).
+#       <project> is not a plain project name, or <agent> is not one of
+#       WAKE_VALID_AGENTS -- the last two write nothing under locks/ (the
+#       caller runs unguarded rather than not at all).
 #
 # THE RECORD
 # ----------
@@ -40,7 +46,9 @@
 # live process it names: pgai_lock_pid_liveness_verdict
 # (lock_provenance.sh) reads a dead pid, or a pid since reused (another
 # start time or boot), as stale, and a stale record is taken over at once.
-# Nothing deletes it; the batch never has to release it.
+# The batch never has to release it; remove-project.sh --force deletes
+# a removed project's records and step locks (ops/projects.py,
+# _project_leftovers).
 #
 # The read-decide-write step runs under a short provenance-recorded flock
 # on <kanban_root>/locks/wake-batch-<agent>-<project>.lock
@@ -61,21 +69,18 @@ _WAKE_BATCH_GUARD_STEP_WAIT_SECONDS=5
 # file was named by a relative path.
 _WAKE_BATCH_GUARD_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _WAKE_BATCH_GUARD_LIB_DIR=""
 
+# The agent list the wake entry validates --agent against, and its reader.
+if ! declare -F wake_agent_from_args >/dev/null 2>&1 && [[ -n "$_WAKE_BATCH_GUARD_LIB_DIR" ]]; then
+    # shellcheck source=wake_agents.sh
+    source "${_WAKE_BATCH_GUARD_LIB_DIR}/wake_agents.sh"
+fi
+
 wake_batch_guard_agent() {
-    # The flag set mirrors the provider wake scripts' argument loops: keep
-    # the value-taking options here in step with theirs.
-    local agent="" positional=""
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --agent=*) agent="${1#--agent=}"; shift ;;
-            --agent|-a) agent="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
-            --sleep|-s|--max-tasks) shift; [[ $# -gt 0 ]] && shift ;;
-            -*) shift ;;
-            *) [[ -n "$positional" ]] || positional="$1"; shift ;;
-        esac
-    done
-    agent="${agent:-$positional}"
-    [[ "$agent" =~ ^[a-z][a-z0-9_-]*$ ]] && printf '%s\n' "$agent"
+    # One reader for the guard and the wake entry, so the two name the same
+    # agent, or none, for every argument list.
+    declare -F wake_agent_from_args >/dev/null 2>&1 || return 0
+    wake_agent_from_args "$@" || return 0
+    wake_agent_known "$WAKE_AGENT_ARGS_AGENT" && printf '%s\n' "$WAKE_AGENT_ARGS_AGENT"
     return 0
 }
 
@@ -88,6 +93,9 @@ wake_batch_guard_take() {
     WAKE_BATCH_GUARD_HOLDER_PID=""
     WAKE_BATCH_GUARD_HOLDER_AGE=""
     [[ -n "$kanban_root" && -n "$agent" && "$pid" =~ ^[0-9]+$ ]] || return 2
+    # The agent name, too, becomes part of a path under locks/: only one the
+    # wake entry runs is.
+    declare -F wake_agent_known >/dev/null 2>&1 && wake_agent_known "$agent" || return 2
     local lib_dir=""
     # The project name becomes part of a path under locks/: only a name the
     # project-name rule accepts (PROJECTS_CFG_NAME_RE, projects_cfg.sh -- the

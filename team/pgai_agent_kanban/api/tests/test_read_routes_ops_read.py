@@ -25,9 +25,10 @@ What is proven here:
      server's ``TERM`` would colour it.
   5. /status's ``ship_posture`` field and kanban-status.sh's
      ``Ship posture:`` line show the same resolved value for a project set
-     to ``always``, one with the key absent, and one that pushes to origin
-     with ``always`` set but unconfirmed (the remote-lane guard reads it as
-     ``matrix`` and both surfaces carry the resolver's warning on stderr).
+     to ``always`` (on a local and a remote-pushing lane), one with the key
+     absent (``matrix``, the resolver's warning on both surfaces' stderr and
+     one operator inbox entry), and one still carrying the retired confirm
+     key (its NOTE on stderr, the posture unchanged).
 
 Every board is a throwaway directory under ``tmp_path``; the API is rooted at
 it (``ApiConfig.kanban_root``) and the scripts are pointed at it through
@@ -51,6 +52,8 @@ from fastapi.testclient import TestClient
 from pgai_agent_kanban.api import adapter as adapter_module
 from pgai_agent_kanban.api import reads as reads_module
 from pgai_agent_kanban.ops import read as ops_read
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.overwatch import inbox as operator_inbox
 from tests.fixtures.route_cli_parity import assert_route_cli_parity, build_api_client
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
@@ -77,6 +80,8 @@ def _build_board(root: pathlib.Path) -> pathlib.Path:
     _write(root / "VERSION", "v7.0.0\n")
     _write(root / "projects.cfg", f"[project:{_PROJECT}]\npriority = 1\n")
     project = root / "projects" / _PROJECT
+    # The posture is set, so reads resolve it silently; section 5 covers the rest.
+    _write(project / "project.cfg", "[release]\nship_posture = matrix\n")
     opened = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 10 * 86400 - 600))
     _write(
         project / "release-state.md", f"## Active RC\nv1.0.0\n\n## RC Opened At\n{opened}\n\n## Last Released\nv0.9.0\n"
@@ -235,7 +240,8 @@ def test_rejected_calls_list_rejected_with_and_without_a_project(
 
     assert [args for _root, args in calls] == [(None,), ("nosuch",)]
     assert every["stdout"].startswith(f"project={_PROJECT} dir=bugs\n  BUG-7-bad.md  (quarantined ")
-    assert unknown.status_code == 500 and unknown.json()["exit_code"] == 1
+    assert unknown.status_code == 404 and unknown.json()["exit_code"] == 1
+    assert unknown.json()["error"] == "rejected.project_not_found", unknown.json()
     assert no_subprocess == []
 
 
@@ -428,11 +434,14 @@ def test_status_no_color_renders_plain_text_under_a_colour_terminal(
 _POSTURE_PROJECTS: dict[str, tuple[str, str]] = {
     # project -> (project.cfg text, the posture it resolves to)
     "posture-always": ("[project]\npush_to_remote = false\n\n[release]\nship_posture = always\n", "always"),
-    # An absent key takes the default, always, on a local-only lane; on a
-    # remote lane that default is unconfirmed and reads matrix, silently.
-    "posture-absent": ("[project]\npush_to_remote = false\n", "always"),
+    "posture-always-remote": ("[project]\npush_to_remote = true\n\n[release]\nship_posture = always\n", "always"),
+    # The key has no built-in value: absent reads matrix on any lane.
+    "posture-absent": ("[project]\npush_to_remote = false\n", "matrix"),
     "posture-absent-remote": ("[project]\npush_to_remote = true\n", "matrix"),
-    "posture-remote-unconfirmed": ("[project]\npush_to_remote = true\n\n[release]\nship_posture = always\n", "matrix"),
+    "posture-retired-confirm": (
+        "[project]\npush_to_remote = true\n\n[release]\nship_posture = always\nship_posture_confirm_remote = false\n",
+        "always",
+    ),
 }
 
 
@@ -464,7 +473,12 @@ def test_status_route_and_script_show_the_same_ship_posture(
     assert body["ship_posture"] == expected
     assert cli.returncode == 0 and cli.stdout.endswith(f"\nShip posture: {expected}\n")
     assert (body["exit_code"], body["stdout"], body["stderr"]) == (cli.returncode, cli.stdout, cli.stderr)
-    if project == "posture-remote-unconfirmed":
-        assert "not confirmed for a push_to_remote = true lane" in cli.stderr
+    entries = operator_inbox.list_open(OpsContext(kanban_root=board), project)
+    if project.startswith("posture-absent"):
+        assert "[release] ship_posture is not set" in cli.stderr and cli.stderr.count("\n") == 1
+        assert len(entries) == 1  # three resolutions, one entry
+    elif project == "posture-retired-confirm":
+        assert "ship_posture_confirm_remote" in cli.stderr and "is retired" in cli.stderr
+        assert entries == ()
     else:
-        assert cli.stderr == ""
+        assert cli.stderr == "" and entries == ()

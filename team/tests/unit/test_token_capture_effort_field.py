@@ -3,8 +3,8 @@ test_token_capture_effort_field.py
 ===================================
 Unit tests for the reasoning-effort field on the per-task cost artifact,
 written by scripts/lib/token_capture.sh's token_capture_merge_into_task_
-artifacts (and its jq/python3 merge backends) to <task_artifact_dir>/
-tokens.json.
+artifacts (through pgai_agent_kanban.lib.token_capture write-tokens, the
+one writer) to <task_artifact_dir>/tokens.json.
 
 token_capture_merge_into_task_artifacts takes an optional 8th positional
 argument, effort -- the reasoning-effort value in force for the invocation
@@ -15,16 +15,11 @@ contract under test:
      with that value (new schema, legacy schema, and the captured:false
      failure-record shape alike).
   2. When effort is never supplied across any invocation for a task,
-     tokens.json carries no "effort" key at all -- byte-identical to the
-     pre-effort schema.
+     tokens.json carries no "effort" key at all.
   3. Merging a second invocation that omits effort preserves whatever
      effort value a prior invocation in the same task recorded.
   4. Merging a second invocation that supplies a new effort value
      overwrites the previously recorded value.
-
-Both the jq merge path and the python3 fallback merge path are exercised,
-since token_capture.sh dispatches to whichever is available and the two
-implementations must agree.
 
 Tests invoke token_capture.sh via subprocess (bash -c "source ... && ..."),
 matching the pattern in test_config_loader_effort_resolution.py, so the
@@ -88,7 +83,6 @@ def _merge(
     tmp_path: pathlib.Path,
     usage_json: str,
     *,
-    force_python_fallback: bool = False,
     model: str = "claude-sonnet-4-6",
     provider: str = "claude",
     agent: str = "coder",
@@ -97,23 +91,11 @@ def _merge(
     effort: str | None = None,
 ) -> dict:
     """Invoke token_capture_merge_into_task_artifacts once and return the
-    resulting tokens.json content, parsed.
-
-    When force_python_fallback is True, a `command` shell function shadows
-    `command -v jq` so token_capture.sh takes the python3 merge path even on
-    a host where jq is installed -- this lets a single test body exercise
-    both backends without relying on the test runner's jq availability.
-    """
+    resulting tokens.json content, parsed."""
     artifact_dir = tmp_path / "artifacts"
     effort_arg = f" {effort!r}" if effort is not None else ""
-    fallback_shim = (
-        'command() { if [[ "$1" == "-v" && "$2" == "jq" ]]; then return 1; ' 'fi; builtin command "$@"; }\n'
-        if force_python_fallback
-        else ""
-    )
     script = (
         f"source {str(_TOKEN_CAPTURE)!r}\n"
-        f"{fallback_shim}"
         f"token_capture_merge_into_task_artifacts {usage_json!r} {str(artifact_dir)!r} "
         f"{model!r} {provider!r} {agent!r} {elapsed_seconds} {rc_version!r}{effort_arg}\n"
     )
@@ -133,40 +115,31 @@ def _merge(
 
 
 # ---------------------------------------------------------------------------
-# (1) Absent effort -> no effort key, for every usage-record shape, on
-#     both the jq and python3 merge backends.
+# (1) Absent effort -> no effort key, for every usage-record shape.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("usage_json", [_NEW_SCHEMA_USAGE, _LEGACY_SCHEMA_USAGE, _FAILURE_USAGE])
-@pytest.mark.parametrize("force_python_fallback", [False, True])
-def test_absent_effort_omits_effort_key_from_tokens_json(
-    tmp_path: pathlib.Path, usage_json: str, force_python_fallback: bool
-) -> None:
+def test_absent_effort_omits_effort_key_from_tokens_json(tmp_path: pathlib.Path, usage_json: str) -> None:
     """When no caller ever supplies an effort value, tokens.json carries no
-    'effort' key at all -- this is what keeps the artifact byte-identical
-    to pre-effort output."""
-    record = _merge(tmp_path, usage_json, force_python_fallback=force_python_fallback)
+    'effort' key at all."""
+    record = _merge(tmp_path, usage_json)
     assert "effort" not in record, f"expected no effort key; got {record!r}"
 
 
 # ---------------------------------------------------------------------------
 # (2) Supplied effort -> effort key with the supplied value, for every
-#     usage-record shape, on both merge backends.
+#     usage-record shape.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("usage_json", [_NEW_SCHEMA_USAGE, _LEGACY_SCHEMA_USAGE, _FAILURE_USAGE])
-@pytest.mark.parametrize("force_python_fallback", [False, True])
-def test_supplied_effort_is_recorded_on_tokens_json(
-    tmp_path: pathlib.Path, usage_json: str, force_python_fallback: bool
-) -> None:
+def test_supplied_effort_is_recorded_on_tokens_json(tmp_path: pathlib.Path, usage_json: str) -> None:
     """When effort is supplied, the per-task tokens.json usage record
     carries an effort field with that value."""
     record = _merge(
         tmp_path,
         usage_json,
-        force_python_fallback=force_python_fallback,
         effort="high",
     )
     assert record.get("effort") == "high", f"expected effort='high'; got {record!r}"
@@ -178,20 +151,16 @@ def test_supplied_effort_is_recorded_on_tokens_json(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("force_python_fallback", [False, True])
-def test_merge_preserves_effort_across_invocations_that_omit_it(
-    tmp_path: pathlib.Path, force_python_fallback: bool
-) -> None:
+def test_merge_preserves_effort_across_invocations_that_omit_it(tmp_path: pathlib.Path) -> None:
     """A second invocation for the same task that does not pass an effort
     argument preserves whatever effort value the first invocation recorded,
     rather than clearing it."""
     _merge(
         tmp_path,
         _NEW_SCHEMA_USAGE,
-        force_python_fallback=force_python_fallback,
         effort="high",
     )
-    record = _merge(tmp_path, _NEW_SCHEMA_USAGE, force_python_fallback=force_python_fallback)
+    record = _merge(tmp_path, _NEW_SCHEMA_USAGE)
     assert record.get("effort") == "high", (
         f"expected effort='high' preserved from the prior invocation; " f"got {record!r}"
     )
@@ -204,47 +173,41 @@ def test_merge_preserves_effort_across_invocations_that_omit_it(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("force_python_fallback", [False, True])
-def test_merge_overwrites_effort_when_a_new_value_is_supplied(
-    tmp_path: pathlib.Path, force_python_fallback: bool
-) -> None:
+def test_merge_overwrites_effort_when_a_new_value_is_supplied(tmp_path: pathlib.Path) -> None:
     """A second invocation supplying a different effort value overwrites
     the one recorded by the first invocation."""
     _merge(
         tmp_path,
         _NEW_SCHEMA_USAGE,
-        force_python_fallback=force_python_fallback,
         effort="high",
     )
     record = _merge(
         tmp_path,
         _NEW_SCHEMA_USAGE,
-        force_python_fallback=force_python_fallback,
         effort="low",
     )
     assert record.get("effort") == "low", f"expected effort='low'; got {record!r}"
 
 
 # ---------------------------------------------------------------------------
-# (5) Legacy-schema records keep every pre-existing field untouched when
-#     effort is added -- the new field is additive, not a schema rewrite.
+# (5) Legacy-schema records keep every pre-existing field, in order, when
+#     effort is added -- the field is additive, written after the totals
+#     and before the dispatches list.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("force_python_fallback", [False, True])
-def test_effort_field_is_additive_on_legacy_schema(tmp_path: pathlib.Path, force_python_fallback: bool) -> None:
+def test_effort_field_is_additive_on_legacy_schema(tmp_path: pathlib.Path) -> None:
     """Adding effort to a legacy-schema tokens.json record does not disturb
     any of the pre-existing legacy fields."""
     record = _merge(
         tmp_path,
         _LEGACY_SCHEMA_USAGE,
-        force_python_fallback=force_python_fallback,
         model="claude-sonnet-4-6",
         provider="claude",
         agent="writer",
         effort="medium",
     )
-    for field in (
+    assert list(record) == [
         "model",
         "provider",
         "agent",
@@ -256,6 +219,8 @@ def test_effort_field_is_additive_on_legacy_schema(tmp_path: pathlib.Path, force
         "invocations",
         "elapsed_seconds",
         "timestamp",
-    ):
-        assert field in record, f"legacy field {field!r} missing from {record!r}"
+        "effort",
+        "dispatches",
+    ]
     assert record["effort"] == "medium"
+    assert len(record["dispatches"]) == 1

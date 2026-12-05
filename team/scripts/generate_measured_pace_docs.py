@@ -390,7 +390,7 @@ def render_pace_block(stats: PaceStats) -> str:
     )
     lines.append("")
     lines.append(
-        f"**Composed RC cost (measured):** ~{stats.composed_total:.0f} min "
+        f"**Composed RC cost (estimate, not measured):** ~{stats.composed_total:.0f} min "
         f"= {_composed_formula_text(stats)}, each term the average tasks "
         "per RC for that role times the median per-task minutes above."
     )
@@ -546,7 +546,7 @@ def resolve_rc_dir(project: str, kanban_root_override: str | None) -> pathlib.Pa
     resolution chain metrics_aggregator.py itself uses -- this script never
     re-derives kanban-root or project-directory resolution a second way.
     """
-    root = _agg.resolve_kanban_root(kanban_root_override, home_default=True)
+    root = _agg.resolve_kanban_root(kanban_root_override)
     project_dir = _agg.resolve_project_dir(root, project)
     return project_dir / "metrics" / "rc"
 
@@ -617,8 +617,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 fresh_rc_dir = resolve_rc_dir(args.project or _DEFAULT_PROJECT, args.kanban_root)
-            except SystemExit:
-                fresh_rc_dir = None
+            except (SystemExit, RuntimeError):
+                fresh_rc_dir = None  # No kanban root or project: the lint narrates a skip.
         return _run_freshness(fresh_rc_dir, [readme_path, how_to_path], args.window, args.findings_file)
 
     if args.rc_dir:
@@ -627,10 +627,13 @@ def main(argv: list[str] | None = None) -> int:
         project = args.project or _DEFAULT_PROJECT
         try:
             rc_dir = resolve_rc_dir(project, args.kanban_root)
-        except SystemExit:
-            # resolve_kanban_root()/resolve_project_dir() already printed an
-            # ERROR line and exited 1; normalize to this script's usage-error
-            # exit code (2) so callers can distinguish it from --check drift.
+        except (SystemExit, RuntimeError) as exc:
+            # resolve_project_dir() already printed an ERROR line and exited
+            # 1; resolve_kanban_root() raised the shared no-root error, printed
+            # here. Either is this script's usage-error exit code (2), so
+            # callers can distinguish it from --check drift.
+            if isinstance(exc, RuntimeError):
+                print(f"ERROR: {exc}; pass --kanban-root PATH or --rc-dir DIR", file=sys.stderr)
             return 2
 
     window_requested = args.window if args.window is not None else full_window_size(rc_dir)

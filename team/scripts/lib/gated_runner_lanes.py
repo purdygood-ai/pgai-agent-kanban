@@ -60,9 +60,10 @@ DURATIONS
 Given ``--durations-dir DIR``, a certification run (neither ``--targeted``
 nor ``--quarantined``) records its slowest tests: every lane carries
 ``--durations=25 --durations-min=1.0`` and ``--junitxml=DIR/<suite>-<lane>.xml``
-(gated_runner_durations.py states the options and thresholds), and the plan
-names DIR so the runner can merge the lane reports into
-``durations-<suite>.json`` after the last lane. Informational only: it never
+(gated_runner_durations.py states the options, thresholds and report
+names), and the plan names DIR so the runner can merge the lane reports
+into ``durations-files-<suite>.json`` after each lane and
+``durations-<suite>.json`` after the last. Informational only: it never
 changes a lane's exit code. A targeted or quarantined run records nothing.
 
 CLI
@@ -102,6 +103,7 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 from gated_runner_durations import lane_args as durations_lane_args  # noqa: E402
+from gated_runner_durations import lane_report_path  # noqa: E402
 
 # The marker name a test carries when it is not parallel-safe.
 SERIAL_MARKER = "serial"
@@ -299,7 +301,7 @@ def plan_lanes(
     def durations(lane_name: str) -> list[str]:
         if not record_durations:
             return []
-        return durations_lane_args(f"{durations_dir}/{suite}-{lane_name}.xml")
+        return durations_lane_args(lane_report_path(durations_dir, suite, lane_name))
 
     if coverage.narration:
         plan.say.append(coverage.narration)

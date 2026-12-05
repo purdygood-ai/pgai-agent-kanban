@@ -38,6 +38,15 @@
 #   block_record_remove <status_file>
 #       Remove the section (a no-op when there is none); for DONE / WONT-DO.
 #
+#   block_ledger_close <status_file> <reason_code>
+#       After a status write made outside task-status.sh, close the task's
+#       open task:<ID> block on the blocked ledger, class any, with
+#       <reason_code> naming the move -- unless status.md still holds it open
+#       (## State BLOCKED, or ## Needs Human yes on a non-terminal state).
+#       The one close every wake write path out of BLOCKED shares
+#       (pgai_agent_kanban.task_status close-block). Best-effort: always
+#       returns 0, so a failed stamp never changes the state write.
+#
 # Gathering what a block site records (pgai_agent_kanban.overwatch.block_evidence;
 # every one is best-effort, exits 0 and prints a documented placeholder for
 # anything it cannot read — worktree=gone, branch=none, ahead=0, merged=no,
@@ -83,7 +92,14 @@
 # byte-for-byte. promote_blocked_to_backlog (wake_task_state.sh) leaves the
 # section in place, so the record survives a return to BACKLOG.
 
-_BLOCK_RECORD_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_BLOCK_RECORD_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_BLOCK_RECORD_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _BLOCK_RECORD_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_BLOCK_RECORD_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _BLOCK_RECORD_LIB_DIR "${BASH_SOURCE[0]}"
 # A caller's own pp_run_ops (wake_bootstrap.sh's, or a test stub) wins.
 # shellcheck source=pp_run_ops.sh
 declare -F pp_run_ops >/dev/null || source "${_BLOCK_RECORD_LIB_DIR}/pp_run_ops.sh"
@@ -102,6 +118,10 @@ block_record_update() {
 
 block_record_remove() {
   pp_run_ops pgai_agent_kanban.overwatch.block_record remove "$1"
+}
+
+block_ledger_close() {
+  pp_run_ops pgai_agent_kanban.task_status close-block "$1" --reason-code "$2" || true
 }
 
 block_record_owner_role() {

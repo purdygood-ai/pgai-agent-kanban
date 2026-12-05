@@ -10,6 +10,9 @@ from kanban.cfg [chain] pm_mode (default automatic) when it is unset.
     the user config sets beats kanban.cfg; kanban.cfg beats the default;
     the default applies when the key is absent; nothing is exported when
     kanban.cfg is absent; the user config runs before kanban.cfg is read.
+  - The path of the user config it sourced is left in
+    CONFIG_STARTUP_USER_CFG_SOURCED for the caller's log, blank when there
+    is none.
   - A second call in one shell is a no-op; a child shell runs its own.
   - The step returns 0 under strict mode with nothing to source.
   - Every converted entry point calls it once, after <root>/bashrc and
@@ -17,6 +20,12 @@ from kanban.cfg [chain] pm_mode (default automatic) when it is unset.
     over each script, and behaviourally by running a read-only one.
   - The dashboard status bar shows the user config's pm_mode and keeps that
     file's stderr quiet; a dashboard renderer runs the user config.
+  - A value the prelude read from kanban.cfg and passed down is read again:
+    from the environment the dashboard's creation prelude leaves, an edit to
+    pm_mode shows on the next status-bottom.sh, status-right.sh, metadata.sh
+    and attention.sh render, while a PGAI_KANBAN_PM_MODE the operator exported before
+    creation still wins whatever the file says; the renders write nothing
+    outside the temp root.
 
 Every subprocess runs against a throwaway kanban root under tmp_path with
 HOME pointed inside it, so the operator's real user config never leaks in.
@@ -203,6 +212,22 @@ def test_user_cfg_assignments_reach_the_caller(sb: _Sandbox) -> None:
     assert result.stdout == "from-user-cfg"
 
 
+def test_the_sourced_user_cfg_is_recorded_for_the_callers_log(sb: _Sandbox) -> None:
+    sb.user_cfg.write_text("PGAI_KANBAN_PM_MODE=manual\n", encoding="utf-8")
+    result = sb.run('config_startup_prelude "$KANBAN_ROOT"\nprintf "%s" "$CONFIG_STARTUP_USER_CFG_SOURCED"')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(sb.user_cfg)
+
+
+def test_nothing_is_recorded_without_a_user_cfg(sb: _Sandbox) -> None:
+    result = sb.run(
+        'CONFIG_STARTUP_USER_CFG_SOURCED=stale\nconfig_startup_prelude "$KANBAN_ROOT"\n'
+        'printf "%s" "${CONFIG_STARTUP_USER_CFG_SOURCED-<unset>}"'
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
 def test_second_call_is_a_no_op(sb: _Sandbox, tmp_path: pathlib.Path) -> None:
     counter = tmp_path / "sourced"
     sb.user_cfg.write_text(f"echo x >> {str(counter)!r}\n", encoding="utf-8")
@@ -337,3 +362,92 @@ def test_dashboard_renderer_runs_the_user_cfg(sb: _Sandbox) -> None:
         timeout=60,
     )
     assert "user-cfg" in trace.read_text().split()
+
+
+# ---------------------------------------------------------------------------
+# pm_mode is read per render from the environment the dashboard passes down
+# ---------------------------------------------------------------------------
+
+
+def _creation_env(sb: _Sandbox, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment dashboard/create.sh hands its status loop and panes: the sandbox env after the prelude."""
+    result = sb.run('config_startup_prelude "$KANBAN_ROOT"\nenv -0', extra_env)
+    assert result.returncode == 0, result.stderr
+    return dict(item.split("=", 1) for item in result.stdout.split("\0") if "=" in item)
+
+
+def _render_pm_modes(sb: _Sandbox, env: dict[str, str]) -> dict[str, str]:
+    """The pm_mode each renderer shows, rendered once from *env*."""
+    env = {**env, "NO_COLOR": "1"}
+    dashboard = _SCRIPTS_DIR / "dashboard"
+    runs = {
+        "status-bottom": ["bash", str(dashboard / "status-bottom.sh"), str(sb.root), "demo"],
+        "status-right": ["bash", str(dashboard / "status-right.sh"), str(sb.root), "demo"],
+        "metadata": ["bash", str(dashboard / "metadata.sh"), "--kanban-root", str(sb.root), "--no-color"],
+        "attention": ["bash", str(dashboard / "attention.sh"), "--kanban-root", str(sb.root)],
+    }
+    patterns = {
+        "status-bottom": r"PM:(manual|auto)\b",
+        "status-right": r"PM:(manual|auto)\b",
+        "metadata": r"PM mode:\s+(manual|automatic)\b",
+        "attention": r"\[PM:(manual|auto)\]",
+    }
+    shown: dict[str, str] = {}
+    for name, argv in runs.items():
+        result = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+        match = re.search(patterns[name], result.stdout)
+        assert match, f"{name} showed no PM mode:\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+        shown[name] = match.group(1)
+    return shown
+
+
+def _state_outside_temp(sb: _Sandbox) -> dict[str, bytes]:
+    temp = sb.root / "tmp"
+    return {
+        str(path): path.read_bytes()
+        for path in sb.root.rglob("*")
+        if path.is_file() and temp not in path.parents
+    }
+
+
+_AUTO = {"status-bottom": "auto", "status-right": "auto", "metadata": "automatic", "attention": "auto"}
+_MANUAL = {"status-bottom": "manual", "status-right": "manual", "metadata": "manual", "attention": "manual"}
+
+
+def test_renderers_show_a_pm_mode_edit_made_after_dashboard_creation(sb: _Sandbox) -> None:
+    _write_demo_project(sb)
+    sb.write_kanban_cfg("[chain]\npm_mode = automatic\n")
+    env = _creation_env(sb)
+    assert env["PGAI_KANBAN_PM_MODE"] == "automatic"
+
+    assert _render_pm_modes(sb, env) == _AUTO
+    sb.write_kanban_cfg("[chain]\npm_mode = manual\n")
+    before = _state_outside_temp(sb)
+
+    assert _render_pm_modes(sb, env) == _MANUAL
+    assert _state_outside_temp(sb) == before
+
+
+def test_operator_pm_mode_exported_before_dashboard_creation_still_wins(sb: _Sandbox) -> None:
+    _write_demo_project(sb)
+    sb.write_kanban_cfg("[chain]\npm_mode = automatic\n")
+    env = _creation_env(sb, {"PGAI_KANBAN_PM_MODE": "manual"})
+
+    assert _render_pm_modes(sb, env) == _MANUAL
+    sb.write_kanban_cfg("[chain]\npm_mode = automatic\n# edited\n")
+    assert _render_pm_modes(sb, env) == _MANUAL
+
+
+def test_a_value_exported_in_a_shell_below_the_dashboard_is_an_override(sb: _Sandbox) -> None:
+    sb.write_kanban_cfg("[chain]\npm_mode = automatic\n")
+    env = _creation_env(sb)
+    env["PGAI_KANBAN_PM_MODE"] = "manual"
+    result = subprocess.run(
+        ["bash", "-c", f'source {str(_CONFIG_LOADER)!r}\nconfig_startup_prelude "$KANBAN_ROOT"\nprintf "%s" "$PGAI_KANBAN_PM_MODE"'],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "manual"

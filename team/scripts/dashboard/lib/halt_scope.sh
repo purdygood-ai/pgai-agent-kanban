@@ -1,10 +1,29 @@
 #!/usr/bin/env bash
 # halt_scope.sh — single-source halt scope detection for dashboard scripts.
 #
-# Provides two functions:
+# Provides five functions:
 #
+#   dashboard_halt_scope_projects <KANBAN_ROOT>
 #   dashboard_halt_scope <KANBAN_ROOT> <PGAI_DEV_TREE_PATH> [<EXPLICIT_PROJECT>]
+#   dashboard_halt_rows <KANBAN_ROOT> [<EXPLICIT_PROJECT>]
+#   dashboard_halt_row_text <state> <scope> <described_event>
 #   dashboard_halt_describe_event <KANBAN_ROOT> <PGAI_DEV_TREE_PATH> <event>
+#
+# The <PGAI_DEV_TREE_PATH> argument holds its place for existing callers and
+# is not read: every Python helper here resolves from <KANBAN_ROOT>'s install
+# (lib/helper_resolver.sh), never from a dev tree.
+#
+# dashboard_halt_scope_projects — the one project list every halt reader uses.
+# -----------------------------------------------------------------------
+# Prints one project name per line: each project projects.cfg registers
+# (projects_cfg_list, the registry the wake runs) that has a folder under
+# $KANBAN_ROOT/projects/, in projects/*/ glob (alphabetical) order. A folder
+# projects.cfg does not register is not listed: the wake never runs it, so
+# a HALT inside it stops nothing. When projects.cfg lists no project at all
+# (absent or empty -- a single-project install), every projects/*/ folder
+# is listed instead. The status bar, the fleet header, the drill header,
+# status-right.sh, attention.sh and data.sh's HALT_SUMMARY all build their
+# scopes from this list, so no two of them disagree about the same file.
 #
 # dashboard_halt_scope — FULL ENUMERATION, not first-wins.
 # -----------------------------------------------------------------------
@@ -14,7 +33,8 @@
 #   state<TAB>scope<TAB>event
 #
 # Tokens:
-#   state  — "halted" | "draining"
+#   state  — "halted" | "draining" | "unknown" (the scope's probe failed or
+#            printed something unreadable -- never read as "normal")
 #   scope  — "GLOBAL" | <project_name>   (the project's own directory name —
 #            SOP-core.md vocabulary exactly; never the placeholder word
 #            "PROJECT")
@@ -31,8 +51,8 @@
 #      otherwise. Always checked, regardless of EXPLICIT_PROJECT.
 #   2. Per-project directories ($KANBAN_ROOT/projects/<name>/HALT[AFTER]):
 #      a. When EXPLICIT_PROJECT is non-empty: check only that project.
-#      b. When EXPLICIT_PROJECT is empty: iterate ALL project/* dirs, in
-#         directory-listing (alphabetical, per bash glob expansion) order.
+#      b. When EXPLICIT_PROJECT is empty: every project
+#         dashboard_halt_scope_projects lists, in its (alphabetical) order.
 #      Scope is the project directory basename (i.e. project name).
 #
 # GLOBAL and one or more per-project sentinels MAY all be active
@@ -52,9 +72,32 @@
 #   halted   + <project>  → "HALT <project>"
 #   draining + GLOBAL     → "HALT-AFTER GLOBAL <described-event>"
 #   draining + <project>  → "HALT-AFTER <project> <described-event>"
+#   unknown  + <scope>    → "HALT <scope>: unknown"
 #   nothing active        → no halt display at all (no "normal" line ever
 #                            rendered — the empty display IS the "normal"
 #                            signal)
+#
+# dashboard_halt_rows — the status bar's own reader, for the other panes.
+# -----------------------------------------------------------------------
+# Runs the one "pgai_agent_kanban.dashboard.status_line facts" call the
+# status bar (status-bottom.sh) makes, over GLOBAL and either the one
+# EXPLICIT_PROJECT or every dashboard_halt_scope_projects project, and
+# prints the same rows the bar renders, tab-separated:
+#
+#   state<TAB>scope<TAB>described_event
+#
+# state is "halted" or "draining"; described_event is the draining token
+# already in words ("until v1.2.3", "coder"), "" otherwise. Nothing active
+# prints the one line "normal<TAB><TAB>". A facts call that did not print
+# its "approvals" line (the call failed) prints the one line
+# "unknown<TAB><TAB>": the state was not read, and no pane may show it as
+# off. One Python start per call, whatever the number of scopes.
+#
+# dashboard_halt_row_text — the plain text of one row, as the bar words it:
+#   halted   + S  → "HALT S"
+#   draining + S  → "HALT-AFTER S[ <described_event>]"
+#   unknown  + "" → "HALT: unknown";  unknown + S → "HALT S: unknown"
+#   normal        → ""
 #
 # dashboard_halt_describe_event — the one shared "until vX.Y.Z" describer.
 # -----------------------------------------------------------------------
@@ -68,7 +111,7 @@
 #
 # Constraints:
 #   - MUST NOT modify halt_state.py or any chain-execution code path.
-#   - MUST NOT change data.sh's emitted key names or vocabulary.
+#   - MUST NOT change data.sh's emitted key names.
 #   - All tmux verification sessions MUST use a private socket (tmux -L <private>).
 
 # Source the shared Python-helper resolver (live-install-first probe order).
@@ -90,24 +133,120 @@ if ! declare -F pp_run_ops >/dev/null 2>&1; then
     source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/pp_run_ops.sh"
 fi
 
+# Source projects_cfg_list (the registry the wake runs), unless the caller
+# already loaded it; by absolute path, as pp_run_ops.sh above.
+if ! declare -F projects_cfg_list >/dev/null 2>&1; then
+    # shellcheck source=../../lib/projects.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/projects.sh"
+fi
+
+# ---------------------------------------------------------------------------
+# dashboard_halt_scope_projects <KANBAN_ROOT>
+# See the file header: the one project list every dashboard halt reader
+# builds its scopes from. Always returns 0.
+# ---------------------------------------------------------------------------
+dashboard_halt_scope_projects() {
+    local _dsp_root="$1"
+    local -A _dsp_registered=()
+    local _dsp_name _dsp_dir _dsp_any=0
+    while IFS= read -r _dsp_name; do
+        [[ -z "$_dsp_name" ]] && continue
+        _dsp_registered["$_dsp_name"]=1
+        _dsp_any=1
+    done < <(KANBAN_ROOT="$_dsp_root" projects_cfg_list 2>/dev/null || true)
+
+    for _dsp_dir in "${_dsp_root}/projects"/*/; do
+        [[ -d "$_dsp_dir" ]] || continue
+        _dsp_name="${_dsp_dir%/}"
+        _dsp_name="${_dsp_name##*/}"
+        if [[ "$_dsp_any" -eq 0 || -n "${_dsp_registered[$_dsp_name]:-}" ]]; then
+            printf '%s\n' "$_dsp_name"
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# dashboard_halt_rows <KANBAN_ROOT> [<EXPLICIT_PROJECT>]
+# See the file header. Always returns 0.
+# ---------------------------------------------------------------------------
+dashboard_halt_rows() {
+    local _dhr_root="$1" _dhr_explicit="${2:-}"
+    local _dhr_sep=$'\x1f'
+    local -a _dhr_args=(--halt-scope GLOBAL "$_dhr_root")
+    local _dhr_proj
+    if [[ -n "$_dhr_explicit" ]]; then
+        _dhr_args+=(--halt-scope "$_dhr_explicit" "${_dhr_root}/projects/${_dhr_explicit}")
+    else
+        while IFS= read -r _dhr_proj; do
+            [[ -z "$_dhr_proj" ]] && continue
+            _dhr_args+=(--halt-scope "$_dhr_proj" "${_dhr_root}/projects/${_dhr_proj}")
+        done < <(dashboard_halt_scope_projects "$_dhr_root")
+    fi
+
+    local _dhr_facts
+    _dhr_facts="$(pp_run_ops pgai_agent_kanban.dashboard.status_line facts "$_dhr_root" "${_dhr_args[@]}" 2>/dev/null)" \
+        || _dhr_facts=""
+    if [[ $'\n'"$_dhr_facts" != *$'\n'"approvals${_dhr_sep}"* ]]; then
+        printf 'unknown\t\t\n'
+        return 0
+    fi
+
+    local _dhr_kind _dhr_state _dhr_scope _dhr_described _dhr_emitted=0
+    while IFS="$_dhr_sep" read -r _dhr_kind _dhr_state _dhr_scope _dhr_described; do
+        [[ "$_dhr_kind" == "halt" && -n "$_dhr_scope" ]] || continue
+        [[ "$_dhr_state" == "halted" || "$_dhr_state" == "draining" ]] || continue
+        printf '%s\t%s\t%s\n' "$_dhr_state" "$_dhr_scope" "$_dhr_described"
+        _dhr_emitted=1
+    done <<< "$_dhr_facts"
+    [[ "$_dhr_emitted" -eq 1 ]] || printf 'normal\t\t\n'
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# dashboard_halt_row_text <state> <scope> <described_event>
+# See the file header. Prints no trailing newline; always returns 0.
+# ---------------------------------------------------------------------------
+dashboard_halt_row_text() {
+    local _dht_state="$1" _dht_scope="${2:-}" _dht_described="${3:-}"
+    case "$_dht_state" in
+        halted)   printf 'HALT %s' "$_dht_scope" ;;
+        draining) printf 'HALT-AFTER %s%s' "$_dht_scope" "${_dht_described:+ ${_dht_described}}" ;;
+        unknown)
+            if [[ -n "$_dht_scope" ]]; then
+                printf 'HALT %s: unknown' "$_dht_scope"
+            else
+                printf 'HALT: unknown'
+            fi
+            ;;
+    esac
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # _dhs_check_scope_python <hs_py> <hs_team> <root> <scope_name>
 #
 # Checks one root directory via halt_state.py and, when active
-# (halted/draining), prints its "state<TAB>scope<TAB>event" line. Prints
-# nothing and returns 1 when normal or the root does not exist.
+# (halted/draining), prints its "state<TAB>scope<TAB>event" line. A run
+# that fails, or prints a state it does not define, prints
+# "unknown<TAB>scope<TAB>" -- an unread state is never reported as normal.
+# Prints nothing and returns 1 when normal or the root does not exist.
 # ---------------------------------------------------------------------------
 _dhs_check_scope_python() {
     local _dcs_hs_py="$1" _dcs_hs_team="$2" _dcs_root="$3" _dcs_scope="$4"
     [[ -d "$_dcs_root" ]] || return 1
 
     local _dcs_raw _dcs_state _dcs_event
-    _dcs_raw="$(PYTHONPATH="$_dcs_hs_team" python3 "$_dcs_hs_py" "$_dcs_root" 2>/dev/null \
-                || echo "normal	None")"
+    _dcs_raw="$(PYTHONPATH="$_dcs_hs_team" python3 "$_dcs_hs_py" "$_dcs_root" 2>/dev/null)" \
+        || _dcs_raw="unknown	None"
     IFS=$'\t' read -r _dcs_state _dcs_event <<< "$_dcs_raw"
     [[ "$_dcs_event" == "None" ]] && _dcs_event=""
+    case "$_dcs_state" in
+        halted|draining|normal) ;;
+        *) _dcs_state="unknown"; _dcs_event="" ;;
+    esac
 
-    if [[ "$_dcs_state" == "halted" || "$_dcs_state" == "draining" ]]; then
+    if [[ "$_dcs_state" == "halted" || "$_dcs_state" == "draining" || "$_dcs_state" == "unknown" ]]; then
         printf '%s\t%s\t%s\n' "$_dcs_state" "$_dcs_scope" "$_dcs_event"
         return 0
     fi
@@ -141,12 +280,12 @@ _dhs_check_scope_files() {
 # ---------------------------------------------------------------------------
 dashboard_halt_scope() {
     local _dhs_kanban_root="$1"
-    local _dhs_dev_tree="$2"
+    # $2 (PGAI_DEV_TREE_PATH) is positional only; see the file header.
     local _dhs_explicit_proj="${3:-}"
 
-    # Resolve halt_state.py via the shared helper resolver (live-install anchor first).
+    # Resolve halt_state.py from the install through the shared helper resolver.
     local _dhs_hs_py
-    _dhs_hs_py="$(resolve_dashboard_helper "$_dhs_kanban_root" "$_dhs_dev_tree" "dashboard/halt_state.py")"
+    _dhs_hs_py="$(resolve_dashboard_helper "$_dhs_kanban_root" "dashboard/halt_state.py")"
     local _dhs_use_python=0
     local _dhs_hs_team=""
     if [[ -n "$_dhs_hs_py" && -f "$_dhs_hs_py" ]]; then
@@ -208,22 +347,23 @@ dashboard_halt_scope() {
             _dhs_emitted=1
         fi
     else
-        # No explicit project: iterate all project directories (bash glob
-        # expansion is alphabetically sorted — deterministic emission order).
+        # No explicit project: every project in the one halt-scope list
+        # (dashboard_halt_scope_projects -- alphabetical, deterministic
+        # emission order).
         local _dhs_proj_dir _dhs_proj_name
-        for _dhs_proj_dir in "${_dhs_kanban_root}/projects"/*/; do
-            [[ -d "$_dhs_proj_dir" ]] || continue
-            _dhs_proj_name="$(basename "${_dhs_proj_dir%/}")"
+        while IFS= read -r _dhs_proj_name; do
+            [[ -z "$_dhs_proj_name" ]] && continue
+            _dhs_proj_dir="${_dhs_kanban_root}/projects/${_dhs_proj_name}"
             if [[ "$_dhs_use_python" -eq 1 ]]; then
-                _dhs_out="$(_dhs_check_scope_python "$_dhs_hs_py" "$_dhs_hs_team" "${_dhs_proj_dir%/}" "$_dhs_proj_name" || true)"
+                _dhs_out="$(_dhs_check_scope_python "$_dhs_hs_py" "$_dhs_hs_team" "$_dhs_proj_dir" "$_dhs_proj_name" || true)"
             else
-                _dhs_out="$(_dhs_check_scope_files "${_dhs_proj_dir%/}" "$_dhs_proj_name" || true)"
+                _dhs_out="$(_dhs_check_scope_files "$_dhs_proj_dir" "$_dhs_proj_name" || true)"
             fi
             if [[ -n "$_dhs_out" ]]; then
                 printf '%s\n' "$_dhs_out"
                 _dhs_emitted=1
             fi
-        done
+        done < <(dashboard_halt_scope_projects "$_dhs_kanban_root")
     fi
 
     if [[ "$_dhs_emitted" -eq 0 ]]; then
@@ -257,7 +397,7 @@ dashboard_halt_scope() {
 # ---------------------------------------------------------------------------
 dashboard_halt_describe_event() {
     local _dhd_kanban_root="$1"
-    local _dhd_dev_tree="$2"
+    # $2 (PGAI_DEV_TREE_PATH) is positional only; see the file header.
     local _dhd_event="${3:-}"
 
     if [[ -z "$_dhd_event" ]]; then
@@ -266,7 +406,7 @@ dashboard_halt_describe_event() {
     fi
 
     local _dhd_token_py
-    _dhd_token_py="$(resolve_dashboard_helper "$_dhd_kanban_root" "$_dhd_dev_tree" "halt_after/token.py")"
+    _dhd_token_py="$(resolve_dashboard_helper "$_dhd_kanban_root" "halt_after/token.py")"
     if [[ -z "$_dhd_token_py" || ! -f "$_dhd_token_py" ]]; then
         printf '%s' "$_dhd_event"
         return 0

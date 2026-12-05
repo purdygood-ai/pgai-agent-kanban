@@ -362,7 +362,9 @@ class TestResetForceWorktreeCleanup:
 
         dev_tree = _init_git_dev_tree(tmp_path, "dev_tree_force_clears")
 
-        # The PGAI_WORKTREE_BASE controls the expected on-disk worktree path.
+        # The PGAI_WORKTREE_BASE controls the expected on-disk worktree path:
+        # <base>/<task id>, the layout an earlier version used under an
+        # override, which reset still finds since the dev tree registers it.
         # wt_path must NOT exist before _create_real_worktree (git creates it).
         wt_base = tmp_path / "wt_base_force_clears"
         wt_base.mkdir(parents=True, exist_ok=True)
@@ -780,7 +782,7 @@ source '{_LIB}/wake_driver_task_setup.sh'
 source '{_LIB}/wake_driver_worktree.sh'
 task_id='{task_id}'; task_readme='{task_dir}/README.md'; task_status='{task_dir}/status.md'
 TEAM_ROOT='{root}'; KANBAN_ROOT='{root}'; LAST_TASK_FINAL_STATE=""
-SUBAGENT=coder; role=CODER; _CURRENT_PROJECT=project-a
+SUBAGENT=coder; role=CODER; _CURRENT_PROJECT=project-a; export PP_project_name=project-a
 PP_dev_tree_path='{dev_tree}'
 _task_feature_branch=""; _task_worktree_path=""; _task_workflow_type=""
 _task_source_branch=""; _canonical_dev_tree_path='{dev_tree}'; _park_resting_branch=""; role_reminder=""
@@ -846,7 +848,7 @@ class TestResetKeepsUnmergedFeatureBranch:
 
         stage = _run_worktree_stage(root, task_dir, dev_tree, wt_base)
 
-        worktree = wt_base / task_id
+        worktree = wt_base / "project-a" / task_id
         assert (
             stage.returncode == 0 and "FINAL=[]" in stage.stdout
         ), f"rc={stage.returncode}\nstdout={stage.stdout}\nstderr={stage.stderr}"
@@ -956,3 +958,124 @@ class TestResetKeepsUnmergedFeatureBranch:
             assert _git_out(dev_tree, "rev-parse", f"refs/heads/{feature_branch}") == tip
             assert _section(status, "Resume Mode") == "branch", status
             assert (task_dir / "logs" / "progress.log").is_file()
+
+
+# ---------------------------------------------------------------------------
+# A worktree the wake left under the project subtree, found by project name
+# ---------------------------------------------------------------------------
+
+
+class TestResetFindsTheProjectSubtreeWorktree:
+    """With no PGAI_WORKTREE_BASE and no PP_project_name, reset looks for a
+    task's worktree at <temp root>/projects/<project>/worktrees/<task> -- where
+    the wake creates it -- on the script path and the REST path alike, and a
+    forced cleanup that leaves the worktree registered is reported as failed."""
+
+    _TASK = "CODER-20260722-T120-project-subtree"
+
+    def _seed(
+        self,
+        root: pathlib.Path,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        registered_at: pathlib.Path | None = None,
+    ) -> tuple[pathlib.Path, pathlib.Path, dict]:
+        """A DONE CODER task with a real registered worktree, the env to run
+        reset under, and the path the wake would have created it at.
+
+        *registered_at* places the real worktree somewhere other than the
+        project subtree, so the registration survives a removal aimed there.
+        Returns (dev_tree, project-subtree path, extra_env)."""
+        _build_task_folder(root, "project-a", self._TASK, state="DONE")
+        dev_tree = _init_git_dev_tree(tmp_path, "dev_tree_project_subtree")
+        _patch_project_cfg_dev_tree(root / "projects" / "project-a", dev_tree)
+        sandbox = tmp_path / "temp-root"
+        wt_path = sandbox / "projects" / "project-a" / "worktrees" / self._TASK
+        _create_real_worktree(dev_tree, f"feature/{self._TASK}", registered_at or wt_path)
+        for name in ("PGAI_WORKTREE_BASE", "PP_project_name", "PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(root))
+        monkeypatch.setenv("KANBAN_ROOT", str(root))
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
+        return dev_tree, wt_path, {"PGAI_AGENT_KANBAN_TEMP_DIR": str(sandbox)}
+
+    @staticmethod
+    def _registered(dev_tree: pathlib.Path) -> str:
+        return _git_out(dev_tree, "worktree", "list", "--porcelain")
+
+    def test_script_refuses_naming_the_real_path_and_force_removes_worktree_and_registration(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = two_project_root
+        dev_tree, wt_path, env = self._seed(root, tmp_path, monkeypatch)
+        task_dir = root / "projects" / "project-a" / "tasks" / self._TASK
+        args = ["--project", "project-a", "--key", self._TASK]
+
+        bare = _run_operator(_RESET_SCRIPT, args, root, extra_env=env)
+
+        assert bare.returncode == 2, f"stdout: {bare.stdout}\nstderr: {bare.stderr}"
+        match = _ON_DISK_PATH_RE.search(bare.stderr)
+        assert match and pathlib.Path(match.group(1)) == wt_path, bare.stderr
+        assert f"on-disk worktree directory ({wt_path})" in bare.stderr, bare.stderr
+        assert f"git -C {dev_tree} worktree remove --force {wt_path}" in bare.stderr, bare.stderr
+        assert _read_status_state(task_dir) == "DONE"
+
+        forced = _run_operator(_RESET_SCRIPT, [*args, "--force"], root, extra_env=env)
+
+        assert forced.returncode == 0, f"stdout: {forced.stdout}\nstderr: {forced.stderr}"
+        assert not wt_path.exists(), "the worktree directory is still on disk"
+        assert str(wt_path) not in self._registered(dev_tree), "the worktree is still registered"
+        assert not (dev_tree / ".git" / "worktrees" / self._TASK).exists()
+        assert _read_status_state(task_dir) == "BACKLOG"
+
+    def test_rest_route_refuses_naming_the_real_path_and_force_removes_worktree_and_registration(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from pgai_agent_kanban.api.app import create_app
+        from pgai_agent_kanban.api.config import ApiConfig
+
+        root = two_project_root
+        dev_tree, wt_path, _env = self._seed(root, tmp_path, monkeypatch)
+        task_dir = root / "projects" / "project-a" / "tasks" / self._TASK
+        body = {"project": "project-a", "key": self._TASK}
+
+        with TestClient(create_app(cfg=ApiConfig(host="127.0.0.1", port=0, kanban_root=root))) as client:
+            bare = client.post("/operations/reset", json=body)
+            assert bare.status_code == 409, bare.json()
+            assert bare.json()["exit_code"] == 2, bare.json()
+            match = _ON_DISK_PATH_RE.search(bare.json()["stderr"])
+            assert match and pathlib.Path(match.group(1)) == wt_path, bare.json()["stderr"]
+            assert _read_status_state(task_dir) == "DONE"
+
+            forced = client.post("/operations/reset", json={**body, "force": True})
+
+        assert forced.status_code == 200, forced.json()
+        assert forced.json()["exit_code"] == 0, forced.json()
+        assert not wt_path.exists(), "the worktree directory is still on disk"
+        assert str(wt_path) not in self._registered(dev_tree), "the worktree is still registered"
+        assert _read_status_state(task_dir) == "BACKLOG"
+
+    def test_force_that_leaves_the_worktree_registered_fails_and_resets_nothing(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = two_project_root
+        elsewhere = tmp_path / "registered-elsewhere" / self._TASK
+        dev_tree, wt_path, env = self._seed(root, tmp_path, monkeypatch, registered_at=elsewhere)
+        task_dir = root / "projects" / "project-a" / "tasks" / self._TASK
+        status_before = (task_dir / "status.md").read_text(encoding="utf-8")
+
+        forced = _run_operator(
+            _RESET_SCRIPT, ["--project", "project-a", "--key", self._TASK, "--force"], root, extra_env=env
+        )
+
+        assert forced.returncode == 1, f"stdout: {forced.stdout}\nstderr: {forced.stderr}"
+        assert "reset.worktree_cleanup_incomplete" in forced.stderr, forced.stderr
+        assert str(elsewhere) in forced.stderr, "the refusal does not name the registered worktree"
+        assert "cleanup complete" not in forced.stderr, forced.stderr
+        assert f"worktree remove --force {elsewhere}" in forced.stderr, forced.stderr
+        assert (task_dir / "status.md").read_text(encoding="utf-8") == status_before, "the task was reset"
+        assert str(elsewhere) in self._registered(dev_tree), "the real worktree was unregistered"

@@ -4,12 +4,17 @@ test_env_resolver.py
 Behavioral unit tests for the canonical Python root-env resolver:
 team/pgai_agent_kanban/env.py — resolve_kanban_root().
 
-Covers the three cases required by the acceptance criteria:
+Covers:
 
-  1. Resolver raises RuntimeError with the fail-loud grammar when
-     PGAI_AGENT_KANBAN_ROOT_PATH is unset.
+  1. Resolver raises RuntimeError with the fail-loud grammar when neither
+     root variable is set.
   2. Resolver absolutizes a relative path value.
   3. Resolver returns the correct absolute path when the env var is set.
+  4. The order between PGAI_AGENT_KANBAN_ROOT_PATH and KANBAN_ROOT, and that
+     the bash prelude (team/scripts/lib/env_bootstrap.sh) follows the same one.
+
+Every test starts with KANBAN_ROOT removed (the suite's conftest sets it);
+the tests of the order set it themselves.
 
 All tests use monkeypatch to control the environment; no live filesystem
 side effects and no live kanban root reads.
@@ -21,7 +26,19 @@ import pathlib
 
 import pytest
 
-from pgai_agent_kanban.env import resolve_kanban_root, _FAIL_LOUD_MSG
+from pgai_agent_kanban.env import (
+    _FAIL_LOUD_MSG,
+    no_root_line,
+    resolve_kanban_root,
+    resolve_kanban_root_or_default,
+    root_from_environment,
+)
+from tests.unit.shell_harness import run_bash
+
+
+@pytest.fixture(autouse=True)
+def _no_kanban_root_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
 
 # ---------------------------------------------------------------------------
 # Fail-loud: unset env var
@@ -142,7 +159,7 @@ def test_fail_loud_msg_exported() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Explicit override and the home default (the roll-up CLIs' form)
+# Explicit override (the CLIs' form); no home-directory fallback
 # ---------------------------------------------------------------------------
 
 
@@ -176,13 +193,87 @@ def test_resolve_kanban_root_expands_a_leading_tilde(
     assert resolve_kanban_root("~/explicit") == (tmp_path / "home" / "explicit").resolve()
 
 
-def test_resolve_kanban_root_home_default_falls_back_to_the_home_kanban(
+def test_resolve_kanban_root_never_falls_back_to_a_path_under_home(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    """With home_default=True an unset variable reads ~/pgai_agent_kanban instead of raising."""
+    """With the variable unset and a scratch HOME holding a kanban-shaped
+    directory, no argument form returns a path under HOME: an explicit root is
+    used, otherwise the shared fail-loud error is raised."""
+    home = tmp_path / "home"
+    (home / "pgai_agent_kanban").mkdir(parents=True)
     monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    assert resolve_kanban_root(home_default=True) == (tmp_path / "home" / "pgai_agent_kanban").resolve()
+    monkeypatch.setenv("HOME", str(home))
+    for override in (None, "", "   "):
+        with pytest.raises(RuntimeError, match=_FAIL_LOUD_MSG):
+            resolve_kanban_root(override)
     with pytest.raises(RuntimeError, match=_FAIL_LOUD_MSG):
-        resolve_kanban_root(None)
+        resolve_kanban_root()
+    assert resolve_kanban_root(tmp_path / "explicit") == (tmp_path / "explicit").resolve()
+
+
+def test_resolve_kanban_root_has_no_home_default_parameter() -> None:
+    """The removed home_default keyword is refused, so no caller can ask for a HOME fallback."""
+    with pytest.raises(TypeError):
+        resolve_kanban_root(None, home_default=True)  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
+# The order between the two root variables, the same in bash and Python
+# ---------------------------------------------------------------------------
+
+
+def test_kanban_root_is_used_when_the_canonical_variable_is_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.setenv("KANBAN_ROOT", str(tmp_path / "legacy"))
+    assert resolve_kanban_root() == (tmp_path / "legacy").resolve()
+    assert resolve_kanban_root_or_default() == tmp_path / "legacy"
+
+
+def test_the_canonical_variable_wins_over_a_differing_kanban_root_without_refusing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(tmp_path / "canonical"))
+    monkeypatch.setenv("KANBAN_ROOT", str(tmp_path / "legacy"))
+    assert root_from_environment() == str(tmp_path / "canonical")
+    assert resolve_kanban_root() == (tmp_path / "canonical").resolve()
+    assert resolve_kanban_root(tmp_path / "flag") == (tmp_path / "flag").resolve()
+
+
+@pytest.mark.parametrize(
+    ("canonical", "legacy", "winner"),
+    [("canonical", "", "canonical"), ("", "legacy", "legacy"), ("canonical", "legacy", "canonical")],
+)
+def test_bash_prelude_and_python_resolver_pick_the_same_root(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, canonical: str, legacy: str, winner: str
+) -> None:
+    roots = {name: str(tmp_path / name) for name in ("canonical", "legacy")}
+    env = {"PGAI_AGENT_KANBAN_ROOT_PATH": roots.get(canonical, ""), "KANBAN_ROOT": roots.get(legacy, "")}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    bash = run_bash(
+        tmp_path,
+        'source scripts/lib/env_bootstrap.sh && echo "$PGAI_AGENT_KANBAN_ROOT_PATH|$KANBAN_ROOT"',
+        extra_env=env,
+    )
+
+    assert bash.returncode == 0, bash.stderr
+    bash_root, bash_alias = bash.stdout.strip().split("|")
+    assert bash_root == str(resolve_kanban_root()) == roots[winner]
+    assert bash_alias in ("", bash_root), "after the prelude KANBAN_ROOT names the same root or none"
+
+
+def test_no_root_line_is_one_line_naming_the_flag() -> None:
+    line = no_root_line("metrics_aggregator.py")
+    assert line.endswith("\n") and line.count("\n") == 1
+    assert line.startswith("metrics_aggregator.py: error: ")
+    assert "--kanban-root" in line and _FAIL_LOUD_MSG in line
+
+
+def test_no_root_line_names_the_flag_the_cli_passes() -> None:
+    line = no_root_line("pm_status.py", "--team-root")
+    assert line.count("\n") == 1 and line.startswith("pm_status.py: error: ")
+    assert "pass --team-root PATH" in line and "--kanban-root" not in line

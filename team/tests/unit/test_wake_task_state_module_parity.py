@@ -35,6 +35,10 @@ differently, so a reader can see exactly what moved:
   * a ``### subheading`` stays inside the section body it sits in;
   * a ``##   State`` heading (extra inner spacing) reads as State in the
     pending scan, and a WAITING promotion rewrites it;
+  * a pending entry whose State is none of the six task states
+    (``BACKLOG (requeued)``) is served, so prep can block it;
+  * get_state reads the template's ``<!-- One of: ... -->`` line above the
+    value as the value alone;
   * a queue line with an unknown bracket character is still rewritten;
   * stamp_model_field inserts after a ``## Role`` that is the last section;
   * a missing section in promote_waiting_to_backlog is named without the
@@ -393,9 +397,19 @@ def _without_spaced_heading(rows: list[tuple[str, str | None]]) -> list[tuple[st
     return [row for row in rows if not (row[1] or "").startswith("##   ")]
 
 
+# A State value the pending scan now serves and the heredoc scan skipped.
+_UNKNOWN_STATE_BLOCK = "## State\nBACKLOG (requeued)\n"
+
+
+def _pending_parity_rows(rows: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    """*rows* minus the spaced heading and the State that is none of the six
+    task states, which the deliberate-difference tests below cover."""
+    return [row for row in _without_spaced_heading(rows) if row[1] != _UNKNOWN_STATE_BLOCK]
+
+
 @pytest.mark.parametrize("start", range(0, len(_SCAN_ROWS), 3), ids=lambda s: f"from-row-{s + 1}")
 def test_get_first_pending_task_matches_reference(tmp_path: pathlib.Path, start: int) -> None:
-    rows = _without_spaced_heading(_SCAN_ROWS[start:])
+    rows = _pending_parity_rows(_SCAN_ROWS[start:])
     module, reference = _both(
         tmp_path, _scan_files(rows), 'next="$(get_first_pending_task)"; echo "RC=$? NEXT=[$next]"'
     )
@@ -403,7 +417,7 @@ def test_get_first_pending_task_matches_reference(tmp_path: pathlib.Path, start:
 
 
 def test_pending_scan_serves_every_pending_entry_in_order_like_reference(tmp_path: pathlib.Path) -> None:
-    rows = _without_spaced_heading(_SCAN_ROWS)
+    rows = _pending_parity_rows(_SCAN_ROWS)
     calls = textwrap.dedent("""\
         while next="$(get_first_pending_task)"; do
           echo "SERVED=[$next]"
@@ -480,6 +494,20 @@ def test_pending_scan_reads_state_heading_with_extra_inner_spacing(tmp_path: pat
     module, reference = _both(tmp_path, files, 'echo "NEXT=[$(get_first_pending_task)]"')
     assert module["stdout"] == f"NEXT=[{_task_id(2)}]\n", "a WORKING task is not served"
     assert reference["stdout"] == f"NEXT=[{_task_id(1)}]\n", "the heredoc scan missed the spaced heading"
+
+
+def test_pending_scan_serves_a_state_that_is_none_of_the_six(tmp_path: pathlib.Path) -> None:
+    files = _scan_files([("- [ ]", "## State\nWORKING\n"), ("- [B]", _UNKNOWN_STATE_BLOCK)])
+    module, reference = _both(tmp_path, files, 'echo "NEXT=[$(get_first_pending_task)]"')
+    assert module["stdout"] == f"NEXT=[{_task_id(2)}]\n", "prep needs the entry to block it"
+    assert reference["stdout"] == "NEXT=[]\n", "the heredoc scan skipped it"
+
+
+def test_get_state_reads_the_template_comment_line_as_the_value_alone(tmp_path: pathlib.Path) -> None:
+    files = {"status.md": _status("## State\n<!-- One of: BACKLOG WAITING WORKING BLOCKED DONE WONT-DO -->\nBACKLOG\n\n")}
+    module, reference = _both(tmp_path, files, 'state="$(get_state status.md)"; echo "[$state] RC=$?"')
+    assert module["stdout"] == "[BACKLOG] RC=0\n", module
+    assert "<!--" in reference["stdout"], "the heredoc reader kept the comment line"
 
 
 def test_waiting_promotion_rewrites_a_state_heading_with_extra_inner_spacing(tmp_path: pathlib.Path) -> None:

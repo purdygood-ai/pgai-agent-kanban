@@ -85,7 +85,7 @@ unset _PROJECT_PATHS_SH
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 VERBOSE=false
 # PASS_COUNT / FAIL_COUNT, the C_* colours and pass / fail / warn
 # (lib/verify_harness.sh).

@@ -14,7 +14,7 @@
 #   cm_release_spend_campaign_file <project_name> <shipped_version> \
 #       <project_root> <release_state_path>
 #
-#     Called from team/scripts/lib/cm/release_finalize.sh's Step 12, after
+#     Called from team/scripts/lib/cm/release_close.sh's Step 12, after
 #     release-state.md has been rewritten for this ship (and after the
 #     auto-resolve / operator-override audit appends, so this step's own
 #     append lands after them, matching arrival order). Reads ONLY the
@@ -31,6 +31,12 @@
 #
 #     Outcomes:
 #       - No campaign file present: no-op, one narration line.
+#       - release_state_path already holds this version's "## Campaign
+#         Spend Event": the promise was spent by an earlier run of this
+#         release (one killed before its step was marked finished), so the
+#         file is left as it is and nothing is appended; one narration line
+#         (cm_release_record_missing). An earlier version's event never
+#         counts: its Trigger line names that version.
 #       - Campaign file present but unparseable / malformed until=: leaves
 #         the file in place, WARNs to stderr, and returns 0. A malformed
 #         file is a finding an operator should look at, not a reason to
@@ -50,14 +56,16 @@
 #     Never fails the release: every failure path inside this function
 #     (rm failure, audit-append failure, an unexpected error) is caught,
 #     logged as a WARNING, and the function still returns 0. The release
-#     has already tagged by the time this step runs (see release_finalize.sh
-#     Step 13 above Step 12's positioning in call order) — a spend problem
+#     has already tagged by the time this step runs (release_finalize.sh's
+#     Step 13 runs before release_close.sh's Step 12) — a spend problem
 #     is a finding, never a rollback.
 #
 # Dependencies
 # ------------
 #   team/scripts/lib/semver.sh — semver_gte (sourced below if not already
 #   loaded).
+#   team/scripts/lib/cm/release_record_once.sh — cm_release_record_missing
+#   (sourced below).
 
 # Guard against double-sourcing.
 if declare -F cm_release_spend_campaign_file >/dev/null 2>&1; then
@@ -68,6 +76,9 @@ if ! command -v semver_gte >/dev/null 2>&1; then
     # shellcheck source=../semver.sh
     source "$(dirname "${BASH_SOURCE[0]}")/../semver.sh"
 fi
+
+# shellcheck source=release_record_once.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_record_once.sh"
 
 # ---------------------------------------------------------------------------
 # _cm_release_campaign_spend_parse_until <file>
@@ -139,6 +150,11 @@ cm_release_spend_campaign_file() {
 
     if [[ ! -f "$campaign_file" ]]; then
         echo "[cm-release] Campaign spend: no project-scoped DEFER-LOW-BUGS at ${campaign_file} — nothing to spend."
+        return 0
+    fi
+
+    if ! cm_release_record_missing "$release_state" "Campaign Spend Event" \
+        "Trigger: DEFER-LOW-BUGS campaign spend at ship of ${shipped_version}"; then
         return 0
     fi
 

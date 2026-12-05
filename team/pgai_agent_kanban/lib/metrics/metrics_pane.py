@@ -4,18 +4,25 @@ pgai_agent_kanban.lib.metrics.metrics_pane — the dashboard Metrics pane.
 ``metrics_pane_lines()`` renders the pane ``scripts/dashboard/metrics.sh``
 shows, from a JSON array of project descriptors the script builds:
 
-    [ { "name": "...", "day_file": "...", "rc": "...",
+    [ { "name": "...", "day": {...} | null, "day_file": "...", "rc": "...",
         "rc_file": "...", "opened_at": "...",
         "reliability_file": "...",
         "bugs_dir": "...", "kanban_root": "..." }, ... ]
 
 Four sections follow, then a footer:
 
-  * **Today (<date>)** — one block per project from its day roll-up
-    (``metrics/day/<date>.json``): RCs shipped (the length of
-    ``rcs_included``), wall time, total tokens with the cache-hit
-    percentage, and the task total. A project with no readable roll-up
-    shows "(no activity yet today)".
+  * **Today (<date>)** — one block per project from its day roll-up: the
+    ``day`` record (the payload ``metrics_aggregator.py --day <date>
+    --print`` computes, which the script passes inline) when it counts a
+    task, else the ``day_file`` (``metrics/day/<date>.json``). It shows the
+    RCs shipped that day (the length of ``rcs_shipped``; ``(unknown)`` for a
+    record written without it), the RCs the day's tasks belong to (the
+    length of ``rcs_included``), the summed wall time of the day's tasks
+    (``wall.seconds``; ``(unknown)`` when no task of the day carried a
+    duration), total tokens with the cache-hit percentage, and the task
+    total. A project with neither a
+    record that counts a task nor a readable roll-up file shows "(no
+    activity yet today)".
   * **Current RC** — one block per project with an active RC, from its RC
     roll-up (``metrics/rc/<version>.json``): tasks done, elapsed time (the
     roll-up's wall time, else the time since ``opened_at``), blocked
@@ -70,6 +77,7 @@ __all__ = [
     "POSTURE_UNREADABLE_NOTE",
     "bug_line",
     "cache_hit_pct",
+    "day_wall_minutes",
     "fmt_blocked",
     "fmt_elapsed_since",
     "fmt_tokens",
@@ -155,6 +163,27 @@ def fmt_elapsed_since(opened_at: str | None, now: datetime | None = None) -> str
         return "(unknown)"
 
 
+def day_wall_minutes(day_data: dict[str, Any]) -> float | None:
+    """Return a day record's summed task wall time in minutes, or None.
+
+    The figure is ``wall.seconds`` / 60 -- the day's tasks' own
+    ``elapsed_seconds``, summed by the metrics aggregator -- when
+    ``wall.task_count`` says at least one task of the day carried a
+    duration. A record with no ``wall`` block, a zero count, or a value
+    that is not a number reads as None (shown as ``(unknown)``).
+    """
+    wall = day_data.get("wall")
+    if not isinstance(wall, dict):
+        return None
+    count, seconds = wall.get("task_count"), wall.get("seconds")
+    for value in (count, seconds):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+    if count <= 0:
+        return None
+    return seconds / 60.0
+
+
 def fmt_blocked(minutes: int | float | None) -> str:
     """Format the current RC's blocked minutes with thousands separators.
 
@@ -223,6 +252,20 @@ def _load_json(path: str | None) -> dict[str, Any] | None:
         return None
 
 
+def _today_record(proj: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the day roll-up the Today block shows for the descriptor *proj*.
+
+    The inline ``day`` record when it is an object that counts at least one
+    task, else the roll-up in ``day_file``, else None (no activity).
+    """
+    record = proj.get("day")
+    if isinstance(record, dict):
+        tasks = record.get("tasks")
+        if isinstance(tasks, dict) and tasks.get("total"):
+            return record
+    return _load_json(proj.get("day_file"))
+
+
 def metrics_pane_lines(
     use_color: bool,
     today_date: str,
@@ -280,15 +323,18 @@ def metrics_pane_lines(
             name = proj.get("name", "unknown")
             yield f"  {bold}{name}{reset}"
 
-            day_data = _load_json(proj.get("day_file"))
+            day_data = _today_record(proj)
             if day_data is None:
                 yield f"    {dim}(no activity yet today){reset}"
             else:
                 tok = day_data.get("tokens", {}).get("total", {})
                 tot_tok = total_tokens(tok)
                 hit_pct = cache_hit_pct(tok)
-                rc_count = len(day_data.get("rcs_included", []))
-                wall_min = day_data.get("wall_time_minutes")
+                shipped = day_data.get("rcs_shipped")
+                shipped_str = str(len(shipped)) if isinstance(shipped, list) else "(unknown)"
+                touched = day_data.get("rcs_included")
+                touched_count = len(touched) if isinstance(touched, list) else 0
+                wall_min = day_wall_minutes(day_data)
                 tasks_total = day_data.get("tasks", {})
                 if isinstance(tasks_total, dict):
                     tasks_total = tasks_total.get("total", 0)
@@ -299,7 +345,8 @@ def metrics_pane_lines(
                 if hit_pct is not None:
                     tok_str += f"  (cache hit: {hit_pct:.0f}%)"
 
-                yield f"    RCs shipped:  {rc_count}"
+                yield f"    RCs shipped:  {shipped_str}"
+                yield f"    RCs touched:  {format_int(touched_count)}"
                 yield f"    Wall time:    {fmt_wall_time(wall_min)}"
                 yield f"    Tokens:       {tok_str}"
                 yield f"    Tasks:        {format_int(tasks_total)}"

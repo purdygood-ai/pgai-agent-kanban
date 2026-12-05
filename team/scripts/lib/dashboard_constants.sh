@@ -219,9 +219,24 @@ dashboard_typed_line() {
 }
 
 # ---------------------------------------------------------------------------
-# dashboard_schedule_roster_count <cron_parser_lib>
+# dashboard_tmux_quote <text>
 #
-# Echoes the number of agent entries the installed crontab resolves to via
+# Echoes <text> as one tmux single-quoted argument, for a tmux command string
+# (a hook, a key binding, an if-shell or run-shell argument) that tmux parses
+# when it runs: tmux keeps everything between single quotes as written, so a
+# shell command holding printf %q escapes (a path with a space) reaches the
+# shell intact. A single quote inside <text> is written '\'' (tmux joins
+# adjacent quoted parts into one argument). No trailing newline.
+# ---------------------------------------------------------------------------
+dashboard_tmux_quote() {
+  local text="$1" squote="'"
+  printf "'%s'" "${text//${squote}/${squote}\\${squote}${squote}}"
+}
+
+# ---------------------------------------------------------------------------
+# dashboard_schedule_roster_count <cron_parser_lib> [<kanban_root>]
+#
+# Echoes the number of agent entries the installed schedule resolves to via
 # team/pm-agent/lib/cron_parser.py's next_firings() — the SAME roster
 # next-cron-firings.sh (drill-window CRON pane) and show-header.sh (window-0
 # HEADER tile, reached through show-multi.sh's header-mode delegation)
@@ -233,7 +248,10 @@ dashboard_typed_line() {
 # <cron_parser_lib>  path to team/pm-agent/lib/cron_parser.py.
 #
 # The crontab is read with "${PGAI_CRONTAB_CMD:-crontab} -l": PGAI_CRONTAB_CMD
-# names a substitute crontab command; unset or empty means 'crontab'.
+# names a substitute crontab command; unset or empty means 'crontab'. When it
+# schedules no kanban entry, <kanban_root>'s pseudocron.cfg is the schedule
+# (default root: KANBAN_ROOT, else PGAI_AGENT_KANBAN_ROOT_PATH) -- the same
+# text the panes render from (dashboard/lib/schedule_text.sh).
 #
 # Echoes 0 — never a guess, never the pre-OVERWATCH literal five — when the
 # crontab is empty/unreadable, the parser file is missing, or python3 is
@@ -245,10 +263,15 @@ if ! declare -F pp_run_ops >/dev/null 2>&1; then
   # shellcheck source=pp_run_ops.sh
   source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
 fi
+if ! declare -F dashboard_schedule_text >/dev/null 2>&1; then
+  # shellcheck source=../dashboard/lib/schedule_text.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/../dashboard/lib/schedule_text.sh"
+fi
 dashboard_schedule_roster_count() {
   local cron_parser_lib="$1"
+  local kanban_root="${2:-${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}}"
   local crontab_text=""
-  crontab_text="$("${PGAI_CRONTAB_CMD:-crontab}" -l 2>/dev/null)" || crontab_text=""
+  crontab_text="$(dashboard_schedule_text "$kanban_root" "$cron_parser_lib")"
 
   if [[ -z "$crontab_text" ]] || [[ ! -f "$cron_parser_lib" ]] || ! command -v python3 >/dev/null 2>&1; then
     printf '0\n'

@@ -10,14 +10,20 @@ Both must classify every entry exactly as the single-task reader
 (``task-state`` / ``_disc_task_terminal``) does -- DONE, WONT-DO, any other
 state verbatim, NO-FOLDER for a missing status.md, UNPARSEABLE for an
 unreadable ## State -- because the chain-idle and pending-PM-ticket guards
-decide from those words.
+decide from those words. A status.md that cannot be decoded still gets its
+UNPARSEABLE line, so one bad file never empties the whole answer, and the
+State value is read the way the shipped template writes it (a comment line
+above the value).
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import sys
+
+import pytest
 
 from pgai_agent_kanban.discovery.items import task_states
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
@@ -122,3 +128,71 @@ def test_bash_wrapper_reads_every_queue_entry_and_honours_the_id_filter(two_proj
         "PM-1-decompose-v0-1-0-x\tDONE",
         "PM-2-decompose-v0-1-1-y\tBACKLOG",
     ]
+
+
+def _cli(tmp_path, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "pgai_agent_kanban.discovery.items", *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        cwd=str(_TEAM_DIR),
+        env=build_scrubbed_env(home_dir=tmp_path, extra_env={"PYTHONPATH": str(_TEAM_DIR)}),
+        timeout=30,
+    )
+
+
+def test_an_undecodable_status_reads_unparseable_and_the_rest_still_print(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    _task(tasks_dir, "TASK-A", "# Status\n\n## State\nWORKING\n")
+    bad = tasks_dir / "TASK-B" / "status.md"
+    bad.parent.mkdir(parents=True)
+    bad.write_bytes(b"# Status\n\n## State\nDONE\n\n## Summary\n\xff\n")
+
+    result = _cli(tmp_path, "task-states", str(tasks_dir), stdin="TASK-A\nTASK-B\n")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["TASK-A\tWORKING", "TASK-B\tUNPARSEABLE"]
+    assert str(bad) in result.stderr, "the undecodable file is named"
+
+
+def test_a_status_with_no_read_permission_reads_unparseable(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    _task(tasks_dir, "TASK-A", "# Status\n\n## State\nDONE\n")
+    status = tasks_dir / "TASK-A" / "status.md"
+    status.chmod(0)
+    try:
+        if os.access(status, os.R_OK):
+            pytest.skip("running with privileges that ignore file modes")
+        assert task_states(str(tasks_dir), ["TASK-A"]) == [("TASK-A", "UNPARSEABLE")]
+    finally:
+        status.chmod(0o644)
+
+
+@pytest.mark.parametrize(
+    ("state_block", "expected"),
+    [
+        ("## State\n<!-- One of: BACKLOG WAITING WORKING BLOCKED DONE WONT-DO -->\nBACKLOG\n", "BACKLOG"),
+        ("## State\nBACKLOG (requeued)\n", "BACKLOG (REQUEUED)"),
+        ("## State\n**done**\n", "DONE"),
+        ("## State\n<!-- only a comment -->\n", "UNPARSEABLE"),
+    ],
+    ids=["template-comment", "trailing-text", "bold", "comment-only"],
+)
+def test_task_state_reads_the_value_under_the_heading(tmp_path, state_block, expected):
+    status = tmp_path / "status.md"
+    status.write_text(f"# Status\n\n{state_block}\n## Summary\nx\n", encoding="utf-8")
+
+    result = _cli(tmp_path, "task-state", str(status))
+
+    assert (result.returncode, result.stdout) == (0, f"{expected}\n"), result.stderr
+
+
+def test_task_state_reads_a_status_copied_from_the_template_as_backlog(tmp_path):
+    template = _TEAM_DIR / "templates" / "task" / "task-status" / "status.md"
+    status = tmp_path / "status.md"
+    status.write_text(template.read_text(encoding="utf-8").replace("<TASK-ID>", "CODER-1-x"), encoding="utf-8")
+
+    result = _cli(tmp_path, "task-state", str(status))
+
+    assert (result.returncode, result.stdout) == (0, "BACKLOG\n"), result.stderr

@@ -17,12 +17,21 @@ Covered behaviour:
     itself, and None is left out;
   * each agent's label on the line equals the label ``cron_firings()``
     gives the single-project panes for the same crontab and time;
+  * ``ops.read.get_next_firings`` on a scratch kanban root whose
+    pseudocron.cfg schedules pm and coder returns a minute label for each,
+    the agents the dashboard's schedule reader yields; with no
+    pseudocron.cfg, or one that schedules no agent or cannot be decoded,
+    it returns {} without raising;
   * the command line prints the line (an empty line for no entries), and
     for a missing or raising parser prints nothing on stdout, one line on
     stderr and exits 1;
   * show-multi.sh, run as bash on a throwaway two-project kanban root with
     a stub ``crontab``, prints the line after its label, and only the label
-    when the parser fails.
+    when the parser fails;
+  * the same header's halt state: "HALT GLOBAL" while the kanban-root HALT
+    exists (also when a project HALT exists too), "HALT PROJECT" while only
+    a registered project's HALT exists, "HALT: off" with no HALT file, and
+    "HALT: unknown" (never "HALT: off") when the halt reader fails.
 
 Subprocesses run with an environment built from an explicit set and a
 throwaway HOME; the stub ``crontab`` ahead on PATH means no real crontab is
@@ -40,6 +49,9 @@ from datetime import datetime
 import pytest
 
 from pgai_agent_kanban.dashboard.cron_firings import cron_firings, next_firings_line
+from pgai_agent_kanban.dashboard.schedule_text import schedule_text
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.ops.read import get_next_firings
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -114,6 +126,46 @@ def test_a_missing_parser_raises(tmp_path: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# ops.read.get_next_firings on a pseudocron-scheduled root
+# ---------------------------------------------------------------------------
+
+_PSEUDOCRON_CFG = "5 scripts/wake-batch.sh --agent=pm\n6 scripts/wake-batch.sh --agent=coder\n"
+
+
+def _pseudocron_root(tmp_path: pathlib.Path, cfg_bytes: bytes | None) -> pathlib.Path:
+    root = tmp_path / "kanroot"
+    root.mkdir()
+    if cfg_bytes is not None:
+        (root / "pseudocron.cfg").write_bytes(cfg_bytes)
+    return root
+
+
+def test_get_next_firings_reads_the_pseudocron_schedule_the_dashboard_reads(tmp_path: pathlib.Path) -> None:
+    root = _pseudocron_root(tmp_path, _PSEUDOCRON_CFG.encode())
+
+    firings = get_next_firings(OpsContext(kanban_root=root))
+
+    assert list(firings) == ["pm", "coder"], firings
+    for label in firings.values():
+        assert label == "now" or (label.startswith("in ") and label.endswith(" min")), firings
+    dashboard_agents = cron_firings(schedule_text("", root, _CRON_PARSER), str(_CRON_PARSER))
+    assert list(firings) == list(dashboard_agents)
+
+
+@pytest.mark.parametrize(
+    "cfg_bytes",
+    [None, b"# no jobs\n\n", b"5 /usr/bin/true\n", b"5 scripts/wake-batch.sh --agent=pm \xff\xfe\n"],
+    ids=["no-cfg", "comments-only", "no-agent", "undecodable"],
+)
+def test_get_next_firings_is_empty_without_a_readable_agent_schedule(
+    tmp_path: pathlib.Path, cfg_bytes: bytes | None
+) -> None:
+    root = _pseudocron_root(tmp_path, cfg_bytes)
+
+    assert get_next_firings(OpsContext(kanban_root=root)) == {}
+
+
+# ---------------------------------------------------------------------------
 # The command line
 # ---------------------------------------------------------------------------
 
@@ -163,9 +215,17 @@ def test_cli_refuses_a_wrong_argument_count(tmp_path: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _multi_header(tmp_path: pathlib.Path, parser_source: str | None) -> subprocess.CompletedProcess:
+def _multi_header(
+    tmp_path: pathlib.Path,
+    parser_source: str | None,
+    halt_files: tuple[str, ...] = (),
+    failing_halt_reader: bool = False,
+) -> subprocess.CompletedProcess:
     root = tmp_path / "root"
     (root / "tmp").mkdir(parents=True)
+    for rel in halt_files:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("", encoding="utf-8")
     (root / "VERSION").write_text("v1.0.0\n", encoding="utf-8")
     (root / "projects.cfg").write_text("[project:one]\npriority = 1\n\n[project:two]\npriority = 2\n", encoding="utf-8")
     lib = root / "pm-agent" / "lib"
@@ -181,6 +241,17 @@ def _multi_header(tmp_path: pathlib.Path, parser_source: str | None) -> subproce
     stub = stub_bin / "crontab"
     stub.write_text(f'#!/bin/sh\n[ "$1" = "-l" ] && exec cat "{crontab_file}"\nexit 1\n', encoding="utf-8")
     stub.chmod(0o755)
+    if failing_halt_reader:
+        # The main-window build reads the halt state in its own process, so
+        # it fails too: show-multi.sh then gathers per mode, through status_line.
+        python_stub = stub_bin / "python3"
+        python_stub.write_text(
+            '#!/bin/sh\ncase "$*" in *pgai_agent_kanban.dashboard.status_line*|*pgai_agent_kanban.dashboard.main_window*)'
+            ' exit 1 ;; esac\n'
+            f'exec "{sys.executable}" "$@"\n',
+            encoding="utf-8",
+        )
+        python_stub.chmod(0o755)
     env = build_scrubbed_env(
         home_dir=tmp_path / "home",
         extra_path_dirs=[stub_bin, pathlib.Path(sys.executable).parent],
@@ -214,3 +285,30 @@ def test_show_multi_prints_only_the_label_when_the_parser_fails(tmp_path: pathli
     result = _multi_header(tmp_path, 'def next_firings(crontab_text, now=None):\n    raise RuntimeError("x")\n')
     assert result.returncode == 0, _diagnostic(result)
     assert result.stdout.endswith("\nNext cron firings: \n"), _diagnostic(result)
+
+
+def _header_line(result: subprocess.CompletedProcess) -> str:
+    return result.stdout.splitlines()[0] if result.stdout else ""
+
+
+@pytest.mark.parametrize(
+    ("halt_files", "expected"),
+    [
+        ((), "HALT: off"),
+        (("HALT",), "HALT GLOBAL"),
+        (("HALT", "projects/one/HALT"), "HALT GLOBAL"),
+        (("projects/two/HALT",), "HALT PROJECT"),
+    ],
+)
+def test_show_multi_header_shows_the_fleet_halt_state(
+    tmp_path: pathlib.Path, halt_files: tuple[str, ...], expected: str
+) -> None:
+    result = _multi_header(tmp_path, None, halt_files=halt_files)
+    assert result.returncode == 0, _diagnostic(result)
+    assert _header_line(result).endswith(expected), _diagnostic(result)
+
+
+def test_show_multi_header_says_unknown_when_the_halt_state_cannot_be_read(tmp_path: pathlib.Path) -> None:
+    result = _multi_header(tmp_path, None, halt_files=("HALT",), failing_halt_reader=True)
+    assert result.returncode == 0, _diagnostic(result)
+    assert _header_line(result).endswith("HALT: unknown"), _diagnostic(result)

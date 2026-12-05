@@ -23,8 +23,10 @@ Implements every read endpoint of the operator REST API:
   GET /costs              → pgai_agent_kanban.lib.metrics.cost_report() (no
                             shell-out); the function cost-report.sh reaches through
                             pp_run_ops, given the query parameters as the script's
-                            own --project/--month/--day/--rc arguments.
-  GET /costs?format=json  → lib.metrics.costs_rows_for_scope() (Python reader, no shell-out)
+                            own --project/--month/--day/--rc arguments; a stale
+                            roll-up is reported in the envelope's warnings.
+  GET /costs?format=json  → lib.metrics.costs_rows_for_scope() (Python reader, no shell-out);
+                            a stale RC roll-up is reported in X-Kanban-Warning headers.
   GET /rejected           → pgai_agent_kanban.ops.read.render_rejected() over
                             list_rejected() (no shell-out); the function
                             list-rejected.sh reaches through pp_run_ops.
@@ -36,7 +38,8 @@ Implements every read endpoint of the operator REST API:
                             wall/tokens/tasks and total tokens/tasks over a span of
                             shipped RCs (window/last/all/since) -- the REST twin of
                             team/scripts/dashboard/agent-metrics.sh, calling the
-                            EXACT SAME averaging function -- see GET /agent-metrics
+                            EXACT SAME averaging function, plus code_graph_rows()'s
+                            per-project code-graph rows -- see GET /agent-metrics
                             docstring.
   GET /dashboard/{pane}   → input and queue: pgai_agent_kanban.dashboard.
                             column_render.board_pane.render_board_pane() (no
@@ -118,7 +121,10 @@ JSON format contract (?format=json on /metrics and /costs):
   Missing fields are omitted from JSON rows — never null or zero-filled.
 
 Design:
-  - All endpoints are GET only; no side effects, no disk writes.
+  - All endpoints are GET only and write nothing, with one deliberate
+    exception: GET /status resolves the project's ship posture, and the
+    resolver leaves one deduplicated operator inbox entry for a project whose
+    ship_posture is absent or unrecognized (ops.read.read_status).
   - Query-parameter names match the underlying script's flag names verbatim.
   - /metrics with no project parameter omits --project, matching show-metrics.sh
     iterate-all behavior.
@@ -150,8 +156,9 @@ HTTP status mapping (adapter.http_status_for, through _read_http_status):
   any other non-zero                      → 500 Internal Server Error
   validation fail                         → 422 Unprocessable Entity
 
-Security note: no authentication or TLS in this release.  Loopback-only binding
-is the sole access-control mechanism.
+Security note: no authentication or TLS.  The bind is the sole access-control
+mechanism: loopback by default, beyond loopback with ``[api] localhost_only =
+false`` in kanban.cfg.
 """
 
 from __future__ import annotations
@@ -190,6 +197,7 @@ from ..dashboard.scan_auto_resolutions import collect_auto_resolutions
 from ..dashboard.scan_human_approvals import collect_pending_approvals
 from ..lib.agent_metrics import (
     RcSpan,
+    code_graph_rows,
     round_one_decimal,
     select_rc_span,
 )
@@ -201,6 +209,7 @@ from ..lib.metrics import (
     costs_rows_for_scope,
     metrics_rows_for_project,
     show_metrics,
+    stale_rollup_warnings,
 )
 from ..lib.error_contract import dual_channel_from_text, format_error_contract, parse_error_contract
 from ..ops.context import OpsContext
@@ -277,7 +286,8 @@ def _make_envelope(
 
     The ``warnings`` field is always present.  It is an empty list on clean
     responses and carries one entry per unknown query parameter detected by
-    the shared ``warn_unknown_query_params`` dependency.
+    the shared ``warn_unknown_query_params`` dependency, then any the route
+    adds itself (GET /costs: its stale roll-ups).
 
     HTTP status is derived by :func:`_read_http_status`.
 
@@ -322,6 +332,41 @@ def _read_http_status(result: ShellResult) -> int:
     if status == HTTP_INTERNAL_SERVER_ERROR and result.exit_code == _READ_NOT_FOUND_EXIT:
         return HTTP_NOT_FOUND
     return status
+
+
+def _unknown_project_refusal(
+    request: Request,
+    verb: str,
+    project: str | None,
+    result: ShellResult,
+    warnings: list[str],
+) -> JSONResponse | None:
+    """The 404 answer for a refused read whose ``project`` names no project directory.
+
+    The read's own exit code, ``stdout`` and ``stderr`` (what the CLI twin
+    prints) are kept; ``error`` (``<verb>.project_not_found``), ``message``
+    and ``remedy`` are added, as every refused action route carries them.
+    None when the read succeeded, no project was named, or the project
+    directory exists (the read's own status stands).
+    """
+    if not project or result.exit_code == 0:
+        return None
+    kanban_root = route_kanban_root(request)
+    if (kanban_root / "projects" / project).is_dir():
+        return None
+    registry = kanban_root / "projects.cfg"
+    return JSONResponse(
+        content={
+            "exit_code": result.exit_code,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "error": f"{verb.replace('-', '_')}.project_not_found",
+            "message": f"{verb}: no project named {project!r} under {kanban_root / 'projects'}; nothing was read.",
+            "remedy": f"grep -o '^\\[project:[^]]*\\]' {shlex.quote(str(registry))}",
+            "warnings": warnings,
+        },
+        status_code=HTTP_NOT_FOUND,
+    )
 
 
 def _read_output_result(output: ops_read.ReadOutput) -> ShellResult:
@@ -392,11 +437,14 @@ def get_status(
 
     ``ship_posture`` is the project's resolved ship posture, ``"matrix"`` or
     ``"always"`` -- the value the summary's ``Ship posture:`` line shows, from
-    the same read. It is resolved after the remote-lane guard: a project that
-    pushes to origin with ``always`` set but not confirmed by
-    ``ship_posture_confirm_remote = true`` reads ``"matrix"``, and the
-    resolver's warning line is in ``stderr`` (as on the script's stderr).
-    ``null`` when the read was refused (``exit_code`` non-zero).
+    the same read. It comes from the one ``[release] ship_posture`` key
+    (``project.cfg`` over ``kanban.cfg``) and takes effect as set, whether or
+    not the project pushes to origin. An absent or unrecognized value reads
+    ``"matrix"``: the resolver's warning line is in ``stderr`` (as on the
+    script's stderr) and the read leaves one operator inbox entry for the
+    project (a later read adds none). A cfg file still carrying the retired
+    confirmation key draws one ``NOTE`` line in ``stderr``; its value changes
+    nothing. ``null`` when the read was refused (``exit_code`` non-zero).
 
     HTTP status:
       200 on exit_code 0, the refusal's own status on non-zero (404 / 409 /
@@ -531,7 +579,10 @@ def get_test_report(
     ``stdout`` is the report, ``stderr`` and ``exit_code`` what the script
     prints and exits with: 2 (report still in ``stdout``) for an ambiguous
     key prefix, 3 for a key or version matching no TESTER report, 1 for a
-    project directory that does not exist.
+    project directory that does not exist. A version key reads the newest
+    TESTER task whose ``-verify-X-Y-Z`` slug matches it exactly (the folder
+    name ends there or continues with ``-``), so ``v0.93.1`` never reads
+    ``v0.93.10``'s report.
 
     Query parameters:
 
@@ -540,6 +591,12 @@ def get_test_report(
 
     Response envelope:
       ``{"exit_code": int, "stdout": str, "stderr": str, "warnings": list[str]}``
+
+    HTTP status: 200 on exit_code 0; 404 for a key or version matching no
+    TESTER report (exit_code 3) and for a ``project`` naming no project
+    directory, whose envelope adds ``error``
+    (``test_report.project_not_found``), ``message`` and ``remedy``; 422
+    when ``project`` or ``key`` is missing or not one plain name.
     """
     try:
         validate_required({"project": project, "key": key}, required_keys=["project", "key"])
@@ -551,8 +608,10 @@ def get_test_report(
         return refused
 
     ctx = OpsContext(kanban_root=request.app.state.api_cfg.kanban_root)
-    output = ops_read.render_test_report(ctx, project, key)
-    return _make_envelope(_read_output_result(output), warnings)
+    result = _read_output_result(ops_read.render_test_report(ctx, project, key))
+    return _unknown_project_refusal(request, "test-report", project, result, warnings) or _make_envelope(
+        result, warnings
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -675,13 +734,23 @@ def get_costs(
     in process -- the function ``cost-report.sh`` reaches through ``pp_run_ops``
     -- with the query parameters as the script's own ``--project``/``--month``/
     ``--day``/``--rc`` arguments, and returns its exit code, stdout and stderr in
-    the standard text envelope, byte-identical to the script's output. A roll-up
-    the scope needs that is missing is reported as "no data": this handler starts
-    no process, so it never runs the aggregator the CLI runs for one.
+    the standard text envelope. This handler starts no process, so it never runs
+    the aggregator the script runs for a stale roll-up -- one that is missing,
+    older than a task ``tokens.json`` it counts, or still counting a task now
+    recorded on another day or release. While every roll-up in the scope is
+    fresh, the output is byte-identical to the script's. Otherwise the report is
+    rendered from the roll-ups as they stand ("no data" when they are missing)
+    and ``warnings`` carries one ``WARNING:`` line per stale roll-up a rebuild
+    would change, naming its path (``usage/daily/<day>.json`` or
+    ``usage/rc/<version>-tokens.json``) and the ``cost-report.sh`` command that
+    rebuilds it; running that command once makes the route and the script agree.
 
     When ``format=json`` is supplied, returns a bare JSON array of per-RC row
     objects, with no envelope and no ``warnings`` key.  A ``project``
-    parameter is required for ``format=json``; omitting it returns 422.
+    parameter is required for ``format=json``; omitting it returns 422. The
+    same freshness check runs over the RC roll-ups the rows are read from:
+    each stale one adds an ``X-Kanban-Warning`` response header carrying the
+    same ``WARNING:`` line the text form puts in ``warnings``.
 
     Scope selection (at most one of ``month``, ``day``, ``rc``):
 
@@ -706,8 +775,15 @@ def get_costs(
     JSON response (``?format=json``):
       ``[{"version": str, "tokens_in": int, "est_cost": float, ...}, ...]``
       Fields present only when the underlying source has a non-empty value.
+      ``codegraph_queries`` (int, the code-graph verb runs the RC's tasks
+      counted) is present only for an RC whose roll-up counts them; the text
+      report then shows the same total on its ``codegraph_queries:`` line.
       Note: this array response does not carry a top-level ``warnings`` key;
       adding one requires a non-additive shape change tracked separately.
+
+    HTTP status (text form): 200 on exit_code 0; 404 for a ``project``
+    naming no project directory, the envelope adding ``error``
+    (``costs.project_not_found``), ``message`` and ``remedy``.
     """
     refused = _component_refusal(request, "costs", {"project": project, "rc": rc}, None, warnings)
     if refused is not None:
@@ -738,20 +814,32 @@ def get_costs(
             scope_value = ""  # costs_rows_for_scope handles empty prefix as "all"
 
         rows = costs_rows_for_scope(project_root, scope_type, scope_value)
-        return JSONResponse(content=rows, status_code=200)
+        usage_rc_dir = project_root / "usage" / "rc"
+        read_rollups = [usage_rc_dir / f"{row['version']}-tokens.json" for row in rows]
+        if scope_type == "rc":
+            read_rollups.append(usage_rc_dir / f"{scope_value}-tokens.json")
+        response = JSONResponse(content=rows, status_code=200)
+        for line in stale_rollup_warnings(project_root, read_rollups):
+            # A header value is latin-1; a path outside it keeps its shape with "?".
+            response.headers.append("X-Kanban-Warning", line.encode("latin-1", "replace").decode("latin-1"))
+        return response
 
     # Text branch: the report, rendered in process from the script's arguments.
     argv: list[str] = []
     for flag, value in (("--project", project), ("--month", month), ("--day", day), ("--rc", rc)):
         if value:
             argv += [flag, value]
+    stale: list[str] = []
     rendered = cost_report(
         argv,
         default_kanban_root=str(route_kanban_root(request)),
         default_project=os.environ.get("PGAI_PROJECT_NAME", ""),
+        warnings=stale,
     )
     result = ShellResult(exit_code=rendered.exit_code, stdout=rendered.stdout, stderr=rendered.stderr)
-    return _make_envelope(result, warnings)
+    return _unknown_project_refusal(request, "costs", project, result, [*warnings, *stale]) or _make_envelope(
+        result, [*warnings, *stale]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -832,10 +920,12 @@ def _agent_metrics_span(
     summary="Per-agent, per-project averages and totals over a span of shipped RCs (CLI/REST parity)",
     response_description=(
         "JSON object with 'project', 'window', 'span', 'shipped_count', "
-        "'excluded_count' and an 'agents' array -- the REST twin of "
+        "'excluded_count', an 'agents' array and a 'code_graph' array (one row "
+        "per registered project) -- the REST twin of "
         "team/scripts/dashboard/agent-metrics.sh, computed by calling the SAME "
-        "select_rc_span()/compute_agent_averages()/round_one_decimal() "
-        "functions (pgai_agent_kanban.lib.agent_metrics) the CLI renders as text."
+        "select_rc_span()/compute_agent_averages()/round_one_decimal()/"
+        "code_graph_rows() functions (pgai_agent_kanban.lib.agent_metrics) the "
+        "CLI renders as text."
     ),
 )
 def get_agent_metrics(
@@ -897,6 +987,21 @@ def get_agent_metrics(
                       "rc_count": int, "total_tokens": int,
                       "total_tasks": int},
                      ...],
+         "code_graph": [{"project": str, "root": str, "state": str,
+                         "reason": str, "rule": str,
+                         "files": {"indexed": int, "seen": int},
+                         "nodes": int, "edges": int,
+                         "coverage": object|null, "sizes": object|null,
+                         "updated_at": str, "commit": str,
+                         "census_source": str,
+                         "docs": {"state": str, "reason": str,
+                                  "files": int, "skipped": int,
+                                  "mentions": int, "unresolved": int},
+                         "codegraph_queries": int,
+                         "queries_by_role": {"pm": int, "coder": int,
+                                             "writer": int, "tester": int},
+                         "health": str},
+                        ...],
          "warnings": [...]}``
 
       ``window`` is the span's RC bound: N for a ``window``/``last`` span
@@ -923,6 +1028,38 @@ def get_agent_metrics(
       CLI renders that case as ``--``). ``agents`` is an empty list when
       the span holds no shipped rollup -- the same placeholder condition
       the CLI renders as "(no metrics yet)".
+
+      ``code_graph`` holds one row per project registered in
+      ``projects.cfg`` (priority order), whatever ``project`` names, from
+      ``code_graph_rows()`` -- the rows the agent-metrics panes print. Each
+      row describes the code graph of that project's dev-tree root as its
+      cache holds it: ``state`` is ``available``, ``partial``,
+      ``unavailable`` (``reason`` says why) or ``not built``; ``files``,
+      ``nodes``, ``edges``, ``coverage``, ``sizes`` and ``updated_at`` (the
+      last build or refresh) are the figures ``code-graph.sh --project
+      <name> status --json`` reports for a built cache, or what the last
+      unavailable build recorded; ``coverage`` and ``sizes`` are ``null``
+      when no census is known (``census_source`` ``none``). ``docs`` is the
+      ``docs`` object ``code-graph.sh --project <name> status --json``
+      reports: ``state`` ``indexed`` with the doc tables' ``files``,
+      ``skipped``, ``mentions`` and ``unresolved`` counts, ``off`` when the
+      last build ran with ``doc_links = false``, or ``not indexed`` with a
+      ``reason`` for a graph that is unavailable or not built (a project
+      whose dev tree cannot be located carries the row's own reason).
+      ``codegraph_queries`` is that project's own sum of
+      ``codegraph_queries.total`` over the shipped rollups this span selects
+      from its rollup directory (0 when none carries it).
+      ``queries_by_role`` splits the same span by role: ``pm``, ``coder``,
+      ``writer`` and ``tester``, each the sum of those rollups'
+      ``codegraph_queries.by_agent`` entry for that role (0 when none
+      carries one); other agents' queries count in the total only. ``health`` is
+      that project's last code-graph health check as the panes print it,
+      read from ``projects/<name>/codegraph/health.json`` (the body of
+      ``GET /projects/{name}/codegraph/health``): ``healthy <age> ago``,
+      ``repaired <age> ago``, ``degraded (<reason>)``, ``n/a`` (verdict
+      ``not applicable``), ``not checked`` (no record), or another verdict
+      as itself. Reading the rows never builds a graph, lists a checkout,
+      runs git or runs a health probe.
 
     HTTP status:
       200 — success, including an empty ``agents`` array.
@@ -971,6 +1108,7 @@ def get_agent_metrics(
             "shipped_count": selection.shipped_count,
             "excluded_count": selection.excluded_count,
             "agents": agents_out,
+            "code_graph": code_graph_rows(live_root, span),
             "warnings": warnings,
         },
         status_code=200,
@@ -1009,14 +1147,20 @@ def get_rejected(
 
     Response envelope:
       ``{"exit_code": int, "stdout": str, "stderr": str, "warnings": list[str]}``
+
+    HTTP status: 200 on exit_code 0; 404 for a ``project`` naming no project
+    directory, the envelope adding ``error`` (``rejected.project_not_found``),
+    ``message`` and ``remedy``.
     """
     refused = _component_refusal(request, "rejected", {"project": project}, None, warnings)
     if refused is not None:
         return refused
 
     ctx = OpsContext(kanban_root=request.app.state.api_cfg.kanban_root)
-    output = ops_read.render_rejected(ctx, project or None)
-    return _make_envelope(_read_output_result(output), warnings)
+    result = _read_output_result(ops_read.render_rejected(ctx, project or None))
+    return _unknown_project_refusal(request, "rejected", project, result, warnings) or _make_envelope(
+        result, warnings
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1923,8 +2067,9 @@ def get_verify_rc_state(
       status the refusal's key names: 404 for a ``project`` naming no
       registered project (``project_resolve.not_found``) or no project
       directory (``verify_rc_state.project_directory_missing``), 409 for an
-      ambiguous prefix (``project_resolve.ambiguous``), 500 for an
-      unloadable project config or an unset dev tree path.
+      ambiguous prefix (``project_resolve.ambiguous``) or an unset dev
+      tree path (``verify_rc_state.dev_tree_path_unset``), 500 for an
+      unloadable project config.
       422 when ``project`` is missing, empty, or not one plain name.
     """
     # The docstring above is the route's published contract text (it is the
@@ -2174,8 +2319,8 @@ def get_deep_verify_status_route(
     the project's configured cadence ([release] deep_verify, resolved from
     project.cfg, then kanban.cfg, then the default ``weekly``). It is never
     a route fronting the "deep-verify" ACTION verb (POST /operations/deep-verify,
-    which runs the cold-build lane): this route only ever reads the
-    ledger, never runs anything and never writes a record.
+    which runs the project's deep-verify hook): this route only ever reads
+    the ledger, never runs anything and never writes a record.
 
     Query parameters:
 
@@ -2183,10 +2328,22 @@ def get_deep_verify_status_route(
 
     Response body (200):
       ``{"project": str, "mode": "weekly"|"off", "entries": [{"timestamp",
-      "project", "version", "commit", "verdict", "detail"}, ...],
-      "latest": {same shape}|null, "warnings": list[str]}``. ``entries`` is
-      ``[]`` and ``latest`` is ``null`` when the project has never been
-      deep-verified.
+      "project", "version", "commit", "verdict", "detail", "images", "hook",
+      "hook_source", "hook_args", "failed_checks", "partial_reasons",
+      "notes"}, ...], "latest": {same shape}|null, "warnings": list[str]}``.
+      ``entries`` is ``[]`` and ``latest`` is ``null`` when the project has
+      never been deep-verified. Every record carries every key, in ledger
+      (append) order. ``verdict`` is shown as written: a hook run's
+      ``passed``, ``failed``, ``partial`` or ``timed-out``, or an older
+      cold-build record's ``built``, ``failed-to-build`` or
+      ``could-not-attempt``. A hook run names the hook's absolute path
+      (``hook``), the tier it resolved from (``hook_source``: ``cfg``,
+      ``kanban-side`` or ``in-repo``) and lists the hook arguments
+      (``hook_args``), the failed check names (``failed_checks``), each
+      partial reason (``partial_reasons``) and each note line (``notes``).
+      ``images`` is the comma-separated list of image flavors an older
+      cold-build record covered. A scalar a record does not state is
+      ``null``; a list it does not state is ``[]``.
 
     Response body on refusal (404 project not found, 422 malformed ledger
     or unrecognized deep_verify config value):

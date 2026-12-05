@@ -13,8 +13,8 @@ board window's armed panes and still skipping a pane that never armed.
 tmux is a stub on PATH answering exactly the three queries the sender makes
 (has-session, display-message, list-panes) for a fixture session; every
 "pane" is a small bash process that records the signal it receives (it
-waits on `sleep`, so nothing spins). The armed markers live in a fixture
-temp root; no real tmux server is involved.
+waits on `sleep`, so nothing spins). The armed markers live in the fixture
+kanban root's dashboard state folder; no real tmux server is involved.
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ def _write_tmux_stub(bin_dir: pathlib.Path, window_id: str, window_name: str, li
 
 
 def _armed_dir(tmp_path: pathlib.Path) -> pathlib.Path:
-    armed = tmp_path / "temp" / "dashboard" / "armed" / _SESSION
+    armed = tmp_path / "root" / "logs" / "dashboard" / "armed" / _SESSION
     armed.mkdir(parents=True, exist_ok=True)
     return armed
 

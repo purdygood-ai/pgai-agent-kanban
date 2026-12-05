@@ -9,7 +9,8 @@
 # a labeled section is rendered showing:
 #   1. Dev tree path + current branch + sync status against the project's
 #      remote (project.cfg [project] git_remote_name, origin when absent or
-#      blank) for the current branch and <branch_prefix>main
+#      blank) for the current branch and <branch_prefix>main; a commit
+#      count git cannot produce reads "sync unknown: ...", never "in sync"
 #   2. Uncommitted changes summary (staged + unstaged counts)
 #   3. In-flight rc/* branches (filtered by branch_prefix when configured)
 #   4. Recent commits on <branch_prefix>main (top 5)
@@ -50,6 +51,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -206,9 +208,16 @@ render_project_git_status() {
       printf '%s(no remote tracking branch)%s' "$DIM" "$RESET"
       return
     fi
+    # A count git could not produce (rev-list exits non-zero or prints no
+    # number) leaves the sync state unknown -- never read as 0, which would
+    # print "in sync" for a state nobody measured.
     local _ahead _behind
-    _ahead="$(git -C "$dev_tree" rev-list "${remote}/${_branch}..${_branch}" --count 2>/dev/null || echo 0)"
-    _behind="$(git -C "$dev_tree" rev-list "${_branch}..${remote}/${_branch}" --count 2>/dev/null || echo 0)"
+    if ! _ahead="$(git -C "$dev_tree" rev-list "${remote}/${_branch}..${_branch}" --count 2>/dev/null)" \
+      || ! _behind="$(git -C "$dev_tree" rev-list "${_branch}..${remote}/${_branch}" --count 2>/dev/null)" \
+      || [[ ! "$_ahead" =~ ^[0-9]+$ || ! "$_behind" =~ ^[0-9]+$ ]]; then
+      printf '%ssync unknown: could not count commits against %s/%s%s' "$YELLOW" "$remote" "$_branch" "$RESET"
+      return
+    fi
     if [[ "$_ahead" -eq 0 && "$_behind" -eq 0 ]]; then
       printf '%sin sync with %s/%s%s' "$GREEN" "$remote" "$_branch" "$RESET"
     elif [[ "$_ahead" -gt 0 && "$_behind" -eq 0 ]]; then
@@ -240,8 +249,11 @@ render_project_git_status() {
   # -------------------------------------------------------------------------
   section_header --rule "Uncommitted Changes"
 
+  # GIT_OPTIONAL_LOCKS=0: read only -- never take .git/index.lock or
+  # rewrite the index, so an agent's git command in the same tree never
+  # collides with this pane's refresh.
   local status_output
-  status_output="$(git -C "$dev_tree" status --porcelain 2>/dev/null)"
+  status_output="$(GIT_OPTIONAL_LOCKS=0 git -C "$dev_tree" status --porcelain 2>/dev/null)"
 
   if [[ -z "$status_output" ]]; then
     printf '  %snone%s\n' "$GREEN" "$RESET"

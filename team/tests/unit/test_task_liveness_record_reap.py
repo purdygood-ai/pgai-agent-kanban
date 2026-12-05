@@ -21,6 +21,8 @@ Locked contracts:
       exists (the worktree sweep needs the dead-pid record to retry teardown).
   (E) It leaves a record whose task folder is not under this project's
       TASKS_ROOT.
+  (E2) It reads the ## State of every record that passed the cheaper
+      checks in one section-reader start, and decides each as alone.
   (F) cleanup.sh deletes a record whose task folder exists in no project
       (archived or deleted) and keeps records whose task folder exists, in
       this project or another registered one.
@@ -46,6 +48,7 @@ import subprocess
 import textwrap
 
 from tests.fixtures.log_stub import make_log_stub_fragment
+from tests.fixtures.section_reader_starts import install_start_log, section_reader_starts
 from tests.unit.shell_harness import run_bash
 
 _CLEANUP_SCRIPT = "scripts/cleanup/cleanup.sh"
@@ -139,6 +142,28 @@ def test_reconcile_removes_done_and_wont_do_records_and_keeps_live_working(tmp_p
     assert not _record(tmp_path, "CODER-20260101-002-declined").exists(), _diagnostic(result)
     assert _record(tmp_path, "CODER-20260101-003-running").exists(), _diagnostic(result)
     assert "removed 2 liveness record(s)" in (tmp_path / "log.txt").read_text(encoding="utf-8")
+
+
+def test_reconcile_reads_every_candidate_state_in_one_section_reader_start(tmp_path: pathlib.Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    states = {
+        "CODER-20260101-051-finished": "DONE",
+        "CODER-20260101-052-declined": "WONT-DO",
+        "CODER-20260101-053-blocked": "BLOCKED",
+        "CODER-20260101-054-waiting": "WAITING",
+    }
+    for task_id, state in states.items():
+        _write_status(tasks_root, task_id, state)
+        _write_record(tmp_path, task_id, _DEAD_PID)
+    bin_dir, starts = install_start_log(tmp_path)
+
+    script = _sweep_header(tmp_path, tasks_root) + f'PATH="{bin_dir}:$PATH"\nreconcile_terminal_liveness_records\n'
+    result = _run_script(tmp_path, script)
+    assert result.returncode == 0, _diagnostic(result)
+    kept = sorted(task_id for task_id in states if _record(tmp_path, task_id).exists())
+    assert kept == ["CODER-20260101-053-blocked", "CODER-20260101-054-waiting"], _diagnostic(result)
+    assert "removed 2 liveness record(s)" in (tmp_path / "log.txt").read_text(encoding="utf-8")
+    assert section_reader_starts(starts) == 1, starts.read_text(encoding="utf-8")
 
 
 def test_reconcile_keeps_records_of_every_non_terminal_state(tmp_path: pathlib.Path) -> None:

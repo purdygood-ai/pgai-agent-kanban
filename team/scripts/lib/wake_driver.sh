@@ -23,7 +23,8 @@
 # header for its own dependencies):
 #   1. wake_driver_prep.sh      — task-preparation stage (role/effort/model
 #                                 resolution, state + prerequisite checks,
-#                                 role reminder). Entry: wd_prepare_task.
+#                                 role reminder). Entries: wd_prepare_task and,
+#                                 before it, wd_block_task_without_status.
 #   2. wake_driver_worktree.sh  — worktree/branch lifecycle stage (feature
 #                                 branch, CODER/WRITER worktree, TESTER
 #                                 detached worktree). Entry:
@@ -37,7 +38,7 @@
 #                                 timeout watchdog). Entry: wd_invoke_task.
 #   4. wake_driver_finalize.sh  — task-finalization stage (pollution sweep,
 #                                 final-state resolution, completion gate,
-#                                 backlog marker, training-corpus copy,
+#                                 backlog marker, task-notes copy,
 #                                 worktree teardown). Entry: wd_finalize_task.
 #
 # This file's own remaining code is process_one_task and run_project_chain
@@ -83,14 +84,14 @@
 #                        failure, a normal task-processing pass, or a
 #                        mid-chain lock-ownership loss — none of those are
 #                        distinguished from each other by the return code,
-#                        only narrated in the log), 3 = this pass declined
+#                        only narrated in the log; a refused repo-lock take
+#                        is one too), 3 = this pass declined
 #                        the project outright because another agent still
 #                        held its repo lock once wake_lock_wait.sh's
 #                        wlw_acquire_chain_lock gave up -- at once while
 #                        other projects remain in the batch's first pass
-#                        (WAKE_BATCH_PROJECTS_PENDING, wake_common.sh), for
-#                        any other holder, or for a refused acquisition;
-#                        otherwise after waiting up to [wake]
+#                        (WAKE_BATCH_PROJECTS_PENDING, wake_common.sh) or
+#                        for any other holder; otherwise after waiting up to [wake]
 #                        lock_wait_seconds for a wake-chain holder; the
 #                        chain was never entered. 3
 #                        is the one signal wake_common.sh's end-of-iteration
@@ -180,6 +181,9 @@ source "${SCRIPT_DIR}/../lib/wake_driver_discovery.sh"
 # wake_driver_idle.sh: wd_run_idle_pass and _wd_release_chain_lock.
 # shellcheck source=scripts/lib/wake_driver_idle.sh
 source "${SCRIPT_DIR}/../lib/wake_driver_idle.sh"
+# wake_dispatch_gates.sh: the model preflight with its refusal, and the budget check before a dispatch.
+# shellcheck source=scripts/lib/wake_dispatch_gates.sh
+source "${SCRIPT_DIR}/../lib/wake_dispatch_gates.sh"
 
 # ---------------------------------------------------------------------------
 # Process exactly one task.
@@ -232,7 +236,7 @@ process_one_task() {
 
   task_id="$(get_first_pending_task || true)"
   if [[ -z "${task_id:-}" ]]; then
-    log "no pending Claude task found in ${AGENT} queue"
+    log "no pending task found in ${AGENT} queue"
     return 1
   fi
 
@@ -257,7 +261,8 @@ process_one_task() {
     return 0
   fi
 
-  ensure_status_file "$task_status"
+  # A missing or empty status.md is blocked, never templated as BACKLOG.
+  wd_block_task_without_status && return 0
   setup_project_directories "$task_log_dir" "$task_artifact_dir" || return 1
 
   # --- Stage 1: task preparation (role/effort/model, state, prerequisites) ---
@@ -322,6 +327,7 @@ process_one_task() {
   if ! pgai_lock_reverify_or_narrate "${_project_lock_file:-}" "$$" "merge" "wake-chain:${_CURRENT_PROJECT:-}" "$task_id"; then
     _project_lock_lost=true
     log "task ${task_id}: chain stopping before finalize/merge-verification — repo lock ownership lost (see narration above)"
+    wd_devtree_forget "$task_id" "repo lock ownership lost"
     # errexit is global, not function-scoped: Stage 3 re-enabled it after
     # wd_invoke_task, so a nonzero return here would terminate the whole
     # wake process before run_project_chain reads the 3 -- and before its
@@ -348,12 +354,12 @@ process_one_task() {
 # lock when the acquisition step below gave up (wlw_acquire_chain_lock waits
 # up to lock_wait_seconds for a wake-chain holder only when no other project
 # remains in the batch's first pass -- WAKE_BATCH_PROJECTS_PENDING is 0 --
-# and never for another holder or a refusal), before the chain does any work.
+# and never for another holder), before the chain does any work.
 # wake_common.sh's wake_common_run reads exactly this signal to decide which
 # projects get the end-of-iteration retry pass; every other early-return
-# path in this function (missing log dir, missing backlog file, halted
-# project, failed model preflight, absent dev tree) stays 0 because none of
-# those are lock contention and none of them are retried.
+# path in this function (missing log dir, a refused repo-lock take, missing
+# backlog file, halted project, failed model preflight, absent dev tree)
+# stays 0 because none of those are lock contention and none are retried.
 # ---------------------------------------------------------------------------
 run_project_chain() {
   local project_name="$1"
@@ -433,16 +439,13 @@ run_project_chain() {
     "${WAKE_BATCH_PROJECTS_PENDING:-0}"
   _project_lock_rc=$?
 
-  if [[ $_project_lock_rc -ne 0 ]]; then
-    local _lock_contention_provenance _lock_contention_probe
-    _lock_contention_provenance="$(pgai_lock_read_provenance "$_project_lock_file")"
-    # Probe count from lock_provenance.sh's own per-process memoization --
-    # pgai_lock_acquire narrated the dual-channel lock.provenance.contended
-    # block at most once for this attempt; this count is how this line
-    # still names how many probes it took without re-emitting that block
-    # itself.
-    _lock_contention_probe="$(pgai_lock_contention_probe_count "$_project_lock_file")"
-    log "project ${project_name}: repo lock held by $(pgai_lock_describe_provenance "$_lock_contention_provenance") -- probe ${_lock_contention_probe}, deferring for an end-of-iteration retry"
+  if [[ $_project_lock_rc -eq 2 ]]; then
+    # Refused, not contended (wlw_acquire_chain_lock narrated it): skipped
+    # this firing, not retried.
+    set -e
+    return 0
+  elif [[ $_project_lock_rc -ne 0 ]]; then
+    wlw_log_contention_deferral "$project_name" "$_project_lock_file"
     return 3
   fi
   set -e
@@ -462,8 +465,8 @@ run_project_chain() {
   # --- Per-project clock ---
   # Each project gets its own elapsed measurement so a slow project 1 cannot
   # consume the batch budget of projects 2..N.
-  local _project_start_epoch
-  _project_start_epoch="$(date +%s)"
+  local _project_start_epoch _project_now
+  clock_epoch_into _project_start_epoch
 
   # Warn (non-fatal) when the ceilings do not nest task < project <= batch.
   # _task_timeout_budget_seconds: per-dispatch watchdog limit, set by
@@ -490,12 +493,16 @@ run_project_chain() {
 
   # --- Per-project dev-tree existence gate ---
   # Fires AFTER pp_load_config so PP_dev_tree_path and PP_workflow_type are
-  # populated.  Release-workflow projects with a missing dev tree are skipped
-  # with a per-project log line; document-workflow projects are exempt.
+  # populated.  Release-workflow projects with a missing dev tree are refused
+  # (error contract, one operator-inbox entry) and skipped; document-workflow
+  # projects are exempt. The skip is an idle pass for the idle stamp
+  # (wake_idle_stamp.sh), so later firings skip the project until an input
+  # (project.cfg among them) changes or the stamp expires.
   # The gate lives in lib/wake_project.sh (_check_project_dev_tree), called
   # only here, so both wake scripts use identical logic (sibling discipline).
   if ! _check_project_dev_tree "$project_name"; then
     pgai_lock_release "$_project_lock_file" "$_project_lock_fd"
+    wake_idle_stamp_note_chain "$project_name" "the dev tree is missing"
     return 0
   fi
 
@@ -542,14 +549,13 @@ run_project_chain() {
 
   local _preflight_exit=0 _no_dispatchable_task=false
   if [[ -z "$(get_first_pending_task || true)" ]]; then  # nothing to dispatch: the codex preflight is a real model request
-    _no_dispatchable_task=true
+    _no_dispatchable_task=true  # the idle pass or the post-discovery dispatch runs it before any later dispatch
     log "project ${project_name}: no dispatchable task in the ${AGENT} queue; model-preflight skipped"
-  else  # `||`, not set +e: the provider may re-enable errexit and end the wake before the release below
-    provider_model_preflight "$_preflight_model" "$LOG_FILE" || _preflight_exit=$?
+  else  # a failure is logged and refused dual-channel with one operator-inbox entry (wake_dispatch_gates.sh)
+    wd_model_preflight_or_refuse "$project_name" "$_preflight_model" || _preflight_exit=$?
   fi
 
   if [[ $_preflight_exit -ne 0 ]]; then
-    log "project ${project_name}: model-preflight FAILED — skipping task processing for this wake (tasks remain queued; fix model config and retry)"
     pgai_lock_release "$_project_lock_file" "$_project_lock_fd"
     return 0
   fi
@@ -625,41 +631,13 @@ run_project_chain() {
       break
     fi
 
-    ELAPSED=$(( $(date +%s) - WAKE_START_EPOCH ))
-    if wd_batch_budget_reached "$ELAPSED"; then
-      STOP_REASON="reached MAX_RUNTIME_SECONDS (batch) ($(wd_configured_max_runtime_seconds)s, batch_elapsed=${ELAPSED}s)"
-      break
-    fi
+    # The batch and per-project budgets (wake_dispatch_gates.sh); sets STOP_REASON on a stop.
+    if wd_chain_budget_spent; then break; fi
 
-    # Per-project clock check (D3): each project gets its own elapsed budget.
-    local _project_elapsed=$(( $(date +%s) - _project_start_epoch ))
-    if [[ "${_eff_project:-0}" -gt 0 && "${_project_elapsed}" -ge "${_eff_project}" ]]; then
-      STOP_REASON="reached MAX_PROJECT_SECONDS (project) (${_eff_project}s, project_elapsed=${_project_elapsed}s)"
-      break
-    fi
-
-    # --- Operator stop file: the between-tasks boundary ---
-    # The file is operator-owned and shared by every wake batch on the
-    # host (wake_stop_file_present, lib/wake_common.sh): every agent's
-    # batch reads the same path and stops at its own next task boundary
-    # while it exists, so the first chain to see it must leave it in place
-    # rather than consume it. wake_common_run performs the matching check
-    # between projects and before the contention retry pass; the operator
-    # removes the file to let dispatch resume.
-    if wake_stop_file_present; then
-      STOP_REASON="stop file present at ${STOP_FILE} (left in place; remove it to resume dispatch)"
-      break
-    fi
-
-    # --- Provider usage-limit pause: the between-tasks boundary ---
-    # A task whose provider reported its usage limit recorded a fleet-wide
-    # pause (handle_working_after_exit); every chain, this one included,
-    # stops dispatching at its next task boundary until the stated reset
-    # time. wake_provider_pause_gate narrates the hold, or the pause's end.
-    if ! wake_provider_pause_gate "$project_name"; then
-      STOP_REASON="provider ${ACTIVE_PROVIDER:-claude} paused at its usage limit until ${WAKE_PROVIDER_PAUSED_UNTIL} -- not dispatching"
-      break
-    fi
+    # --- Stop file, project HALT, provider pause: the between-tasks boundary ---
+    # wake_dispatch_stopped (wake_project.sh) makes the three checks, leaves
+    # the operator's stop file in place, and sets STOP_REASON on a stop.
+    if wake_dispatch_stopped "$project_name"; then break; fi
 
     # --- Mutating phase boundary: agent dispatch ---
     # Re-verify this chain still holds the project repo lock BEFORE the six
@@ -756,11 +734,12 @@ run_project_chain() {
   # The WAITING promotion and BLOCKED auto-retry re-checks run on every
   # wake, held or not: a held project is the one whose blocks most need
   # re-checking, and a block cleared here must not wait for the hold to lift.
-  # After an idle pass released the repo lock, each write retakes it.
-  recheck_waiting_tasks
-  recheck_blocked_tasks
-  if [[ "$_dispatch_gated" == "false" ]]; then
-    sweep_running_intake_census
+  # A chain whose idle pass ran them and ended there (_idle_pass_done) skips them,
+  # as does one that lost its repo lock, since the queues belong to the new holder.
+  if [[ "$_project_lock_lost" != "true" && "$_idle_pass_done" != "true" ]]; then
+    recheck_waiting_tasks
+    recheck_blocked_tasks
+    [[ "$_dispatch_gated" == "true" ]] || sweep_running_intake_census
   fi
 
   # Already excluded when this chain lost its repo lock above: that break's
@@ -785,11 +764,11 @@ run_project_chain() {
     fi
   fi
 
-  log "project ${project_name}: done: completed=${TASKS_COMPLETED} project_elapsed=$(( $(date +%s) - _project_start_epoch ))s batch_elapsed=$(( $(date +%s) - WAKE_START_EPOCH ))s reason=\"${STOP_REASON}\""
+  clock_epoch_into _project_now; log "project ${project_name}: done: completed=${TASKS_COMPLETED} project_elapsed=$(( _project_now - _project_start_epoch ))s batch_elapsed=$(( _project_now - WAKE_START_EPOCH ))s reason=\"${STOP_REASON}\""
 
-  # End-of-chain lock release: release, or abandon a lock lost mid-chain
-  # (_wd_release_chain_lock, wake_driver_idle.sh); a no-op after an idle pass.
+  # Release or abandon the repo lock (no-op after an idle pass), then note the outcome for the idle stamp.
   _wd_release_chain_lock "$project_name"
+  wake_idle_stamp_note_chain "$project_name"
 
   # On-BLOCK nudge, only once this chain no longer holds the repo lock.
   if [[ "$_chain_blocked_a_task" == "true" ]]; then

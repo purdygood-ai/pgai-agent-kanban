@@ -27,6 +27,13 @@ Coverage:
   - A green record outside the freshness policy (wrong version and/or too
     old) refuses, stating both the policy and the record's actual
     mismatch/age.
+  - A green record whose Images field names only an undeclared flavor
+    refuses; one naming a declared flavor, or with no Images line, passes.
+  - A hook-run record: "passed" for the target version inside the window
+    is fresh; "failed", "partial" and "timed-out" each refuse with their own
+    key; a passed record for another version is stale. The remedy names
+    deep-verify.sh --project with the project's deep_verify_scheduled_args
+    after a bare -- when set, and nothing after --project when not.
   - A malformed/unparseable ledger file refuses rather than passing, and
     does not crash.
   - Every refusal carries the dual-channel contract (error/message/remedy).
@@ -45,6 +52,8 @@ from __future__ import annotations
 import os
 import pathlib
 import subprocess
+
+import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +101,7 @@ def _write_ledger(
     commit: str = "e240ee1",
     verdict: str = "built",
     detail: str = "docker/claude-code: built; podman/claude-code: built",
+    images: str | None = None,
 ) -> pathlib.Path:
     """Write a single-record ledger directly, in the same shape
     pgai_agent_kanban.deep_verify.ledger.format_record()/append_record()
@@ -105,10 +115,56 @@ def _write_ledger(
         f"## Deep-Verify Run: {timestamp} — {project} — {version}\n"
         f"- Commit: {commit}\n"
         f"- Verdict: {verdict}\n"
-        f"- Detail: {detail}\n",
+        + (f"- Images: {images}\n" if images is not None else "")
+        + f"- Detail: {detail}\n",
         encoding="utf-8",
     )
     return ledger
+
+
+def _write_hook_run_ledger(
+    kanban_root: pathlib.Path,
+    project: str,
+    *,
+    timestamp: str,
+    version: str,
+    verdict: str,
+    commit: str = "e240ee1",
+    failed_checks: tuple[str, ...] = (),
+    partial_reasons: tuple[str, ...] = (),
+) -> pathlib.Path:
+    """Write a single hook-run record directly, in the shape
+    pgai_agent_kanban.deep_verify.ledger.format_record() produces for a run
+    that named its hook."""
+    ledger = _ledger_path(kanban_root, project)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(
+        f"# Deep-Verify Ledger — {project}\n\n"
+        "Append-only. One record per deep-verify run.\n\n"
+        f"## Deep-Verify Run: {timestamp} — {project} — {version}\n"
+        f"- Commit: {commit}\n"
+        f"- Verdict: {verdict}\n"
+        f"- Hook: {kanban_root}/projects/{project}/hooks/deep-verify.sh\n"
+        "- Hook Source: kanban-side\n"
+        '- Hook Arguments: ["--image", "all"]\n'
+        + "".join(f"- Failed Check: {name}\n" for name in failed_checks)
+        + "".join(f"- Partial: {reason}\n" for reason in partial_reasons),
+        encoding="utf-8",
+    )
+    return ledger
+
+
+def _write_scheduled_args(kanban_root: pathlib.Path, project: str, value: str) -> None:
+    """Set the project's ``[hooks] deep_verify_scheduled_args``."""
+    project_dir = kanban_root / "projects" / project
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "project.cfg").write_text(f"[hooks]\ndeep_verify_scheduled_args = {value}\n", encoding="utf-8")
+
+
+def _remedy(stderr: str) -> str:
+    lines = [line for line in stderr.splitlines() if line.startswith("remedy:")]
+    assert len(lines) == 1, stderr
+    return lines[0].removeprefix("remedy:").strip()
 
 
 def _write_malformed_ledger(kanban_root: pathlib.Path, project: str) -> pathlib.Path:
@@ -359,6 +415,138 @@ def test_freshness_window_override_widens_what_counts_as_fresh(tmp_path: pathlib
 
     widened_window = _run_freshness_check(kanban_root, "demo", window_days="14")
     assert widened_window.returncode == 0, widened_window.stderr
+
+
+@pytest.mark.parametrize(
+    "images",
+    ["debian,rocky9,claude-abliterated", "rocky9,experimental", None],
+    ids=["declared", "mixed", "no-images-line"],
+)
+def test_green_record_covering_a_declared_image_is_fresh(tmp_path: pathlib.Path, images: str | None) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_ledger(
+        kanban_root, "demo", timestamp="2026-09-01T03:15:00+00:00", version=_TARGET_VERSION, images=images
+    )
+    result = _run_freshness_check(kanban_root, "demo")
+    assert result.returncode == 0, result.stderr
+    assert f"images={images or '(not recorded)'}" in result.stdout, result.stdout
+
+
+def test_green_record_of_only_an_undeclared_flavor_does_not_satisfy_promotion(tmp_path: pathlib.Path) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_scheduled_args(kanban_root, "demo", "--image all")
+    _write_ledger(
+        kanban_root,
+        "demo",
+        timestamp="2026-09-01T03:15:00+00:00",
+        version=_TARGET_VERSION,
+        images="experimental",
+    )
+    before = _snapshot(kanban_root, "demo")
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 1, result.stdout
+    assert "freshness_gate.stale_record" in result.stderr
+    assert (
+        "covered only experimental, none of the declared images (debian, rocky9, claude-abliterated)" in result.stderr
+    )
+    assert "--image all" in result.stderr
+    assert _snapshot(kanban_root, "demo") == before
+
+
+# ---------------------------------------------------------------------------
+# Hook-run records
+# ---------------------------------------------------------------------------
+
+
+def test_passed_hook_record_for_target_version_within_window_is_fresh(tmp_path: pathlib.Path) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_hook_run_ledger(
+        kanban_root, "demo", timestamp="2026-09-01T03:15:00+00:00", version=_TARGET_VERSION, verdict="passed"
+    )
+    before = _snapshot(kanban_root, "demo")
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 0, result.stderr
+    assert "verdict=passed (fresh;" in result.stdout, result.stdout
+    assert f"hook={kanban_root}/projects/demo/hooks/deep-verify.sh" in result.stdout, result.stdout
+    assert _snapshot(kanban_root, "demo") == before
+
+
+@pytest.mark.parametrize(
+    ("verdict", "error_key", "extra", "named"),
+    [
+        ("failed", "freshness_gate.hook_failed", {"failed_checks": ("alpha", "beta")}, '["alpha", "beta"]'),
+        ("partial", "freshness_gate.hook_partial", {"partial_reasons": ("no image selected",)}, "no image selected"),
+        ("timed-out", "freshness_gate.hook_timed_out", {"failed_checks": ("hook",)}, "time limit"),
+    ],
+)
+def test_a_hook_run_that_did_not_pass_refuses_naming_its_verdict(
+    tmp_path: pathlib.Path, verdict: str, error_key: str, extra: dict, named: str
+) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_hook_run_ledger(
+        kanban_root, "demo", timestamp="2026-09-03T11:00:00+00:00", version=_TARGET_VERSION, verdict=verdict, **extra
+    )
+    before = _snapshot(kanban_root, "demo")
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 1, result.stdout
+    assert f"error:   {error_key}" in result.stderr, result.stderr
+    assert f"Verdict={verdict}" in result.stderr, result.stderr
+    assert named in result.stderr, result.stderr
+    assert _snapshot(kanban_root, "demo") == before
+
+
+def test_passed_hook_record_for_another_version_is_stale(tmp_path: pathlib.Path) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_hook_run_ledger(
+        kanban_root, "demo", timestamp="2026-09-03T11:00:00+00:00", version="v2.9.11", verdict="passed"
+    )
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 1, result.stdout
+    assert "freshness_gate.stale_record" in result.stderr
+    assert "Verdict=passed but does not speak for version v2.9.12" in result.stderr, result.stderr
+
+
+def test_partial_latest_record_answers_not_fresh_with_the_scheduled_args_after_a_bare_dashdash(
+    tmp_path: pathlib.Path,
+) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    _write_scheduled_args(kanban_root, "demo", '--image all "two words"')
+    _write_hook_run_ledger(
+        kanban_root,
+        "demo",
+        timestamp="2026-09-03T11:00:00+00:00",
+        version=_TARGET_VERSION,
+        verdict="partial",
+        partial_reasons=("container tier not authorized",),
+    )
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 1, result.stdout
+    assert "freshness_gate.hook_partial" in result.stderr
+    command = _remedy(result.stderr).split("  #", 1)[0]
+    options, sep, hook_args = command.partition(" -- ")
+    assert sep, command
+    assert options.endswith(f"{_SCRIPTS_DIR / 'deep-verify.sh'} --project demo"), command
+    assert hook_args == "--image all two\\ words", command
+
+
+def test_remedy_with_no_scheduled_args_names_only_the_project(tmp_path: pathlib.Path) -> None:
+    kanban_root = _make_kanban_root(tmp_path)
+    (kanban_root / "projects" / "demo").mkdir(parents=True, exist_ok=True)
+
+    result = _run_freshness_check(kanban_root, "demo")
+
+    assert result.returncode == 1
+    assert _remedy(result.stderr).endswith(f"{_SCRIPTS_DIR / 'deep-verify.sh'} --project demo"), result.stderr
 
 
 # ---------------------------------------------------------------------------

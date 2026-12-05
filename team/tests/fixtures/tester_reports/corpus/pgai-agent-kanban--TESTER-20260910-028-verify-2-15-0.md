@@ -383,7 +383,7 @@ Manual interventions required: **none**.
   `projects/pgai-agent-kanban/refusal-ledger.md` (mtime 2026-09-10 09:41, three
   hours before this task started) holds a record whose `surface` is
   `lock_provenance.sh:pgai_lock_acquire` and whose message names a pytest temp
-  path under `/tmp/pgai_kanban_tmp/tests/pytest-of-rocky/…`. It was not written
+  path under `/tmp/pgai_kanban_tmp/tests/pytest-of-op/…`. It was not written
   by this verification, and it was not written by either gated runner — the
   pytest harness's `_block_live_kanban_writes` autouse fixture redirects
   `PGAI_AGENT_KANBAN_ROOT_PATH` at a temp root, and my own two runner

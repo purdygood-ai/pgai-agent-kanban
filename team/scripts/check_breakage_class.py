@@ -8,9 +8,12 @@ Breakage-class pre-flight gate for the gated test runners
 Breakage-class failures are states where running the test suite is
 meaningless: a Python file that cannot even be parsed, a shell script that
 cannot even be tokenized, or a first-party import path that no longer
-resolves to a real module.  This gate is the ONLY fatal pre-flight check in
-either runner -- every other pre-flight check (lint, freshness gate,
-provenance scan, and so on) is quality-class and never blocks (see
+resolves to a real module.  This gate is one of the runners' fatal
+pre-flight gates -- four in run-unit-tests.sh (this gate, the Dockerfile
+static lint, the container-engine-free lint and the API-parity census-walk
+gate), two in run-integration-tests.sh (this gate and the
+container-engine-free lint).  Every other pre-flight check (lint, freshness
+gate, provenance scan, and so on) is quality-class and never blocks (see
 team/scripts/lib/gated_runner_lint.sh).  This split is deliberate: quality
 findings get filed and fixed forward, but a tree that cannot even compile
 produces a pytest run whose results carry no signal at all.
@@ -354,8 +357,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="check_breakage_class.py",
         description=(
             "Breakage-class pre-flight gate: Python compile errors, bash "
-            "syntax errors, and unresolved pgai_agent_kanban imports. The "
-            "only fatal pre-flight check in the gated runners -- see module "
+            "syntax errors, and unresolved pgai_agent_kanban imports. One "
+            "of the gated runners' fatal pre-flight gates -- see module "
             "docstring for the breakage/quality split."
         ),
     )

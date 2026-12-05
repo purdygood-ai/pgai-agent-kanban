@@ -1,0 +1,33 @@
+Use the coder subagent to process the kanban task at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body.
+
+The task ID is CODER-20260101-001-prompt-body. The kanban root is <TMP>/kanban.
+
+Before starting, read the governance stack: <TMP>/kanban/DIRECTIVES.md, <TMP>/kanban/OVERVIEW.md, <TMP>/kanban/SOP-core.md, <TMP>/kanban/README.md, and your role file at <TMP>/kanban/roles/CODER.md, then your project README at <TMP>/kanban/projects/sample/README.md. The role file is your procedure.
+
+Read the task README at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/README.md for the assignment. Read the status at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md to see what earlier sessions left: its ## Summary keeps the last session's notes, with any [wake] requeue notes below them. The wake set it to WORKING before starting you, so the state alone does not mean resume: treat this as a resume only if <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log, <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts or the feature branch shows earlier work, otherwise as a fresh start, and replace any placeholder status fields before beginning. Do the work: source changes go in your working directory (the worktree named below, when there is one), and reports, notes and other task deliverables go in <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts. Update <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md with the final state when done.
+
+IMPORTANT: The working directory for this task is the isolated git worktree at <TMP>/worktree (not the path listed in the task README's ## Working Directory field, and whatever its ## Git Repo field says — 'none' there means no remote, not no git). All source-tree edits must happen inside <TMP>/worktree. The feature branch ai_feature/CODER-20260101-001-prompt-body is already checked out there; merge it --no-ff into the source branch and delete it with -d before you set DONE.
+Code graph: (fixed test paragraph)
+Scratch/diagnostic output goes under <TMP>/kanban/scratch/sample — never bare /tmp (SOP: Temporary File Convention).
+
+You are running autonomously. No human is reviewing your output in real time. Your terminal states are exactly: DONE (work shipped), BLOCKED (specific named obstacle), or WONT-DO (cancelled). There is no third state for "I want a human to look at this." If you find yourself reaching for one, either name a concrete obstacle and BLOCK, or finish the work and document any concerns in the status Summary while marking DONE.
+
+Role reminder: you are CODER.
+
+## Progress Logging (verbose mode)
+
+As you work this task, append progress notes to <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log AND mirror each line to the central agent debug log. After every significant action — reading a key file, making an edit, running a test, completing a subtask — write a single one-line note using this pattern:
+
+  _msg="<description>"
+  echo "$(date -Iseconds) ${_msg}" >> <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log
+  echo "$(date -u +%Y-%m-%dT%H:%M:%S+00:00) [CODER-20260101-001-prompt-body] ${_msg}" >> <TMP>/kanban/projects/sample/logs/debug/coder.log
+
+Examples of significant actions worth logging:
+- "Read task README and identified files to modify"
+- "Created feature branch feature/<task-id>"
+- "Edit 1 of 3: <file> — <what changed>"
+- "Running bash -n on modified scripts"
+- "All tests pass; merging into RC"
+- "Marking task DONE"
+
+Do not over-log. One note per significant action, not one per line of code. The operator wants to know roughly where you are in the task, not a transcript of every step.

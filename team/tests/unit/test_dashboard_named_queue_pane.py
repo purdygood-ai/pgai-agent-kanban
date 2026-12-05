@@ -13,7 +13,9 @@ What is proven here:
   3. The renderer lists current role-prefixed IDs and legacy ``CLAUDE-``
      IDs, using the shape ``kanban_task_id_pattern`` prints; a line whose
      token is not a task ID is not an entry.
-  4. A WAITING entry lists its unmet prerequisites, in either ID form.
+  4. A WAITING entry lists its unmet prerequisites, in either ID form; a
+     human-approval gate prerequisite is unmet in every state but DONE,
+     while an ordinary WONT-DO prerequisite is met, as the wake reads them.
   5. An entry written with the empty ``[]`` alias marker is listed as
      pending and counted, the same as ``[ ]``.
 
@@ -234,6 +236,32 @@ def test_waiting_entry_lists_unmet_prerequisites_in_either_id_form(kr, task_id_p
         f"      [WORKING] {_CURRENT_ID}",
         f"      [BACKLOG] {_LEGACY_ID}",
     ], text
+
+
+@pytest.mark.parametrize(
+    "gate_state, gate_listed",
+    [("WONT-DO", True), ("BLOCKED", True), ("BACKLOG", True), ("DONE", False)],
+    ids=["rejected", "blocked", "pending", "approved"],
+)
+def test_waiting_release_lists_an_approval_gate_as_unmet_until_done(kr, gate_state: str, gate_listed: bool) -> None:
+    release_id = "CM-20261016-009-release-1-0-0"
+    gate_id = "HUMAN-APPROVE-v1.0.0-008"
+    abandoned_id = "CODER-20261016-006-abandoned"
+    kr.register(_PROJECT)
+    kr.write_queue(_PROJECT, f"- [W] {release_id}\n", name="cm")
+    kr.write_task(_PROJECT, release_id, "WAITING", prerequisites=(abandoned_id, gate_id))
+    kr.write_task(_PROJECT, abandoned_id, "WONT-DO")
+    kr.write_task(_PROJECT, gate_id, gate_state)
+    result = kr.run("cm", "--project", _PROJECT)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    start = lines.index(f"  [WAITING] {release_id}")
+    following = lines[start + 1 : start + 3]
+    if gate_listed:
+        assert following == ["    waiting on:", f"      [{gate_state}] {gate_id}"], result.stdout
+    else:
+        assert "    waiting on:" not in lines, result.stdout
+    assert abandoned_id not in result.stdout, "an ordinary WONT-DO prerequisite is met"
 
 
 # ---------------------------------------------------------------------------

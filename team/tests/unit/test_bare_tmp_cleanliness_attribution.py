@@ -7,7 +7,7 @@ run: ``pgai_tmp_cleanliness_check`` in scripts/lib/temp.sh.
 The check diffs a pre-run /tmp snapshot against the current one. Several
 managed projects can share a host, and a sibling project may keep a
 fixed-name scratch root in /tmp under the same ``pgai_`` prefix the kanban
-uses (``pgai_<name>_tmp``, e.g. ``pgai_vpg_tmp``). The check must not call
+uses (``pgai_<name>_tmp``, e.g. ``pgai_myapp_tmp``). The check must not call
 such an entry kanban residue: it lists it on separate NOTE lines as of
 unproven origin, and that alone never makes the check fail. Kanban-shaped
 entries (mktemp output such as ``pgai_tmp.ABC123`` or ``tmp.ABC123``) are
@@ -47,7 +47,7 @@ _TEMP_SH = _TEAM_DIR / "scripts" / "lib" / "temp.sh"
 # Names already in /tmp before the simulated run; never reported.
 _BASELINE = ("baseline-entry", "systemd-private-baseline")
 
-_SIBLING_ROOT = "pgai_vpg_tmp"
+_SIBLING_ROOT = "pgai_myapp_tmp"
 _KANBAN_DEFAULT_ROOT_NAME = "pgai_kanban_tmp"
 
 _FAIL_HEADER = "kanban suite left residue in bare /tmp"

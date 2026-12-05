@@ -12,16 +12,23 @@ presented as the kanban root is one install.sh has populated, never a raw
 repository checkout. This suite drives docker/entrypoint.sh directly as a
 shell script against temporary directories — no container engine is started
 — and covers each of the three refusals plus the satisfied-contract success
-path, asserting on message content (the unmet condition, the offending path,
-and a runnable remedy) rather than the exit code alone.
+path, asserting on the dual-channel refusal each one prints (a stable error
+key, a message naming the unmet condition and the offending path, and a
+remedy runnable as printed) rather than the exit code alone.
 
 Test naming describes behavior, never bug IDs or scaffolding labels.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
+import re
 
+import pytest
+
+from pgai_agent_kanban.lib.error_contract import parse_error_contract
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.unit.shell_harness import run_bash
 
 # ---------------------------------------------------------------------------
@@ -71,6 +78,19 @@ def _make_home(tmp_path: pathlib.Path, name: str = "home") -> pathlib.Path:
     return home
 
 
+def _refusal(result, error_key: str) -> dict:
+    """Assert *result* is a dual-channel refusal under *error_key*, exiting 1,
+    whose remedy is runnable as printed; return its error/message/remedy.
+    """
+    assert result.returncode == 1, f"expected exit 1; got {result.returncode}\nstderr: {result.stderr!r}"
+    contract = parse_error_contract(result.stderr)
+    assert contract is not None, f"stderr carries no error/message/remedy block:\n{result.stderr!r}"
+    assert contract["error"] == error_key, f"unexpected error key:\n{result.stderr!r}"
+    assert contract["message"], f"empty message:\n{result.stderr!r}"
+    assert not re.search(r"<[^<>]+>", contract["remedy"]), f"remedy carries a placeholder:\n{contract['remedy']!r}"
+    return contract
+
+
 # ---------------------------------------------------------------------------
 # Condition 1 — PGAI_AGENT_KANBAN_ROOT_PATH
 # ---------------------------------------------------------------------------
@@ -90,12 +110,52 @@ def test_missing_kanban_root_env_var_refuses_naming_variable_and_remedy(
         extra_env={"HOME": str(home)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert "PGAI_AGENT_KANBAN_ROOT_PATH" in result.stderr, f"variable name not named in stderr:\n{result.stderr!r}"
-    assert "Remedy" in result.stderr, f"no remedy printed:\n{result.stderr!r}"
-    assert (
-        "container-shell.sh" in result.stderr or "--kanban-root" in result.stderr
-    ), f"remedy does not name a host-runnable fix:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.kanban_root_missing")
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH" in contract["message"], f"variable not named:\n{result.stderr!r}"
+    assert "container-shell.sh" in contract["remedy"], f"remedy names no host-runnable fix:\n{result.stderr!r}"
+    assert "--kanban-root" in contract["remedy"], f"remedy names no kanban root:\n{result.stderr!r}"
+
+
+def test_the_printed_launch_remedy_runs_from_a_clean_shell_and_passes_the_built_image_tag(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The kanban-root remedy, pasted into a clean host shell in a checkout,
+    gets past the launcher's root bootstrap and runs the image docker/build.sh
+    tags (a stub container engine records the call; nothing is started).
+    """
+    home = _make_home(tmp_path)
+    (home / "pgai_agent_kanban").mkdir()
+    refusal = run_bash(
+        tmp_path,
+        f"unset PGAI_AGENT_KANBAN_ROOT_PATH; bash {_ENTRYPOINT}",
+        extra_env={"HOME": str(home)},
+    )
+    remedy = _refusal(refusal, "entrypoint.kanban_root_missing")["remedy"]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    engine_log = tmp_path / "engine-calls.log"
+    (bin_dir / "docker").write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" >> "${FAKE_ENGINE_LOG:?}"\nexit 0\n', encoding="utf-8"
+    )
+    (bin_dir / "docker").chmod(0o755)
+    (tmp_path / "temp").mkdir()
+    clean_env = build_scrubbed_env(
+        home_dir=home,
+        extra_path_dirs=[bin_dir],
+        extra_env={"FAKE_ENGINE_LOG": str(engine_log), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")},
+    )
+
+    launched = run_bash(tmp_path, remedy, cwd=_REPO_ROOT, base_env=clean_env)
+
+    assert launched.returncode == 0, f"remedy {remedy!r} failed:\n{launched.stderr}"
+    assert "shell-env missing or broken" not in launched.stderr, launched.stderr
+    argv = engine_log.read_text(encoding="utf-8").splitlines()
+    # The managed-container lookup (the stub's empty answer reads as absent), the image
+    # presence probe (its exit 0 reads as present), then the temporary run.
+    assert argv[:7] == ["container", "inspect", "pgai-kanban", "image", "inspect", "pgai-kanban:latest", "run"], argv
+    assert argv[-1] == "pgai-kanban:latest", f"the launcher ran {argv[-1]!r}, not the image docker/build.sh tags"
+    assert f"PGAI_AGENT_KANBAN_ROOT_PATH={home / 'pgai_agent_kanban'}" in argv, argv
 
 
 def test_kanban_root_pointing_at_absent_directory_refuses_naming_path(
@@ -113,8 +173,114 @@ def test_kanban_root_pointing_at_absent_directory_refuses_naming_path(
         extra_env={"HOME": str(home), "PGAI_AGENT_KANBAN_ROOT_PATH": str(missing_root)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert str(missing_root) in result.stderr, f"missing root path not named in stderr:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.kanban_root_missing")
+    assert str(missing_root) in contract["message"], f"missing root path not named:\n{result.stderr!r}"
+
+
+# ---------------------------------------------------------------------------
+# Condition 1 — a root this user cannot read or write
+#
+# A stand-in ``id`` first on PATH answers ``id -u`` with another number, so
+# the entrypoint sees itself as a container user whose id differs from the
+# folder owner's -- the docker case -- while file permissions stay real.
+# ---------------------------------------------------------------------------
+
+_OTHER_UID = "4242"
+
+_needs_non_root = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes every folder")
+
+
+def _other_uid_path(tmp_path: pathlib.Path) -> str:
+    bin_dir = tmp_path / "id_bin"
+    bin_dir.mkdir()
+    (bin_dir / "id").write_text(
+        f'#!/usr/bin/env bash\n[[ "$1" == -u ]] && {{ echo {_OTHER_UID}; exit 0; }}\nexec /usr/bin/id "$@"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "id").chmod(0o755)
+    return f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+
+@pytest.fixture
+def closed_parent(tmp_path: pathlib.Path):
+    """An install root inside a mode-000 parent; the mode is restored after."""
+    parent = tmp_path / "closed"
+    parent.mkdir()
+    root = _make_install_root(parent)
+    parent.chmod(0o000)
+    yield parent, root
+    parent.chmod(0o755)
+
+
+@_needs_non_root
+def test_root_behind_a_folder_this_user_cannot_search_names_both_ids_and_the_two_ways_out(
+    tmp_path: pathlib.Path, closed_parent
+) -> None:
+    parent, root = closed_parent
+    home = _make_home(tmp_path)
+
+    result = run_bash(
+        tmp_path,
+        f"bash {_ENTRYPOINT}",
+        extra_env={
+            "HOME": str(home),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PATH": _other_uid_path(tmp_path),
+        },
+    )
+
+    contract = _refusal(result, "entrypoint.kanban_root_access_denied")
+    owner = str(os.getuid())
+    assert f"uid {_OTHER_UID}" in contract["message"], result.stderr
+    assert f"owned by uid {owner}" in contract["message"], result.stderr
+    assert str(parent) in contract["message"] and str(root) in contract["message"], result.stderr
+    assert "podman" in contract["message"], result.stderr
+    assert contract["remedy"].startswith(f"docker/build.sh debian --uid {owner} && "), contract["remedy"]
+    assert "container-shell.sh --kanban-root" in contract["remedy"], contract["remedy"]
+
+
+@_needs_non_root
+def test_readable_but_unwritable_root_is_refused_before_any_shell_starts(tmp_path: pathlib.Path) -> None:
+    root = _make_install_root(tmp_path)
+    home = _make_home(tmp_path)
+    marker = tmp_path / "shell-started"
+    (home / ".bash_profile").write_text(f"touch {marker}\n", encoding="utf-8")
+    root.chmod(0o555)
+    try:
+        result = run_bash(
+            tmp_path,
+            f"bash {_ENTRYPOINT}",
+            extra_env={
+                "HOME": str(home),
+                "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+                "PATH": _other_uid_path(tmp_path),
+            },
+            stdin="exit 0\n",
+        )
+    finally:
+        root.chmod(0o755)
+
+    contract = _refusal(result, "entrypoint.kanban_root_access_denied")
+    assert f"uid {_OTHER_UID}" in contract["message"] and f"uid {os.getuid()}" in contract["message"], result.stderr
+    assert not marker.exists(), "a login shell started before the refusal"
+
+
+@_needs_non_root
+def test_root_closed_to_its_own_owner_names_a_chmod_remedy_that_clears_it(tmp_path: pathlib.Path) -> None:
+    root = _make_install_root(tmp_path)
+    home = _make_home(tmp_path)
+    root.chmod(0o555)
+    env = {"HOME": str(home), "PGAI_AGENT_KANBAN_ROOT_PATH": str(root)}
+    try:
+        refused = run_bash(tmp_path, f"bash {_ENTRYPOINT}", extra_env=env, stdin="exit 0\n")
+        remedy = _refusal(refused, "entrypoint.kanban_root_access_denied")["remedy"]
+        assert remedy.startswith("chmod u+rwx "), remedy
+        fixed = run_bash(tmp_path, f"{remedy} && bash {_ENTRYPOINT}", extra_env=env, stdin="pwd\n")
+    finally:
+        root.chmod(0o755)
+
+    assert fixed.returncode == 0, fixed.stderr
+    assert fixed.stdout.strip() == str(root), fixed.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -136,10 +302,10 @@ def test_missing_home_env_var_refuses_naming_variable_and_remedy(
         extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert "HOME" in result.stderr, f"HOME not named in stderr:\n{result.stderr!r}"
-    assert "Remedy" in result.stderr, f"no remedy printed:\n{result.stderr!r}"
-    assert "container-shell.sh" in result.stderr, f"remedy does not point back at the launcher:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.home_missing")
+    assert "HOME" in contract["message"], f"HOME not named:\n{result.stderr!r}"
+    assert "container-shell.sh" in contract["remedy"], f"remedy does not point back at the launcher:\n{result.stderr!r}"
+    assert str(root) in contract["remedy"], f"remedy does not name the mounted kanban root:\n{result.stderr!r}"
 
 
 def test_home_pointing_at_absent_directory_refuses_naming_path(
@@ -157,8 +323,8 @@ def test_home_pointing_at_absent_directory_refuses_naming_path(
         extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "HOME": str(missing_home)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert str(missing_home) in result.stderr, f"missing HOME path not named in stderr:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.home_missing")
+    assert str(missing_home) in contract["message"], f"missing HOME path not named:\n{result.stderr!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -183,13 +349,14 @@ def test_checkout_mounted_as_kanban_root_refuses_naming_checkout_and_install_rem
         extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "HOME": str(home)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert str(root) in result.stderr, f"offending kanban-root path not named in stderr:\n{result.stderr!r}"
-    assert "checkout" in result.stderr, f"error does not name the repository-checkout condition:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.root_is_checkout")
+    assert str(root) in contract["message"], f"offending kanban-root path not named:\n{result.stderr!r}"
+    assert "checkout" in contract["message"], f"message does not name the checkout condition:\n{result.stderr!r}"
     assert (
-        "team/scripts" in result.stderr
-    ), f"error does not explain the checkout-vs-install layout difference:\n{result.stderr!r}"
-    assert "install.sh" in result.stderr, f"remedy does not name the install.sh invocation:\n{result.stderr!r}"
+        "team/scripts" in contract["message"]
+    ), f"message does not explain the checkout-vs-install layout difference:\n{result.stderr!r}"
+    assert "install.sh" in contract["remedy"], f"remedy does not name the install.sh invocation:\n{result.stderr!r}"
+    assert str(root) in contract["remedy"], f"remedy does not run from the mounted checkout:\n{result.stderr!r}"
 
 
 def test_kanban_root_missing_install_artifact_refuses_even_without_checkout_layout(
@@ -209,9 +376,10 @@ def test_kanban_root_missing_install_artifact_refuses_even_without_checkout_layo
         extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "HOME": str(home)},
     )
 
-    assert result.returncode != 0, f"expected non-zero exit; got {result.returncode}\nstderr: {result.stderr!r}"
-    assert str(root) in result.stderr, f"offending kanban-root path not named in stderr:\n{result.stderr!r}"
-    assert "install.sh" in result.stderr, f"remedy does not name the install.sh invocation:\n{result.stderr!r}"
+    contract = _refusal(result, "entrypoint.root_not_install")
+    assert str(root) in contract["message"], f"offending kanban-root path not named:\n{result.stderr!r}"
+    assert "scripts/pseudocron.py" in contract["message"], f"message names no install signal:\n{result.stderr!r}"
+    assert "install.sh" in contract["remedy"], f"remedy does not name the install.sh invocation:\n{result.stderr!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -259,3 +427,4 @@ def test_satisfied_contract_produces_no_error_output(tmp_path: pathlib.Path) -> 
 
     assert result.returncode == 0, f"expected exit 0; got {result.returncode}\nstderr: {result.stderr!r}"
     assert "ERROR" not in result.stderr, f"unexpected error output:\n{result.stderr!r}"
+    assert parse_error_contract(result.stderr) is None, f"unexpected refusal output:\n{result.stderr!r}"

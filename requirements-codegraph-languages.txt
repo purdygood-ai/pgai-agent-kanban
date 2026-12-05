@@ -1,0 +1,25 @@
+# pgai-agent-kanban — optional code-graph language pack
+#
+# Pre-compiled tree-sitter grammars the code graph's generic extractor loads
+# by name, covering languages beyond Python and bash. NOT needed to run the
+# kanban: without it Python and bash projects are unaffected, and projects in
+# other languages stay uncovered by the code graph. install.sh never installs
+# this file; it only reports when the module is absent. The container images
+# under docker/ do install it.
+#
+# Platform floor: wheels exist for Linux with glibc 2.34 or newer, macOS 15
+# and Windows. There is no musl wheel (Alpine and similar). On an unsupported
+# host pip would build every grammar from source, which takes a long time, so
+# install with binaries only and let an unsupported host fail fast instead:
+#   pip install --only-binary=:all: -r requirements-codegraph-languages.txt
+#
+# The wheel ships no grammars: the pack downloads each one into its cache on
+# first use, so a first build can need network access. Until a grammar loads,
+# the code graph counts that language's files as not indexed and its status
+# line says why. To fetch grammars ahead of time, run once with network access:
+#   python3 -c "import tree_sitter_language_pack as p; p.download(['go', 'rust'])"
+# (p.download_all() fetches every grammar; print(p.cache_dir()) shows where they go).
+#
+# Kept out of requirements.txt because its platform floor is higher than the
+# core dependencies'.
+tree-sitter-language-pack>=1.25,<2

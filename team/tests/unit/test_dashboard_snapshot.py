@@ -26,7 +26,11 @@ Test groups
 -----------
 Group 1 -- Library primitives (no subprocess spawning of dashboard scripts):
     dashboard_snapshot_ttl_seconds resolution order (env > kanban.cfg >
-    default 5s), write/read round-trip, staleness-bound miss, and the
+    default 30s, an invalid value falling back to 30s), write/read
+    round-trip, staleness-bound miss, the currentness misses (an input
+    member changed or gone since the build started, a build before the
+    pane's previous gather, a manifest from another build, no manifest),
+    and the
     concurrent write/read atomicity proof (a background writer alternating
     between two large payloads; a foreground reader loop asserts every
     non-empty read is one payload or the other in full, never a mix).
@@ -43,12 +47,14 @@ Group 3 -- Missing/stale snapshot degrade (subprocess):
     Deleting the snapshot file between two show-progress.sh invocations still
     renders correct, non-blank content and narrates the fallback to stderr
     only (stdout is unaffected, so goldens captured before this change still
-    match). A snapshot older than the TTL is treated as a miss.
+    match). A snapshot older than the TTL is treated as a miss, and so is
+    one built before a change to the renderer's declared input set.
 
 Group 4 -- Cleanup (no tmux required):
     The cleanup call kill.sh performs when the last dashboard session is
-    torn down (pgai_temp_cleanup on the pgai_temp_subdir dashboard folder)
-    removes the snapshot directory this library writes to -- exercised
+    torn down (dashboard_state_remove on the dashboard state folder,
+    <kanban root>/logs/dashboard) removes the snapshot directory this
+    library writes to, and leaves logs/ in place -- exercised
     directly against a real snapshot file rather than asserted only by
     reading kill.sh's source.
 
@@ -62,6 +68,9 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
+
+import pytest
 
 
 _THIS_FILE = pathlib.Path(__file__).resolve()
@@ -73,7 +82,7 @@ _COLUMN_RENDER_SH = _TEAM_DIR / "scripts" / "dashboard" / "column-render.sh"
 _SHOW_PROGRESS_SH = _TEAM_DIR / "scripts" / "dashboard" / "show-progress.sh"
 _SHOW_MULTI_SH = _TEAM_DIR / "scripts" / "dashboard" / "show-multi.sh"
 _KILL_SH = _TEAM_DIR / "scripts" / "dashboard" / "kill.sh"
-_TEMP_SH = _TEAM_DIR / "scripts" / "lib" / "temp.sh"
+_STATE_DIR_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "state_dir.sh"
 
 if str(_TEAM_DIR) not in sys.path:
     sys.path.insert(0, str(_TEAM_DIR))
@@ -89,8 +98,8 @@ from tests.fixtures.dashboard_render_fixture import (  # noqa: E402
 
 
 def _fixture_env(tmp_path: pathlib.Path, ttl_seconds: str | None = None) -> tuple[dict, pathlib.Path]:
-    """Build a single-project fixture kanban root and an isolated temp root
-    for its snapshots, returning (env, kanban_root)."""
+    """Build a single-project fixture kanban root (its logs/dashboard holds
+    the snapshots) and an isolated temp root, returning (env, kanban_root)."""
     fixture = build_dashboard_project_root(tmp_path, dev_tree_mode="valid")
     env = clean_subprocess_env(kanban_root=fixture.kanban_root)
     temp_root = tmp_path / "pgai_tmp"
@@ -115,10 +124,24 @@ def test_snapshot_lib_exists_and_has_valid_bash_syntax() -> None:
     assert result.returncode == 0, f"bash -n failed:\n{result.stderr}"
 
 
-def test_ttl_defaults_to_five_seconds_when_unset(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize(
+    "env_value, cfg_value",
+    [(None, None), ("abc", None), ("0", None), ("-3", None), (None, "nope"), (None, "0")],
+    ids=["unset", "env-not-a-number", "env-zero", "env-negative", "cfg-not-a-number", "cfg-zero"],
+)
+def test_ttl_defaults_to_thirty_seconds_when_unset_or_invalid(
+    tmp_path: pathlib.Path, env_value: str | None, cfg_value: str | None
+) -> None:
     env = dict(os.environ)
     env.pop("PGAI_DASHBOARD_SNAPSHOT_TTL_SECONDS", None)
     env.pop("PGAI_AGENT_KANBAN_ROOT_PATH", None)
+    if env_value is not None:
+        env["PGAI_DASHBOARD_SNAPSHOT_TTL_SECONDS"] = env_value
+    if cfg_value is not None:
+        root = tmp_path / "cfg_root"
+        root.mkdir()
+        (root / "kanban.cfg").write_text(f"[dashboard]\nsnapshot_ttl_seconds = {cfg_value}\n", encoding="utf-8")
+        env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
     result = subprocess.run(
         ["bash", "-c", f"source {_SNAPSHOT_SH}; dashboard_snapshot_ttl_seconds"],
         capture_output=True,
@@ -126,7 +149,7 @@ def test_ttl_defaults_to_five_seconds_when_unset(tmp_path: pathlib.Path) -> None
         env=env,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "5", f"expected default staleness bound of 5s, got {result.stdout.strip()!r}"
+    assert result.stdout.strip() == "30", f"expected default staleness bound of 30s, got {result.stdout.strip()!r}"
 
 
 def test_ttl_env_override_wins_over_default(tmp_path: pathlib.Path) -> None:
@@ -163,6 +186,7 @@ def test_write_then_read_round_trips_content_within_ttl(tmp_path: pathlib.Path) 
     temp_root = tmp_path / "pgai_tmp"
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
     script = (
         f"source {_SNAPSHOT_SH}; "
         "printf 'hello snapshot' | dashboard_snapshot_write mykey; "
@@ -177,6 +201,7 @@ def test_read_misses_when_snapshot_older_than_ttl(tmp_path: pathlib.Path) -> Non
     temp_root = tmp_path / "pgai_tmp"
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
     # Write, then immediately read with a TTL of 0 (any age at all is stale).
     script = (
         f"source {_SNAPSHOT_SH}; "
@@ -196,10 +221,79 @@ def test_read_misses_on_missing_snapshot(tmp_path: pathlib.Path) -> None:
     temp_root = tmp_path / "pgai_tmp"
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
     script = f"source {_SNAPSHOT_SH}; dashboard_snapshot_read never-written 3600"
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
     assert result.returncode != 0
     assert result.stdout == ""
+
+
+_SECOND_NS = 1_000_000_000
+
+
+#: condition -> dashboard_snapshot_read's status (0 hit, 1 unusable, 2 not current)
+_GENERIC_CURRENTNESS = {
+    "current": 0,
+    "an input member modified after the build started": 2,
+    "an input member removed": 2,
+    "built before the previous gather": 2,
+    "built after the previous gather": 0,
+    "a newer previous gather but no exported stamp": 0,
+    "a manifest from another build": 2,
+    "no manifest": 1,
+}
+
+
+@pytest.mark.parametrize("condition", list(_GENERIC_CURRENTNESS))
+def test_read_serves_only_a_current_snapshot(tmp_path: pathlib.Path, condition: str) -> None:
+    """A snapshot written from a staged manifest is read only while no
+    listed input changed since its build started and, under a loop that
+    exported its gather stamp, it is newer than the previous gather."""
+    temp_root = tmp_path / "pgai_tmp"
+    member = tmp_path / "inputs" / "status.md"
+    member.parent.mkdir(parents=True)
+    member.write_text("## State\nWORKING\n", encoding="utf-8")
+    staged = tmp_path / "staged.inputs"
+    staged.write_text(f"{member.parent}\n{member}\n", encoding="utf-8")
+    started = time.time_ns() - 5 * _SECOND_NS
+    for path in (member.parent, member):
+        os.utime(path, ns=(started - _SECOND_NS, started - _SECOND_NS))
+    os.utime(staged, ns=(started, started))
+    stamp = tmp_path / "loop.gather"
+    env = dict(os.environ)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
+    env.pop("PGAI_DASHBOARD_GATHER_STAMP", None)
+
+    def bash(script: str) -> subprocess.CompletedProcess:
+        argv = ["bash", "-c", f"source {_SNAPSHOT_SH}; {script}"]
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+    wrote = bash(f'printf "cached" | dashboard_snapshot_write mykey "{staged}"; dashboard_snapshot_path mykey')
+    assert wrote.returncode == 0, wrote.stderr
+    snapshot = pathlib.Path(wrote.stdout.strip())
+    manifest = pathlib.Path(f"{snapshot}.inputs")
+    assert snapshot.stat().st_mtime_ns == manifest.stat().st_mtime_ns == started
+    if condition == "an input member modified after the build started":
+        member.write_text("## State\nDONE\n", encoding="utf-8")
+    elif condition == "an input member removed":
+        member.unlink()
+        os.utime(member.parent, ns=(started - _SECOND_NS, started - _SECOND_NS))
+    elif "previous gather" in condition:
+        previous = pathlib.Path(f"{stamp}.before")
+        previous.write_text("0\n", encoding="utf-8")
+        offset = -1 if condition == "built after the previous gather" else 1
+        os.utime(previous, ns=(started + offset, started + offset))
+        if "no exported stamp" not in condition:
+            env["PGAI_DASHBOARD_GATHER_STAMP"] = str(stamp)
+    elif condition == "a manifest from another build":
+        os.utime(manifest, ns=(started + 1, started + 1))
+    elif condition == "no manifest":
+        manifest.unlink()
+
+    result = bash("dashboard_snapshot_read mykey 3600")
+    assert result.returncode == _GENERIC_CURRENTNESS[condition], (condition, result.stderr)
+    assert result.stdout == ("cached" if _GENERIC_CURRENTNESS[condition] == 0 else "")
 
 
 def test_concurrent_write_read_never_observes_a_partial_snapshot(tmp_path: pathlib.Path) -> None:
@@ -214,6 +308,7 @@ def test_concurrent_write_read_never_observes_a_partial_snapshot(tmp_path: pathl
     temp_root = tmp_path / "pgai_tmp"
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
 
     script = r"""
 set -uo pipefail
@@ -354,6 +449,7 @@ def test_data_sh_scan_runs_once_across_two_twin_callers_sharing_a_cache_key(
 
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban")
 
     script = (
         f'source "{_SNAPSHOT_SH}"; '
@@ -431,7 +527,7 @@ def test_deleting_snapshot_between_ticks_still_renders_and_narrates_fallback(
     assert first_run.returncode == 0, first_run.stderr
     assert first_run.stdout.strip(), "first run must not render a blank pane"
 
-    snapshot_dir = temp_root / "dashboard" / "snapshots"
+    snapshot_dir = kanban_root / "logs" / "dashboard" / "snapshots"
     snapshot_files = list(snapshot_dir.glob("*.snap"))
     assert snapshot_files, f"expected a snapshot file under {snapshot_dir}"
     for f in snapshot_files:
@@ -457,7 +553,7 @@ def test_unreadable_snapshot_degrades_to_direct_render(tmp_path: pathlib.Path) -
     first_run = _run(cmd, env)
     assert first_run.returncode == 0, first_run.stderr
 
-    snapshot_dir = temp_root / "dashboard" / "snapshots"
+    snapshot_dir = kanban_root / "logs" / "dashboard" / "snapshots"
     snapshot_files = list(snapshot_dir.glob("*.snap"))
     assert snapshot_files
     for f in snapshot_files:
@@ -473,6 +569,31 @@ def test_unreadable_snapshot_degrades_to_direct_render(tmp_path: pathlib.Path) -
             f.chmod(0o644)
 
 
+def test_a_progress_snapshot_built_before_a_change_to_its_inputs_is_not_read(tmp_path: pathlib.Path) -> None:
+    """show-progress.sh records its declared input set (lib/pane_inputs.sh)
+    beside its data.sh snapshot: once a file of the project's set changes,
+    the next run renders from source instead of the snapshot built before."""
+    env, kanban_root, project_name, temp_root = _fixture_env(tmp_path)
+    cmd = [str(_SHOW_PROGRESS_SH), "--project", project_name, "--kanban-root", str(kanban_root)]
+    first = _run(cmd, env)
+    assert first.returncode == 0, first.stderr
+    (snapshot,) = (kanban_root / "logs" / "dashboard" / "snapshots").glob("*.snap")
+    members = pathlib.Path(f"{snapshot}.inputs").read_text(encoding="utf-8").splitlines()
+    assert str(kanban_root / "projects.cfg") in members
+    project_root = kanban_root / "projects" / project_name
+    files = [pathlib.Path(m) for m in members if m.startswith(f"{project_root}/") and pathlib.Path(m).is_file()]
+    assert files, members
+
+    hit = _run(cmd, env)
+    assert "rendering directly" not in hit.stderr, hit.stderr
+
+    files[0].write_text(files[0].read_text(encoding="utf-8"), encoding="utf-8")
+    after = _run(cmd, env)
+    assert after.returncode == 0, after.stderr
+    assert "built before a change to its inputs -- rendering directly" in after.stderr, after.stderr
+    assert after.stdout == first.stdout
+
+
 # ===========================================================================
 # Group 4 -- Cleanup
 # ===========================================================================
@@ -480,35 +601,36 @@ def test_unreadable_snapshot_degrades_to_direct_render(tmp_path: pathlib.Path) -
 
 def test_kill_sh_scoped_cleanup_call_removes_the_snapshot_directory(tmp_path: pathlib.Path) -> None:
     """
-    kill.sh's teardown resolves the dashboard folder with
-    `pgai_temp_subdir dashboard` and, once no dashboard session remains,
-    removes it with `pgai_temp_cleanup` on deliberate exit (while another
+    kill.sh's teardown resolves the dashboard state folder with
+    `dashboard_state_root` and, once no dashboard session remains, removes
+    it with `dashboard_state_remove` on deliberate exit (while another
     dashboard runs it removes only the killed session's own state -- see
     test_dashboard_session_scoped_state.py). Exercised directly here (no
     live tmux session required): write a real snapshot, run that cleanup
     call, and assert the snapshot directory is gone.
     """
     content = _KILL_SH.read_text(encoding="utf-8")
-    assert '_DASH_DIR="$(pgai_temp_subdir dashboard' in content and 'pgai_temp_cleanup "$_DASH_DIR"' in content, (
-        "kill.sh no longer runs the scoped dashboard temp cleanup call this "
+    assert '_DASH_DIR="$(dashboard_state_root' in content and 'dashboard_state_remove "$_DASH_DIR"' in content, (
+        "kill.sh no longer runs the scoped dashboard state removal this "
         "test exercises directly; snapshots would survive session teardown"
     )
 
-    temp_root = tmp_path / "pgai_tmp"
+    kanban_root = tmp_path / "kanban"
     env = dict(os.environ)
-    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "pgai_tmp")
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
 
     write_script = f'source "{_SNAPSHOT_SH}"; ' 'printf "leftover" | dashboard_snapshot_write leftover-key'
     write_result = subprocess.run(["bash", "-c", write_script], capture_output=True, text=True, env=env)
     assert write_result.returncode == 0, write_result.stderr
 
-    snapshot_dir = temp_root / "dashboard" / "snapshots"
-    assert list(snapshot_dir.glob("*.snap")), "setup failed: no snapshot file was written"
+    state_dir = kanban_root / "logs" / "dashboard"
+    assert list((state_dir / "snapshots").glob("*.snap")), "setup failed: no snapshot file was written"
+    assert not (tmp_path / "pgai_tmp" / "dashboard").exists(), "a snapshot was written under the temp root"
 
-    cleanup_script = f'source "{_TEMP_SH}"; pgai_temp_cleanup "$(pgai_temp_subdir dashboard)"'
+    cleanup_script = f'source "{_STATE_DIR_SH}"; dashboard_state_remove "$(dashboard_state_root)"'
     cleanup_result = subprocess.run(["bash", "-c", cleanup_script], capture_output=True, text=True, env=env)
     assert cleanup_result.returncode == 0, cleanup_result.stderr
 
-    assert not (temp_root / "dashboard").exists(), (
-        "kill.sh's scoped cleanup call did not remove the dashboard snapshot " f"directory ({temp_root / 'dashboard'})"
-    )
+    assert not state_dir.exists(), f"kill.sh's scoped cleanup call did not remove the dashboard state folder ({state_dir})"
+    assert (kanban_root / "logs").is_dir(), "the remover took the kanban root's logs/ folder with the state folder"

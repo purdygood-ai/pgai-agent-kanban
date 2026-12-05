@@ -382,6 +382,7 @@ def test_stale_active_scan_refuses_malformed_ids_and_reconciles_well_formed_entr
         task_liveness_verdict() {{ call liveness "$1"; echo absent; }}
         task_liveness_record_path() {{ echo /nonexistent; }}
         pgai_worktree_path() {{ call worktree-path "$1"; echo "{worktree_base}/$1"; }}
+        pgai_worktree_existing_path() {{ pgai_worktree_path "$1"; }}
         teardown_task_worktree() {{ call teardown "$1"; }}
         pp_prefix_branch() {{ echo "ai_$2"; }}
         git() {{ call git "$*"; }}

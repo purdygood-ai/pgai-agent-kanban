@@ -75,7 +75,9 @@
 #   - _disc_set_status_field and _disc_mark_cache_bundled are called
 #     directly by discovery_step_bugs and discovery_step_priority in
 #     discovery.sh, immediately after _disc_write_bundle, to mark each
-#     bundled item running/[x].
+#     bundled item running/[x]; _disc_mark_pending_bundle_items does the
+#     same for the still-open items of a bundle already pending, and is
+#     called by those steps' mint governors.
 #   - _disc_set_status_field is also called by
 #     team/scripts/lib/discovery_items.sh's _disc_reset_item_status_to_open
 #     (a cross-file dependency — see Dependencies below).
@@ -121,7 +123,14 @@ if declare -F _disc_write_bundle >/dev/null 2>&1; then
     return 0
 fi
 
-_DISC_STATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_DISC_STATE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_STATE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_STATE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_STATE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DISC_STATE_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
     source "${_DISC_STATE_LIB_DIR}/error_contract.sh"
@@ -220,6 +229,42 @@ _disc_mark_cache_bundled() {
     mkdir -p "$(dirname "$cache_file")"
     pgai_atomic_write "$cache_file" pp_run_ops pgai_agent_kanban.ops \
         render_ensure_marker "$cache_file" "$item_id" x
+}
+
+# _disc_mark_pending_bundle_items <bundle_path> <backlog_file> <step_label>
+#
+# Completes the item marks of a pending bundle: every item <bundle_path>
+# lists whose own "## Status" is still "open" (or absent) is set to
+# "running" and its <backlog_file> cache line marked bundled, exactly as
+# the step that wrote the bundle marks its items. A pass stopped between
+# writing a bundle and marking the items it lists leaves those items open;
+# the release that ships the bundle promotes only "running" items, so
+# without this they would ship, stay open and be bundled again. Items
+# already running, closed or parked on an operator question are left
+# alone. The list is pgai_agent_kanban.lib.bundle_items open-items.
+#
+# Called by each step's mint governor, inside the write phase, when it
+# finds a pending bundle of its own type -- so the marks are complete
+# before Step 3 queues that bundle for PM. Narrates one line naming the
+# count when it marks anything. Always returns 0: an unreadable bundle
+# marks nothing, and the next pass tries again.
+_disc_mark_pending_bundle_items() {
+    local bundle_path="$1" backlog_file="$2" step_label="$3"
+    local listed item marked=0
+    if ! listed="$(pp_run_ops pgai_agent_kanban.lib.bundle_items open-items "$bundle_path")"; then
+        log "${step_label}: WARNING could not read the items ${bundle_path} lists; the next pass retries marking them running"
+        return 0
+    fi
+    while IFS= read -r item; do
+        [[ -n "$item" && -f "$item" ]] || continue
+        _disc_mark_cache_bundled "$backlog_file" "$(basename "${item%.md}")"
+        _disc_set_status_field "$item" "running"
+        marked=$((marked + 1))
+    done <<< "$listed"
+    if (( marked > 0 )); then
+        log "${step_label}: marked ${marked} item(s) listed by the pending bundle ${bundle_path} running -- an earlier pass wrote the bundle but stopped before marking them"
+    fi
+    return 0
 }
 
 # _disc_order_bundle_items <files>

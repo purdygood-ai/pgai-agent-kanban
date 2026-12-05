@@ -1,6 +1,9 @@
 # shell-env_example — shell environment sourced before each wake firing.
 #
-# Copy to "shell-env" in the kanban root and edit:
+# install.sh writes "shell-env" in the kanban root from this file when the
+# root has none, with the "Kanban root" export below active and set to the
+# root it installed to; an existing shell-env is kept as it is. To write one
+# by hand, copy this file and uncomment that export:
 #
 #   cp shell-env_example "$PGAI_AGENT_KANBAN_ROOT_PATH/shell-env"
 #
@@ -12,20 +15,21 @@
 #   - Every wake firing (wake-batch.sh / wake/claude.sh / wake/codex.sh)
 #     sources it, always, through the wake bootstrap.
 #   - Other entry points (po-agent.sh, pm-agent.sh, overwatch-sweep.sh,
-#     cleanup, the dashboard and operator scripts) source it through
-#     scripts/lib/env_bootstrap.sh ONLY when PGAI_AGENT_KANBAN_ROOT_PATH is
-#     not already set in their environment. The crontab templates export
-#     that variable, so a cron-launched po-agent, pm-agent, overwatch-sweep
-#     or cleanup runs WITHOUT this file's PATH and virtualenv: put what they
-#     need into the crontab's own PATH line as well.
+#     cleanup, the dashboard and operator scripts) source it, then
+#     claude-env, through scripts/lib/env_bootstrap.sh whichever way the
+#     root was named: --kanban-root, an exported PGAI_AGENT_KANBAN_ROOT_PATH
+#     (the crontab templates export it), or the install the script lives
+#     in. A root the caller named is kept over one this file exports, and
+#     the PATH and virtualenv set here still apply, cron-launched jobs
+#     included.
 #   - pseudocron.py does not source it; its jobs get their environment from
 #     pseudocron.py's own environment plus pseudocron.env.
 #
 # Notes:
-#   - This file is OPTIONAL — wake scripts work without it as long as the
-#     launching environment provides a usable PATH. The kanban root is
-#     derived from each script's own location when
-#     PGAI_AGENT_KANBAN_ROOT_PATH is unset.
+#   - Each entry-point script finds this file from its own location and
+#     sources it for PGAI_AGENT_KANBAN_ROOT_PATH. Without it the launching
+#     environment must export that variable and a usable PATH, or the
+#     script stops with "PGAI_AGENT_KANBAN_ROOT_PATH not set".
 #   - The file is shell-sourced — any syntax error halts the wake firing.
 #     Test edits with: bash -n $PGAI_AGENT_KANBAN_ROOT_PATH/shell-env
 #   - For wake-loop tunables (max_tasks_per_wake, etc.), edit kanban.cfg
@@ -34,21 +38,28 @@
 #     active provider is resolved from [providers] active at wake startup.
 #     This file is shell-only — no INI translation happens here.
 #
-# All lines below are commented out by default. Uncomment to use.
+# All lines below are commented out in this example. Uncomment to use.
 
 
 # --- Kanban root ---
 # PGAI_AGENT_KANBAN_ROOT_PATH — the kanban installation every script acts
 # on. Read by every entry point (scripts/lib/env_bootstrap.sh, the Python
 # ops layer).
-# Default: derived from the running script's own location (the directory
-# above scripts/), so it is normally left unset. The crontab templates
-# export it explicitly; set it here only to point every non-cron entry
-# point at a different install.
-# KANBAN_ROOT is the legacy alias: the Python ops layer still honours it,
-# ahead of PGAI_AGENT_KANBAN_ROOT_PATH, when it is set. No default (unset).
+# No default: a script started without it exported finds this file from
+# its own location (the directory above scripts/) and takes the root from
+# the export below; with neither it stops with
+# "PGAI_AGENT_KANBAN_ROOT_PATH not set". The ":-" form keeps a root the
+# launching environment already exports (the crontab templates do).
+# A Python tool started directly with python3 does not read this file;
+# for those, export the variable in your shell profile as well.
+# KANBAN_ROOT is the legacy alias, read only when
+# PGAI_AGENT_KANBAN_ROOT_PATH is unset or empty. The root order, as the
+# scripts/lib/env_bootstrap.sh header states it: --kanban-root DIR, then
+# PGAI_AGENT_KANBAN_ROOT_PATH, then KANBAN_ROOT, then the shell-env of the
+# install the script lives in. Python follows the same order but never reads
+# shell-env. No default (unset).
 #
-# export PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban"
+# export PGAI_AGENT_KANBAN_ROOT_PATH="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
 
 
 # --- PATH ---
@@ -61,7 +72,7 @@
 
 # --- Python virtualenv (optional) ---
 # Activate a Python virtualenv if your system Python is too old.
-# The kanban requires Python 3.12+; the wake scripts refuse to start on an
-# older interpreter.
+# The kanban requires Python 3.12+; the wake, the OVERWATCH sweep, both
+# cleanup scripts and every operator command refuse an older interpreter.
 # No default — leave commented unless system Python is unsuitable.
 # source "$HOME/py3.12/bin/activate"

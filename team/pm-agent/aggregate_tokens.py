@@ -59,8 +59,9 @@ TOKEN SCHEMA (two schemas are supported):
         ...
       }
     }
-    The aggregator uses total_cost_usd as the authoritative per-file cost and
-    reads per-model cost from model_usage[<model>].cost_usd.
+    The aggregator uses total_cost_usd as the authoritative per-file cost,
+    reads per-model cost from model_usage[<model>].cost_usd, and sums the
+    file's four token counts across its model_usage entries.
 
   LEGACY SCHEMA (written by token_capture.sh when the old CLI or fallback path
   is used; also present in all historical tokens.json files):
@@ -80,6 +81,13 @@ TOKEN SCHEMA (two schemas are supported):
     categories.  A single aggregated fallback warning is emitted once per run
     noting the count of files that used the legacy path.
 
+  SCRIPTED RUN (a CM operation the wake ran itself, written by
+  pgai_agent_kanban.cm.scripted_run): "provider": "script",
+  "total_cost_usd": 0.0 and an empty "model_usage". Read as the new schema:
+  cost 0.0, no tokens, its invocations counted under the model "script".
+  A diagnosis call merged after it makes the file that call's new-schema
+  (or legacy) record, with "invocations" 2.
+
 TOKEN CATEGORY ACCOUNTING (legacy schema only):
   Anthropic bills input tokens in three distinct categories, each with its own
   per-1M rate:
@@ -97,6 +105,16 @@ TOKEN CATEGORY ACCOUNTING (legacy schema only):
     cache_creation_per_1m     -- rate for cache_creation_input_tokens (1.25x input)
     cache_read_per_1m         -- rate for cache_read_input_tokens (0.10x input)
     output_per_1m             -- rate for output_tokens
+
+  Codex counts its cache reads inside input_tokens as well as in
+  cache_read_input_tokens, so for a codex record the input_per_1m charge is
+  on input_tokens less cache_read_input_tokens (never below 0), and each cache
+  read is priced once, at cache_read_per_1m. The roll-ups' input counts
+  (a task's "input", "input_tokens" in totals, "input" in by_agent and
+  by_model) are that same uncached count, so count times input_per_1m is
+  input_cost_usd for both providers
+  (pgai_agent_kanban.lib.provider_usage.record_fresh_input_tokens). The
+  task's tokens.json keeps the provider's own input_tokens.
 
   Older tokens.json files written before cache-field capture was added will
   simply have 0 for the cache fields, which is correct (they incurred no cache
@@ -121,7 +139,8 @@ OUTPUT SCHEMA (stable -- downstream consumers depend on this):
           "cache_creation_cost_usd": <float>,
           "cache_read_cost_usd": <float>,
           "output_cost_usd": <float>,
-          "invocations": <int>
+          "invocations": <int>,
+          "codegraph_queries": {...}   -- optional: this task's own counts
         }, ...
       ],
       "totals": {
@@ -135,7 +154,13 @@ OUTPUT SCHEMA (stable -- downstream consumers depend on this):
         "cache_read_cost_usd": <float>,
         "output_cost_usd": <float>,
         "invocations": <int>
-      }
+      },
+      "codegraph_queries": {        -- optional (see CODE-GRAPH QUERIES)
+        "total": <int>,
+        "by_subcommand": {"where": <int>, "callers": <int>, ...},
+        "by_agent": {"coder": <int>, ...}
+      },
+      "unpriced_models": ["<model>", ...]   -- optional (see UNPRICED MODELS)
     }
 
   Daily roll-up (usage/daily/YYYY-MM-DD.json):
@@ -143,6 +168,7 @@ OUTPUT SCHEMA (stable -- downstream consumers depend on this):
       "date": "2026-05-16",
       "project": "pgai-agent-kanban",
       "rcs_shipped": ["v0.23.22"],
+      "task_ids": ["ROLE-YYYYMMDD-NNN-slug", ...],   -- every task counted, sorted
       "totals": {
         "input_tokens": <int>,
         "output_tokens": <int>,
@@ -174,22 +200,66 @@ OUTPUT SCHEMA (stable -- downstream consumers depend on this):
           "cache_read_cost_usd": <float>, "output_cost_usd": <float>,
           "invocations": <int>
         }, ...
-      }
+      },
+      "task_figures": {             -- each counted task's own contribution
+        "<task_id>": {
+          "agent": "<agent>", "rc_version": "<vX.Y.Z>" or "", "captured": <bool>,
+          "input": <int>, "output": <int>,
+          "cache_creation_tokens": <int>, "cache_read_tokens": <int>,
+          "cost_usd": <float>, ... the four category costs ...,
+          "invocations": <int>,
+          "by_model": {"<model>": {... as a by_model entry ...}},
+          "unpriced_models": [...],      -- optional
+          "codegraph_queries": {...}     -- optional
+        }, ...
+      },
+      "codegraph_queries": {...},   -- optional, as in the RC roll-up
+      "unpriced_models": [...]      -- optional, as in the RC roll-up
     }
 
+PURGED TASKS:
+  A rebuild of an existing roll-up carries the saved figures of every task
+  it counted whose tokens.json is gone from the project -- no live or
+  archived task folder holds it -- and recomputes every other task: an RC
+  roll-up's "tasks" entry, a day roll-up's "task_figures" entry
+  (pgai_agent_kanban.metrics.saved_task_figures). A task that only moved to
+  another day or release is recomputed where it now falls, never carried.
+  A day roll-up written without "task_figures" has nothing to carry, so the
+  cost report keeps such a roll-up as saved instead of rebuilding it
+  (pgai_agent_kanban.metrics.rollup_freshness).
+
+UNPRICED MODELS:
+  "unpriced_models" lists, sorted, every model a legacy-schema record in the
+  roll-up names that token_pricing.json has no rates for ("unknown" for a
+  record with no model); those records are counted at cost 0. The cost report
+  names each one and the table file. A roll-up whose table-priced records
+  were all priced, or built with no table at all (its own warning says so),
+  carries no "unpriced_models" key.
+
+CODE-GRAPH QUERIES:
+  "codegraph_queries" totals the code-graph verb runs counted in each task's
+  artifacts/codegraph_queries.json (pgai_agent_kanban.metrics.codegraph_queries
+  documents the record) over the tasks the roll-up reads: an RC roll-up's
+  tasks, or the tasks whose tokens.json timestamp falls on the day. "total" is
+  every run; "by_subcommand" names all fourteen subcommands; "by_agent" names
+  each agent whose tasks counted a run, with its share. A roll-up none of
+  whose tasks counted a run carries no "codegraph_queries" key, so its shape
+  is the one written before the field existed.
+
 USAGE:
-  python3 aggregate_tokens.py --project <name> [--rc <version>] [--day YYYY-MM-DD] [--all]
+  python3 aggregate_tokens.py --project <name> [--rc <version>] [--day YYYY-MM-DD ...] [--all]
 
   Flags (at least one roll-up target is required):
     --project <name>    Project name under $KANBAN_ROOT/projects/<name>/
     --rc <version>      Produce a per-RC roll-up for the named version.
                         Version may include or omit the leading "v"
                         (e.g., "v0.23.22" and "0.23.22" are both accepted).
-    --day YYYY-MM-DD    Produce a per-day roll-up for the named UTC day.
+    --day YYYY-MM-DD    Produce a per-day roll-up for the named UTC day. May be
+                        repeated: each named day is rebuilt in the one run.
     --all               Rebuild ALL per-RC and per-day roll-ups for the project
                         (scans every task's tokens.json).
-    --kanban-root <p>   Override PGAI_AGENT_KANBAN_ROOT_PATH
-                        (default: ~/pgai_agent_kanban).
+    --kanban-root <p>   Override PGAI_AGENT_KANBAN_ROOT_PATH; with neither
+                        set the run refuses (no default root).
 
   Output paths (relative to kanban root):
     projects/<name>/usage/rc/<version>-tokens.json
@@ -197,7 +267,8 @@ USAGE:
 
   Exit codes:
     0 -- success (warnings may have been emitted to stderr)
-    1 -- usage error or unrecoverable configuration failure
+    1 -- a missing project directory, or a --day that is not YYYY-MM-DD
+    2 -- usage error, including no kanban root: one line naming --kanban-root
 
   Pricing table:
     scripts/lib/token_pricing.json beside this script's own pm-agent/ directory:
@@ -209,7 +280,8 @@ USAGE:
     - Missing or malformed tokens.json: skip with a single stderr warning, continue.
     - Missing token_pricing.json or unknown model: set cost_usd to 0 for that task,
       emit ONE stderr warning per missing-pricing-file event (not per task), continue.
-    - Unknown model: emit ONE stderr warning per unknown model ID, continue with cost=0.
+    - Unknown model: emit ONE stderr warning per unknown model ID, continue with cost=0;
+      the roll-up's "unpriced_models" names it.
     - Legacy-schema files: emit ONE aggregated warning per run noting how many files
       used the fallback pricing-table path.
     - Output directories are created automatically (mkdir -p semantics).
@@ -229,14 +301,23 @@ from typing import Any, NamedTuple
 # readers there (task_tokens) walk the live and archived task folders and
 # read every markdown field, and env resolves the kanban root.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
-from pgai_agent_kanban.lib import token_pricing  # noqa: E402
+from pgai_agent_kanban.env import no_root_line, resolve_kanban_root  # noqa: E402
+from pgai_agent_kanban.lib import provider_usage, token_pricing  # noqa: E402
+from pgai_agent_kanban.lib.provider_usage import SCRIPT_PROVIDER  # noqa: E402
+from pgai_agent_kanban.metrics.codegraph_queries import rollup_query_counts  # noqa: E402
+from pgai_agent_kanban.metrics.saved_task_figures import (  # noqa: E402
+    FIGURES_KEY,
+    carried_day_figures,
+    carried_rc_entries,
+    merge_query_counts,
+)
 from pgai_agent_kanban.metrics.task_tokens import (  # noqa: E402
     README_MD,
     all_days,
     all_rc_versions,
     is_captured,
     is_new_schema,
+    is_scripted,
     load_tokens_json,
     normalise_version,
     read_agent,
@@ -271,15 +352,16 @@ _MODEL_WARNED: set[str] = set()
 
 def _emit_legacy_fallback_warning(count: int) -> None:
     """
-    Emit the aggregated legacy-fallback warning once per run.
-    count -- number of legacy-schema token files encountered during this run.
-    Emits only when count > 0.
+    Emit, once per run, the warning that some token files were priced from the table.
+    count -- number of token files met during this run that carry no cost of
+    their own (no total_cost_usd / model_usage fields): every Codex record, and
+    older Claude records. Emits only when count > 0.
     """
     if count > 0:
         print(
-            f"WARNING: {count} token file(s) used the legacy schema "
-            "(no total_cost_usd / model_usage fields); cost computed from token_pricing.json "
-            "pricing table. Historical files predate the new schema — this is expected.",
+            f"WARNING: {count} token file(s) carry no cost of their own "
+            "(no total_cost_usd / model_usage fields); their cost was computed from the "
+            "token_pricing.json price table. This is normal for Codex records and older Claude records.",
             file=sys.stderr,
         )
 
@@ -344,6 +426,32 @@ class CategoryCosts(NamedTuple):
 _ZERO_COSTS = CategoryCosts(0.0, 0.0, 0.0, 0.0)
 
 
+def model_rates_for(pricing: dict[str, Any], tok: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the pricing table's rates for a legacy-schema record's model, or None when it lists none.
+
+    The record's own provider block is tried first, then every other
+    provider's, so a model recorded under the wrong provider is still priced.
+    """
+    provider = tok.get("provider", "claude")
+    model = tok.get("model", "")
+    providers_block = pricing.get("providers", {}) if isinstance(pricing, dict) else {}
+    rates = providers_block.get(provider, {}).get("models", {}).get(model)
+    if rates is None and model:
+        for block in providers_block.values():
+            if not isinstance(block, dict):
+                continue
+            rates = block.get("models", {}).get(model)
+            if rates is not None:
+                break
+    return rates if isinstance(rates, dict) else None
+
+
+def _add_unpriced_models(payload: dict[str, Any], unpriced: set[str]) -> None:
+    """Set *payload*'s "unpriced_models" list (sorted); absent when every table-priced model had rates."""
+    if unpriced:
+        payload["unpriced_models"] = sorted(unpriced)
+
+
 def compute_cost(pricing: dict[str, Any], tok: dict[str, Any]) -> CategoryCosts:
     """
     Compute per-category cost_usd for a legacy-schema tokens.json record given
@@ -354,10 +462,14 @@ def compute_cost(pricing: dict[str, Any], tok: dict[str, Any]) -> CategoryCosts:
     the model is not found in the pricing table.
 
     Each category is computed using its own per-1M rate:
-      input_tokens              * input_per_1m
+      fresh input               * input_per_1m
       cache_creation_input_tokens * cache_creation_per_1m
       cache_read_input_tokens   * cache_read_per_1m
       output_tokens             * output_per_1m
+
+    Fresh input is input_tokens for a claude record and input_tokens less
+    cache_read_input_tokens, never below 0, for a codex record, whose
+    input_tokens includes its cache reads (provider_usage.record_fresh_input_tokens).
 
     This function is only called for legacy-schema records; new-schema records
     use the authoritative total_cost_usd field and model_usage.cost_usd instead.
@@ -368,21 +480,7 @@ def compute_cost(pricing: dict[str, Any], tok: dict[str, Any]) -> CategoryCosts:
     provider = tok.get("provider", "claude")
     model = tok.get("model", "")
 
-    providers_block = pricing.get("providers", {})
-    model_rates: dict[str, Any] | None = None
-
-    # Try exact provider match first
-    provider_block = providers_block.get(provider, {})
-    model_rates = provider_block.get("models", {}).get(model)
-
-    # Try all providers if exact match failed
-    if model_rates is None and model:
-        for _pb in providers_block.values():
-            candidate = _pb.get("models", {}).get(model)
-            if candidate is not None:
-                model_rates = candidate
-                break
-
+    model_rates = model_rates_for(pricing, tok)
     if model_rates is None:
         # Emit a one-time warning per unknown model ID so the operator knows
         # the pricing table needs updating — silently returning 0 hides the gap.
@@ -397,12 +495,12 @@ def compute_cost(pricing: dict[str, Any], tok: dict[str, Any]) -> CategoryCosts:
             _MODEL_WARNED.add(model_key)
         return _ZERO_COSTS
 
-    input_tok = int(tok.get("input_tokens", 0) or 0)
     output_tok = int(tok.get("output_tokens", 0) or 0)
     cache_create = int(tok.get("cache_creation_input_tokens", 0) or 0)
     cache_read = int(tok.get("cache_read_input_tokens", 0) or 0)
 
-    input_cost = input_tok * float(model_rates.get("input_per_1m", 0)) / 1_000_000
+    fresh_input = provider_usage.record_fresh_input_tokens(tok)
+    input_cost = fresh_input * float(model_rates.get("input_per_1m", 0)) / 1_000_000
     cache_create_cost = cache_create * float(model_rates.get("cache_creation_per_1m", 0)) / 1_000_000
     cache_read_cost = cache_read * float(model_rates.get("cache_read_per_1m", 0)) / 1_000_000
     output_cost = output_tok * float(model_rates.get("output_per_1m", 0)) / 1_000_000
@@ -415,9 +513,43 @@ def compute_cost(pricing: dict[str, Any], tok: dict[str, Any]) -> CategoryCosts:
     )
 
 
+def model_usage_token_counts(tok: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Return a new-schema record's (input, output, cache_creation, cache_read) token counts.
+
+    Each count is the sum of that count across the record's ``model_usage``
+    entries; an entry that is not an object, or a count that is absent or
+    null, contributes 0.
+    """
+    model_usage = tok.get("model_usage")
+    if not isinstance(model_usage, dict):
+        return (0, 0, 0, 0)
+    entries = [entry for entry in model_usage.values() if isinstance(entry, dict)]
+    return (
+        sum(int(entry.get("input_tokens", 0) or 0) for entry in entries),
+        sum(int(entry.get("output_tokens", 0) or 0) for entry in entries),
+        sum(int(entry.get("cache_creation_input_tokens", 0) or 0) for entry in entries),
+        sum(int(entry.get("cache_read_input_tokens", 0) or 0) for entry in entries),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-RC roll-up
 # ---------------------------------------------------------------------------
+
+
+def _existing_shipped_at(path: pathlib.Path) -> str:
+    """The ``shipped_at`` of the RC roll-up already at *path*; ``""`` when there is none to keep.
+
+    A rebuild keeps the time the roll-up was first written, so refreshing it
+    after a straggler's tokens.json lands never moves the release to another
+    month in the cost report's "RCs shipped" count.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    value = data.get("shipped_at") if isinstance(data, dict) else None
+    return value if isinstance(value, str) else ""
 
 
 def build_rc_rollup(
@@ -431,7 +563,8 @@ def build_rc_rollup(
     Build and write the per-RC roll-up JSON file.
 
     Writes to: usage_rc_dir/<rc_version>-tokens.json
-    Returns the path written.
+    Returns the path written. "shipped_at" is the time the roll-up was first
+    written: a rebuild keeps the existing file's value.
 
     Output schema:
       See module docstring "OUTPUT SCHEMA" section for the full field list.
@@ -441,6 +574,7 @@ def build_rc_rollup(
 
     Schema handling:
       New-schema files: cost_usd comes from total_cost_usd (authoritative).
+        Token counts are summed across the file's model_usage entries.
         Per-category costs are not available from the new schema; they are
         reported as 0.0 individually while cost_usd reflects the true total.
       Legacy-schema files: cost_usd computed from pricing table using per-
@@ -462,14 +596,19 @@ def build_rc_rollup(
     total_invocations = 0
     total_cost_accumulator = 0.0
     total_uncaptured = 0
+    unpriced: set[str] = set()
 
     for r in matching:
         tok = r["tokens"]
         invocations = int(tok.get("invocations", 1) or 1)
         new_schema = r["new_schema"]
 
-        # Uncaptured records (captured:false) are counted but excluded from token/
-        # cost totals — their zeroed counts would silently under-report the gap.
+        # Uncaptured records are counted but excluded from token/cost totals —
+        # their zeroed counts would silently under-report the gap. The flag is
+        # task_tokens.is_captured's: an old-shape captured:false file, or a
+        # dispatch-shape file none of whose calls captured usage. A dispatch-shape
+        # file whose latest call alone failed is counted from its top-level
+        # totals below; its dispatches entries are never added on top.
         if not r.get("captured", True):
             total_uncaptured += 1
             tasks_array.append(
@@ -494,24 +633,22 @@ def build_rc_rollup(
             continue
 
         if new_schema:
-            # New schema: authoritative cost from total_cost_usd.
-            # Token counts are not stored at the top level — report 0 for
-            # individual categories (sum across model_usage if needed in future).
+            # New schema: authoritative cost from total_cost_usd; the token
+            # counts are the sums across the file's model_usage entries.
             file_cost = float(tok.get("total_cost_usd", 0.0))
-            input_tok = 0
-            output_tok = 0
-            cache_create = 0
-            cache_read = 0
+            input_tok, output_tok, cache_create, cache_read = model_usage_token_counts(tok)
             input_cost_usd = 0.0
             cache_creation_cost_usd = 0.0
             cache_read_cost_usd = 0.0
             output_cost_usd = 0.0
-            # Derive a representative model name from model_usage keys
+            # Derive a representative model name from model_usage keys; a
+            # scripted run's record (no model call) counts under "script".
             model_usage_block: dict[str, Any] = tok.get("model_usage", {})
-            model = next(iter(model_usage_block), "unknown") if model_usage_block else "unknown"
+            model = next(iter(model_usage_block), "unknown") if model_usage_block else _usage_free_model(tok)
         else:
-            # Legacy schema: compute cost from pricing table.
-            input_tok = int(tok.get("input_tokens", 0) or 0)
+            # Legacy schema: compute cost from pricing table. The input count is
+            # the uncached part, the count compute_cost prices at the input rate.
+            input_tok = provider_usage.record_fresh_input_tokens(tok)
             output_tok = int(tok.get("output_tokens", 0) or 0)
             cache_create = int(tok.get("cache_creation_input_tokens", 0) or 0)
             cache_read = int(tok.get("cache_read_input_tokens", 0) or 0)
@@ -522,16 +659,18 @@ def build_rc_rollup(
             cache_read_cost_usd = costs.cache_read_cost_usd
             output_cost_usd = costs.output_cost_usd
             model = str(tok.get("model", "unknown"))
+            if pricing and model_rates_for(pricing, tok) is None:
+                unpriced.add(model or "unknown")
 
-            total_input += input_tok
-            total_output += output_tok
-            total_cache_create += cache_create
-            total_cache_read += cache_read
             total_input_cost += input_cost_usd
             total_cache_create_cost += cache_creation_cost_usd
             total_cache_read_cost += cache_read_cost_usd
             total_output_cost += output_cost_usd
 
+        total_input += input_tok
+        total_output += output_tok
+        total_cache_create += cache_create
+        total_cache_read += cache_read
         total_cost_accumulator += file_cost
         total_invocations += invocations
 
@@ -553,7 +692,36 @@ def build_rc_rollup(
             }
         )
 
-    shipped_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out_path = usage_rc_dir / f"{rc_version}-tokens.json"
+    shipped_at = _existing_shipped_at(out_path) or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Each live task's code-graph query counts ride on its entry, so a later
+    # rebuild can carry them with the rest of its figures.
+    for entry, r in zip(tasks_array, matching):
+        queries = rollup_query_counts([r["task_dir"]]) if r.get("task_dir") is not None else None
+        if queries is not None:
+            entry["codegraph_queries"] = queries
+
+    # The saved entries of tasks the existing roll-up counted whose
+    # tokens.json is gone from the project (a purged folder) are carried as
+    # saved: a rebuild never drops their cost.
+    carried, carried_unpriced = carried_rc_entries(out_path, (str(r["task_id"]) for r in records))
+    for entry in carried:
+        tasks_array.append(entry)
+        if entry.get("captured", True) is False:
+            total_uncaptured += 1
+            continue
+        total_input += int(entry.get("input", 0) or 0)
+        total_output += int(entry.get("output", 0) or 0)
+        total_cache_create += int(entry.get("cache_creation_tokens", 0) or 0)
+        total_cache_read += int(entry.get("cache_read_tokens", 0) or 0)
+        total_cost_accumulator += float(entry.get("cost_usd", 0.0) or 0.0)
+        total_input_cost += float(entry.get("input_cost_usd", 0.0) or 0.0)
+        total_cache_create_cost += float(entry.get("cache_creation_cost_usd", 0.0) or 0.0)
+        total_cache_read_cost += float(entry.get("cache_read_cost_usd", 0.0) or 0.0)
+        total_output_cost += float(entry.get("output_cost_usd", 0.0) or 0.0)
+        total_invocations += int(entry.get("invocations", 0) or 0)
+    unpriced |= carried_unpriced
 
     payload: dict[str, Any] = {
         "version": rc_version,
@@ -573,9 +741,12 @@ def build_rc_rollup(
             "uncaptured_tasks": total_uncaptured,
         },
     }
+    queries = merge_query_counts(entry.get("codegraph_queries") for entry in tasks_array)
+    if queries is not None:
+        payload["codegraph_queries"] = queries
+    _add_unpriced_models(payload, unpriced)
 
     usage_rc_dir.mkdir(parents=True, exist_ok=True)
-    out_path = usage_rc_dir / f"{rc_version}-tokens.json"
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"[aggregate_tokens] RC roll-up written: {out_path}", file=sys.stderr)
     return out_path
@@ -584,6 +755,11 @@ def build_rc_rollup(
 # ---------------------------------------------------------------------------
 # Per-day roll-up
 # ---------------------------------------------------------------------------
+
+
+def _usage_free_model(tok: dict[str, Any]) -> str:
+    """The model a new-schema record with no model_usage entry counts under: "script" for a scripted run."""
+    return SCRIPT_PROVIDER if is_scripted(tok) else "unknown"
 
 
 def _zero_agent_entry() -> dict[str, Any]:
@@ -602,6 +778,145 @@ def _zero_agent_entry() -> dict[str, Any]:
     }
 
 
+_COST_FIELDS = ("cost_usd", "input_cost_usd", "cache_creation_cost_usd", "cache_read_cost_usd", "output_cost_usd")
+_COUNT_FIELDS = ("input", "output", "cache_creation_tokens", "cache_read_tokens", "invocations")
+
+
+def _day_contribution(r: dict[str, Any], pricing: dict[str, Any]) -> dict[str, Any]:
+    """One task record's contribution to its day roll-up (the ``task_figures`` entry shape).
+
+    Its figures under the agent-entry keys, its ``by_model`` entries, the
+    agent, release and captured flag, and -- when they apply -- the models
+    the pricing table lacks and the task's code-graph query counts. An
+    uncaptured record contributes no figures (see build_day_rollup).
+    """
+    tok = r["tokens"]
+    invocations = int(tok.get("invocations", 1) or 1)
+    figures = _zero_agent_entry()
+    by_model: dict[str, dict[str, Any]] = {}
+    unpriced: list[str] = []
+    captured = bool(r.get("captured", True))
+    if captured and r["new_schema"]:
+        # Authoritative cost from total_cost_usd; per-model from model_usage.
+        mu_block: dict[str, Any] = tok.get("model_usage", {})
+        if not mu_block and is_scripted(tok):
+            # A scripted run's record: its invocation counts under "script", at no cost.
+            mu_block = {SCRIPT_PROVIDER: {}}
+        input_tok, output_tok, cache_create, cache_read = model_usage_token_counts(tok)
+        figures.update(
+            input=input_tok,
+            output=output_tok,
+            cache_creation_tokens=cache_create,
+            cache_read_tokens=cache_read,
+            cost_usd=float(tok.get("total_cost_usd", 0.0)),
+            invocations=invocations,
+        )
+        for model_name, mu in mu_block.items():
+            if not isinstance(mu, dict):
+                continue
+            entry = by_model.setdefault(model_name, _zero_agent_entry())
+            entry["input"] += int(mu.get("input_tokens", 0) or 0)
+            entry["output"] += int(mu.get("output_tokens", 0) or 0)
+            entry["cache_creation_tokens"] += int(mu.get("cache_creation_input_tokens", 0) or 0)
+            entry["cache_read_tokens"] += int(mu.get("cache_read_input_tokens", 0) or 0)
+            entry["cost_usd"] += float(mu.get("cost_usd", 0.0))
+            entry["invocations"] += invocations
+    elif captured:
+        # The input count is the uncached part, the count compute_cost prices at the input rate.
+        costs = compute_cost(pricing, tok)
+        model = str(tok.get("model", "unknown"))
+        if pricing and model_rates_for(pricing, tok) is None:
+            unpriced.append(model or "unknown")
+        figures.update(
+            input=provider_usage.record_fresh_input_tokens(tok),
+            output=int(tok.get("output_tokens", 0) or 0),
+            cache_creation_tokens=int(tok.get("cache_creation_input_tokens", 0) or 0),
+            cache_read_tokens=int(tok.get("cache_read_input_tokens", 0) or 0),
+            cost_usd=costs.total_cost_usd,
+            input_cost_usd=costs.input_cost_usd,
+            cache_creation_cost_usd=costs.cache_creation_cost_usd,
+            cache_read_cost_usd=costs.cache_read_cost_usd,
+            output_cost_usd=costs.output_cost_usd,
+            invocations=invocations,
+        )
+        by_model[model] = dict(figures)
+    contribution: dict[str, Any] = {
+        "agent": r["agent"],
+        "rc_version": normalise_version(r["rc_version"]) if r.get("rc_version") else "",
+        "captured": captured,
+        **figures,
+        "by_model": by_model,
+    }
+    if unpriced:
+        contribution["unpriced_models"] = unpriced
+    queries = rollup_query_counts([r["task_dir"]]) if r.get("task_dir") is not None else None
+    if queries is not None:
+        contribution["codegraph_queries"] = queries
+    return contribution
+
+
+def _rounded_contribution(contribution: dict[str, Any]) -> dict[str, Any]:
+    """*contribution* as written to the roll-up: each cost rounded to 6 places."""
+    out = dict(contribution)
+    for field in _COST_FIELDS:
+        out[field] = round(float(out.get(field, 0.0) or 0.0), 6)
+    out["by_model"] = {
+        name: {**entry, **{f: round(float(entry.get(f, 0.0) or 0.0), 6) for f in _COST_FIELDS}}
+        for name, entry in (contribution.get("by_model") or {}).items()
+        if isinstance(entry, dict)
+    }
+    return out
+
+
+class _DayTotals:
+    """The day roll-up's sums, built one task contribution at a time.
+
+    Totals sum each figure and are rounded once when written; every
+    by_agent and by_model cost is rounded as it is added, as the roll-up
+    has always been built.
+    """
+
+    def __init__(self) -> None:
+        self.input = self.output = self.cache_create = self.cache_read = self.invocations = 0
+        self.cost = self.input_cost = self.cache_create_cost = self.cache_read_cost = self.output_cost = 0.0
+        self.uncaptured = 0
+        self.by_agent: dict[str, dict[str, Any]] = {}
+        self.by_model: dict[str, dict[str, Any]] = {}
+        self.rcs_seen: set[str] = set()
+        self.unpriced: set[str] = set()
+
+    @staticmethod
+    def _add_entry(table: dict[str, dict[str, Any]], name: str, figures: dict[str, Any]) -> None:
+        entry = table.setdefault(name, _zero_agent_entry())
+        for field in _COUNT_FIELDS:
+            entry[field] += int(figures.get(field, 0) or 0)
+        for field in _COST_FIELDS:
+            entry[field] = round(entry[field] + float(figures.get(field, 0.0) or 0.0), 6)
+
+    def add(self, contribution: dict[str, Any]) -> None:
+        """Add one task's contribution (fresh, or carried from the saved roll-up)."""
+        if contribution.get("rc_version"):
+            self.rcs_seen.add(str(contribution["rc_version"]))
+        if not contribution.get("captured", True):
+            self.uncaptured += 1
+            return
+        self.input += int(contribution.get("input", 0) or 0)
+        self.output += int(contribution.get("output", 0) or 0)
+        self.cache_create += int(contribution.get("cache_creation_tokens", 0) or 0)
+        self.cache_read += int(contribution.get("cache_read_tokens", 0) or 0)
+        self.invocations += int(contribution.get("invocations", 0) or 0)
+        self.cost += float(contribution.get("cost_usd", 0.0) or 0.0)
+        self.input_cost += float(contribution.get("input_cost_usd", 0.0) or 0.0)
+        self.cache_create_cost += float(contribution.get("cache_creation_cost_usd", 0.0) or 0.0)
+        self.cache_read_cost += float(contribution.get("cache_read_cost_usd", 0.0) or 0.0)
+        self.output_cost += float(contribution.get("output_cost_usd", 0.0) or 0.0)
+        self._add_entry(self.by_agent, str(contribution.get("agent", "unknown")), contribution)
+        for name, entry in (contribution.get("by_model") or {}).items():
+            if isinstance(entry, dict):
+                self._add_entry(self.by_model, name, entry)
+        self.unpriced.update(str(m) for m in contribution.get("unpriced_models") or [])
+
+
 def build_day_rollup(
     project: str,
     day: str,
@@ -613,7 +928,9 @@ def build_day_rollup(
     Build and write the per-day roll-up JSON file.
 
     A task is included if its tokens.json 'timestamp' field (UTC ISO-8601)
-    falls within the named UTC day.
+    falls within the named UTC day. "task_ids" names every included task,
+    captured or not, so a later report can tell when a task has moved to
+    another day (pgai_agent_kanban.metrics.rollup_freshness).
 
     Writes to: usage_daily_dir/<day>.json
     Returns the path written.
@@ -627,6 +944,8 @@ def build_day_rollup(
       New-schema files: total cost comes from total_cost_usd (authoritative).
         Per-model cost comes from model_usage[<model>].cost_usd.
         Per-agent cost = sum of total_cost_usd for that agent.
+        Token counts in totals and by_agent are the sums across each file's
+        model_usage entries, as by_model counts them per model.
       Legacy-schema files: cost computed from pricing table; a single
         aggregated fallback warning is emitted once per run by main().
     """
@@ -637,158 +956,46 @@ def build_day_rollup(
         sys.exit(1)
 
     matching = [r for r in records if ts_in_day(record_timestamp(r), day_obj)]
+    out_path = usage_daily_dir / f"{day}.json"
 
-    total_input = 0
-    total_output = 0
-    total_cache_create = 0
-    total_cache_read = 0
-    total_input_cost = 0.0
-    total_cache_create_cost = 0.0
-    total_cache_read_cost = 0.0
-    total_output_cost = 0.0
-    total_invocations = 0
-    total_cost_accumulator = 0.0
-    total_uncaptured = 0
+    # Each task's own contribution to the day, then the saved contributions
+    # of the tasks the existing roll-up counted whose tokens.json is gone
+    # from the project (a purged folder): a rebuild never drops their cost.
+    figures: dict[str, dict[str, Any]] = {str(r["task_id"]): _day_contribution(r, pricing) for r in matching}
+    figures.update(carried_day_figures(out_path, (str(r["task_id"]) for r in records)))
 
-    # by_agent: { agent_name: accumulator_dict }
-    by_agent: dict[str, dict[str, Any]] = {}
-
-    # by_model: { model_name: accumulator_dict }
-    by_model: dict[str, dict[str, Any]] = {}
-
-    # Collect RC versions seen on this day
-    rcs_seen: set[str] = set()
-
-    for r in matching:
-        tok = r["tokens"]
-        invocations = int(tok.get("invocations", 1) or 1)
-        agent = r["agent"]
-        new_schema = r["new_schema"]
-
-        rc_ver = r.get("rc_version")
-        if rc_ver:
-            rcs_seen.add(normalise_version(rc_ver))
-
-        # Uncaptured records (captured:false) are counted but excluded from token/
-        # cost totals — their zeroed counts would silently under-report the gap.
-        if not r.get("captured", True):
-            total_uncaptured += 1
-            continue
-
-        if new_schema:
-            # ---- NEW SCHEMA ----
-            # Authoritative cost from total_cost_usd; per-model from model_usage.
-            file_cost = float(tok.get("total_cost_usd", 0.0))
-            mu_block: dict[str, Any] = tok.get("model_usage", {})
-
-            # Token counts not available at top level; contribute 0 to totals.
-            total_cost_accumulator += file_cost
-            total_invocations += invocations
-
-            # -- Accumulate by_agent --
-            if agent not in by_agent:
-                by_agent[agent] = _zero_agent_entry()
-            by_agent[agent]["cost_usd"] = round(by_agent[agent]["cost_usd"] + file_cost, 6)
-            by_agent[agent]["invocations"] += invocations
-
-            # -- Accumulate by_model (one entry per model in model_usage) --
-            for model_name, mu in mu_block.items():
-                if not isinstance(mu, dict):
-                    continue
-                model_cost = float(mu.get("cost_usd", 0.0))
-                mu_input = int(mu.get("input_tokens", 0) or 0)
-                mu_output = int(mu.get("output_tokens", 0) or 0)
-                mu_cache_create = int(mu.get("cache_creation_input_tokens", 0) or 0)
-                mu_cache_read = int(mu.get("cache_read_input_tokens", 0) or 0)
-
-                if model_name not in by_model:
-                    by_model[model_name] = _zero_agent_entry()
-                by_model[model_name]["input"] += mu_input
-                by_model[model_name]["output"] += mu_output
-                by_model[model_name]["cache_creation_tokens"] += mu_cache_create
-                by_model[model_name]["cache_read_tokens"] += mu_cache_read
-                by_model[model_name]["cost_usd"] = round(by_model[model_name]["cost_usd"] + model_cost, 6)
-                by_model[model_name]["invocations"] += invocations
-
-        else:
-            # ---- LEGACY SCHEMA ----
-            input_tok = int(tok.get("input_tokens", 0) or 0)
-            output_tok = int(tok.get("output_tokens", 0) or 0)
-            cache_create = int(tok.get("cache_creation_input_tokens", 0) or 0)
-            cache_read = int(tok.get("cache_read_input_tokens", 0) or 0)
-            costs = compute_cost(pricing, tok)
-            model = str(tok.get("model", "unknown"))
-
-            total_input += input_tok
-            total_output += output_tok
-            total_cache_create += cache_create
-            total_cache_read += cache_read
-            total_input_cost += costs.input_cost_usd
-            total_cache_create_cost += costs.cache_creation_cost_usd
-            total_cache_read_cost += costs.cache_read_cost_usd
-            total_output_cost += costs.output_cost_usd
-            total_cost_accumulator += costs.total_cost_usd
-            total_invocations += invocations
-
-            # -- Accumulate by_agent --
-            if agent not in by_agent:
-                by_agent[agent] = _zero_agent_entry()
-            by_agent[agent]["input"] += input_tok
-            by_agent[agent]["output"] += output_tok
-            by_agent[agent]["cache_creation_tokens"] += cache_create
-            by_agent[agent]["cache_read_tokens"] += cache_read
-            by_agent[agent]["cost_usd"] = round(by_agent[agent]["cost_usd"] + costs.total_cost_usd, 6)
-            by_agent[agent]["input_cost_usd"] = round(by_agent[agent]["input_cost_usd"] + costs.input_cost_usd, 6)
-            by_agent[agent]["cache_creation_cost_usd"] = round(
-                by_agent[agent]["cache_creation_cost_usd"] + costs.cache_creation_cost_usd, 6
-            )
-            by_agent[agent]["cache_read_cost_usd"] = round(
-                by_agent[agent]["cache_read_cost_usd"] + costs.cache_read_cost_usd, 6
-            )
-            by_agent[agent]["output_cost_usd"] = round(by_agent[agent]["output_cost_usd"] + costs.output_cost_usd, 6)
-            by_agent[agent]["invocations"] += invocations
-
-            # -- Accumulate by_model --
-            if model not in by_model:
-                by_model[model] = _zero_agent_entry()
-            by_model[model]["input"] += input_tok
-            by_model[model]["output"] += output_tok
-            by_model[model]["cache_creation_tokens"] += cache_create
-            by_model[model]["cache_read_tokens"] += cache_read
-            by_model[model]["cost_usd"] = round(by_model[model]["cost_usd"] + costs.total_cost_usd, 6)
-            by_model[model]["input_cost_usd"] = round(by_model[model]["input_cost_usd"] + costs.input_cost_usd, 6)
-            by_model[model]["cache_creation_cost_usd"] = round(
-                by_model[model]["cache_creation_cost_usd"] + costs.cache_creation_cost_usd, 6
-            )
-            by_model[model]["cache_read_cost_usd"] = round(
-                by_model[model]["cache_read_cost_usd"] + costs.cache_read_cost_usd, 6
-            )
-            by_model[model]["output_cost_usd"] = round(by_model[model]["output_cost_usd"] + costs.output_cost_usd, 6)
-            by_model[model]["invocations"] += invocations
+    acc = _DayTotals()
+    for task_id in sorted(figures):
+        acc.add(figures[task_id])
 
     payload: dict[str, Any] = {
         "date": day,
         "project": project,
-        "rcs_shipped": sorted(rcs_seen),
+        "rcs_shipped": sorted(acc.rcs_seen),
+        "task_ids": sorted(figures),
         "totals": {
-            "input_tokens": total_input,
-            "output_tokens": total_output,
-            "cache_creation_tokens": total_cache_create,
-            "cache_read_tokens": total_cache_read,
-            "cost_usd": round(total_cost_accumulator, 6),
-            "input_cost_usd": round(total_input_cost, 6),
-            "cache_creation_cost_usd": round(total_cache_create_cost, 6),
-            "cache_read_cost_usd": round(total_cache_read_cost, 6),
-            "output_cost_usd": round(total_output_cost, 6),
-            "invocations": total_invocations,
-            "uncaptured_tasks": total_uncaptured,
+            "input_tokens": acc.input,
+            "output_tokens": acc.output,
+            "cache_creation_tokens": acc.cache_create,
+            "cache_read_tokens": acc.cache_read,
+            "cost_usd": round(acc.cost, 6),
+            "input_cost_usd": round(acc.input_cost, 6),
+            "cache_creation_cost_usd": round(acc.cache_create_cost, 6),
+            "cache_read_cost_usd": round(acc.cache_read_cost, 6),
+            "output_cost_usd": round(acc.output_cost, 6),
+            "invocations": acc.invocations,
+            "uncaptured_tasks": acc.uncaptured,
         },
-        "by_agent": by_agent,
-        "by_model": by_model,
+        "by_agent": acc.by_agent,
+        "by_model": acc.by_model,
+        FIGURES_KEY: {task_id: _rounded_contribution(figures[task_id]) for task_id in sorted(figures)},
     }
+    queries = merge_query_counts(figures[task_id].get("codegraph_queries") for task_id in sorted(figures))
+    if queries is not None:
+        payload["codegraph_queries"] = queries
+    _add_unpriced_models(payload, acc.unpriced)
 
     usage_daily_dir.mkdir(parents=True, exist_ok=True)
-    out_path = usage_daily_dir / f"{day}.json"
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"[aggregate_tokens] Daily roll-up written: {out_path}", file=sys.stderr)
     return out_path
@@ -804,9 +1011,10 @@ def main() -> None:
 
     ``--project NAME`` with at least one of ``--rc VERSION``, ``--day DATE`` or
     ``--all`` (``--kanban-root`` overrides the root). Exit codes: 0 success,
-    warnings possibly on stderr; 1 the kanban root or project directory is
-    missing, or ``--day`` is not YYYY-MM-DD; 2 usage error (argparse,
-    including none of --rc/--day/--all).
+    warnings possibly on stderr; 1 the project directory is missing, or
+    ``--day`` is not YYYY-MM-DD; 2 usage error (argparse, including none of
+    --rc/--day/--all, or no kanban root named -- one line naming
+    ``--kanban-root``).
     """
     parser = argparse.ArgumentParser(
         description=("Aggregate per-task token usage into per-RC and per-day roll-ups."),
@@ -826,7 +1034,8 @@ def main() -> None:
     parser.add_argument(
         "--day",
         metavar="YYYY-MM-DD",
-        help="Produce a per-day roll-up for the named UTC day.",
+        action="append",
+        help="Produce a per-day roll-up for the named UTC day; repeat it for more days.",
     )
     parser.add_argument(
         "--all",
@@ -845,7 +1054,14 @@ def main() -> None:
     if not args.rc and not args.day and not args.all_rollups:
         parser.error("at least one of --rc, --day, or --all is required")
 
-    kanban_root = resolve_kanban_root(args.kanban_root, home_default=True)
+    try:
+        kanban_root = resolve_kanban_root(args.kanban_root)
+    except RuntimeError:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): with no root named there
+        # is no task data to read and nowhere to write a rollup; a usage error,
+        # one line naming --kanban-root, exit 2.
+        # CENSUS-ANCHOR: aggregate-tokens-no-root-01
+        parser.exit(2, no_root_line(parser.prog))
     project = args.project
 
     project_dir = kanban_root / "projects" / project
@@ -885,8 +1101,8 @@ def main() -> None:
     else:
         if args.rc:
             build_rc_rollup(project, args.rc, records, pricing, usage_rc_dir)
-        if args.day:
-            build_day_rollup(project, args.day, records, pricing, usage_daily_dir)
+        for day in args.day or []:
+            build_day_rollup(project, day, records, pricing, usage_daily_dir)
 
     # Emit the aggregated legacy-fallback warning once, after all rollups complete.
     _emit_legacy_fallback_warning(legacy_count)

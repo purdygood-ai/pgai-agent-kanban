@@ -69,6 +69,21 @@ This file covers the stamp behaviours listed below:
     committed VERSION, clears the previous deposit's VERSION_DETAIL either
     way, and narrates the VERSION it wrote.
 
+14. **Advisory reads the project's lane** — With a project registered with a
+    branch prefix and a remote, upgrade.sh's latest-published-tag advisory
+    names the prefixed tag on that remote's ``<prefix>main`` and never a bare
+    tag of another lane, and reports no gap when HEAD is at that tag.
+
+15. **Released-tag lookup from a linked worktree** — ``get_latest_released_tag``
+    and ``get_kanban_version``'s tag tier in ``dashboard/lib/version.sh`` give
+    the same answer from a linked worktree (whose ``.git`` is a file) as from
+    its main checkout, and a path with no ``.git``, or a ``.git`` file naming
+    no repository, yields an empty answer with exit status 0. Their Python
+    twins in ``pgai_agent_kanban/lib/released_version.py`` --
+    ``latest_released_tag``, ``kanban_version``'s tag tier and
+    ``dashboard_repo_root`` -- accept the same two forms of ``.git`` and give
+    the same answers.
+
 FIXTURE DESIGN
 --------------
 Tests (1), (2), and (4) require a real git repository with tags and commits.
@@ -109,7 +124,9 @@ import pytest
 from tests.unit.shell_harness import run_bash
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
-from tests.fixtures.upgrade_sandbox import seed_provider_home_rule
+from tests.fixtures.upgrade_sandbox import copy_scripts_lib, seed_provider_home_rule
+
+from pgai_agent_kanban.lib import released_version
 
 
 @pytest.fixture(autouse=True)
@@ -134,20 +151,7 @@ _LIB_DIR = _SCRIPTS_DIR / "lib"
 _VERSION_STAMP_SH = _LIB_DIR / "version_stamp.sh"
 _STATUS_RIGHT_SH = _SCRIPTS_DIR / "dashboard" / "status-right.sh"
 _REAL_UPGRADE_SH = _SCRIPTS_DIR / "upgrade.sh"
-_REAL_ARGPARSE_SH = _LIB_DIR / "argparse.sh"
-_REAL_ENV_BOOTSTRAP_SH = _LIB_DIR / "env_bootstrap.sh"
-_REAL_INI_PARSER_SH = _LIB_DIR / "ini_parser.sh"
-_REAL_PROJECT_PATHS_SH = _LIB_DIR / "project_paths.sh"
-_REAL_GIT_REMOTE_DEFAULT_SH = _LIB_DIR / "git_remote_default.sh"
-_REAL_ERROR_CONTRACT_SH = _LIB_DIR / "error_contract.sh"
-_REAL_TEMP_SH = _LIB_DIR / "temp.sh"
-_REAL_VERSION_STAMP_SH = _LIB_DIR / "version_stamp.sh"
-_REAL_SUBAGENT_DEPLOY_SH = _LIB_DIR / "subagent_deploy.sh"
-_REAL_SCRIPT_COMMON_SH = _LIB_DIR / "script_common.sh"
-_REAL_CONFIG_LOADER_SH = _LIB_DIR / "config_loader.sh"
-_REAL_DEV_TREE_SH = _LIB_DIR / "dev_tree.sh"
-_REAL_PP_RUN_OPS_SH = _LIB_DIR / "pp_run_ops.sh"
-_REAL_SEMVER_SH = _LIB_DIR / "semver.sh"
+_DASHBOARD_VERSION_SH = _SCRIPTS_DIR / "dashboard" / "lib" / "version.sh"
 
 
 # ---------------------------------------------------------------------------
@@ -484,11 +488,11 @@ def _build_advisory_sandbox(tmp_path: pathlib.Path) -> dict[str, pathlib.Path]:
 def _populate_upgrade_sandbox(kanban_root: pathlib.Path, dev_tree: pathlib.Path) -> None:
     """Lay down the minimum an upgrade.sh run needs in an installed root and a dev tree.
 
-    The installed root gets the real upgrade.sh and its libs under
-    ``scripts/`` plus a ``kanban.cfg`` naming the dev tree.  The dev tree
-    gets the real upgrade.sh, its libs, the shared version_stamp.sh
-    helper, the dashboard version lib, and stubs for every path the
-    deposit loop walks.  Neither directory is touched beyond that, so the
+    The installed root gets the real upgrade.sh and the whole
+    ``scripts/lib/`` plus a ``kanban.cfg`` naming the dev tree.  The dev
+    tree gets the real upgrade.sh, the whole ``scripts/lib/`` (the shared
+    version_stamp.sh helper among it), the dashboard version lib, and stubs
+    for every path the deposit loop walks.  Neither directory is touched beyond that, so the
     caller decides whether the dev tree is a git checkout and what VERSION
     either side holds.
     """
@@ -497,22 +501,7 @@ def _populate_upgrade_sandbox(kanban_root: pathlib.Path, dev_tree: pathlib.Path)
     installed_lib = installed_scripts / "lib"
     installed_lib.mkdir(parents=True)
 
-    for lib_src in [
-        _REAL_ARGPARSE_SH,
-        _REAL_ENV_BOOTSTRAP_SH,
-        _REAL_INI_PARSER_SH,
-        _REAL_PROJECT_PATHS_SH,
-        _REAL_GIT_REMOTE_DEFAULT_SH,
-        _REAL_ERROR_CONTRACT_SH,
-        _REAL_TEMP_SH,
-        _REAL_SCRIPT_COMMON_SH,
-        _REAL_CONFIG_LOADER_SH,
-        _REAL_DEV_TREE_SH,
-        _REAL_PP_RUN_OPS_SH,
-        _REAL_SEMVER_SH,
-    ]:
-        if lib_src.exists():
-            shutil.copy2(lib_src, installed_lib / lib_src.name)
+    copy_scripts_lib(installed_lib)
 
     installed_upgrade = installed_scripts / "upgrade.sh"
     shutil.copy2(_REAL_UPGRADE_SH, installed_upgrade)
@@ -541,31 +530,9 @@ def _populate_upgrade_sandbox(kanban_root: pathlib.Path, dev_tree: pathlib.Path)
     shutil.copy2(_REAL_UPGRADE_SH, dev_upgrade)
     dev_upgrade.chmod(0o755)
 
-    for lib_src in [
-        _REAL_ARGPARSE_SH,
-        _REAL_ENV_BOOTSTRAP_SH,
-        _REAL_INI_PARSER_SH,
-        _REAL_PROJECT_PATHS_SH,
-        _REAL_GIT_REMOTE_DEFAULT_SH,
-        _REAL_ERROR_CONTRACT_SH,
-        _REAL_TEMP_SH,
-        _REAL_SCRIPT_COMMON_SH,
-        _REAL_CONFIG_LOADER_SH,
-        _REAL_DEV_TREE_SH,
-        _REAL_PP_RUN_OPS_SH,
-        _REAL_SEMVER_SH,
-    ]:
-        if lib_src.exists():
-            shutil.copy2(lib_src, dev_lib / lib_src.name)
-
-    # Copy the shared version_stamp.sh helper so the dev-tree upgrade.sh can source it.
-    if _REAL_VERSION_STAMP_SH.exists():
-        shutil.copy2(_REAL_VERSION_STAMP_SH, dev_lib / _REAL_VERSION_STAMP_SH.name)
-
-    # Copy the shared subagent_deploy.sh helper so the dev-tree upgrade.sh can
-    # source it (required — the provider-agent deploy step fails loud if absent).
-    if _REAL_SUBAGENT_DEPLOY_SH.exists():
-        shutil.copy2(_REAL_SUBAGENT_DEPLOY_SH, dev_lib / _REAL_SUBAGENT_DEPLOY_SH.name)
+    # The whole scripts/lib/, version_stamp.sh and subagent_deploy.sh among it
+    # (the provider-agent deploy step fails loud without the latter).
+    copy_scripts_lib(dev_lib)
     seed_provider_home_rule(dev_tree / "team")
 
     # Copy the version.sh dashboard lib so get_latest_released_tag is available.
@@ -726,8 +693,10 @@ def test_status_bar_renderer_shows_clean_version_from_VERSION_file(
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
 
-    # Ensure no describe suffix leaked through.
-    assert "-g" not in output.split(clean_version)[-1].split("\n")[0], (
+    # Ensure no describe suffix leaked through. Only stdout is the bar: this
+    # bare root has no installed helpers, so stderr names the missing ones,
+    # and those paths are no part of the version segment.
+    assert "-g" not in result.stdout.split(clean_version)[-1].split("\n")[0], (
         f"status-right.sh output must not show a git describe suffix after the clean version.\n" f"output: {output!r}"
     )
 
@@ -1276,4 +1245,252 @@ def test_upgrade_from_non_git_tree_copies_committed_version_and_clears_stale_det
     )
     assert "VERSION updated" in combined, (
         f"upgrade.sh must narrate the VERSION it wrote.\n" f"stdout:\n{result.stdout}\n\nstderr:\n{result.stderr}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 14: the advisory reads the project's own release lane
+# ---------------------------------------------------------------------------
+
+
+def _build_prefixed_advisory_sandbox(tmp_path: pathlib.Path, *, past_the_tag: bool) -> dict[str, pathlib.Path]:
+    """An installed root registering a project with ``branch_prefix = ai_`` and
+    remote ``upstream``, and a dev tree holding two release lanes.
+
+    The dev tree carries ``v1.0.0`` merged into ``origin/main`` (another lane)
+    and ``ai_v1.2.0`` merged into ``upstream/ai_main`` (the project's lane),
+    with HEAD at ``ai_v1.2.0`` or, with *past_the_tag*, one commit past it.
+    Every remote ref is written locally with update-ref; nothing is fetched.
+    """
+    kanban_root = tmp_path / "kanban_root"
+    dev_tree = tmp_path / "dev_tree"
+    pgai_temp = tmp_path / "pgai_temp"
+    for directory in (kanban_root, dev_tree, pgai_temp):
+        directory.mkdir()
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(dev_tree), *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    _git("init", "-b", "ai_main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test Fixture")
+    _git("commit", "--allow-empty", "-m", "Other lane release")
+    _git("tag", "v1.0.0")
+    _git("update-ref", "refs/remotes/origin/main", _git("rev-parse", "HEAD"))
+    _git("commit", "--allow-empty", "-m", "Project lane release")
+    _git("tag", "ai_v1.2.0")
+    _git("update-ref", "refs/remotes/upstream/ai_main", _git("rev-parse", "HEAD"))
+
+    _populate_upgrade_sandbox(kanban_root, dev_tree)
+    if past_the_tag:
+        (dev_tree / "b.txt").write_text("polish\n", encoding="utf-8")
+        _git("add", "b.txt")
+        _git("commit", "-m", "Polish commit past tag")
+    (kanban_root / "VERSION").write_text("v1.0.0\n", encoding="utf-8")
+    (kanban_root / "projects.cfg").write_text("[project:lane-proj]\npriority=1\n", encoding="utf-8")
+    project_dir = kanban_root / "projects" / "lane-proj"
+    project_dir.mkdir(parents=True)
+    (project_dir / "project.cfg").write_text(
+        "[project]\nproject_name = lane-proj\nbranch_prefix = ai_\ngit_remote_name = upstream\n",
+        encoding="utf-8",
+    )
+    return {"kanban_root": kanban_root, "dev_tree": dev_tree, "pgai_temp": pgai_temp}
+
+
+@pytest.mark.skipif(
+    not _REAL_UPGRADE_SH.exists(),
+    reason=f"Real upgrade.sh not found at {_REAL_UPGRADE_SH}",
+)
+@pytest.mark.parametrize(
+    ("past_the_tag", "expected_advisory"),
+    [
+        (True, "latest published tag is ai_v1.2.0"),
+        (False, None),
+    ],
+    ids=["past-the-prefixed-tag", "at-the-prefixed-tag"],
+)
+def test_divergence_advisory_reads_the_projects_remote_and_branch_prefix(
+    tmp_path: pathlib.Path, past_the_tag: bool, expected_advisory: str | None
+) -> None:
+    """The advisory compares against the project's own lane, not origin/main's bare tags.
+
+    Past the prefixed tag it names ``ai_v1.2.0``; at that tag there is no gap,
+    so it prints nothing -- and it never names the other lane's ``v1.0.0``.
+    """
+    sandbox = _build_prefixed_advisory_sandbox(tmp_path, past_the_tag=past_the_tag)
+
+    result = _run_sandboxed_upgrade(sandbox, tmp_path, [])
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 0, f"upgrade.sh failed (exit {result.returncode}).\n{combined}"
+    assert "latest published tag is v1.0.0" not in combined, f"the advisory named another lane's tag\n{combined}"
+    if expected_advisory is None:
+        assert "latest published tag" not in combined, f"no gap exists at the tag, yet one was reported\n{combined}"
+    else:
+        assert expected_advisory in combined, f"expected {expected_advisory!r} in the upgrade output\n{combined}"
+
+
+# ---------------------------------------------------------------------------
+# Test 15: released-tag lookup from a linked worktree
+# ---------------------------------------------------------------------------
+
+
+def _build_repo_with_linked_worktree(tmp_path: pathlib.Path) -> dict[str, pathlib.Path]:
+    """A main checkout with released tags on both lanes, and a linked worktree of it.
+
+    The one commit carries ``v1.1.0`` (merged into ``origin/main``) and
+    ``ai_v1.2.0`` (merged into ``origin/ai_main``); both remote-tracking refs
+    are written locally with ``update-ref``. The linked worktree sits outside
+    the main checkout, so its ``.git`` is a file naming the gitdir.
+    """
+    repo = _make_git_repo(tmp_path, "main_checkout")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    _git_cmd(repo, "add", "a.txt")
+    _git_cmd(repo, "commit", "-m", "Released commit")
+    _git_cmd(repo, "tag", "v1.1.0")
+    _git_cmd(repo, "tag", "ai_v1.2.0")
+    sha = _git_cmd(repo, "rev-parse", "HEAD")
+    _git_cmd(repo, "update-ref", "refs/remotes/origin/main", sha)
+    _git_cmd(repo, "update-ref", "refs/remotes/origin/ai_main", sha)
+
+    worktree = tmp_path / "linked_worktree"
+    _git_cmd(repo, "worktree", "add", "-b", "task-branch", str(worktree))
+    assert (repo / ".git").is_dir(), "fixture: the main checkout's .git must be a directory"
+    assert (worktree / ".git").is_file(), "fixture: the linked worktree's .git must be a file"
+    return {"main_checkout": repo, "linked_worktree": worktree}
+
+
+@pytest.mark.parametrize("checkout", ["main_checkout", "linked_worktree"])
+@pytest.mark.parametrize(
+    ("remote", "prefix", "expected"),
+    [("origin", "ai_", "v1.2.0"), ("origin", "", "v1.1.0")],
+    ids=["prefixed-lane", "bare-lane"],
+)
+def test_latest_released_tag_reads_a_linked_worktree_like_its_main_checkout(
+    tmp_path: pathlib.Path, checkout: str, remote: str, prefix: str, expected: str
+) -> None:
+    """get_latest_released_tag returns the lane's merged tag from either form of ``.git``."""
+    repo_root = _build_repo_with_linked_worktree(tmp_path)[checkout]
+
+    result = run_bash(
+        tmp_path,
+        f"set -euo pipefail; source '{_DASHBOARD_VERSION_SH!s}'; "
+        f"get_latest_released_tag '{repo_root!s}' '{remote}' '{prefix}'",
+    )
+
+    assert result.returncode == 0, f"get_latest_released_tag exited non-zero: {result.stderr}"
+    assert result.stdout.strip() == expected, (
+        f"{checkout}: expected {expected!r} on {remote}/{prefix}main, got {result.stdout.strip()!r}\n"
+        f"stderr:\n{result.stderr}"
+    )
+
+
+@pytest.mark.parametrize("checkout", ["main_checkout", "linked_worktree"])
+def test_kanban_version_tag_tier_runs_for_a_linked_worktree(tmp_path: pathlib.Path, checkout: str) -> None:
+    """With no VERSION file, get_kanban_version's tag tier answers from either form of ``.git``.
+
+    project_paths.sh is not sourced, so the tier reads the default remote and
+    no prefix: the bare ``v1.1.0`` on ``origin/main``, never the tier-4 value.
+    """
+    repo_root = _build_repo_with_linked_worktree(tmp_path)[checkout]
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+
+    result = run_bash(
+        tmp_path,
+        f"set -euo pipefail; source '{_DASHBOARD_VERSION_SH!s}'; "
+        f"get_kanban_version '{kanban_root!s}' '{repo_root!s}' 'v0.0.9'",
+    )
+
+    assert result.returncode == 0, f"get_kanban_version exited non-zero: {result.stderr}"
+    assert result.stdout.strip() == "v1.1.0", (
+        f"{checkout}: the tag tier must answer v1.1.0, got {result.stdout.strip()!r}\nstderr:\n{result.stderr}"
+    )
+
+
+@pytest.mark.parametrize("dot_git", ["absent", "dangling-file"])
+def test_released_tag_lookup_without_a_repository_is_empty_and_succeeds(tmp_path: pathlib.Path, dot_git: str) -> None:
+    """No ``.git``, or a ``.git`` file naming no repository: empty tag, tier 4 answers, exit 0."""
+    repo_root = tmp_path / "not_a_repo"
+    repo_root.mkdir()
+    if dot_git == "dangling-file":
+        (repo_root / ".git").write_text(f"gitdir: {tmp_path / 'missing_gitdir'}\n", encoding="utf-8")
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+
+    result = run_bash(
+        tmp_path,
+        f"set -euo pipefail; source '{_DASHBOARD_VERSION_SH!s}'; "
+        f"printf 'tag=[%s]\\n' \"$(get_latest_released_tag '{repo_root!s}' origin ai_)\"; "
+        f"printf 'version=[%s]\\n' \"$(get_kanban_version '{kanban_root!s}' '{repo_root!s}' 'v0.0.9')\"",
+    )
+
+    assert result.returncode == 0, f"lookup failed the caller (exit {result.returncode}): {result.stderr}"
+    assert "tag=[]" in result.stdout, f"expected an empty tag, got:\n{result.stdout}"
+    assert "version=[v0.0.9]" in result.stdout, f"expected the tier-4 value, got:\n{result.stdout}"
+
+
+@pytest.mark.parametrize("checkout", ["main_checkout", "linked_worktree"])
+@pytest.mark.parametrize(
+    ("remote", "prefix", "expected"),
+    [("origin", "ai_", "v1.2.0"), ("origin", "", "v1.1.0")],
+    ids=["prefixed-lane", "bare-lane"],
+)
+def test_python_latest_released_tag_reads_a_linked_worktree_like_its_main_checkout(
+    tmp_path: pathlib.Path, checkout: str, remote: str, prefix: str, expected: str
+) -> None:
+    """latest_released_tag answers what get_latest_released_tag answers, from either form of ``.git``."""
+    repo_root = _build_repo_with_linked_worktree(tmp_path)[checkout]
+
+    assert released_version.latest_released_tag(repo_root, remote, prefix) == expected, (
+        f"{checkout}: expected {expected!r} on {remote}/{prefix}main"
+    )
+
+
+@pytest.mark.parametrize("checkout", ["main_checkout", "linked_worktree"])
+def test_python_kanban_version_tag_tier_runs_for_a_linked_worktree(tmp_path: pathlib.Path, checkout: str) -> None:
+    """With no VERSION file and no framework project.cfg, the tag tier answers the bare ``v1.1.0``."""
+    repo_root = _build_repo_with_linked_worktree(tmp_path)[checkout]
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+
+    assert released_version.kanban_version(kanban_root, repo_root, "v0.0.9") == "v1.1.0", (
+        f"{checkout}: the tag tier must answer v1.1.0, never the tier-4 value"
+    )
+
+
+@pytest.mark.parametrize("dot_git", ["absent", "dangling-file"])
+def test_python_released_tag_lookup_without_a_repository_is_empty(tmp_path: pathlib.Path, dot_git: str) -> None:
+    """No ``.git``, or a ``.git`` file naming no repository: an empty tag, no exception, tier 4 answers."""
+    repo_root = tmp_path / "not_a_repo"
+    repo_root.mkdir()
+    if dot_git == "dangling-file":
+        (repo_root / ".git").write_text(f"gitdir: {tmp_path / 'missing_gitdir'}\n", encoding="utf-8")
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+
+    assert released_version.latest_released_tag(repo_root, "origin", "ai_") == ""
+    assert released_version.kanban_version(kanban_root, repo_root, "v0.0.9") == "v0.0.9"
+
+
+@pytest.mark.parametrize("checkout", ["main_checkout", "linked_worktree"])
+def test_dashboard_repo_root_finds_a_linked_worktree_like_its_main_checkout(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, checkout: str
+) -> None:
+    """A tree installed inside either form of checkout resolves to that checkout's root.
+
+    The module is pointed at a path under ``<checkout>/nested/team/``, so the
+    walk up from ``nested/team/scripts/dashboard`` meets the checkout's
+    ``.git`` -- a directory in the main checkout, a file in the linked
+    worktree. The extra ``nested`` level keeps the no-repository fallback
+    (the directory above ``team/``) distinct from the checkout root.
+    """
+    repo_root = _build_repo_with_linked_worktree(tmp_path)[checkout]
+    module_path = repo_root / "nested" / "team" / "pgai_agent_kanban" / "lib" / "released_version.py"
+    monkeypatch.setattr(released_version, "__file__", str(module_path))
+
+    assert released_version.dashboard_repo_root() == repo_root.resolve(), (
+        f"{checkout}: expected the walk to stop at {repo_root}"
     )

@@ -29,6 +29,19 @@ test signals the stub wake and asserts:
 Scenarios: SIGTERM and SIGHUP with a provider that dies on SIGTERM, and
 SIGTERM with a provider that ignores it (the SIGKILL-after-grace path).
 
+A second, smaller stub -- script_common.sh and the same trap lines around a
+``sleep`` loop -- checks the exit status: 143, 130 and 129 for SIGTERM,
+SIGINT and SIGHUP with the cleanup run, while a normal exit, an ``exit N``
+and a failing command under ``set -e`` keep their own status, and the usage
+hook (CLEANUP_ON_EXIT_USAGE_HOOK) runs once, before the pre-hook, handed the
+same status. Each waits on
+a marker file the stub writes once its traps are in place, never on a fixed
+sleep. The signalled stubs start with the default disposition for INT, TERM
+and HUP whatever the test process inherited (a suite launched as a background
+job inherits SIGINT ignored, which bash cannot trap), and their verdict rests
+on the stub's own loop: a stub that keeps looping after the signal failed to
+act on it, however slowly the host schedules it.
+
 Every process a scenario starts is owned by the test: the stub wake runs in
 its own session and the provider group's id is written to a file the moment
 it is known; teardown SIGKILLs both groups whether or not the assertions
@@ -43,6 +56,7 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -62,16 +76,38 @@ _KILL_GRACE_SECONDS = 3
 _STARTUP_TIMEOUT = 30
 _EXIT_TIMEOUT = 4 * _KILL_GRACE_SECONDS + 30
 
+# The sleep-loop stub appends a line to its tick file after every pass of its
+# loop. A trapped signal ends the loop within the pass in flight, so this many
+# passes after the signal mean the stub did not act on it.
+_PASSES_PROVING_THE_SIGNAL_WAS_NOT_ACTED_ON = 3
+# A backstop for a stub that neither exits nor makes progress: the host stopped
+# running it altogether. It only bounds the test; it is never reached while the
+# stub is scheduled at all, however slowly.
+_NO_PROGRESS_BACKSTOP_SECONDS = 600
+
+# Exec the stub with the default disposition for the signals the tests send.
+# A signal ignored on entry cannot be trapped by a non-interactive bash, and a
+# test process started as a background job (as the gated runner starts each
+# suite) inherits SIGINT ignored.
+_EXEC_WITH_DEFAULT_SIGNALS = (
+    "import os, signal, sys\n"
+    "for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
+    "    signal.signal(s, signal.SIG_DFL)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
 
 def _bootstrap_trap_lines() -> str:
     """The exit-trap installation lines exactly as wake_bootstrap.sh writes them.
 
     The EXIT registration goes through lib/exit_trap.sh (``exit_trap_add
-    cleanup_on_exit``) and the signal traps are plain ``trap cleanup_on_exit``
-    lines; both are taken, with the helper they need sourced first.
+    cleanup_on_exit``) and each signal trap is a ``trap 'cleanup_on_exit
+    <SIG>' <SIGNAL>`` line; all are taken, with the helper they need sourced
+    first.
     """
     text = _BOOTSTRAP.read_text(encoding="utf-8")
-    lines = re.findall(r"^(?:trap cleanup_on_exit .*|exit_trap_add cleanup_on_exit)$", text, re.M)
+    lines = re.findall(r"^\s*(?:trap\s+['\"]?cleanup_on_exit\b.*|exit_trap_add\s+cleanup_on_exit)\s*$", text, re.M)
+    lines = [line.strip() for line in lines]
     assert any(
         line.startswith("exit_trap_add") for line in lines
     ), f"no 'exit_trap_add cleanup_on_exit' line found in {_BOOTSTRAP}"
@@ -208,6 +244,7 @@ def test_exit_signal_stops_the_provider_group_before_the_lock_is_released(
 
         os.kill(wake.pid, sig)
         stdout, stderr = wake.communicate(timeout=_EXIT_TIMEOUT)
+        assert wake.returncode == 128 + sig, f"a wake ended by {sig.name} exits 128+{int(sig)}\n{stderr}"
 
         survivors = _group_members(provider_pgid) + _marker_processes(marker)
         assert not survivors, f"processes of the provider group survived {sig.name} on the wake: {survivors}\n{stderr}"
@@ -230,3 +267,158 @@ def test_exit_signal_stops_the_provider_group_before_the_lock_is_released(
             _killpg(provider_pgid)
         if wake.poll() is None:
             wake.communicate(timeout=10)
+
+
+def _sleep_loop_wake(work: pathlib.Path, body: str) -> pathlib.Path:
+    """A stub wake: script_common.sh and wake_bootstrap.sh's real trap lines, then *body*.
+
+    The cleanup's pre-hook appends the status it will exit with to
+    ``cleanup_ran``; ``ready`` is written once the traps are in place.
+    """
+    script = work / "sleep-loop-wake.sh"
+    script.write_text(
+        f"""set -euo pipefail
+source {str(_LIB_DIR / 'script_common.sh')!r}
+{_bootstrap_trap_lines()}
+_record_cleanup() {{ echo "$1" >> {str(work / 'cleanup_ran')!r}; }}
+CLEANUP_ON_EXIT_PRE_HOOK=_record_cleanup
+: > {str(work / 'ready')!r}
+{body}
+""",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _passes(ticks: pathlib.Path) -> int:
+    """How many loop passes the sleep-loop stub has recorded in *ticks*."""
+    try:
+        return len(ticks.read_text(encoding="utf-8").splitlines())
+    except FileNotFoundError:
+        return 0
+
+
+def _wait_for_ready_or_exit(wake: subprocess.Popen, ready: pathlib.Path) -> None:
+    """Return once *ready* exists or the stub exited; fail only if the host never ran it."""
+    started = time.monotonic()
+    while not ready.exists() and wake.poll() is None:
+        if time.monotonic() - started > _NO_PROGRESS_BACKSTOP_SECONDS:
+            pytest.fail(
+                f"the stub wake made no progress for {_NO_PROGRESS_BACKSTOP_SECONDS}s before setting its traps: "
+                "the host did not run it, which says nothing about the trap"
+            )
+        time.sleep(0.05)
+
+
+def _wait_for_exit_or_proof_it_ignored(wake: subprocess.Popen, ticks: pathlib.Path, sig: signal.Signals) -> str:
+    """Wait for the signalled stub to exit and return its stderr.
+
+    Fails when the stub's loop keeps passing after the signal -- the signal was
+    not acted on -- which no amount of host load produces. The wall-clock bound
+    applies only while the loop makes no progress at all.
+    """
+    at_signal = _passes(ticks)
+    last_seen, last_progress = at_signal, time.monotonic()
+    while wake.poll() is None:
+        seen = _passes(ticks)
+        if seen - at_signal >= _PASSES_PROVING_THE_SIGNAL_WAS_NOT_ACTED_ON:
+            pytest.fail(
+                f"the stub wake ran {seen - at_signal} more loop passes after {sig.name} and is still running: "
+                f"{sig.name} was not acted on (a signal ignored when the wake started cannot be trapped)"
+            )
+        if seen != last_seen:
+            last_seen, last_progress = seen, time.monotonic()
+        elif time.monotonic() - last_progress > _NO_PROGRESS_BACKSTOP_SECONDS:
+            pytest.fail(
+                f"the stub wake neither exited nor made progress for {_NO_PROGRESS_BACKSTOP_SECONDS}s after "
+                f"{sig.name}: the host did not run it, which says nothing about the trap"
+            )
+        time.sleep(0.05)
+    return wake.communicate()[1]
+
+
+@pytest.mark.parametrize(
+    "sig",
+    [signal.SIGTERM, signal.SIGINT, signal.SIGHUP],
+    ids=["sigterm-exits-143", "sigint-exits-130", "sighup-exits-129"],
+)
+def test_a_wake_ended_by_a_signal_exits_128_plus_its_number_after_cleanup(
+    tmp_path: pathlib.Path, sig: signal.Signals
+) -> None:
+    ticks = tmp_path / "ticks"
+    script = _sleep_loop_wake(tmp_path, f"while :; do sleep 1; echo pass >> {str(ticks)!r}; done")
+    wake = subprocess.Popen(
+        [sys.executable, "-c", _EXEC_WITH_DEFAULT_SIGNALS, "bash", str(script)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_ready_or_exit(wake, tmp_path / "ready")
+        assert (tmp_path / "ready").exists(), f"the stub wake never set its traps; rc={wake.poll()}"
+
+        os.kill(wake.pid, sig)
+        stderr = _wait_for_exit_or_proof_it_ignored(wake, ticks, sig)
+
+        expected = 128 + int(sig)
+        assert wake.returncode == expected, f"{sig.name} must end the wake with {expected}\n{stderr}"
+        ran = (tmp_path / "cleanup_ran").read_text(encoding="utf-8").split()
+        assert ran and set(ran) == {str(expected)}, f"the cleanup must run, handed {expected}; recorded {ran}"
+    finally:
+        _killpg(wake.pid)
+        if wake.poll() is None:
+            wake.communicate(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [("exit 0", 0), ("exit 3", 3), ("false", 1), ("true", 0)],
+    ids=["normal-exit", "explicit-exit-status", "failing-command-under-set-e", "falls-off-the-end"],
+)
+def test_a_wake_that_exits_on_its_own_keeps_its_own_status(tmp_path: pathlib.Path, body: str, expected: int) -> None:
+    script = _sleep_loop_wake(tmp_path, body)
+    done = subprocess.run(["bash", str(script)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    assert done.returncode == expected, done.stderr
+    ran = (tmp_path / "cleanup_ran").read_text(encoding="utf-8").split()
+    assert ran == [str(expected)], f"the EXIT-trap cleanup runs once, handed {expected}; recorded {ran}"
+
+
+def test_the_usage_hook_runs_once_before_the_pre_hook_handed_the_signal_status(tmp_path: pathlib.Path) -> None:
+    order = tmp_path / "order"
+    ticks = tmp_path / "ticks"
+    script = _sleep_loop_wake(
+        tmp_path,
+        f"""_record_usage() {{ echo "usage $1" >> {str(order)!r}; }}
+_record_cleanup_order() {{ echo "pre-hook $1" >> {str(order)!r}; }}
+CLEANUP_ON_EXIT_USAGE_HOOK=_record_usage
+CLEANUP_ON_EXIT_PRE_HOOK=_record_cleanup_order
+: > {str(tmp_path / 'hooks-set')!r}
+while :; do sleep 1; echo pass >> {str(ticks)!r}; done""",
+    )
+    wake = subprocess.Popen(
+        [sys.executable, "-c", _EXEC_WITH_DEFAULT_SIGNALS, "bash", str(script)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_ready_or_exit(wake, tmp_path / "hooks-set")
+        assert (tmp_path / "hooks-set").exists(), f"the stub wake never set its hooks; rc={wake.poll()}"
+
+        os.kill(wake.pid, signal.SIGTERM)
+        stderr = _wait_for_exit_or_proof_it_ignored(wake, ticks, signal.SIGTERM)
+
+        assert wake.returncode == 143, stderr
+        lines = order.read_text(encoding="utf-8").splitlines()
+        assert lines[:2] == ["usage 143", "pre-hook 143"], lines
+        assert lines.count("usage 143") == 1, f"the EXIT trap's re-entry must not run the usage hook again: {lines}"
+    finally:
+        _killpg(wake.pid)
+        if wake.poll() is None:
+            wake.communicate(timeout=10)
+

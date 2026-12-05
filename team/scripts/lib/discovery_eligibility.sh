@@ -38,10 +38,19 @@ if declare -F _disc_list_all_eligible_requirements >/dev/null 2>&1; then
     return 0
 fi
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_DISC_ELIG_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_ELIG_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_ELIG_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_ELIG_LIB_DIR}/path_builtins.sh"
+path_dirname_into _DISC_ELIG_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+    source "${_DISC_ELIG_LIB_DIR}/pp_run_ops.sh"
 fi
+unset _DISC_ELIG_LIB_DIR
 
 # _disc_list_all_eligible_requirements <dir> <last_released> [max_minor] [max_major] [max_patch] [version_semantics]
 #
@@ -54,8 +63,13 @@ fi
 #     - Ceiling-blocked files carry a structured suffix so the shell caller
 #       can emit the documented rejection log line and continue iterating:
 #         ":ceiling-blocked:<version>:<component>:<value>:<ceiling_name>:<ceiling_value>"
-#     - Auto-sentinel files carry ":auto" suffix.
-#     - Items with non-semver Target Version are logged and skipped.
+#     - Auto-sentinel files (Target Version auto / next-patch) carry ":auto".
+#     - A file whose Target Version names no version takes its file name's
+#       and carries ":from-name:<version>".
+#     - A file whose dotted Target Version is not written vX.Y.Z (0.2.0)
+#       carries ":normalize:<version>", the vX.Y.Z form to write back.
+#     - A file not yet handed to PM whose dotted Target Version differs from
+#       its file name's carries ":version-mismatch:<section>:<name>".
 #
 #   label / none (testing-only and any future label-version plugin)
 #     - Every unhandled item in requirements/ is eligible; no semver parse,

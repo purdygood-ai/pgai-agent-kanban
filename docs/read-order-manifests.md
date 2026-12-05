@@ -180,13 +180,18 @@ Its contract is short:
    degradation happened. The fallback exists so a broken manifest
    cannot leave an agent with no governance at all; the log line exists
    so nobody mistakes the fallback for the manifest working.
-3. **Splice the per-project README line** in after whichever entry
-   resolved to the kanban root's `README.md`, when the active project
-   has a README of its own that is not the same file.
-4. **Join the result, in manifest order,** into the sentence the wake
+3. **Join the result, in manifest order,** into the sentence the wake
    prompt embeds after "read the governance stack: ". The last entry is
    phrased "your role file at ..." when it is in fact the role file,
    which every shipped manifest puts last.
+4. **Append the per-project README** after that last entry, as
+   ", then your project README at ...", when the active project has a
+   README of its own that is not the same file as the kanban root's.
+5. **List the same files** in the caller's `_wd_governance_stack_files`
+   array, in the same order: the resolved manifest files (or the
+   fallback list), then the project README's absolute path when step 4
+   added it. The array never changes the sentence; it is what the stack
+   file is written from.
 
 The consequences for a maintainer are the ones that matter:
 
@@ -196,6 +201,42 @@ The consequences for a maintainer are the ones that matter:
   change.** Nothing in `wake_governance_composer.sh` needs to be touched.
 - **The composer never refuses.** There is no manifest error that stops
   a wake. The worst case is the fallback list plus a log line.
+
+### The stack file
+
+With `kanban.cfg` `[providers] stack_in_system_prompt = true` and the Claude
+provider, each dispatch writes the composer's file list to one file, which the
+CLI puts in the role agent's system prompt:
+
+```
+<task dir>/logs/governance-stack.md
+```
+
+It holds every stack file's contents in reading order, each preceded by a line
+`# File: <absolute path>`, the project README last. A file whose contents do
+not end in a newline gets one, so each header starts its own line. For a
+CODER on a registered project it reads (example paths, contents elided):
+
+```
+# File: /home/op/pgai_agent_kanban/DIRECTIVES.md
+...
+# File: /home/op/pgai_agent_kanban/OVERVIEW.md
+...
+# File: /home/op/pgai_agent_kanban/SOP-core.md
+...
+# File: /home/op/pgai_agent_kanban/README.md
+...
+# File: /home/op/pgai_agent_kanban/roles/CODER.md
+...
+# File: /home/op/pgai_agent_kanban/projects/my-app/README.md
+...
+```
+
+Each dispatch replaces the file atomically. When one of the files cannot be
+read, or the stack file cannot be written, none is left behind and the dispatch goes ahead
+as with the key `false`, the agent reading the stack itself. With the key
+`false` no stack file is written. The key, the flag and the fallback are in
+[OPERATIONS.md](OPERATIONS.md), "The governance stack in the system prompt".
 
 ---
 
@@ -207,7 +248,7 @@ section, one key per role:
 
 ```
 [governance]
-budget_bytes_coder = 61440
+budget_bytes_coder = 86016
 ```
 
 The shipped defaults and the reasoning behind each number are
@@ -217,7 +258,7 @@ reference for every key. A live install reads its own `kanban.cfg`.
 **Units are bytes, always.** Never KB, never a mixed value. The
 comments in `kanban.cfg_example` state a rough KB equivalent for human
 readers, but the key's value is an exact byte count —
-`budget_bytes_coder = 61440` is 60KB expressed the only way the lint
+`budget_bytes_coder = 86016` is 84KB expressed the only way the lint
 will read it.
 
 **A missing key is not an error.** A role with no `budget_bytes_<role>`
@@ -235,8 +276,8 @@ itself — sums the bytes, and prints one row per role. Run it on demand:
 team/scripts/lint_governance_byte_budgets.sh [--kanban-cfg PATH] [--verbose]
 ```
 
-It is not wired into the gated test runners. It is a maintainer's verb,
-run when you want to know where the rulebook stands.
+Both gated test runners also run it, against `kanban.cfg_example`, and it
+never fails them.
 
 Example output (illustrative; the figures depend on the tree you run it
 against):

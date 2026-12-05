@@ -40,8 +40,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 # else runs: no kanban root is resolved and no argument is read as data.
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve script dir ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -93,14 +94,22 @@ done
 source "${SCRIPT_DIR}/../lib/config_loader.sh"
 config_startup_prelude "$KANBAN_ROOT"
 # Source config — INI format (kanban.cfg) replaces legacy config.cfg
-# read_ini available via project_paths.sh (sourced above).
+# read_ini_into and the load scope are ini_parser.sh's, which config_loader.sh
+# (sourced above) makes sure of. The environment wins: a colour set
+# non-empty there is kept and that key is not read. Every read below answers
+# from one load scope on kanban.cfg: one awk for the file.
 if [[ -f "$KANBAN_ROOT/kanban.cfg" ]]; then
-    export PGAI_DASHBOARD_COLOR_DONE="${PGAI_DASHBOARD_COLOR_DONE:-$(read_ini "$KANBAN_ROOT/kanban.cfg" dashboard color_done green)}"
-    export PGAI_DASHBOARD_COLOR_WORKING="${PGAI_DASHBOARD_COLOR_WORKING:-$(read_ini "$KANBAN_ROOT/kanban.cfg" dashboard color_working yellow)}"
-    export PGAI_DASHBOARD_COLOR_BLOCKED="${PGAI_DASHBOARD_COLOR_BLOCKED:-$(read_ini "$KANBAN_ROOT/kanban.cfg" dashboard color_blocked red)}"
-    export PGAI_DASHBOARD_COLOR_LABEL="${PGAI_DASHBOARD_COLOR_LABEL:-$(read_ini "$KANBAN_ROOT/kanban.cfg" dashboard color_label cyan)}"
+    _kanban_cfg="$KANBAN_ROOT/kanban.cfg"
+    ini_scope_open "$_kanban_cfg"
+    [[ -n "${PGAI_DASHBOARD_COLOR_DONE:-}" ]] || read_ini_into PGAI_DASHBOARD_COLOR_DONE "$_kanban_cfg" dashboard color_done green
+    [[ -n "${PGAI_DASHBOARD_COLOR_WORKING:-}" ]] || read_ini_into PGAI_DASHBOARD_COLOR_WORKING "$_kanban_cfg" dashboard color_working yellow
+    [[ -n "${PGAI_DASHBOARD_COLOR_BLOCKED:-}" ]] || read_ini_into PGAI_DASHBOARD_COLOR_BLOCKED "$_kanban_cfg" dashboard color_blocked red
+    [[ -n "${PGAI_DASHBOARD_COLOR_LABEL:-}" ]] || read_ini_into PGAI_DASHBOARD_COLOR_LABEL "$_kanban_cfg" dashboard color_label cyan
+    export PGAI_DASHBOARD_COLOR_DONE PGAI_DASHBOARD_COLOR_WORKING PGAI_DASHBOARD_COLOR_BLOCKED PGAI_DASHBOARD_COLOR_LABEL
     DASHBOARD_ROWS_PER_COLUMN="$(config_dashboard_rows_per_column "$KANBAN_ROOT/kanban.cfg")"
     export DASHBOARD_ROWS_PER_COLUMN
+    ini_scope_close "$_kanban_cfg"
+    unset _kanban_cfg
 fi
 export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 
@@ -152,42 +161,13 @@ WAITING="$(get_val WAITING_COUNT 0)"
 BACKLOG="$(get_val BACKLOG_COUNT 0)"
 
 # --- Progress bar ---
-# Bar is 20 chars wide. Use block/empty chars or #/. for dumb terminals.
-BAR_WIDTH=20
-if [[ "$TOTAL" -gt 0 ]]; then
-  FILLED=$(( DONE * BAR_WIDTH / TOTAL ))
-  PCT=$(( DONE * 100 / TOTAL ))
-else
-  FILLED=0
-  PCT=0
-fi
-EMPTY=$(( BAR_WIDTH - FILLED ))
+# 20 chars wide; block/empty chars, or #/. for dumb terminals
+# (progress_bar_into, lib/dashboard_common.sh).
+progress_bar_into BAR PCT "$DONE" "$TOTAL"
 
-if [[ "$USE_COLOR" == "true" ]]; then
-  FILLED_CHAR=$'\xe2\x96\x88'   # UTF-8: U+2588 FULL BLOCK
-  EMPTY_CHAR=$'\xe2\x96\x91'    # UTF-8: U+2591 LIGHT SHADE
-else
-  FILLED_CHAR="#"
-  EMPTY_CHAR="."
-fi
-
-BAR=""
-for (( i=0; i<FILLED; i++ )); do BAR="${BAR}${FILLED_CHAR}"; done
-for (( i=0; i<EMPTY; i++ ));  do BAR="${BAR}${EMPTY_CHAR}"; done
-
-# --- Compact mode: single-line format ---
+# --- Compact mode: single-line format (lib/dashboard_common.sh) ---
 if [[ "$COMPACT_MODE" == "true" ]]; then
-  local_detail="${DONE}/${TOTAL} done"
-  if [[ "$WORKING" -gt 0 ]]; then
-    local_detail="${local_detail}, ${WORKING} working"
-  fi
-  if [[ "$BLOCKED" -gt 0 ]]; then
-    local_detail="${local_detail}, ${BLOCKED} blocked"
-  fi
-  printf '%sProgress:%s %s%s%s %d%%  (%s)\n' \
-    "$C_LABL" "$RESET" \
-    "$C_DONE" "$BAR" "$RESET" \
-    "$PCT" "$local_detail"
+  progress_compact_line "$TOTAL" "$DONE" "$WORKING" "$BLOCKED"
   exit 0
 fi
 
@@ -217,10 +197,12 @@ for i in 1 2 3 4 5; do
   fi
   HAS_DONE=true
 
-  # Abbreviate task ID: strip leading prefix fields, keep the slug.
+  # Abbreviate task ID to its whole slug: strip the role, date and
+  # sequence fields (ROLE-YYYYMMDD-NNN-) and keep everything after them,
+  # so a slug of several words, order-endpoint, keeps every word. An id
+  # with no slug after those three fields is shown whole.
   short_id="$task_id"
-  # Try to extract slug: everything after the 3rd hyphen-group
-  slug="$(echo "$task_id" | sed 's/^[^-]*-[^-]*-[^-]*-[^-]*-//')"
+  slug="$(echo "$task_id" | sed 's/^[^-]*-[^-]*-[^-]*-//')"
   [[ -n "$slug" ]] && short_id="$slug"
 
   if [[ "$USE_COLOR" == "true" ]]; then
@@ -262,5 +244,7 @@ for i in 1 2 3 4 5; do
 done
 
 if [[ "$HAS_SHIPPED" == "false" ]]; then
-  printf '%s(no tags yet)%s\n' "$C_DIM" "$RESET"
+  # LAST_SHIPPED_NOTE (data.sh) says why the project's dev tree was not read.
+  shipped_note="$(get_val "LAST_SHIPPED_NOTE" "")"
+  printf '%s(%s)%s\n' "$C_DIM" "${shipped_note:-no tags yet}" "$RESET"
 fi

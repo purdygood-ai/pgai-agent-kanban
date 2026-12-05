@@ -8,8 +8,9 @@ where they disagree.
 
 For kanban.cfg the three views are:
 
-* the keys the code READS from kanban.cfg -- every ``read_ini`` call against
-  kanban.cfg and every ``config_get`` call in the shipped shell code, plus
+* the keys the code READS from kanban.cfg -- every ``read_ini`` and
+  ``read_ini_quoted`` call against kanban.cfg and every ``config_get`` call
+  in the shipped shell code, plus
   every Python read call site whose path names kanban.cfg, plus every call
   of the shared tier resolver (``pp_resolve_tiered_cfg_value`` /
   ``resolve_tiered_cfg_value``), which reads project.cfg then kanban.cfg;
@@ -34,7 +35,10 @@ Finding kinds:
     ``kanban.cfg_example`` does not scaffold, so a fresh install's kanban.cfg
     never shows the operator the setting exists. A key the Key Registry
     comment marks ``DEPRECATED`` is exempt: it is read only as a fallback
-    for an old spelling and is deliberately not scaffolded.
+    for an old spelling and is deliberately not scaffolded. So is a key in
+    ``_CONFIG_LOADER_RETIRED_KEYS``, here and for
+    ``project_cfg_read_not_scaffolded``: its readers only narrate that it is
+    retired, and no template may carry it.
 ``example_not_read``
     A key ``kanban.cfg_example`` scaffolds that no code reads, so an operator
     who edits it changes nothing.
@@ -57,8 +61,10 @@ Finding kinds:
     ``Inherits: ... > X``) differs from the Key Registry default. A registry
     default of ``N/A`` is not compared. ``empty``, ``unset``, ``absent`` and
     ``blank`` read as the empty value; a trailing parenthetical or sentence
-    is cut; a block shared by several keys (``Default: a 13, b 34``) is read
-    per key.
+    is cut; a comma-separated list of single-token items is kept whole, with
+    or without blanks after its commas (``Default: a.md, b/*`` equals
+    ``a.md,b/*``); a block shared by several keys (``Default: a 13, b 34``)
+    is read per key.
 ``wrong_section``
     A key, active or commented, that a template carries only under a
     section other than the one its reader looks in. Reported instead of the
@@ -69,8 +75,10 @@ Finding kinds:
     shows the value in force, so an example override there misleads.
 ``read_but_unconsumed``
     A key whose every read is ``export VAR="$(read_ini ...)"`` (or the same
-    with ``_pp_read_cfg_key``/``config_get``/``pp_resolve_tiered_cfg_value``)
-    where no scanned code mentions VAR anywhere but the export line itself.
+    with ``read_ini_quoted``/``_pp_read_cfg_key``/``config_get``/
+    ``pp_resolve_tiered_cfg_value``),
+    or ``_config_loader_env_first VAR ...``, where no scanned code mentions
+    VAR anywhere but the export line itself.
 ``project_cfg_render_failed``
     The ``create_project`` text could not be rendered, so the comparisons
     against it did not run.
@@ -96,6 +104,12 @@ Shell (``*.sh``; comment lines skipped, backslash continuations joined):
   SECTION is one kanban.cfg uses (a section of the example or the registry)
   or is itself a variable, and as project.cfg when SECTION is one only
   project.cfg uses.
+* ``read_ini_quoted FILE SECTION KEY [DEFAULT]`` (ini_parser.sh, read_ini
+  keeping a quoted value whole): as for ``read_ini``.
+* ``read_ini_into VAR FILE SECTION KEY [DEFAULT]`` (ini_parser.sh) and
+  ``_config_loader_env_first VAR FILE SECTION KEY DEFAULT`` (config_loader.sh,
+  whose read's use is exporting VAR): FILE, SECTION and KEY as for
+  ``read_ini``.
 * ``_pp_read_cfg_key FILE SECTION KEY [DEFAULT]`` -- project_paths.sh's
   project.cfg reader, never kanban.cfg.
 * ``config_get SECTION KEY [DEFAULT]`` -- always kanban.cfg.
@@ -257,6 +271,8 @@ EXAMPLE_REL = "kanban.cfg_example"
 REGISTRY_REL = "team/scripts/lib/config_loader.sh"
 SELF_REL = "team/scripts/lint_config_key_coverage.py"
 REGISTRY_ARRAY = "_CONFIG_LOADER_KNOWN_KEYS"
+# Keys nothing reads for a value any more; see the read_not_scaffolded kind.
+RETIRED_ARRAY = "_CONFIG_LOADER_RETIRED_KEYS"
 
 # The project.cfg template, its Key Registry, and the create_project
 # generator that renders a new project's project.cfg from it.
@@ -296,9 +312,15 @@ _OTHER_FILE_RE = re.compile(r"manifest|workflow", re.IGNORECASE)
 _PROJECT_CFG_NAME_RE = re.compile(r"project[._]cfg", re.IGNORECASE)
 
 # Readers taking read_ini's own arguments: FILE SECTION KEY [DEFAULT].
+# read_ini_quoted (ini_parser.sh) is read_ini keeping a quoted value whole.
 # _pp_read_cfg_key (project_paths.sh) is the project.cfg reader by contract.
-_READ_INI_RE = re.compile(r"(?<![\w-])(read_ini|_pp_read_cfg_key)\s+(?!\()")
+_READ_INI_RE = re.compile(r"(?<![\w-])(read_ini_quoted|read_ini|_pp_read_cfg_key)\s+(?!\()")
 _PROJECT_CFG_READERS = frozenset({"_pp_read_cfg_key"})
+# Readers whose first argument names the variable they set: VAR FILE SECTION
+# KEY [DEFAULT]. _config_loader_env_first also exports VAR, so on a line of
+# its own its read's only use is that export.
+_READ_INTO_RE = re.compile(r"(?<![\w-])(read_ini_into|_config_loader_env_first)\s+(?!\()")
+_EXPORTING_READERS = frozenset({"_config_loader_env_first"})
 _CONFIG_GET_RE = re.compile(r"(?<![\w-])config_get\s+(?!\()")
 # The shared tier resolver (project_paths.sh): [--flags] KANBAN_ROOT
 # PROJECT_ROOT SECTION KEY [DEFAULT]; it reads project.cfg, then kanban.cfg.
@@ -353,7 +375,14 @@ _SHIPPED_RE = re.compile(r"\bShipped\s+value\s*:", re.IGNORECASE)
 _NO_DEFAULT_RE = re.compile(r"\bNo\s+in-code\s+default\b", re.IGNORECASE)
 _INHERITS_RE = re.compile(r"\bInherits\b\s*:?\s*(.*)$", re.IGNORECASE)
 # Where a stated default's value ends: a parenthetical, a clause, a sentence.
-_DEFAULT_END_RE = re.compile(r"\s+\(|;\s|\.\s|,\s|\s+(?:—|--)\s|\s{2,}")
+# A ", " ends it too, unless what precedes the other breaks is a list.
+_LIST_END = r"\s+\(|;\s|\.\s|\s+(?:—|--)\s|\s{2,}"
+_LIST_END_RE = re.compile(_LIST_END)
+_DEFAULT_END_RE = re.compile(_LIST_END + r"|,\s")
+# A comma-separated list of single-token items, blanks after the commas
+# optional ("CHANGELOG.md, release-notes/*"). An item of two or more words
+# ("3, the value shipped") is prose, so the value ends at its comma.
+_LIST_DEFAULT_RE = re.compile(r"[^\s,]+(?:\s*,\s*[^\s,]+)+")
 # Spellings of "no value" in a stated default.
 _EMPTY_DEFAULTS = frozenset({"empty", "unset", "absent", "blank", "nothing", '""', "''"})
 
@@ -476,16 +505,40 @@ def example_section_lines(path: Path) -> dict[str, int]:
     return sections
 
 
-def _registry_array_span(lines: list[str]) -> tuple[int, int]:
-    """Return the 0-based ``[start, end]`` line span of the registry array, or ``(-1, -2)``."""
+def _registry_array_span(lines: list[str], array: str = REGISTRY_ARRAY) -> tuple[int, int]:
+    """Return the 0-based ``[start, end]`` line span of the bash *array*, or ``(-1, -2)``."""
     for start, line in enumerate(lines):
-        if line.lstrip().startswith(f"{REGISTRY_ARRAY}=("):
+        if line.lstrip().startswith(f"{array}=("):
             for end in range(start, len(lines)):
                 code = lines[end].split("#", 1)[0]
                 if ")" in code:
                     return start, end
             return start, len(lines) - 1
     return -1, -2
+
+
+def _array_tokens(lines: list[str], start: int, end: int) -> dict[tuple[str, str], int]:
+    """``{(section, key): line}`` for every ``section:key`` token in the array at ``[start, end]``."""
+    tokens: dict[tuple[str, str], int] = {}
+    for index in range(max(start, 0), end + 1):
+        code = lines[index].split("#", 1)[0]
+        if index == start:
+            code = code.split("(", 1)[1] if "(" in code else ""
+        code = code.split(")", 1)[0]
+        for token in code.split():
+            section, sep, key = token.partition(":")
+            if sep and section and key:
+                tokens.setdefault((section, key), index + 1)
+    return tokens
+
+
+def parse_retired_keys(path: Path) -> set[tuple[str, str]]:
+    """The ``(section, key)`` pairs in config_loader.sh's ``_CONFIG_LOADER_RETIRED_KEYS``; empty when absent."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+    return set(_array_tokens(lines, *_registry_array_span(lines, RETIRED_ARRAY)))
 
 
 def parse_registry(path: Path) -> tuple[dict[tuple[str, str], int], set[tuple[str, str]]]:
@@ -501,15 +554,7 @@ def parse_registry(path: Path) -> tuple[dict[tuple[str, str], int], set[tuple[st
     except OSError:
         return known, deprecated
     start, end = _registry_array_span(lines)
-    for index in range(max(start, 0), end + 1):
-        code = lines[index].split("#", 1)[0]
-        if index == start:
-            code = code.split("(", 1)[1] if "(" in code else ""
-        code = code.split(")", 1)[0]
-        for token in code.split():
-            section, sep, key = token.partition(":")
-            if sep and section and key:
-                known.setdefault((section, key), index + 1)
+    known.update(_array_tokens(lines, start, end))
     section = ""
     for line in lines[: max(start, 0)]:
         match = _REGISTRY_SECTION_RE.match(line)
@@ -806,6 +851,15 @@ def scan_shell(
                 kind = _file_kind(match.group(1), words[0], words[1], kanban_sections, project_sections)
                 calls.append((words[1], words[2], kind))
                 call_count += 1
+        exported_by_reader = ""
+        for match in _READ_INTO_RE.finditer(line):
+            words = shell_words(line[match.end() :], 4)
+            if len(words) == 4:
+                kind = _file_kind(match.group(1), words[1], words[2], kanban_sections, project_sections)
+                calls.append((words[2], words[3], kind))
+                call_count += 1
+                if match.group(1) in _EXPORTING_READERS:
+                    exported_by_reader = unquote(words[0])
         for match in _CONFIG_GET_RE.finditer(line):
             words = shell_words(line[match.end() :], 2)
             if len(words) == 2:
@@ -817,7 +871,7 @@ def scan_shell(
                 calls.extend(reads)
                 call_count += 1
         export_match = _EXPORT_RE.match(line)
-        export = export_match.group(1) if export_match and call_count == 1 else ""
+        export = (export_match.group(1) if export_match else exported_by_reader) if call_count == 1 else ""
         for section_word, key_word, kind in calls:
             section, key = unquote(section_word), unquote(key_word)
             if "$" not in section and "$" not in key and "`" not in section + key:
@@ -1379,11 +1433,17 @@ def normalize_default(value: str) -> str:
     Drops a leading ``(``, cuts at the first parenthetical, clause or
     sentence break, strips one layer of quotes or backticks, and reads the
     "no value" spellings (``empty``, ``unset``, ``absent``, ...) as ``""``.
+    A comma-separated list of single-token items is kept whole and written
+    without blanks after its commas, so ``a, b`` and ``a,b`` compare equal.
     """
     v = value.strip()
     if v.startswith("("):
         v = v[1:].strip()
-    v = _DEFAULT_END_RE.split(v, 1)[0].strip().rstrip(".").strip()
+    head = _LIST_END_RE.split(v, 1)[0].strip().rstrip(".").strip()
+    if _LIST_DEFAULT_RE.fullmatch(head):
+        v = ",".join(item.strip() for item in head.split(","))
+    else:
+        v = _DEFAULT_END_RE.split(v, 1)[0].strip().rstrip(".").strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'`":
         v = v[1:-1].strip()
     return "" if v.casefold() in _EMPTY_DEFAULTS else v
@@ -1696,6 +1756,7 @@ def run(root: Path) -> Result:
     example = parse_example(example_path)
     sections_at = example_section_lines(example_path)
     registry, deprecated = parse_registry(registry_path)
+    retired = parse_retired_keys(registry_path)
     candidates = set(example) | set(registry)
     kanban_sections = {s for s, _ in candidates}
     kanban_entries = _registry_entries(registry_path, REGISTRY_REL)
@@ -1776,6 +1837,8 @@ def run(root: Path) -> Result:
         first_site.setdefault((site.section, site.key), site)
     for (section, key), site in sorted(first_site.items()):
         if (section, key) in example or (section, key) in deprecated or (section, key) in kanban_misplaced:
+            continue
+        if (section, key) in retired:
             continue
         edit_line = sections_at.get(section, 1)
         where = f"under [{section}]" if section in sections_at else f"in a new [{section}] section"
@@ -1883,7 +1946,7 @@ def run(root: Path) -> Result:
         for site in project_sites:
             first_project_site.setdefault((site.section, site.key), site)
         for (section, key), site in sorted(first_project_site.items()):
-            if (section, key) in project_misplaced:
+            if (section, key) in project_misplaced or (section, key) in retired:
                 continue
             missing = []
             if (section, key) not in project_example:

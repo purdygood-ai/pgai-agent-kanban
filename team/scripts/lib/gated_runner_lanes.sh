@@ -49,15 +49,36 @@
 #       started from it afterwards inherits it. The wake bootstrap calls it
 #       so an agent can never switch coverage on.
 #
+#   gated_runner_record_file_durations <suite> <out-file>
+#       After EACH lane of a run that records durations
+#       (GATED_RUNNER_DURATIONS_DIR set), rewrites <out-file>
+#       (durations-files-<suite>.json beside the findings file) through
+#       gated_runner_durations.py: every test file with its test count and
+#       seconds, slowest first, from the reports of the lanes finished so
+#       far, every planned lane (GATED_RUNNER_LANE_NAMES) with its time or
+#       marked missing, and the seconds total. Prints its one narration
+#       line. A runner killed during a later lane so still leaves the
+#       finished lanes' files. Informational only: it never fails a run and
+#       always returns 0. Does nothing when no durations are recorded.
+#
 #   gated_runner_record_durations <suite> <out-file>
 #       After the last lane of a run that records durations
 #       (GATED_RUNNER_DURATIONS_DIR set), merges the lanes' timing reports
 #       into <out-file> (durations-<suite>.json beside the findings file)
 #       through gated_runner_durations.py, prints its one narration line and
-#       removes the lane reports. Informational only: it never fails a run
-#       and always returns 0. Does nothing when no durations are recorded.
+#       removes the lane reports and their directory. Call it after the
+#       last gated_runner_record_file_durations. Informational only: it
+#       never fails a run and always returns 0. Does nothing when no
+#       durations are recorded.
 
-_GATED_RUNNER_LANES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_GATED_RUNNER_LANES_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_GATED_RUNNER_LANES_DIR}" == "${BASH_SOURCE[0]}" ]] && _GATED_RUNNER_LANES_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_GATED_RUNNER_LANES_DIR}/path_builtins.sh"
+path_abs_dir_into _GATED_RUNNER_LANES_DIR "${BASH_SOURCE[0]}"
 
 GATED_RUNNER_LANE_NAMES=()
 GATED_RUNNER_LANE_STARTS=()
@@ -181,6 +202,16 @@ gated_runner_combine_lane_exits() {
 
 gated_runner_coverage_scrub_env() {
   unset PGAI_TESTING_COVERAGE
+}
+
+gated_runner_record_file_durations() {
+  local suite="$1" out_file="$2"
+  [[ -n "$GATED_RUNNER_DURATIONS_DIR" ]] || return 0
+  python3 "${_GATED_RUNNER_LANES_DIR}/gated_runner_durations.py" files \
+    --suite "$suite" --out "$out_file" --reports-dir "$GATED_RUNNER_DURATIONS_DIR" \
+    ${GATED_RUNNER_LANE_NAMES[@]+"${GATED_RUNNER_LANE_NAMES[@]}"} \
+    || echo "[durations] ${suite}: writing the per-file summary failed; no new per-file summary after this lane (informational only)."
+  return 0
 }
 
 gated_runner_record_durations() {

@@ -478,6 +478,7 @@ _DUAL_CHANNEL_SCENARIOS: dict[str, DualChannelCase | NotApplicable] = {
         build_args=lambda ghost, real: ["--project", ghost, "/nonexistent/intake-source-file.md"],
     ),
     "set-version-ceiling": DualChannelCase(error_key="project_resolve.not_found", extra_args=("--minor", "5")),
+    "set-integration-tests": DualChannelCase(error_key="project_resolve.not_found", extra_args=("--level", "full")),
     "switch-provider": DualChannelCase(
         error_key="switch_provider.unknown_provider",
         build_args=lambda ghost, real: ["--provider", "nobody"],
@@ -507,6 +508,19 @@ _DUAL_CHANNEL_SCENARIOS: dict[str, DualChannelCase | NotApplicable] = {
         error_key="install_skills.unknown_provider",
         build_args=lambda ghost, real: ["--provider", "matrix-unknown-provider", "--list"],
     ),
+    # install-agents.sh takes no --project; a provider outside
+    # claude|codex|all is refused dual-channel before anything is read.
+    "install-agents": DualChannelCase(
+        error_key="install_agents.unknown_provider",
+        build_args=lambda ghost, real: ["--provider", "matrix-unknown-provider", "--list"],
+    ),
+    # code-graph.sh hands --project to the code-graph module, whose builder
+    # refuses a project with no directory before reading any checkout.
+    "code-graph": DualChannelCase(error_key="codegraph_build.project_missing", extra_args=("status",)),
+    # provider-status.sh takes no --project and refuses nothing dual-channel:
+    # an unknown argument is a plain stderr line and exit 2, and a provider
+    # that is not installed or not logged in is a fact of the report.
+    "provider-status": NotApplicable(_NO_DUAL_CHANNEL.format(script="provider-status.sh")),
 }
 
 
@@ -743,6 +757,15 @@ def _idempotent_set_version_ceiling(root: pathlib.Path) -> tuple[list[str], str]
     return (["--project", "idem-svc", "--minor", "5"], "idem-svc")
 
 
+def _idempotent_set_integration_tests(root: pathlib.Path) -> tuple[list[str], str]:
+    project_dir = _register_project(root, "idem-sit")
+    (project_dir / "project.cfg").write_text(
+        "[project]\nproject_name = idem-sit\n\n[testing]\nworkers = 2\n",
+        encoding="utf-8",
+    )
+    return (["--project", "idem-sit", "--level", "full"], "idem-sit")
+
+
 def _idempotent_switch_provider(root: pathlib.Path) -> tuple[list[str], str]:
     (root / "kanban.cfg").write_text("[providers]\nactive = codex\n", encoding="utf-8")
     return (["--provider", "claude"], "")
@@ -782,6 +805,30 @@ def _idempotent_install_skills(root: pathlib.Path) -> tuple[list[str], str]:
     return (["--claude-home", str(homes / "claude"), "--codex-home", str(homes / "codex")], "")
 
 
+def _idempotent_install_agents(root: pathlib.Path) -> tuple[list[str], str]:
+    # Two agent files staged in the root, deployed into agent homes inside
+    # the root (never the runner's own HOME). A provider whose CLI binary is
+    # not on the runner's PATH is skipped on both runs.
+    staging = root / "subagents"
+    staging.mkdir()
+    (staging / "MANIFEST.txt").write_text("# fixture agents\nmatrix-a\nmatrix-b\n", encoding="utf-8")
+    for name in ("matrix-a", "matrix-b"):
+        (staging / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    homes = root / "provider-homes"
+    return (["--claude-home", str(homes / "claude"), "--codex-home", str(homes / "codex")], "")
+
+
+def _idempotent_code_graph(root: pathlib.Path) -> tuple[list[str], str]:
+    # A one-file checkout inside the root: the first question builds its
+    # graph into the project's cache, the repeat answers from it and writes
+    # nothing.
+    _register_project(root, "idem-code-graph")
+    checkout = root / "idem-checkout"
+    checkout.mkdir()
+    (checkout / "greeting.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    return (["--project", "idem-code-graph", "--root", str(checkout), "where", "greet"], "idem-code-graph")
+
+
 _IDEMPOTENT_BUILDERS: dict[str, Callable[[pathlib.Path], tuple[list[str], str]]] = {
     "halt": _idempotent_halt,
     "unhalt": _idempotent_unhalt,
@@ -796,11 +843,14 @@ _IDEMPOTENT_BUILDERS: dict[str, Callable[[pathlib.Path], tuple[list[str], str]]]
     "close": _idempotent_close,
     "wontdo": _idempotent_wontdo,
     "set-version-ceiling": _idempotent_set_version_ceiling,
+    "set-integration-tests": _idempotent_set_integration_tests,
     "switch-provider": _idempotent_switch_provider,
     "add-project": _idempotent_add_project,
     "remove-project": _idempotent_remove_project,
     "archive": _idempotent_archive,
     "install-skills": _idempotent_install_skills,
+    "install-agents": _idempotent_install_agents,
+    "code-graph": _idempotent_code_graph,
 }
 
 _RESET_VOLATILE = frozenset({"logs/reset.log"})
@@ -947,6 +997,12 @@ _REST_PARITY_SCENARIOS: dict[str, RestParityCase | NotApplicable] = {
         extra_args=("--minor", "5"),
         rest_fields={"minor": 5},
     ),
+    "set-integration-tests": RestParityCase(
+        method="POST",
+        route="/operations/set-integration-tests",
+        extra_args=("--level", "full"),
+        rest_fields={"level": "full"},
+    ),
     "switch-provider": RestParityCase(
         method="POST",
         route="/operations/switch-provider",
@@ -1022,6 +1078,28 @@ _REST_PARITY_SCENARIOS: dict[str, RestParityCase | NotApplicable] = {
         "keys, not the shell-envelope stderr this column reads. The "
         "read-parity ledger's install-skills case proves the two surfaces "
         "return one object."
+    ),
+    "install-agents": NotApplicable(
+        "GET /agents, the twin of install-agents.sh --list --json, takes no "
+        "project or other parameter, so the CLI's argument refusals have no "
+        "HTTP counterpart, and the route refuses nothing: a root with no "
+        "staged agent files lists every provider with no agents. The "
+        "read-parity ledger's install-agents case proves the two surfaces "
+        "return one object."
+    ),
+    "provider-status": NotApplicable(
+        "provider-status.sh has no dual-channel refusal to compare (see the "
+        "dual-channel column), and GET /providers takes no parameter that "
+        "could be refused. The read-parity ledger's provider-status case "
+        "proves the route body is the object provider-status.sh --json prints."
+    ),
+    "code-graph": NotApplicable(
+        "GET /projects/{name}/codegraph/status takes the project in its path, "
+        "not as the 'project' query parameter this column sends, and its "
+        "refusals answer with top-level error/message/remedy keys, not the "
+        "shell-envelope stderr this column reads. The same "
+        "codegraph_build.project_missing key on both surfaces is proved in "
+        "pgai_agent_kanban/api/tests/test_codegraph.py."
     ),
 }
 
@@ -1122,7 +1200,9 @@ def test_help_exits_zero_and_lists_exactly_its_declared_flags(verb_name: str, tm
             f"'--{flag}':\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
 
-    other_flags = _ALL_DECLARED_FLAGS - set(verb.flags)
+    # --kanban-root is the shared start-up's option (env_bootstrap.sh), which
+    # every verb accepts and lists, so no verb's help leaks it.
+    other_flags = _ALL_DECLARED_FLAGS - set(verb.flags) - {"kanban-root"}
     leaked = [f for f in sorted(other_flags) if _flag_token_re(f).search(combined)]
     assert not leaked, (
         f"{verb_name} --help lists flag(s) {leaked} that are not in its "

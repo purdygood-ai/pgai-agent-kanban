@@ -30,8 +30,8 @@
 #                          or one that does not resolve, the pane prints
 #                          "<queue_name>: empty (queue file not found)" and
 #                          exits 0; it never picks a registered project itself.
-#   --kanban-root <path>   Override the kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH
-#                          or ~/pgai_agent_kanban)
+#   --kanban-root <path>   Override the kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH,
+#                          else this install's shell-env)
 #   -h, --help             Show this help and exit
 #
 # Environment:
@@ -46,6 +46,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -65,7 +66,9 @@ source "${SCRIPT_DIR}/../lib/script_common.sh"
 # package.
 # shellcheck source=../lib/pp_run_ops.sh
 source "${SCRIPT_DIR}/../lib/pp_run_ops.sh"
-# kanban_task_id_pattern: the task-ID shape the renderer matches entries with.
+# kanban_task_id_pattern: the task-ID shape the renderer matches entries with;
+# kanban_approval_gate_id_pattern: the approval-gate ID shape, a prerequisite
+# the renderer shows as unmet until DONE, as the wake's gate does.
 # shellcheck source=../lib/task_ids.sh
 source "${SCRIPT_DIR}/../lib/task_ids.sh"
 
@@ -216,5 +219,6 @@ fi
 pp_run_ops pgai_agent_kanban.dashboard.named_queue_pane \
   "$QUEUE_FILE" "$TASKS_DIR" "$QUEUE_NAME" \
   --task-id-pattern "$(kanban_task_id_pattern)" \
+  --approval-gate-id-pattern "$(kanban_approval_gate_id_pattern)" \
   --colors "$C_LABL" "$C_BOLD" "$C_DONE" "$C_WORK" "$C_BLCK" \
            "$C_WAIT" "$C_DIM" "$C_WARN" "$RESET"

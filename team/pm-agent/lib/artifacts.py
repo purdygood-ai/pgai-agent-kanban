@@ -120,8 +120,8 @@ def get_project_path(project_name: str, kanban_root=None) -> Path:
         (``ini.project_name_rule``).
     kanban_root:
         Override for the kanban root directory. Defaults to
-        PGAI_AGENT_KANBAN_ROOT_PATH (canonical) /
-        ~/pgai_agent_kanban.
+        PGAI_AGENT_KANBAN_ROOT_PATH; with neither, the shared env.py
+        RuntimeError is raised (there is no fallback root).
 
     Returns
     -------

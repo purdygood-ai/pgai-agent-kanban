@@ -44,8 +44,11 @@ Covers:
     seeded re-entrant invocation, handing off to the real binary straight
     away rather than evaluating the boundary a second time;
   - one guarded call costs at most a handful of short-lived descendant
-    processes (never a second shim instance), observed with a live
-    process-tree watchdog while the call is in flight;
+    processes, observed with a live process-tree watchdog while the call
+    is in flight, and starts the shim exactly once, counted by a BASH_ENV
+    hook that every bash running the shim reads at start-up and that names
+    the script from /proc/$$/cmdline; a seeded re-entrant shim counts as
+    two starts;
   - the shim body itself never invokes the literal command name "git" --
     every internal use is the resolved binary variable.
   - a shim invocation whose caller is SIGKILLed (the same single-pid
@@ -72,27 +75,37 @@ Covers:
     the repository-path bound above closes that residual class without
     depending on any option enumeration.
   - a configured throwaway root that merely contains a path component
-    literally named "projects" -- at any depth, with anything other than
-    exactly one component after it -- never widens the exemption up to
-    that component's parent: a repository outside the root as configured
-    is still refused and recorded. The one shape that DOES normalise
-    upward is the framework's own per-project layout, a root of exactly
-    "<parent>/projects/<name>" with nothing after <name> AND <parent>
-    itself resolving at or below the framework's own temp root (never
-    inferred from the configured root's own text -- see
-    team/scripts/lib/temp.sh's pgai_configured_temp_root), which still
-    exempts a sibling fixture elsewhere under the same framework root
-    (see _git_boundary_guard_path_under_temp_root in
-    team/scripts/lib/git_boundary_guard.sh).
-  - the bare two-component SHAPE alone is never sufficient: a configured
-    root of exactly "/projects/<name>" -- one component below the
-    filesystem root, so naively stripping "/projects/<name>" yields the
-    EMPTY STRING -- never widens to match every absolute path on the
-    host, and a configured root sharing that same shape at a location the
-    framework never produced (an operator's own directory that merely
-    happens to end in "projects/<name>") never widens to that location's
-    parent either; both leave the comparison at the root exactly as
-    configured, un-widened.
+    literally named "projects" -- at any depth, or as exactly
+    "/projects/<name>" one component below the filesystem root, or as an
+    operator's own directory that happens to end in "projects/<name>" --
+    never widens the exemption up to that component's parent: a
+    repository outside the root as configured is still refused and
+    recorded.
+  - the fixture-local roots are three, and each exempts on its own: the
+    configured PGAI_AGENT_KANBAN_TEMP_DIR; the framework's own temp root
+    (team/scripts/lib/temp.sh's pgai_configured_temp_root, which ignores
+    that override), so a fixture beside a sandbox's repointed $S/tmp or
+    beside one project's subtree is exempt; and
+    PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT, the conftest's session scratch
+    root. A destination outside all three is refused and recorded, and a
+    blank or "/" fixture root adds no root. Every scenario here pins the
+    framework root to a folder of its own (_isolate_fixture_local_roots),
+    because every tmp_path already sits inside the real one.
+  - the other remote verbs -- ls-remote, send-pack, remote update/prune,
+    submodule update, remote show, remote add -f, remote set-head --auto,
+    archive --remote, submodule foreach carrying git pull or git push --
+    and an alias of any remote verb (from -c, from the
+    repository's config, chained, or a shell alias) are refused for a
+    non-CM role and recorded like a plain push, pass for cm, and are exempt
+    against a fixture under the throwaway root; local look-alikes (remote
+    -v, remote show -n, remote add without -f, submodule status, submodule
+    foreach carrying a local command, an alias that would shadow a git
+    command) pass.
+  - inside a child pytest session run under the guard wrapper and a
+    sandbox root, a fixture remote made with pgai_mkdtemp() or under
+    pgai_tests_temp_dir pushes with exit 0, and a refused remote verb is
+    recorded in the per-test sink the conftest names, never in the
+    evidence file the session inherited.
 """
 
 from __future__ import annotations
@@ -103,9 +116,12 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
+
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _SHIM = _TEAM_DIR / "scripts" / "wake" / "git-guard" / "git"
@@ -126,6 +142,38 @@ def _scrub_guard_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("GIT_GUARD_REAL_GIT", raising=False)
     monkeypatch.delenv("PGAI_GIT_GUARD_DEPTH", raising=False)
+
+
+_GUARD_FIXTURE_ROOT_ENV = "PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT"
+
+
+def _framework_root_env(kanban_root: pathlib.Path, framework_root: pathlib.Path) -> dict[str, str]:
+    """Writes a kanban.cfg under *kanban_root* whose [paths] names
+    *framework_root* as the framework's own temp root, and returns the
+    environment entry that makes the guard read it."""
+    kanban_root.mkdir(parents=True, exist_ok=True)
+    (kanban_root / "kanban.cfg").write_text(
+        "[paths]\n" f"tmp_root = {framework_root.parent}\n" f"tmp_subdir = {framework_root.name}\n",
+        encoding="utf-8",
+    )
+    return {"PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root)}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fixture_local_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    """The guard treats three roots as fixture-local: the temp-root
+    override, the framework's own configured temp root, and the conftest's
+    session scratch root. Under a test run every tmp_path sits inside the
+    last two, so a scenario that places a repository "outside the root"
+    under tmp_path would be exempt for a reason it never set up. Pinning
+    the framework root to a folder of its own under tmp_path, and clearing
+    the session scratch root, leaves each scenario's own
+    PGAI_AGENT_KANBAN_TEMP_DIR as the only root it did not choose
+    explicitly."""
+    monkeypatch.delenv(_GUARD_FIXTURE_ROOT_ENV, raising=False)
+    env = _framework_root_env(tmp_path / "_framework_cfg_root", tmp_path / "_framework_temp_root")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
 
 
 def _proc_ppid(pid: int) -> int | None:
@@ -496,23 +544,24 @@ def test_push_outside_root_still_refused_when_root_has_projects_component_at_dep
     assert origin_refs_after == origin_refs_before
 
 
-def test_push_to_sibling_of_bare_project_subtree_root_is_still_exempt(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize(
+    ("override", "fixture_dir"),
+    [
+        pytest.param("projects/myproj", "pytest/some_fixture", id="one-project-subtree"),
+        pytest.param("sandbox/tmp", "sandbox/check", id="sandbox-beside-repointed-temp-dir"),
+    ],
+)
+def test_push_under_framework_temp_root_is_exempt_whatever_the_override_names(
+    tmp_path: pathlib.Path, override: str, fixture_dir: str
 ) -> None:
-    """The framework's own per-project layout -- a configured root of
-    exactly `<framework_root>/projects/<name>`, with nothing after `<name>`
-    -- still normalises up to the framework root, so a fixture living in a
-    DIFFERENT corner of the same framework temp tree (its own pytest/
-    scratch here) remains exempt and records nothing. This is the
-    fixture-noise reduction the upward normalisation exists to preserve,
-    proved on the one shape (bare two-component "projects/<name>") the
-    anchor actually trusts."""
+    """The framework's own temp root is throwaway space whatever narrower
+    PGAI_AGENT_KANBAN_TEMP_DIR the caller sets: a fixture elsewhere under
+    it -- beside one project's subtree, or at $S/check when a sandbox
+    repoints the override to $S/tmp -- pushes unrefused, records nothing,
+    and the push lands."""
     framework_root = tmp_path / "framework_root"
-    project_root = framework_root / "projects" / "myproj"
-    project_root.mkdir(parents=True)
-    sibling_subtree = framework_root / "pytest" / "some_fixture"
-    sibling_subtree.mkdir(parents=True)
-    local, origin = _make_bare_repo_pair(sibling_subtree)
+    (framework_root / override).mkdir(parents=True)
+    local, origin = _make_bare_repo_pair(framework_root / fixture_dir)
     evidence = tmp_path / "evidence.jsonl"
 
     result = _run_shim(
@@ -520,14 +569,82 @@ def test_push_to_sibling_of_bare_project_subtree_root_is_still_exempt(
         str(local),
         "push",
         "origin",
-        "HEAD",
+        "main",
         role="coder",
         evidence_file=evidence,
-        extra_env={GIT_GUARD_THROWAWAY_ROOT_ENV: str(project_root)},
+        extra_env={
+            GIT_GUARD_THROWAWAY_ROOT_ENV: str(framework_root / override),
+            **_framework_root_env(tmp_path / "kanban_root", framework_root),
+        },
     )
 
     assert result.returncode == 0, result.stderr
     assert _read_evidence(evidence) == []
+    landed = subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "main"], capture_output=True, timeout=10)
+    assert landed.returncode == 0, "the push must have reached the bare origin"
+
+
+def test_push_under_guard_fixture_root_is_exempt(tmp_path: pathlib.Path) -> None:
+    """PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT -- the conftest's session
+    scratch root -- is fixture-local on its own, with neither the override
+    nor the framework root containing it."""
+    session_scratch = tmp_path / "session_scratch"
+    (tmp_path / "per_test_tmp").mkdir()
+    local, _origin = _make_bare_repo_pair(session_scratch / "tmpabc")
+    evidence = tmp_path / "evidence.jsonl"
+
+    result = _run_shim(
+        "-C",
+        str(local),
+        "push",
+        "origin",
+        "main",
+        role="coder",
+        evidence_file=evidence,
+        extra_env={
+            GIT_GUARD_THROWAWAY_ROOT_ENV: str(tmp_path / "per_test_tmp"),
+            _GUARD_FIXTURE_ROOT_ENV: str(session_scratch),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _read_evidence(evidence) == []
+
+
+@pytest.mark.parametrize("fixture_root", ["", "   ", "/"], ids=["empty", "blank", "filesystem-root"])
+def test_push_outside_every_fixture_local_root_is_refused_and_recorded(
+    tmp_path: pathlib.Path, fixture_root: str
+) -> None:
+    """A destination outside the override, the framework root and the
+    fixture root is refused with one evidence record and no ref moved --
+    and a blank or "/" fixture root adds no root at all."""
+    framework_root = tmp_path / "framework_root"
+    (framework_root / "sandbox" / "tmp").mkdir(parents=True)
+    local, origin = _make_bare_repo_pair(tmp_path / "outside" / "check")
+    evidence = tmp_path / "evidence.jsonl"
+
+    result = _run_shim(
+        "-C",
+        str(local),
+        "push",
+        "origin",
+        "main",
+        role="coder",
+        evidence_file=evidence,
+        extra_env={
+            GIT_GUARD_THROWAWAY_ROOT_ENV: str(framework_root / "sandbox" / "tmp"),
+            _GUARD_FIXTURE_ROOT_ENV: fixture_root,
+            **_framework_root_env(tmp_path / "kanban_root", framework_root),
+        },
+    )
+
+    assert result.returncode != 0
+    assert "git-boundary-guard.non-cm-remote-verb" in result.stderr
+    records = _read_evidence(evidence)
+    assert len(records) == 1
+    assert records[0]["argv"][-3:] == ["push", "origin", "main"]
+    landed = subprocess.run(["git", "-C", str(origin), "rev-parse", "--verify", "main"], capture_output=True, timeout=10)
+    assert landed.returncode != 0, "a refused push must not reach the destination"
 
 
 def test_push_outside_root_still_refused_when_configured_root_is_bare_projects_name(
@@ -622,11 +739,7 @@ def test_push_outside_root_still_refused_when_projects_parent_is_not_the_framewo
     to <parent>: a repository living under <parent> but outside
     <parent>/projects/<name> stays refused and recorded, exactly as it
     would if <parent> merely happened to contain a literal "projects"
-    component. This is what distinguishes an operator's own directory
-    that coincidentally ends in "projects/<name>" (this test) from the
-    framework's own generated per-project layout (the sibling-subtree
-    test above, where <parent> genuinely does resolve under the real
-    provenance root)."""
+    component."""
     fake_kanban_root = tmp_path / "fake_kanban_root"
     fake_kanban_root.mkdir()
     real_framework_root = tmp_path / "real_framework_root"
@@ -1362,6 +1475,272 @@ def test_global_option_in_front_of_non_remote_verb_passes_through_for_every_role
     assert _read_evidence(evidence) == []
 
 
+# The remote verbs beyond fetch/pull/push, and aliases of any of them. Each
+# shape below runs against a (local, bare origin) pair OUTSIDE every
+# fixture-local root, so a guard that let it through would really reach the
+# origin; the origin's refs are checked unchanged after each refusal.
+_OUTSIDE_REMOTE_SHAPES = [
+    pytest.param(("-c", "alias.p=push", "p", "origin", "HEAD"), "git push", id="alias-of-push"),
+    pytest.param(("-c", "alias.p=-c x.y=z push", "p", "origin", "HEAD"), "git push", id="alias-with-options"),
+    pytest.param(("-c", "alias.q=p", "-c", "alias.p=push", "q", "origin", "HEAD"), "git push", id="alias-chain"),
+    pytest.param(("-c", "alias.f=!git push origin HEAD", "f"), "git push", id="shell-alias"),
+    pytest.param(("remote", "update"), "git remote update", id="remote-update"),
+    pytest.param(("remote", "prune", "origin"), "git remote prune", id="remote-prune"),
+    pytest.param(("ls-remote", "origin"), "git ls-remote", id="ls-remote"),
+    pytest.param(("ls-remote", "--exit-code", "--heads", "origin", "main"), "git ls-remote", id="ls-remote-opts"),
+    pytest.param(("send-pack", "{origin}", "main"), "git send-pack", id="send-pack"),
+    pytest.param(("submodule", "update", "--init"), "git submodule update", id="submodule-update"),
+    pytest.param(("remote", "show", "origin"), "git remote show", id="remote-show"),
+    pytest.param(("remote", "add", "-f", "upstream", "{origin}"), "git remote add -f", id="remote-add-fetch"),
+    pytest.param(("remote", "set-head", "origin", "--auto"), "git remote set-head --auto", id="remote-set-head-auto"),
+    pytest.param(("archive", "--remote={origin}", "HEAD"), "git archive --remote", id="archive-remote"),
+    pytest.param(("submodule", "foreach", "git", "pull"), "git submodule foreach git pull", id="foreach-pull"),
+    pytest.param(("submodule", "foreach", "git push"), "git submodule foreach git push", id="foreach-push"),
+]
+
+
+def _outside_pair(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """(throwaway root, local, origin): the pair sits outside the throwaway root."""
+    throwaway_root = tmp_path / "throwaway_root"
+    throwaway_root.mkdir()
+    outside_root = tmp_path / "not_the_throwaway_root"
+    outside_root.mkdir()
+    local, origin = _make_bare_repo_pair(outside_root)
+    return throwaway_root, local, origin
+
+
+def _origin_refs(origin: pathlib.Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(origin), "for-each-ref"], capture_output=True, text=True, timeout=10, check=True
+    ).stdout
+
+
+@pytest.mark.parametrize(("shape", "named_verb"), _OUTSIDE_REMOTE_SHAPES)
+def test_non_cm_role_refuses_other_remote_verbs_and_aliases(
+    tmp_path: pathlib.Path, shape: tuple[str, ...], named_verb: str
+) -> None:
+    """An aliased push, remote update/prune, ls-remote, send-pack and submodule
+    update are refused for a non-CM role and recorded exactly like a plain
+    `git push`: one evidence line carrying the argv as typed, the origin
+    untouched."""
+    throwaway_root, local, origin = _outside_pair(tmp_path)
+    args = ["-C", str(local), *(token.format(origin=origin) for token in shape)]
+    evidence = tmp_path / "evidence.jsonl"
+    before = _origin_refs(origin)
+
+    result = _run_shim(
+        *args, role="coder", evidence_file=evidence, extra_env={GIT_GUARD_THROWAWAY_ROOT_ENV: str(throwaway_root)}
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert "git-boundary-guard.non-cm-remote-verb" in result.stderr
+    assert f"invoked '{named_verb}'" in result.stderr
+    assert "remedy:" in result.stderr and "CM" in result.stderr
+    records = _read_evidence(evidence)
+    assert len(records) == 1
+    assert records[0]["role"] == "coder"
+    assert records[0]["argv"] == ["git", *args]
+    assert _origin_refs(origin) == before
+
+
+def test_refused_alias_names_the_alias(tmp_path: pathlib.Path) -> None:
+    """The refusal says which alias it resolved, so the reader sees why `git p` was refused."""
+    throwaway_root, local, _origin = _outside_pair(tmp_path)
+    result = _run_shim(
+        "-C",
+        str(local),
+        "-c",
+        "alias.p=push",
+        "p",
+        "origin",
+        "HEAD",
+        role="coder",
+        evidence_file=tmp_path / "evidence.jsonl",
+        extra_env={GIT_GUARD_THROWAWAY_ROOT_ENV: str(throwaway_root)},
+    )
+    assert "(through the alias 'p')" in result.stderr
+
+
+def test_alias_from_repository_config_is_resolved(tmp_path: pathlib.Path) -> None:
+    """An alias the repository's own config defines (`git config alias.pp push`) is refused like push."""
+    throwaway_root, local, origin = _outside_pair(tmp_path)
+    subprocess.run(["git", "-C", str(local), "config", "alias.pp", "push"], check=True, timeout=10)
+    evidence = tmp_path / "evidence.jsonl"
+    before = _origin_refs(origin)
+
+    result = _run_shim(
+        "-C",
+        str(local),
+        "pp",
+        "origin",
+        "HEAD",
+        role="coder",
+        evidence_file=evidence,
+        extra_env={GIT_GUARD_THROWAWAY_ROOT_ENV: str(throwaway_root)},
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert "invoked 'git push' (through the alias 'pp')" in result.stderr
+    assert len(_read_evidence(evidence)) == 1
+    assert _origin_refs(origin) == before
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ("-c", "alias.p=push", "p", "--dry-run"),
+        ("remote", "update"),
+        ("ls-remote", "origin"),
+        ("send-pack", "origin", "main"),
+        ("submodule", "update"),
+        ("remote", "show", "origin"),
+        ("remote", "add", "-f", "upstream", "https://example.invalid/r.git"),
+        ("remote", "set-head", "origin", "--auto"),
+        ("archive", "--remote=https://example.invalid/r.git", "HEAD"),
+        ("submodule", "foreach", "git", "pull"),
+        ("submodule", "foreach", "git push"),
+    ],
+    ids=[
+        "alias-of-push",
+        "remote-update",
+        "ls-remote",
+        "send-pack",
+        "submodule-update",
+        "remote-show",
+        "remote-add-fetch",
+        "remote-set-head-auto",
+        "archive-remote",
+        "foreach-pull",
+        "foreach-push",
+    ],
+)
+def test_cm_role_other_remote_verbs_pass_through(tmp_path: pathlib.Path, shape: tuple[str, ...]) -> None:
+    """Under role cm the same commands reach the resolved binary unchanged, as push does."""
+    stub_dir = _make_stub_git(tmp_path)
+    evidence = tmp_path / "evidence.jsonl"
+
+    result = _run_shim(*shape, role="cm", evidence_file=evidence, path_prepend_dirs=(stub_dir,))
+
+    assert result.returncode == 0, result.stderr
+    assert f"STUBGIT-INVOKED:{' '.join(shape)}" in result.stdout
+    assert _read_evidence(evidence) == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ("remote", "-v"),
+        ("remote",),
+        ("remote", "get-url", "origin"),
+        ("submodule", "status"),
+        ("-c", "alias.status=push", "status", "--short"),
+        ("-c", "alias.st=status", "st", "--short"),
+        ("remote", "show"),
+        ("remote", "show", "-n", "origin"),
+        ("submodule", "foreach", "git", "status"),
+    ],
+    ids=[
+        "remote-v",
+        "remote-bare",
+        "remote-get-url",
+        "submodule-status",
+        "alias-cannot-shadow",
+        "alias-of-local",
+        "remote-show-listing",
+        "remote-show-cached",
+        "foreach-local",
+    ],
+)
+def test_local_commands_that_look_like_remote_verbs_pass_for_every_role(
+    tmp_path: pathlib.Path, shape: tuple[str, ...]
+) -> None:
+    """`git remote -v` and the other local look-alikes run unchanged and record nothing."""
+    _throwaway_root, local, _origin = _outside_pair(tmp_path)
+    evidence = tmp_path / "evidence.jsonl"
+    args = ["-C", str(local), *shape]
+    direct = subprocess.run(["git", *args], capture_output=True, text=True, timeout=30)
+    for role in ("coder", "writer", "cm"):
+        result = _run_shim(*args, role=role, evidence_file=evidence)
+        assert result.returncode == direct.returncode, result.stderr
+        assert result.stdout == direct.stdout
+    assert _read_evidence(evidence) == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ("remote", "-v"),
+        ("remote", "show", "-n", "origin"),
+        ("remote", "add", "upstream", "https://example.invalid/r.git"),
+        ("remote", "set-head", "origin", "main"),
+        ("archive", "HEAD"),
+        ("submodule", "foreach", "git", "status"),
+    ],
+    ids=[
+        "remote-v",
+        "remote-show-cached",
+        "remote-add-without-fetch",
+        "remote-set-head-named",
+        "archive-local",
+        "foreach-local",
+    ],
+)
+def test_local_forms_of_remote_verbs_pass_for_a_non_cm_role(tmp_path: pathlib.Path, shape: tuple[str, ...]) -> None:
+    """The local forms beside the refused ones reach the resolved binary for role coder and record nothing."""
+    stub_dir = _make_stub_git(tmp_path)
+    evidence = tmp_path / "evidence.jsonl"
+
+    result = _run_shim(*shape, role="coder", evidence_file=evidence, path_prepend_dirs=(stub_dir,))
+
+    assert result.returncode == 0, result.stderr
+    assert f"STUBGIT-INVOKED:{' '.join(shape)}" in result.stdout
+    assert _read_evidence(evidence) == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ("-c", "alias.p=push", "p", "origin", "HEAD"),
+        ("ls-remote", "--exit-code", "--heads", "origin", "main"),
+        ("remote", "show", "origin"),
+        ("remote", "add", "-f", "upstream", "{origin}"),
+        ("archive", "--remote={origin}", "-o", "{archive}", "HEAD"),
+    ],
+    ids=["alias-of-push", "ls-remote", "remote-show", "remote-add-fetch", "archive-remote"],
+)
+def test_aliased_and_new_remote_verbs_into_a_fixture_under_the_root_are_exempt(
+    tmp_path: pathlib.Path, shape: tuple[str, ...]
+) -> None:
+    """The fixture-local exemption reads the expanded command: an aliased push or
+    an ls-remote against a bare repository under the throwaway root runs for real."""
+    throwaway_root = tmp_path / "throwaway_root"
+    throwaway_root.mkdir()
+    local, origin = _make_bare_repo_pair(throwaway_root)
+    subprocess.run(["git", "-C", str(local), "push", "-q", "origin", "HEAD"], check=True, timeout=30)
+    evidence = tmp_path / "evidence.jsonl"
+
+    archive = tmp_path / "archive.tar"
+    result = _run_shim(
+        "-C",
+        str(local),
+        *(token.format(origin=origin, archive=archive) for token in shape),
+        role="coder",
+        evidence_file=evidence,
+        extra_env={GIT_GUARD_THROWAWAY_ROOT_ENV: str(throwaway_root)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _read_evidence(evidence) == []
+    assert _origin_refs(origin).strip(), "the fixture origin must hold the pushed branch"
+
+
+def test_guard_header_describes_a_guard_against_mistakes() -> None:
+    """The library header says what the guard is for: catching mistakes, not stopping a bypass."""
+    header = _LIB.read_text(encoding="utf-8").split("_GIT_BOUNDARY_GUARD_LIB_DIR=", 1)[0]
+    assert "guard against MISTAKES" in header
+    assert "not a security boundary" in header
+
+
 def test_shim_resolves_stub_git_when_its_own_dir_leads_path(tmp_path: pathlib.Path) -> None:
     """The recursion guard: with the shim's own directory prepended to
     PATH ahead of the resolved git's directory (the exact arrangement the
@@ -1454,16 +1833,41 @@ def test_recursion_sentinel_skips_policy_on_seeded_reentry(tmp_path: pathlib.Pat
     assert _read_evidence(evidence) == []
 
 
-def test_process_watchdog_sees_no_second_shim_and_bounded_descendants(
-    tmp_path: pathlib.Path,
-) -> None:
-    """One guarded call costs a handful of short-lived descendant
-    processes, never a second shim: the shim's own directory sits ahead of
-    the stub on PATH, the exact wake-time arrangement that lets one
-    guarded call fork an unbounded storm if the shim ever re-invokes
-    itself, and a live /proc watchdog samples the process tree while the
-    stub sleeps so a regression that made the shim re-invoke itself would
-    show up as an extra process running from this same shim path."""
+# BASH_ENV start hook: every bash that starts running a script reads it once,
+# before the script's first line -- whether the script was started as a child
+# or by exec in the same process -- and a subshell bash forks for its own work
+# never reads it. It records the script argument from the process's own
+# /proc/$$/cmdline (the first argument after bash's own name that is not an
+# option), because $0, BASH_SOURCE and BASH_ARGV0 inside a BASH_ENV file name
+# bash or the hook itself on some bash releases (GNU bash 5.1 among them),
+# not the script. Builtins only (mapfile, printf, a redirection), so the hook
+# forks no process of its own into the descendant count.
+_BASH_START_HOOK = """\
+mapfile -d '' -t _pgai_start_argv < "/proc/$$/cmdline"
+_pgai_start_script=""
+for _pgai_start_arg in "${{_pgai_start_argv[@]:1}}"; do
+    if [[ "$_pgai_start_arg" != -* ]]; then
+        _pgai_start_script="$_pgai_start_arg"
+        break
+    fi
+done
+printf '%s\\n' "$_pgai_start_script" >> {log}
+unset _pgai_start_argv _pgai_start_arg _pgai_start_script
+"""
+
+
+def _watch_one_guarded_call(
+    tmp_path: pathlib.Path, *, extra_env: dict[str, str] | None = None
+) -> tuple[int, str, int, list[str], list[str]]:
+    """Runs one guarded `status --short` call through the shim with the
+    shim's own directory ahead of a sleeping stub git on PATH -- the exact
+    wake-time arrangement that lets one guarded call fork an unbounded
+    storm if the shim ever re-invokes itself -- while a live /proc
+    watchdog samples the process tree. Returns (exit status, stdout, the
+    most descendants seen at once, the shim starts, every bash start the
+    hook recorded). The child runs in a scrubbed environment, so neither
+    count depends on the PATH or variables of the host that launched
+    pytest."""
     stub_dir = tmp_path / "stub_bin"
     stub_dir.mkdir()
     stub_git = stub_dir / "git"
@@ -1472,14 +1876,15 @@ def test_process_watchdog_sees_no_second_shim_and_bounded_descendants(
         encoding="utf-8",
     )
     stub_git.chmod(0o755)
+    start_log = tmp_path / "bash-starts.log"
+    start_hook = tmp_path / "record-bash-start.sh"
+    start_hook.write_text(_BASH_START_HOOK.format(log=repr(str(start_log))), encoding="utf-8")
 
-    env = dict(os.environ)
-    env.pop("PGAI_AGENT_ROLE", None)
-    env.pop("PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE", None)
-    env.pop("PGAI_GIT_GUARD_DEPTH", None)
-    env.pop("GIT_GUARD_REAL_GIT", None)
-    env["PGAI_TASK_ID"] = "TEST-TASK"
-    env["PATH"] = f"{_SHIM.parent}:{stub_dir}:{env.get('PATH', '')}"
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_path_dirs=[_SHIM.parent, stub_dir],
+        extra_env={"PGAI_TASK_ID": "TEST-TASK", "BASH_ENV": str(start_hook), **(extra_env or {})},
+    )
 
     proc = subprocess.Popen(
         [str(_SHIM), "status", "--short"],
@@ -1491,15 +1896,10 @@ def test_process_watchdog_sees_no_second_shim_and_bounded_descendants(
     )
 
     max_descendants = 0
-    second_shim_hits = 0
     deadline = time.monotonic() + 10
     try:
         while proc.poll() is None and time.monotonic() < deadline:
-            pids = _descendant_pids(proc.pid)
-            max_descendants = max(max_descendants, len(pids))
-            for pid in pids:
-                if str(_SHIM) in _proc_cmdline(pid):
-                    second_shim_hits += 1
+            max_descendants = max(max_descendants, len(_descendant_pids(proc.pid)))
             time.sleep(0.02)
         stdout, _stderr = proc.communicate(timeout=10)
     finally:
@@ -1507,10 +1907,54 @@ def test_process_watchdog_sees_no_second_shim_and_bounded_descendants(
             proc.kill()
             proc.communicate(timeout=10)
 
-    assert proc.returncode == 0
+    started = start_log.read_text(encoding="utf-8").splitlines() if start_log.exists() else []
+    shim_starts = [path for path in started if path and pathlib.Path(path).resolve() == _SHIM]
+    return proc.returncode, stdout, max_descendants, shim_starts, started
+
+
+def test_process_watchdog_sees_no_second_shim_and_bounded_descendants(
+    tmp_path: pathlib.Path,
+) -> None:
+    """One guarded call costs a handful of short-lived descendant
+    processes and starts the shim once. A live /proc watchdog bounds the
+    descendants while the stub sleeps; the BASH_ENV start hook counts the
+    shim starts, so a regression that made the shim re-invoke itself shows
+    up as a second start, however short-lived."""
+    returncode, stdout, max_descendants, shim_starts, started = _watch_one_guarded_call(tmp_path)
+
+    assert returncode == 0
     assert "STUBGIT-INVOKED:status --short" in stdout
     assert max_descendants <= 3, f"observed {max_descendants} descendant processes for one guarded call"
-    assert second_shim_hits == 0, "a second shim process was observed while the guarded call was in flight"
+    assert len(shim_starts) == 1, f"the shim must start once for one guarded call; bash started: {started}"
+
+
+def test_process_watchdog_counts_a_seeded_shim_reentry_as_a_second_start(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The start count catches the defect it guards: a seeded re-entrant
+    shim -- its hand-off target execs the shim once more for the same call
+    -- is counted as two starts, so the one-start check above fails for
+    it. The re-entry goes through GIT_GUARD_REAL_GIT pointing at a
+    one-line wrapper that execs the shim again with the override aimed at
+    the stub, so the second start hands off to the stub and the call still
+    completes."""
+    reenter = tmp_path / "reenter_bin" / "git"
+    reenter.parent.mkdir()
+    reenter.write_text(
+        "#!/usr/bin/env bash\n"
+        f"export GIT_GUARD_REAL_GIT={str(tmp_path / 'stub_bin' / 'git')!r}\n"
+        f'exec {str(_SHIM)!r} "$@"\n',
+        encoding="utf-8",
+    )
+    reenter.chmod(0o755)
+
+    returncode, stdout, _max_descendants, shim_starts, started = _watch_one_guarded_call(
+        tmp_path, extra_env={"GIT_GUARD_REAL_GIT": str(reenter)}
+    )
+
+    assert returncode == 0
+    assert "STUBGIT-INVOKED:status --short" in stdout
+    assert len(shim_starts) == 2, f"a seeded re-entry must count as two shim starts; bash started: {started}"
 
 
 def test_shim_hand_off_dies_when_its_caller_is_killed_by_a_timeout(
@@ -1669,3 +2113,125 @@ def test_shim_self_corrects_when_path_resolves_to_an_unrelated_shim_copy(
     )
 
     assert result.returncode == 0, result.stderr
+
+
+# A child session's tests: fixture remotes made with the conftest's session
+# scratch helpers, pushed through whatever `git` leads PATH (the guard
+# wrapper), plus one refused push whose record must land in the per-test
+# sink. The framework root is pinned away from the session scratch through
+# CHILD_KANBAN_ROOT, so only the conftest's fixture root can exempt it.
+_CHILD_SESSION_TESTS = """\
+import os
+import pathlib
+import subprocess
+import tempfile
+
+from tests.conftest import pgai_mkdtemp
+
+
+def _git(*args, env=None):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=60, env=env)
+
+
+def _pair(base):
+    origin, local = base / "origin.git", base / "local"
+    assert _git("init", "-q", "--bare", str(origin)).returncode == 0
+    assert _git("init", "-q", "--initial-branch=main", str(local)).returncode == 0
+    assert _git("-C", str(local), "commit", "-q", "--allow-empty", "-m", "initial").returncode == 0
+    assert _git("-C", str(local), "remote", "add", "origin", str(origin)).returncode == 0
+    return local, origin
+
+
+def _guarded_push(local, *destination):
+    env = dict(os.environ, PGAI_AGENT_KANBAN_ROOT_PATH=os.environ["CHILD_KANBAN_ROOT"])
+    return _git("-C", str(local), "push", "-q", *destination, env=env)
+
+
+def test_push_into_pgai_mkdtemp_fixture():
+    local, origin = _pair(pathlib.Path(pgai_mkdtemp("-guard-fixture")))
+    result = _guarded_push(local, "origin", "main")
+    assert result.returncode == 0, result.stderr
+    assert _git("-C", str(origin), "rev-parse", "--verify", "main").returncode == 0
+
+
+def test_push_into_pgai_tests_temp_dir_fixture(pgai_tests_temp_dir):
+    local, origin = _pair(pathlib.Path(tempfile.mkdtemp(dir=pgai_tests_temp_dir)))
+    result = _guarded_push(local, "origin", "main")
+    assert result.returncode == 0, result.stderr
+    assert _git("-C", str(origin), "rev-parse", "--verify", "main").returncode == 0
+
+
+def test_refused_push_is_recorded_in_the_per_test_sink(tmp_path):
+    local, _origin = _pair(tmp_path)
+    result = _guarded_push(local, "git@example.invalid:org/repo.git", "main")
+    assert result.returncode != 0
+    assert "git-boundary-guard.non-cm-remote-verb" in result.stderr
+    sink = pathlib.Path(os.environ["PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE"])
+    assert sink != pathlib.Path(os.environ["CHILD_INHERITED_SINK"])
+    assert len(sink.read_text(encoding="utf-8").splitlines()) == 1
+"""
+
+
+def test_session_scratch_fixtures_push_and_refusals_skip_the_inherited_sink(tmp_path: pathlib.Path) -> None:
+    """A child pytest session started the way a wake starts one -- guard
+    wrapper first on PATH, a non-CM role, an inherited evidence file, and
+    a sandbox root -- pushes into fixture remotes made with pgai_mkdtemp()
+    and under pgai_tests_temp_dir with exit 0, and the one push it refuses
+    on purpose is recorded in its own per-test sink: the evidence file the
+    session inherited gains no record."""
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "tmp").mkdir(parents=True)
+    inherited_sink = sandbox / "sink.jsonl"
+    child_kanban_root = tmp_path / "child_kanban_root"
+    _framework_root_env(child_kanban_root, tmp_path / "framework_elsewhere")
+    test_dir = tmp_path / "child_tests"
+    test_dir.mkdir()
+    (test_dir / "test_child_session.py").write_text(_CHILD_SESSION_TESTS, encoding="utf-8")
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_path_dirs=(_SHIM.parent,),
+        extra_env={
+            "PYTHONPATH": str(_TEAM_DIR),
+            "KANBAN_ROOT": str(sandbox),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(sandbox),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(sandbox / "tmp"),
+            "PGAI_AGENT_ROLE": "coder",
+            "PGAI_TASK_ID": "CHILD-SESSION",
+            "PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE": str(inherited_sink),
+            "CHILD_INHERITED_SINK": str(inherited_sink),
+            "CHILD_KANBAN_ROOT": str(child_kanban_root),
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.com",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.com",
+        },
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-p",
+            "tests.conftest",
+            "--rootdir",
+            str(test_dir),
+            "-q",
+            str(test_dir / "test_child_session.py"),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=180,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "3 passed" in output, output
+    inherited = inherited_sink.read_text(encoding="utf-8") if inherited_sink.exists() else ""
+    assert inherited.strip() == "", f"the inherited evidence file gained records:\n{inherited}"

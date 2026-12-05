@@ -14,9 +14,8 @@ Registered classes
                  versions cited as history (a version cited as history is
                  label ``version-history``: the ``since vN.N``, ``added in
                  vN``, ``(vN.N.N)`` and ``vN.N.N+`` shapes); wording is not
-                 checked. This reproduces every documented exception of
-                 the lint it consolidates (``lint_comment_provenance.py``),
-                 with two deliberate behavior changes described below.
+                 checked. Suppression, token boundaries and the
+                 test-tree string-literal rule are described below.
 
   version-named-test  -- a test module or test function named for the
                  release that produced it (``test_v2_16_0_fix.py``,
@@ -85,23 +84,19 @@ Registered classes
                  other classes read; on the test tree only
                  ``operator-handle`` is reported.
 
-``lint_comment_provenance.py`` -- the lint this module's ``provenance``
-class consolidates -- and its test module are retired; this module is now
-wired into both gated runners (``run-unit-tests.sh``, ``run-integration-
-tests.sh``) via ``gated_runner_merge_findings_file``, never through the
+Both gated runners (``run-unit-tests.sh``, ``run-integration-tests.sh``)
+run this module via ``gated_runner_merge_findings_file``, never through the
 coarse ``gated_runner_run_quality_lint`` wrapper (that wrapper only records
 a finding on a non-zero exit, and this module always exits 0 -- see "Exit
 codes" below -- so wrapping it there would silently drop every finding).
 
-What changed in the move
--------------------------
-1. **Suppression is a sidecar, not an in-file marker.** The lint being
-   consolidated reads its opt-out from a comment written into the scanned
-   file itself (``# provenance-allowlist: <justification>``), which agents
-   have repeatedly satisfied by pasting the marker into a docstring —
-   turning a suppression into shipped prose, the exact litter this class
-   exists to remove. This module never reads an allowlist directive from a
-   scanned file. Suppression is by a line-level allowlist sidecar: a JSON
+Suppression, token boundaries and string-literal content
+--------------------------------------------------------
+1. **Suppression is a sidecar, not an in-file marker.** This module never
+   reads an allowlist directive from a scanned file: a marker written into
+   the file itself (a docstring, say) would turn a suppression into shipped
+   prose, the exact litter this class exists to remove. Suppression is by a
+   line-level allowlist sidecar: a JSON
    array, checked into the tree outside the scanned surface (default
    ``team/scripts/hygiene-lint-allowlist.json``, override with
    ``--sidecar PATH``), one entry per suppressed line. Each entry carries:
@@ -129,10 +124,9 @@ What changed in the move
 
    **Content-hash anchoring, and its drift behavior.** The entry key is a
    fingerprint of the flagged line's stripped text, not its line number.
-   This project has observed line-number pins go stale on nearly every
-   release that happens to touch the pinned file — an edit anywhere above
-   the pinned line shifts it, and the pin silently stops matching (or
-   worse, starts matching the wrong line). A content hash carries no
+   A line-number pin goes stale whenever an edit anywhere above the
+   pinned line shifts it, and then silently stops matching (or worse,
+   starts matching the wrong line). A content hash carries no
    position information, so inserting or removing lines elsewhere in the
    file never invalidates an entry. The trade-off is the opposite
    direction: editing the SUPPRESSED line's own text — even a whitespace
@@ -145,20 +139,19 @@ What changed in the move
    deserves it.
 
 2. **Version-shaped matchers are anchored against mid-identifier
-   embedding.** The lint being consolidated bounds each version-shaped
-   pattern with a bare ``\\b`` word boundary, which treats ``.`` as a
-   non-word character — so a version-shaped substring embedded right after
-   a dot, e.g. a dotted config filename or package name, still satisfies
-   the boundary and is misread as a citation. Every
-   version-shaped pattern in this class instead uses ``_TOKEN_LEFT_BOUNDARY``
+   embedding.** A bare ``\\b`` word boundary treats ``.`` as a non-word
+   character, so a version-shaped substring embedded right after a dot,
+   e.g. a dotted config filename or package name, would satisfy it and be
+   misread as a citation. Every
+   version-shaped pattern in this class therefore uses ``_TOKEN_LEFT_BOUNDARY``
    (a negative lookbehind excluding both word characters AND ``.``
    immediately to the left), so a version-shaped token is only a candidate
    when it starts at a genuine token boundary — whitespace, start of
    string, or punctuation other than ``.``. A real, standalone citation
    (preceded by a space, a quote, an open-paren, or nothing) is unaffected.
 
-3. **String-literal CONTENT on the test-tree surface is deliberately still
-   NOT read -- a decision, not an oversight.** The test-tree surface's
+3. **String-literal CONTENT on the test-tree surface is deliberately NOT
+   read -- a decision, not an oversight.** The test-tree surface's
    ordinary-string-literal-VALUE exemption (see "Exception 5" under the
    Test-tree surface entry below) exempts a plain string assignment,
    including one whose own text happens to read as a full comment line a
@@ -167,10 +160,9 @@ What changed in the move
    in a real ``#`` comment, and silent when it sits in a string a module
    WRITES as one (`team/tests/fixtures/dashboard_render_fixture.py`,
    `git_network_stub.py`, `installed_root.py`, `log_stub.py`, and
-   `two_project.py` all carry this shape). Two concrete problems were found
-   by actually building and running the obvious fix -- flag a string token
-   whenever one of its own physical lines, stripped of the opening
-   quote/prefix, starts with ``#`` -- before deciding against shipping it:
+   `two_project.py` all carry this shape). The obvious matcher -- flag a
+   string token whenever one of its own physical lines, stripped of the
+   opening quote/prefix, starts with ``#`` -- has two measured problems:
 
      a. **The heuristic is unreliable on this project's own Python version.**
         CPython 3.12's PEP 701 tokenizer represents an f-string (with or
@@ -186,7 +178,7 @@ What changed in the move
         own boundary.
      b. **The false-positive volume swamps the signal.** Measured against
         the full ``team/tests/`` tree, flagging every comment-shaped
-        ``tokenize.STRING`` (docstring position or not) surfaced 63 new
+        ``tokenize.STRING`` (docstring position or not) surfaces dozens of
         findings, the overwhelming majority of them a DIFFERENT, already-
         sanctioned shape: synthetic bug/priority-report markdown content
         built by operator-command and API-contract tests
@@ -200,18 +192,11 @@ What changed in the move
         regex runs, which is a materially larger project than this lint
         takes on.
 
-   Given (a) a real gap in the very shape the fix targets, and (b) a
+   Given (a) a real gap in the very shape the matcher targets, and (b) a
    false-positive rate this size on a class whose whole point is a low
-   enough noise floor that a finding is worth reading, the lint's
-   design decision is to leave string-literal CONTENT out of scope and record it
-   here rather than ship a heuristic that is simultaneously unreliable and
-   noisy. The five files' nine pre-existing citations are unaffected by
-   this decision either way (a separate bug-backlog item already tracks
-   them by name for a follow-on ticket to reword or allowlist); this
-   decision only settles
-   whether the LINT can see a future citation of the same shape, and for
-   now the answer is written down as no rather than left for the next
-   reader to rediscover by probing.
+   enough noise floor that a finding is worth reading, string-literal
+   CONTENT stays out of scope rather than being read by a heuristic that is
+   simultaneously unreliable and noisy.
 
 Path identity
 -------------
@@ -270,10 +255,10 @@ Seven scan surfaces
     literal). This class does NOT additionally read a VALUE-position
     string's own content for a comment shape (e.g. a fixture assembling a
     generated file's ``#``-prefixed header as a plain string) — see the
-    module docstring's "What changed in the move" item 3 for the two
-    concrete, measured reasons (an unreliable signal on this project's own
-    Python tokenizer, and a false-positive volume that swamped the signal)
-    a wider matcher was tried and deliberately not shipped. A
+    module docstring's "Suppression, token boundaries and string-literal content" item 3 for
+    the two measured reasons (an unreliable signal on this project's own
+    Python tokenizer, and a false-positive volume that swamps the signal)
+    a wider matcher is deliberately not used. A
     ``version-history`` match in a comment or docstring is a test value,
     not a finding, when the same version also appears in one of the
     file's own value-position string literals -- a docstring naming the
@@ -352,21 +337,30 @@ Seven scan surfaces
 
   Shipped-text surface (``--text-dirs``, default: ``team/roles/``,
     ``subagents/``, ``team/templates/``, ``team/pm-agent/``, ``docker/``,
-    plus -- only while the flag is left at its default -- the top-level
-    ``*.md`` files at the repo root except ``CHANGELOG.md``, and every
-    ``*_example`` / ``*.example`` configuration template in the git work
-    tree, tracked or untracked-but-not-ignored, outside ``team/tests/`` and
+    ``team/workflows/``, ``team/verification/``, ``team/demos/``,
+    ``team/read-order/``, ``team/briefs/`` and ``skills/``, plus -- only
+    while the flag is left at its default -- the top-level ``*.md`` files
+    at the repo root except ``CHANGELOG.md``, the top-level ``*.md`` files
+    in ``team/`` (``SOP-core.md``, ``OVERVIEW.md``, ``DIRECTIVES.md``,
+    ``TESTING.md``, ``README.md``), and every ``*_example`` / ``*.example``
+    configuration template in the git work tree, tracked or
+    untracked-but-not-ignored, outside ``team/tests/`` and
     ``release-notes/``; a root that is not a git work-tree top contributes
-    only its top-level templates) — directories whose
-    every file is shipped text an operator or an agent reads: role files,
-    the agent prompts installed as subagents, install/project/task
-    templates, the PM agent's own code and docs, and the container build
-    files. Every non-binary file is collected whatever its suffix (a
-    ``Dockerfile``, a ``crontab.example``, a ``queue-files.list``), with
-    the code surface's exclude segments (``tests``, ``test``,
-    ``fixtures``, ``__pycache__``) and ``conftest*`` skipped; a file with a
-    NUL byte in its first 8 KiB is binary and skipped. The full provenance
-    pattern set applies, with no surface-specific exemption.
+    only its top-level templates) — directories whose every file is
+    shipped text an operator or an agent reads: role files, the agent
+    prompts installed as subagents, install/project/task templates, the PM
+    agent's own code and docs, the container build files, the workflow
+    plugins, the verification scripts, the demos, the read-order manifests,
+    the briefs folder and the installed skills. Every non-binary file is
+    collected whatever its suffix (a ``Dockerfile``, a
+    ``crontab.example``, a ``queue-files.list``), with the code surface's
+    exclude segments (``tests``, ``test``, ``fixtures``, ``__pycache__``),
+    ``intake`` and ``conftest*`` skipped; a file with a NUL byte in its
+    first 8 KiB is binary and skipped. An ``intake/`` directory holds a
+    demo's sample intake documents -- bug reports, priority files and
+    requirement briefs whose IDs and versions are their content, as in a
+    project's own ``bugs/`` folder. The full provenance pattern set
+    applies, with no surface-specific exemption.
 
   Tracked-file surface (``git ls-files`` at ``--repo-root``; read only by
     the ``operator-literal`` class) — every file git tracks, of any type,
@@ -522,8 +516,7 @@ _PRIORITY_ID: re.Pattern[str] = re.compile(r"\bPRIORITY-\d+\b", re.IGNORECASE)
 # each pattern's own extra exclusion where relevant, "/"), so only a
 # genuine token boundary -- whitespace, start-of-string, or punctuation
 # other than "." -- may precede the match. See the module docstring's
-# "What changed in the move", item 2, for the proof-by-test this exists to
-# satisfy.
+# "Suppression, token boundaries and string-literal content", item 2.
 _TOKEN_LEFT_BOUNDARY = r"(?<![\w.])"
 
 _VERSION_BUNDLE: re.Pattern[str] = re.compile(
@@ -814,11 +807,9 @@ _FILE_WHITELIST: frozenset[str] = frozenset(
 
 # Self-scanning: this module's own basename is deliberately absent from
 # _FILE_WHITELIST above, so this file is a candidate on the code surface
-# exactly like any other file under team/scripts/. The class this module
-# enforces is the one class that could not previously see a violation
-# inside its own shipped prose -- a whole-file exemption meant a real
-# ledger citation here was neither reported nor deliberately retained with
-# a justification, just unseen. Its handful of documented worked-example
+# exactly like any other file under team/scripts/, so a real citation in
+# its own shipped prose is reported rather than unseen. Its handful of
+# documented worked-example
 # tokens (the ones this module's own docstring uses to explain a pattern,
 # e.g. a placeholder-shaped bug ID) are kept exactly as-is by naming them
 # individually in the sidecar allowlist, the same mechanism any other file
@@ -846,6 +837,14 @@ _CODE_EXCLUDE_SEGMENTS: frozenset[str] = frozenset({"tests", "test", "fixtures",
 # unit tests -- excluded by their own name instead of reinstating the
 # blanket "fixtures" exclusion; the sibling top-level "fixture_*" files get
 # the same treatment via _FILE_WHITELIST above.
+# Segments excluded anywhere below a SHIPPED-TEXT-surface scan directory:
+# the code surface's set plus "intake", the sample intake documents a demo
+# ships (bug reports, priority files, requirement briefs written as the
+# demo project's operator would). Their IDs and the demo project's own
+# versions are the documents' content, exactly as in a project's own
+# bugs/ and priority/ folders, which no surface scans.
+_TEXT_EXCLUDE_SEGMENTS: frozenset[str] = _CODE_EXCLUDE_SEGMENTS | {"intake"}
+
 _TEST_TREE_EXCLUDE_SEGMENTS: frozenset[str] = frozenset(
     {
         "__pycache__",
@@ -999,7 +998,12 @@ def _collect_files(
         scan_dir = target.directory
         if not scan_dir.is_dir():
             continue
-        exclude_segments = _TEST_TREE_EXCLUDE_SEGMENTS if target.test_tree_surface else _CODE_EXCLUDE_SEGMENTS
+        if target.test_tree_surface:
+            exclude_segments = _TEST_TREE_EXCLUDE_SEGMENTS
+        elif any_text_file:
+            exclude_segments = _TEXT_EXCLUDE_SEGMENTS
+        else:
+            exclude_segments = _CODE_EXCLUDE_SEGMENTS
 
         def _accept(p: Path) -> bool:
             resolved = p.resolve()
@@ -1078,6 +1082,23 @@ def _collect_repo_root_text_files(repo_root: Path) -> list[tuple[Path, bool]]:
                 continue
             seen.add(resolved)
             out.append((resolved, False))
+    return out
+
+
+def _collect_team_root_text_files(repo_root: Path) -> list[tuple[Path, bool]]:
+    """Collect the governance and guide files sitting directly in
+    *repo_root*/team -- ``SOP-core.md``, ``OVERVIEW.md``, ``DIRECTIVES.md``,
+    ``TESTING.md``, ``README.md`` and any other top-level ``*.md`` there,
+    which ``install.sh`` places at the kanban root. Non-recursive;
+    ``_FILE_WHITELIST`` names and binary files are skipped."""
+    team_dir = repo_root / "team"
+    if not team_dir.is_dir():
+        return []
+    out: list[tuple[Path, bool]] = []
+    for p in sorted(team_dir.glob("*.md")):
+        if not p.is_file() or p.name in _FILE_WHITELIST or _is_binary_file(p):
+            continue
+        out.append((p.resolve(), False))
     return out
 
 
@@ -1167,9 +1188,8 @@ def _classify_python_line_surfaces(
     This function deliberately does NOT add a span for an ordinary string
     literal's own content, however comment-shaped that content looks (a
     fixture building a generated file's ``#``-prefixed header line as a
-    plain string) -- see the module docstring's "What changed in the move"
-    item 3 for the two concrete, measured reasons this was tried and
-    reverted rather than shipped.
+    plain string) -- see the module docstring's "Suppression, token boundaries and string-literal content"
+    item 3 for the two measured reasons such a matcher is not used.
     """
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
@@ -1477,8 +1497,9 @@ class _ScanInputs:
 
 
 def _scan_provenance_class(inputs: _ScanInputs) -> list[_Finding]:
-    """The "provenance" hygiene class: reproduces lint_comment_provenance.py's
-    detection behavior (see module docstring for the two deliberate changes)."""
+    """The "provenance" hygiene class: scan every surface's files for bug,
+    priority, task and requirement IDs and versions cited as history, with
+    each surface's own exemptions (see the module docstring)."""
     findings: list[_Finding] = []
     for filepath in inputs.code_files:
         findings.extend(
@@ -2510,7 +2531,8 @@ def run_hygiene_lint(
         # The directory surfaces may already reach an example file (one
         # under team/templates/, say); each file is scanned once.
         already = {p for p, _ in text_pairs}
-        for pair in _collect_repo_root_text_files(repo_root) + _collect_example_files(repo_root, verbose=verbose):
+        root_pairs = _collect_repo_root_text_files(repo_root) + _collect_team_root_text_files(repo_root)
+        for pair in root_pairs + _collect_example_files(repo_root, verbose=verbose):
             if pair[0] not in already:
                 already.add(pair[0])
                 text_pairs.append(pair)
@@ -2571,13 +2593,21 @@ def _default_code_dirs(script_dir: Path, repo_root: Path) -> list[Path]:
 def _default_text_dirs(repo_root: Path) -> list[Path]:
     """The shipped-text surface's default directories: role files, the
     agent prompts installed as subagents, the install/project/task
-    templates, the PM agent, and the container build files."""
+    templates, the PM agent, the container build files, the workflow
+    plugins, the verification scripts, the demos, the read-order
+    manifests, the briefs folder and the installed skills."""
     return [
         repo_root / "team" / "roles",
         repo_root / "subagents",
         repo_root / "team" / "templates",
         repo_root / "team" / "pm-agent",
         repo_root / "docker",
+        repo_root / "team" / "workflows",
+        repo_root / "team" / "verification",
+        repo_root / "team" / "demos",
+        repo_root / "team" / "read-order",
+        repo_root / "team" / "briefs",
+        repo_root / "skills",
     ]
 
 
@@ -2655,9 +2685,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Shipped-text-surface directories to scan: every non-binary "
         "file, whatever its suffix, with the full pattern set enforced. "
         "Default: team/roles/, subagents/, team/templates/, "
-        "team/pm-agent/ and docker/, plus the top-level *.md files "
-        "(except CHANGELOG.md) and every *_example / *.example file "
-        "in the git work tree outside team/tests/ and release-notes/; "
+        "team/pm-agent/, docker/, team/workflows/, team/verification/, "
+        "team/demos/ (except its intake/ sample documents), "
+        "team/read-order/, team/briefs/ and skills/, plus the top-level "
+        "*.md files (except CHANGELOG.md), the team/*.md files "
+        "(team/SOP-core.md, team/OVERVIEW.md, team/DIRECTIVES.md, "
+        "team/TESTING.md, team/README.md) and every *_example / *.example "
+        "file in the git work tree outside team/tests/ and release-notes/; "
         "an explicit list scans only the directories it names.",
     )
     parser.add_argument(

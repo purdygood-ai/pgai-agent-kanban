@@ -11,8 +11,9 @@
 #   column_render_parse_args "$@"
 #       Sets, for the caller:
 #         KANBAN_ROOT     --kanban-root's value (default:
-#                         $PGAI_AGENT_KANBAN_ROOT_PATH; a trailing
-#                         --kanban-root with no value keeps the default)
+#                         $PGAI_AGENT_KANBAN_ROOT_PATH, "" when unset; a
+#                         trailing --kanban-root with no value keeps the
+#                         default)
 #         PANE_LABEL      --label's value ("" when absent)
 #         ALL_PROJECTS    "true" with --all-projects, else "false"
 #         COLUMN_TYPE     --column-type's value; when absent under
@@ -31,7 +32,9 @@
 #       driver's inline parser did. Never exits and prints nothing.
 
 column_render_parse_args() {
-    KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+    # The root is never needed to print help or an argument error, so an
+    # unset PGAI_AGENT_KANBAN_ROOT_PATH reads as "" here.
+    KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
     PANE_LABEL=""
     ALL_PROJECTS=false
     COLUMN_TYPE=""

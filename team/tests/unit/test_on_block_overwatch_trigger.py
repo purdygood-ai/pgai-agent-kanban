@@ -76,6 +76,9 @@ _STUB = textwrap.dedent("""\
     done
     prompt="" prev=""
     for a in "$@"; do [[ "$prev" == "-p" ]] && prompt="$a"; prev="$a"; done
+    # A hand-over names the prompt files: the prompt is their joined text.
+    _handover_re='"Read (.+) in full, in order, and follow it[.]"'
+    [[ "$prompt" =~ $_handover_re ]] && prompt="$(cat ${BASH_REMATCH[1]//, then / })"
     status="$(printf '%s\\n' "$prompt" | grep -oE 'Read the status at [^[:space:]]+' | head -n1 | awk '{print $NF}')"
     mode="$(cat "__MODE_FILE__")"
     if [[ -n "$status" && -f "$status" ]]; then

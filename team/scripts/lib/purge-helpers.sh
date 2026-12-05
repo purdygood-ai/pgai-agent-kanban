@@ -3,7 +3,8 @@
 # Per-category purge functions for purge-old-files.sh.
 #
 # Source this file from purge-old-files.sh (the entry point) and from unit
-# tests that exercise each function in isolation.
+# tests that exercise each function in isolation. cleanup.sh also sources it
+# for purge_log_archives, which its Step 4 runs on the debug-log archives.
 #
 # All functions write output in greppable log-tagged form:
 #   [WOULD PURGE]    <path>  (apply=false / dry-run mode)
@@ -79,6 +80,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/cm/common.sh"
 # or without the legacy CLAUDE- prefix.
 # shellcheck source=task_ids.sh
 source "$(dirname "${BASH_SOURCE[0]}")/task_ids.sh"
+# purge_shipped_bundles finds a version's release notes in the project's dev
+# tree through pp_dev_tree_path.
+if ! declare -F pp_dev_tree_path >/dev/null 2>&1; then
+    # shellcheck source=project_paths.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/project_paths.sh"
+fi
 
 # ---------------------------------------------------------------------------
 # Internal helper: _purge_read_field <file> <field_name>
@@ -370,7 +377,10 @@ purge_tasks() {
 # purge_log_archives
 # Scan <project_root>/logs/*/archive/ for rotated debug log files whose
 # mtime is older than <days> days.  Also scans $KANBAN_ROOT/logs/ for
-# purge-*.log and cleanup-*.log files beyond the threshold.
+# purge-*.log and cleanup-*.log files beyond the threshold; with
+# KANBAN_ROOT empty that second scan is skipped.  Only files inside an
+# archive/ directory one level below <project_root>/logs/ are candidates,
+# whatever directory names the root's own path holds.
 #
 # Args:
 #   $1  project_root — absolute path to the project root directory
@@ -389,8 +399,9 @@ purge_log_archives() {
 
     # --- Project-level log archives: <project_root>/logs/*/archive/ ---
     local proj_logs_dir="${project_root}/logs"
-    if [[ -d "${proj_logs_dir}" ]]; then
-        # Find files inside any archive/ subdirectory under project logs.
+    local archive_dir
+    for archive_dir in "${proj_logs_dir}"/*/archive; do
+        [[ -d "${archive_dir}" && ! -L "${archive_dir}" ]] || continue
         while IFS= read -r -d '' log_file; do
             [[ -f "${log_file}" ]] || continue
             local item_bytes
@@ -403,11 +414,11 @@ purge_log_archives() {
             fi
             count=$(( count + 1 ))
             total_bytes=$(( total_bytes + item_bytes ))
-        done < <(find "${proj_logs_dir}" -path "*/archive/*" -type f -mtime "+${days}" -print0 2>/dev/null)
-    fi
+        done < <(find "${archive_dir}" -type f -mtime "+${days}" -print0 2>/dev/null)
+    done
 
     # --- Kanban-root log files: purge-*.log, cleanup-*.log ---
-    # KANBAN_ROOT is an env var set by the caller (purge-old-files.sh).
+    # KANBAN_ROOT is an env var set by the caller (purge-old-files.sh, cleanup.sh).
     # Guard: only scan when the variable is set and the directory exists.
     local kanban_logs_dir="${KANBAN_ROOT:-}/logs"
     if [[ -n "${KANBAN_ROOT:-}" ]] && [[ -d "${kanban_logs_dir}" ]]; then
@@ -441,7 +452,11 @@ purge_log_archives() {
 # release-notes entry (confirming the bundle shipped).
 #
 # Detection logic: extract the version prefix (vX.Y.Z) from the filename and
-# check whether <project_root>/release-notes/vX.Y.Z.md exists.
+# look for release-notes/vX.Y.Z.md where the release writes it, the project's
+# dev tree (pp_dev_tree_path), then in <project_root>/release-notes/. A bundle
+# whose notes are in neither place is skipped, never purged. The dev tree is
+# looked up for the project <project_root> names: its basename, under the
+# kanban root two levels above it.
 #
 # Carried items: a shipped bundle that lists an item whose own "## Status"
 # is still "running" (pgai_agent_kanban.lib.bundle_items running-items) is
@@ -463,7 +478,6 @@ purge_shipped_bundles() {
     local apply="$3"
 
     local req_dir="${project_root}/requirements"
-    local release_notes_dir="${project_root}/release-notes"
     local count=0
     local total_bytes=0
 
@@ -472,6 +486,15 @@ purge_shipped_bundles() {
         echo "0 0"
         return 0
     fi
+
+    # Release-notes folders, in lookup order: the dev tree's, where the
+    # release writes them, then the project folder's.
+    local dev_tree=""
+    dev_tree="$(KANBAN_ROOT="$(dirname "$(dirname "${project_root}")")" \
+        pp_dev_tree_path "$(basename "${project_root}")" 2>/dev/null)" || dev_tree=""
+    local notes_dirs=()
+    [[ -n "${dev_tree}" ]] && notes_dirs+=("${dev_tree}/release-notes")
+    notes_dirs+=("${project_root}/release-notes")
 
     # Find bundle files older than <days>.
     while IFS= read -r -d '' bundle_file; do
@@ -495,8 +518,14 @@ purge_shipped_bundles() {
         fi
 
         # Safety gate: require a release-notes entry for this version.
-        local release_note_file="${release_notes_dir}/${version}.md"
-        if [[ ! -f "${release_note_file}" ]]; then
+        local notes_dir shipped=false
+        for notes_dir in "${notes_dirs[@]}"; do
+            if [[ -f "${notes_dir}/${version}.md" ]]; then
+                shipped=true
+                break
+            fi
+        done
+        if [[ "${shipped}" != "true" ]]; then
             echo "[SKIP] ${bundle_file} (no release-notes/${version}.md — not confirmed shipped)"
             continue
         fi

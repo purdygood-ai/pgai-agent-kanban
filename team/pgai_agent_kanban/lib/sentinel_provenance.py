@@ -93,6 +93,15 @@ still matches the file. ``pgai_agent_kanban.overwatch.halt_provenance``
 uses them to tell a chain HALT from an operator HALT, where ``promote``
 counts as the chain.
 
+:func:`removed_since` answers "was this sentinel removed at or after a given
+time?": true when the log holds a removal record (``sha256=absent``) for the
+path at or after it. Only a writer that found the file there records a
+removal (``unhalt`` returns early, recording nothing, when there is no HALT),
+so a true answer also says the sentinel was in place at that moment. A
+removal by hand (``rm``) is not logged and is not seen. CM's trigger-8 guard
+uses it to tell a reported HALT that was placed and cleared from one that
+never was (team/scripts/lib/cm/release_ship_policy_report.sh).
+
 Kanban root
 -----------
 The ops verbs know their kanban root; the HALT-AFTER drain and promote steps
@@ -117,6 +126,7 @@ Public API:
     sentinel_cause(sentinel_path, at=None, kanban_root=None) -> str
     latest_sentinel_record(sentinel_path, at=None, kanban_root=None) -> dict | None
     record_describes_sentinel(record, sentinel_path) -> bool
+    removed_since(sentinel_path, since, kanban_root=None) -> bool
 
 Usage (CLI) -- the cause, for bash callers (through pp_run_ops):
     python3 -m pgai_agent_kanban.lib.sentinel_provenance cause SENTINEL_PATH \\
@@ -124,6 +134,12 @@ Usage (CLI) -- the cause, for bash callers (through pp_run_ops):
 
   Prints ``operator`` or ``chain`` and exits 0; reads only. Exit 2 is a
   usage error (including an --at that is not ISO-8601).
+
+    python3 -m pgai_agent_kanban.lib.sentinel_provenance removed-since \\
+        SENTINEL_PATH --since EPOCH_OR_ISO [--kanban-root DIR]
+
+  Prints ``yes`` when the log records a removal of SENTINEL_PATH at or after
+  --since, else ``no``, and exits 0; reads only. Exit 2 is a usage error.
 """
 
 from __future__ import annotations
@@ -147,6 +163,7 @@ __all__ = [
     "log_path",
     "record_describes_sentinel",
     "record_sentinel_write",
+    "removed_since",
     "sentinel_cause",
 ]
 
@@ -481,6 +498,53 @@ def record_describes_sentinel(record: dict, sentinel_path: str | os.PathLike[str
     return _record_describes(str(record.get("sha256", "")).strip().lower(), Path(sentinel_path))
 
 
+def removed_since(
+    sentinel_path: str | os.PathLike[str],
+    since: int | float | str | _dt.datetime,
+    *,
+    kanban_root: None | str | os.PathLike[str] = None,
+) -> bool:
+    """Whether the log records a removal of *sentinel_path* at or after *since*.
+
+    A removal is a record whose ``sha256`` is ``absent``. Records are matched
+    on the normalised absolute path; the log's ``epoch`` is whole seconds, so
+    a removal in the same second as *since* counts. A line that does not
+    parse, or has no usable time, is skipped. An absent or unreadable log
+    reads as no removal. Reads only; never writes.
+
+    Args:
+        sentinel_path: The sentinel file, e.g. ``<kanban_root>/projects/<name>/HALT``.
+        since:         The earliest time that counts -- epoch seconds, a
+                       datetime or an ISO-8601 string.
+        kanban_root:   The kanban root whose ``logs/`` holds the log; when
+                       None it is derived with :func:`kanban_root_for_scope`.
+
+    Returns:
+        True when such a removal is recorded, else False.
+
+    Raises:
+        ValueError: *since* is a string that is not ISO-8601.
+    """
+    floor = int(_epoch_of(since))
+    sentinel = Path(os.path.normpath(os.path.abspath(sentinel_path)))
+    wanted = str(sentinel)
+    try:
+        with open(log_path(_resolve_root(sentinel, kanban_root)), encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = _record_fields(line)
+                path = fields.get("path")
+                if not path or os.path.normpath(path) != wanted:
+                    continue
+                if fields.get("sha256", "").strip().lower() != ABSENT_DIGEST:
+                    continue
+                epoch = _record_epoch(fields)
+                if epoch is not None and epoch >= floor:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _record_describes(recorded_digest: str, sentinel: Path) -> bool:
     """Whether a record's ``sha256`` still describes *sentinel* as it is now.
 
@@ -503,15 +567,34 @@ def _at_arg(value: str) -> str:
     return value
 
 
+def _since_arg(value: str) -> float | str:
+    """argparse type for ``--since``: epoch seconds or an ISO-8601 time, refused as a usage error otherwise."""
+    import argparse
+
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    try:
+        _epoch_of(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
 def main(argv: list | None = None) -> int:
     """Run the sentinel-provenance CLI: ``cause SENTINEL_PATH`` prints
-    ``operator`` or ``chain`` (see the module docstring's "Cause" section).
-    Exit codes: 0 answered; 2 usage error."""
+    ``operator`` or ``chain`` (see the module docstring's "Cause" section);
+    ``removed-since SENTINEL_PATH --since T`` prints ``yes`` or ``no``
+    (:func:`removed_since`). Exit codes: 0 answered; 2 usage error."""
     import argparse
 
     parser = argparse.ArgumentParser(
         prog="python3 -m pgai_agent_kanban.lib.sentinel_provenance",
-        description="Read the sentinel-writes log. 'cause' prints who raised a sentinel: operator or chain.",
+        description=(
+            "Read the sentinel-writes log. 'cause' prints who raised a sentinel: operator or chain; "
+            "'removed-since' prints yes when a removal of it is logged at or after a time."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
     cause_p = sub.add_parser(
@@ -530,7 +613,26 @@ def main(argv: list | None = None) -> int:
         default=None,
         help="the kanban root whose logs/ holds the log (default: derived from the sentinel's directory)",
     )
+    removed_p = sub.add_parser(
+        "removed-since",
+        help="Print yes when the log records a removal of the sentinel at or after --since, else no (reads only).",
+    )
+    removed_p.add_argument("sentinel_path", help="the sentinel file, e.g. <kanban_root>/projects/<name>/HALT")
+    removed_p.add_argument(
+        "--since",
+        type=_since_arg,
+        required=True,
+        help="the earliest time that counts: epoch seconds, e.g. 1791509412, or ISO-8601",
+    )
+    removed_p.add_argument(
+        "--kanban-root",
+        default=None,
+        help="the kanban root whose logs/ holds the log (default: derived from the sentinel's directory)",
+    )
     args = parser.parse_args(argv)
+    if args.command == "removed-since":
+        print("yes" if removed_since(args.sentinel_path, args.since, kanban_root=args.kanban_root) else "no")
+        return 0
     print(sentinel_cause(args.sentinel_path, args.at, kanban_root=args.kanban_root))
     return 0
 

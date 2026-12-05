@@ -105,5 +105,7 @@ declares every window's panes.
 | `test_truncate_ignores_escapes_for_width_and_resets_before_the_ellipsis` | Colour escapes do not count toward the width, and the colour is reset before the `…` |
 | `test_input_column_cuts_to_max_rows_with_a_more_row` | An input column with more items than its row limit shows the newest items and a final `... and N more` row |
 | `test_queue_column_cuts_to_max_rows_with_a_more_row` | A queue column with more tasks than its row limit ends in a `... and N more` row |
+| `test_multi_intake_column_cut_by_max_rows_ends_in_a_more_row` | A multi-project bugs or priorities block cut by `max_rows` shows one item fewer, running items kept, and a final `... and N more` row counting every hidden item |
+| `test_multi_queue_column_ends_in_a_more_row_whenever_tasks_are_hidden` | A multi-project queue block cut by `max_rows` or by its height ends in a `... and N more` row; one that holds every task has none |
 | `test_compute_layout_shrinks_blocks_to_fit_the_column` | As the number of projects grows, a multi-project column gives each project fewer rows, down to a floor, so the column stays within its row limit |
 | `test_multi_column_marker_survives_truncation_of_a_narrow_pane` | In a 20-column multi-project pane, the item text is truncated but its `[carried]` marker is kept, and no line is wider than the pane |

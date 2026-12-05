@@ -273,8 +273,13 @@
 #     for weekly semantics equivalent to crontab's "0 4 * * 0") ---
 #     With no --project, cleanup.sh runs once per project registered in
 #     projects.cfg; add --project <name> to clean a single project.
-# 0 scripts/cleanup/cleanup.sh >> logs/cron-cleanup.log 2>&1
+#     Hourly is safe (cleanup.sh's own header): each step acts by age or
+#     after a lock probe; a run with nothing due removes nothing.
+0 scripts/cleanup/cleanup.sh >> logs/cron-cleanup.log 2>&1
 
 # --- Log cleanup (fires hourly at minute 30; use a date-guard wrapper
 #     for daily semantics equivalent to crontab's "30 4 * * *") ---
-# 30 scripts/cleanup/cleanup_logs.sh >> logs/cron-cleanup-logs.log 2>&1
+#     After the log prune it runs the temp purge (cleanup.sh --temp-only);
+#     seven skipped install-wide sweeps in a row write one inbox entry.
+#     Hourly is safe (cleanup_logs.sh's own header: any interval).
+30 scripts/cleanup/cleanup_logs.sh >> logs/cron-cleanup-logs.log 2>&1

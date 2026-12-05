@@ -30,8 +30,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
-[[ -f "$KANBAN_ROOT/shell-env" ]] && source "$KANBAN_ROOT/shell-env"
+# env_bootstrap.sh has already sourced the root's shell-env, once.
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 # Source operator_args.sh for parsing and uniform --help.
 # shellcheck source=lib/operator_args.sh

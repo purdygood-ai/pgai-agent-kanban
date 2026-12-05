@@ -1,26 +1,40 @@
 {
-  "_comment": "Fallback pricing only. Authoritative cost source is the CLI's total_cost_usd field. This table is used when tokens.json lacks total_cost_usd (legacy data) or when an unknown model is encountered.",
+  "_comment": "Fallback pricing only. cache_creation_per_1m prices five-minute cache writes, cache_creation_1h_per_1m one-hour writes (a model without it is priced at 1.6x cache_creation_per_1m). Where tokens.json carries total_cost_usd (the Claude CLI's own figure) that is the cost; this table prices every record without one: each Codex record, and a Claude record written before the CLI reported its cost. A model this table does not list is priced at 0 and the cost report names it.",
   "providers": {
     "claude": {
       "models": {
-        "claude-opus-4-8":            {"input_per_1m":  5.00, "output_per_1m": 25.00, "cache_creation_per_1m":  6.25, "cache_read_per_1m": 0.50},
-        "claude-opus-4-7":            {"input_per_1m": 15.00, "output_per_1m": 75.00, "cache_creation_per_1m": 18.75, "cache_read_per_1m": 1.50},
-        "claude-sonnet-4-6":          {"input_per_1m":  3.00, "output_per_1m": 15.00, "cache_creation_per_1m":  3.75, "cache_read_per_1m": 0.30},
-        "claude-haiku-4-5":           {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10},
-        "claude-haiku-4-5-20251001":  {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10},
-        "opus":                        {"input_per_1m": 15.00, "output_per_1m": 75.00, "cache_creation_per_1m": 18.75, "cache_read_per_1m": 1.50},
-        "sonnet":                      {"input_per_1m":  3.00, "output_per_1m": 15.00, "cache_creation_per_1m":  3.75, "cache_read_per_1m": 0.30},
-        "haiku":                       {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10}
+        "claude-fable-5-2":           {"_comment": "Source: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-26).", "input_per_1m":  8.00, "output_per_1m": 40.00, "cache_creation_per_1m": 10.00, "cache_read_per_1m": 0.20, "cache_creation_1h_per_1m": 16.00},
+        "claude-opus-5-5":            {"_comment": "Source: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-26).", "input_per_1m":  4.00, "output_per_1m": 20.00, "cache_creation_per_1m":  5.00, "cache_read_per_1m": 0.20, "cache_creation_1h_per_1m":  8.00},
+        "claude-sonnet-5-5":          {"_comment": "Source: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-26).", "input_per_1m":  2.00, "output_per_1m": 10.00, "cache_creation_per_1m":  2.50, "cache_read_per_1m": 0.10, "cache_creation_1h_per_1m":  4.00},
+        "claude-haiku-5-5":           {"_comment": "Rates for prompts up to 100,000 tokens. Source: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-26).", "input_per_1m":  0.10, "output_per_1m":  0.50, "cache_creation_per_1m":  0.125, "cache_read_per_1m": 0.01, "cache_creation_1h_per_1m":  0.20},
+        "claude-opus-4-8":            {"input_per_1m":  5.00, "output_per_1m": 25.00, "cache_creation_per_1m":  6.25, "cache_read_per_1m": 0.50, "cache_creation_1h_per_1m": 10.00},
+        "claude-opus-4-7":            {"input_per_1m": 15.00, "output_per_1m": 75.00, "cache_creation_per_1m": 18.75, "cache_read_per_1m": 1.50, "cache_creation_1h_per_1m": 30.00},
+        "claude-sonnet-4-6":          {"input_per_1m":  3.00, "output_per_1m": 15.00, "cache_creation_per_1m":  3.75, "cache_read_per_1m": 0.30, "cache_creation_1h_per_1m":  6.00},
+        "claude-haiku-4-5":           {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10, "cache_creation_1h_per_1m":  2.00},
+        "claude-haiku-4-5-20251001":  {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10, "cache_creation_1h_per_1m":  2.00},
+        "opus":                        {"input_per_1m": 15.00, "output_per_1m": 75.00, "cache_creation_per_1m": 18.75, "cache_read_per_1m": 1.50, "cache_creation_1h_per_1m": 30.00},
+        "sonnet":                      {"input_per_1m":  3.00, "output_per_1m": 15.00, "cache_creation_per_1m":  3.75, "cache_read_per_1m": 0.30, "cache_creation_1h_per_1m":  6.00},
+        "haiku":                       {"input_per_1m":  1.00, "output_per_1m":  5.00, "cache_creation_per_1m":  1.25, "cache_read_per_1m": 0.10, "cache_creation_1h_per_1m":  2.00}
       }
     },
     "codex": {
       "_comment": "Codex CLI pricing (OpenAI API rates). metering field: 'per_token' = charged per token via API; 'per_message' = flat rate per invocation (e.g. ChatGPT subscription). Model identifier 'gpt-5.3-codex' is confirmed via a ~/.codex/config.toml probe; the identifier itself is absent from the JSONL stream. Source: https://openrouter.ai/openai/gpt-5.3-codex (2026-05-20). Cache fields: only cached_input_tokens is present on this provider; no cache_creation_input_tokens field has been observed.",
       "models": {
+        "gpt-6.1-sol": {
+          "_comment": "Standard tier: $2.00/$10.00 per 1M in/out, $0.10 per 1M cached input. No cache_creation billing. Source: https://developers.openai.com/api/docs/pricing (read 2026-11-26).",
+          "input_per_1m":            2.00,
+          "output_per_1m":          10.00,
+          "cache_creation_per_1m":   0.00,
+          "cache_creation_1h_per_1m": 0.00,
+          "cache_read_per_1m":       0.10,
+          "metering":               "per_token"
+        },
         "gpt-5.3-codex": {
           "_comment": "Observed model on this host. Rates: $1.75/$14.00 per 1M in/out. Cached reads ~90% off input rate. No cache_creation billing observed. Source: https://openrouter.ai/openai/gpt-5.3-codex",
           "input_per_1m":            1.75,
           "output_per_1m":          14.00,
           "cache_creation_per_1m":   0.00,
+          "cache_creation_1h_per_1m": 0.00,
           "cache_read_per_1m":       0.175,
           "metering":               "per_token"
         },
@@ -29,6 +43,7 @@
           "input_per_1m":            5.00,
           "output_per_1m":          30.00,
           "cache_creation_per_1m":   0.00,
+          "cache_creation_1h_per_1m": 0.00,
           "cache_read_per_1m":       0.50,
           "metering":               "per_token"
         },
@@ -37,6 +52,7 @@
           "input_per_1m":            2.50,
           "output_per_1m":          15.00,
           "cache_creation_per_1m":   0.00,
+          "cache_creation_1h_per_1m": 0.00,
           "cache_read_per_1m":       0.25,
           "metering":               "per_token"
         },
@@ -45,6 +61,7 @@
           "input_per_1m":            0.50,
           "output_per_1m":           2.50,
           "cache_creation_per_1m":   0.00,
+          "cache_creation_1h_per_1m": 0.00,
           "cache_read_per_1m":       0.05,
           "metering":               "per_token"
         }
@@ -57,5 +74,5 @@
     "chatgpt_plus": 20.00,
     "chatgpt_pro": 200.00
   },
-  "updated": "2026-05-30"
+  "updated": "2026-11-26"
 }

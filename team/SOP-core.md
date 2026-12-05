@@ -1,12 +1,12 @@
 # Shared Operating Procedure — Core
 
-This is the shared law. Every role reads it whole on every wake; none of it is optional to any of them. It carries what no role can act correctly without: the operating doctrine, the task-state and queue vocabulary, and the boundaries on where a role may write. Procedure is not here — how a role does its own job lives in that role's file under `roles/`, stated once.
+This is the shared law. It applies whole to every role on every wake; none of it is optional to any of them. It carries what no role can act correctly without: the operating doctrine, the task-state and queue vocabulary, and the boundaries on where a role may write. Procedure is not here — how a role does its own job lives in that role's file under `roles/`, stated once.
 
 **Single canon:** a rule is stated in exactly one place. If it is here, role files reference it rather than restate it; if it is in a role file, this file does not summarize it. **Precedence:** this file does not override `DIRECTIVES.md` or `OVERVIEW.md`'s autonomy principle, and does override every role file, workspace README, and private note.
 
 ## The Loop
 
-These are the kanban's first principles, read by every role on every wake.
+These are the kanban's first principles; they bind every role on every wake.
 
 - **The loop.** Human input goes in; verified output comes out. It turns on two signals: new human input, or a bug the verifier files against shipped work.
 - **Bugs heal.** The next iteration is the default repair path — almost everything wrong with a release is fixed by the loop coming around again, not by stopping it.
@@ -26,11 +26,11 @@ A role that discovers work in another lane files a handoff — bug report, ticke
 
 ## Shared Team Root
 
-The shared team tree is rooted at `${PGAI_AGENT_KANBAN_ROOT_PATH}`, default `$HOME/pgai_agent_kanban`; override it by setting the variable before running `install.sh`. Governance and tooling live at that root, per-project state under `projects/<project-name>/`.
+The shared team tree is rooted at `${PGAI_AGENT_KANBAN_ROOT_PATH}`. `install.sh` installs to `$HOME/pgai_agent_kanban` unless the variable is set before it runs; at run time the wake takes the variable from its environment or from the `shell-env` at its own kanban root. Governance and tooling live at that root, per-project state under `projects/<project-name>/`.
 
 ## Projects Layout
 
-`$PGAI_PROJECT_ROOT` resolves to the active project's root, `${PGAI_AGENT_KANBAN_ROOT_PATH}/projects/<project-name>/`, and every per-project path is relative to it: task folders at `tasks/<TASK-ID>/`, agent queues at `tasks/queues/<agent>_backlog.md`, artifacts at `artifacts/<name>/`, and `requirements/`, `priority/` intake, `bugs/` reports and `project.cfg` directly beneath.
+`$PGAI_PROJECT_ROOT` resolves to the active project's root, `${PGAI_AGENT_KANBAN_ROOT_PATH}/projects/<project-name>/`, and every per-project path is relative to it: task folders at `tasks/<TASK-ID>/`, agent queues at `tasks/queues/<agent>_backlog.md`, artifacts at `artifacts/<name>/`, and `requirements/`, `priority/` intake, `bugs/` reports and `project.cfg` directly beneath. Keep a project the kanban builds, other than the kanban itself, independent of it: put nothing in its repository that needs the kanban; what the kanban needs for the project lives under `projects/<project-name>/`.
 
 In single-project mode `$PGAI_PROJECT_ROOT` defaults to `$PGAI_AGENT_KANBAN_ROOT_PATH`, so legacy paths still resolve. Project names must match `^[a-z0-9][a-z0-9-]*$`: the projects.cfg registry readers list no other name, and the wake, `import-project.sh` and the document verbs enforce it.
 
@@ -41,7 +41,7 @@ The only approved task states:
 - `BACKLOG` — not started, ready to be pulled
 - `WAITING` — pulled, but a prerequisite is not yet DONE or WONT-DO; auto-promoted back to BACKLOG when satisfied
 - `WORKING` — actively being worked
-- `BLOCKED` — waiting on dependency, approval, input, tool, or clarification; never cleared by the agent that set it. OVERWATCH's block triage may return a block it classifies as recoverable (a transient API error, for example) to BACKLOG; every other block is returned to BACKLOG only by HUMAN
+- `BLOCKED` — waiting on dependency, approval, input, tool, or clarification; never cleared by the agent that set it. OVERWATCH's block triage may return a block it classifies as recoverable (a transient API error, for example) to BACKLOG, and the wake returns a `Needs Human: no` block whose blocker has cleared (an open-RC block once no RC is open, or a transient API error below its retry cap); every other block is returned to BACKLOG only by HUMAN
 - `DONE` — accepted and finished
 - `WONT-DO` — intentionally declined or closed without completion
 
@@ -84,7 +84,7 @@ When a task hits something it cannot resolve alone — a missing dependency, an 
 
 ### WONT-DO authority
 
-Any participant may set `WONT-DO`. State the exact reason in `status.md`, set `Needs Human: yes`, and do not treat it as closed until HUMAN confirms — HUMAN is the final authority on whether it stands.
+Any participant may set `WONT-DO`. State the exact reason in `status.md`. It is final: no human confirmation is waited for, and a task that has it as a prerequisite proceeds. A `HUMAN-APPROVE-*` task is the exception: only a person retires it, and CM treats it as unmet unless it is `DONE` (`roles/CM.md`, step 4).
 
 ### Prior artifacts are preserved, never deleted
 
@@ -107,12 +107,12 @@ Each line is a Markdown list item — a leading `- ` (part of the shape, not dec
 | `[ ]` | BACKLOG | wake reconciliation |
 | `[W]` | WAITING | the wake prerequisite check |
 | `[A]` | WORKING | the wake driver, spawning the agent |
-| `[B]` | BLOCKED | wake reconciliation from `## State`, or wake prep on a task rediscovered still WORKING |
+| `[B]` | BLOCKED | wake reconciliation from `## State` |
 | `[x]` | DONE or WONT-DO | wake reconciliation from `## State` |
 
 **Agents never edit queue files by hand** — not their own entry, not `bug_backlog.md`. The queue writers are exactly these: wake reconciliation and the wake prerequisite check (the markers above); PO, whose procedure appends its PM ticket's line to `pm_backlog.md` (`roles/PO.md`, Step 7); PM's materializer and the ops module, which register the tasks and items a plan creates; discovery, which maintains the bug and priority caches; and OVERWATCH's cache-marker check, which flips a cache marker back to match the file's `## Status`. Set `## State` with the status-writer tool and the wake renders the marker. `[ ]` is canonical; the alias `[]` is accepted by parsers, but the wake script always writes `[ ]`. Any other character inside the brackets is an error — PM and the dashboard scripts compute queue depth and progress from these.
 
-**`status.md` is the single truth; the marker is derived.** A task's state is what its own `## State` says; the marker renders that state, written by the same transition and never chosen separately. Idle, discovery, and readiness decisions read task state, never a marker character. Before invoking an agent the wake script reconciles the two — a non-`BACKLOG` state corrects the marker and skips the task (`WORKING` corrects to `[B]` with a stuck-task log line), a `BACKLOG` task with unmet prerequisites becomes `WAITING` — and an end-of-cycle pass returns satisfied `[W]` entries to `BACKLOG`, which is how WAITING re-enters the queue without human intervention.
+**`status.md` is the single truth; the marker is derived.** A task's state is what its own `## State` says; the marker renders that state, written by the same transition and never chosen separately. Idle, discovery, and readiness decisions read task state, never a marker character. Before invoking an agent the wake script reconciles the two — a `DONE` or `WONT-DO` task's marker and a `BLOCKED` task's `[A]` are corrected to match `## State`, only a task whose state reads `BACKLOG` is dispatched, and one with unmet prerequisites becomes `WAITING` — and an end-of-cycle pass returns satisfied `[W]` entries to `BACKLOG`, which is how WAITING re-enters the queue without human intervention.
 
 **Never hand-clear a marker.** A stale `[A]` is a diagnosis, not a state: it says an agent was started and should still be running, and one whose task has no live process means an interrupted wake, which the reconciliation pass heals by tearing down the abandoned worktree and feature branch and returning the task to BACKLOG; a feature branch holding commits no other branch has is kept, and the task resumes from it on its next dispatch. Clearing a live one hides a running agent. **Retrying is bounded** by `kanban.cfg` `[wake] zero_progress_cap` (default 3): a `WORKING` task with no forward motion resets to BACKLOG below the cap and goes `BLOCKED` with `Needs Human: yes` at it — what learned nothing in that many attempts is not healed by one more — and any cycle the task moves under its own power resets the count.
 
@@ -130,7 +130,7 @@ Follow the higher-precedence instruction and report the conflict in `status.md`.
 
 ## Required Read Order For Assigned Work
 
-`OVERVIEW.md` states the four layers; the order an agent doing assigned work reads them in is: `DIRECTIVES.md`, `OVERVIEW.md`, `SOP-core.md`, then `README.md` — all four under `${PGAI_AGENT_KANBAN_ROOT_PATH}` — then the role file the task names (`roles/<ROLE>.md`), then the project's `${PGAI_PROJECT_ROOT}/README.md` when present, then the task folder's `README.md` and `status.md` and the requirement, bug or priority file the task names, then any task-referenced repository or worktree `README.md`, and private runtime notes only as needed. Project-specific rules live only in the project README, never in this file or a role file.
+`OVERVIEW.md` states the four layers; the order an agent doing assigned work reads them in is: `DIRECTIVES.md`, `OVERVIEW.md`, `SOP-core.md`, then `README.md` — all four under `${PGAI_AGENT_KANBAN_ROOT_PATH}` — then the role file the task names (`roles/<ROLE>.md`), then the project's `${PGAI_PROJECT_ROOT}/README.md` when present, then the task folder's `README.md` and `status.md` and the requirement, bug or priority file the task names, then any task-referenced repository or worktree `README.md`, and private runtime notes only as needed. A file the wake prompt says is already in the system prompt is not read again. Project-specific rules live only in the project README, never in this file or a role file.
 
 Do not reread unrelated documentation without reason. What a role's wake assembles is declared in `read-order/<role>.txt` — adding a document is an explicit manifest edit, not an assumption.
 
@@ -177,17 +177,17 @@ Two kinds of git repository exist here; violating either boundary is a defect, n
 
 **The remote (origin)** is never assumed reachable. CM is the only agent that touches a remote: no other agent pushes, pulls, or fetches, and no agent writes code that requires origin at runtime. The one exception is mechanical, not an agent decision: OVERWATCH checks 6 and 7 (`roles/OVERWATCH.md`, "Checks 6 and 7") replay pushes and deletions CM already committed to, and only under the project's push decision. A best-effort `git fetch` must degrade cleanly when origin is absent.
 
-That boundary is guarded, not merely asserted: every role but CM runs behind a wrapper ahead of `git` on `PATH` that refuses `fetch`, `pull` and `push` dual-channel, recording each attempt in the task's own `logs/git-boundary-guard.jsonl`. A refusal ends the command, not the session — note the need in `## Summary` for CM and finish the task. The guard's own header at `team/scripts/lib/git_boundary_guard.sh` carries the rest in full: the decision table, how global options are read past, the record's fields, and where it fails open.
+That boundary is guarded, not merely asserted: every role but CM runs behind a wrapper ahead of `git` on `PATH` that refuses `fetch`, `pull`, `push` and the other remote-contacting verbs, aliases of them included, dual-channel (a guard against mistakes, not a security boundary) and records each refusal in the task's own `logs/git-boundary-guard.jsonl` when it can write there. A refusal ends the command, not the session — note the need in `## Summary` for CM and finish the task. The guard's own header at `team/scripts/lib/git_boundary_guard.sh` carries the rest in full: the decision table, how global options are read past, the record's fields, and where it fails open.
 
 **The local repository** — a managed project's dev tree — is where code is written during the release lifecycle and the source of record for its history. It is NOT a runtime dependency:
 
 - **Live running code must never import, source, or resolve anything from a repository checkout.** The live install is self-contained: its scripts source its own libs, its python imports its own package, and a missing copy FAILS LOUD naming its own path. A repository is never a backup, a fallback, or a shadow copy for running code.
 - **A checkout is data, not code, to everything outside it.** The release machinery operates ON dev trees; nothing operates FROM them except the task inside its own isolated worktree.
-- **The litmus test:** checking out a different branch in any dev tree must change NOTHING about live behavior.
+- **The litmus test:** checking out a different branch in any dev tree must change NOTHING about live behavior. Apart from what the permitted readers below report about the tree, the one exception is timing: a branch or tag change makes the next wake firing run a full pass instead of skipping on its idle stamp.
 
 Corollary: `sys.path`, `PYTHONPATH`, and `source` targets in live-runtime code contain live-install paths only; a "dev-tree fallback" inverts silently, coupling live behavior to checkout state.
 
-**Permitted readers of a dev tree.** Only these run `git` against a checkout, and only through the project's `dev_tree_path` (`pp_dev_tree_path` / `pp_resolve_dev_tree`), never a literal path or a self-located parent: CM's release scripts and OVERWATCH's reconcile checks, which operate ON the tree; the last-released resolver (`pp_last_released_version` and its Python twin), which reads release tags and falls back to `release-state.md`; `install.sh` and `upgrade.sh`, which deposit FROM it; the test runners and deep-verify, which test it; and the dashboard git panes, which display it. Each degrades to a stated skip line or the state file when the tree is absent. Any other script or module that shells to `git`, reads a `.git`, or resolves `PGAI_DEV_TREE_PATH` is a defect.
+**Permitted readers of a dev tree.** Only these run `git` against a checkout or read its `.git`, and only through the project's `dev_tree_path` (`pp_dev_tree_path` / `pp_resolve_dev_tree`) or, for the code graph, the root it is given, never a literal path or a self-located parent: CM's release scripts and OVERWATCH's reconcile checks, which operate ON the tree; the last-released resolver (`pp_last_released_version` and its Python twin), which reads release tags and falls back to `release-state.md`; `install.sh` and `upgrade.sh`, which deposit FROM it; the test runners and deep-verify, which test it; the dashboard git panes, which display it; the wake's idle stamp, which runs no `git`: it finds the git dir through `.git` and `commondir` and compares only the modification times of HEAD, packed-refs and the tag and branch ref folders; and the code graph (`codegraph/builder.py`, `codegraph/changes.py`), which runs only read-only `git` (`rev-parse`, `merge-base`, `diff`, `ls-files`) in its `--root` (the wake gives the task's worktree, or the project's `dev_tree_path` for PM), else in the project's `dev_tree_path`. Each degrades to a stated line or the state file when the tree is absent; the code graph walks a root git cannot list. Any other script or module that shells to `git`, reads a `.git`, or resolves `PGAI_DEV_TREE_PATH` is a defect.
 
 ## Path Canonicalization Rule
 
@@ -236,7 +236,7 @@ This rubric rates a finding that exists; whether a check was entitled to block a
 
 Severity says how bad a finding is; two further fields, read only on a finding whose own `Systemic Risk` is `high`, say what shipping it costs. **Regression** is `yes` when this RC's own work introduced it, `no` when it predates this RC. **Integrity** is `breakage` or `destructive` for a suite breakage or a destructive-path failure, `none` for neither. An absent or unrecognized value in either reads as `unknown`. Which combinations ship and which stop is `roles/CM.md`; the report fields are `roles/TESTER.md`.
 
-**Calibration, at the two boundaries that get argued.** A real but unexercised defect in a shipped artefact is **medium**, not `high`: nothing is failing today and not using it is itself the workaround — and it predates the RC (`Regression: no`, `Integrity: none`), so it ships as a known issue and carries into the next iteration. A command that worked in the last release and exits non-zero in this one is **high**, not `medium`: "the operator can do it by hand" is a recovery, not a workaround — and the previous release proves this RC introduced it (`Regression: yes`). A `Systemic Risk: high` finding with `Regression: yes` is what the ship policy acts on — the severity word alone never stops anything: under `ship_posture = matrix` it stops the release in that project's lane until it is fixed or an operator overrides on the record; under the default `always` it ships `NON-FUNCTIONAL` with an Auto-Ship Event (`roles/CM.md`, "Ship policy").
+**Calibration, at the two boundaries that get argued.** A real but unexercised defect in a shipped artefact is **medium**, not `high`: nothing is failing today and not using it is itself the workaround — and it predates the RC (`Regression: no`, `Integrity: none`), so it ships as a known issue and carries into the next iteration. A command that worked in the last release and exits non-zero in this one is **high**, not `medium`: "the operator can do it by hand" is a recovery, not a workaround — and the previous release proves this RC introduced it (`Regression: yes`). A `Systemic Risk: high` finding with `Regression: yes` is what the ship policy acts on — the severity word alone never stops anything: under `ship_posture = matrix` it stops the release in that project's lane until it is fixed or an operator overrides on the record; under `always`, which the shipped `kanban.cfg` sets, it ships `NON-FUNCTIONAL` with an Auto-Ship Event (`roles/CM.md`, "Ship policy").
 
 **A rating is never softened to reach a preferred ship outcome.** Lowering `high` to `medium`, or calling this RC's own regression pre-existing, because the honest rating would stop the line corrupts the one input the decision is computed from — invisibly, since the report still reads as honest. When the stop looks disproportionate, argue that in the report's prose where a reader can weigh it; the remedies are an operator override on the record or a ticket against this rubric, never a quieter number.
 
@@ -272,7 +272,7 @@ Eight `[release]` keys configure it, in `kanban.cfg` or a project's `project.cfg
 
 **Precedence, highest first: campaign file, then `project.cfg`, then `kanban.cfg`, then the built-in default.** `defer_piggyback` is a bare boolean and stays one — "triggered" means "above the level" by construction, so there is no second threshold; a carry narrates its count and trigger and marks each carried item on its own bundle line, and the consolidation cap is `roles/PM.md`.
 
-The `DEFER-LOW-BUGS` campaign file is project-scoped over root-scoped, as HALT is. Armed, it forces `deferred_bugs=true` and `deferred_bug_level=low`, leaves `defer_piggyback` to the tiers below, and names the release it runs until; CM removes it when that or a later version ships. Unparseable, it refuses loud, never silently off. A deferred bug bundles on its own when a deferral bound is exceeded or through **the hygiene sweep**, which fires when every unhandled bug is deferred and the requirements queue holds nothing unprocessed.
+The `DEFER-LOW-BUGS` campaign file is project-scoped over root-scoped, as HALT is. Armed, it forces `deferred_bugs=true` and `deferred_bug_level=low`, leaves `defer_piggyback` to the tiers below, and names the release it runs until; CM removes it when that or a later version ships. Unparseable, it refuses loud, never silently off. A deferred bug bundles on its own when a deferral bound is exceeded or through **the hygiene sweep**, which fires when every unhandled bug is deferred, the requirements queue holds nothing unprocessed, and no priority item is waiting to be bundled.
 
 ## Temporary File Convention
 
@@ -300,7 +300,7 @@ Change what the task names. Two adjacent fixes are always in scope: an **identic
 
 ## Resource safety
 
-The host is shared and CPU-capped. Never generate synthetic load — CPU spinners, busy loops, fork loops, `yes`, stress tools, many parallel suite runs — to reproduce a race, prove a fix, or measure a timeout. Prove timing-sensitive behavior with assertions on behavior, progress or CPU time, and run test suites only within the configured worker budget. The container tier (image builds, base-image pulls, containers) is operator-only: inside a wake its harnesses print `SKIPPED` and exit 0; note the coverage need in `## Summary` instead.
+The host is shared and CPU-capped. Never generate synthetic load (spinners, busy or fork loops, `yes`, stress tools, parallel suite runs) to reproduce a race, prove a fix or measure a timeout. Prove timing-sensitive behavior by asserting on behavior, progress or CPU time, and run suites only within the worker budget. The container tier (image builds and pulls, containers) is operator-only: in a wake its harnesses print `SKIPPED` and exit 0; note the coverage need in `## Summary`. Never wait for input without a timeout based on when it should arrive.
 
 ## Naming: describe behavior, not scaffolding or provenance
 
@@ -316,4 +316,4 @@ Three sanctioned exceptions: usage EXAMPLES where a bug- or version-shaped VALUE
 
 **Docs are short.** Write what a reader needs to use or change the thing: what it does, how to run it, its defaults and limits. No history, no rationale essays, and no restating what another doc already says — link to it. When in doubt, cut.
 
-**A fact is fixed everywhere it is stated.** When a change corrects or alters a fact — a flag, a default, a path, what a command does — search for every place that states it (help text, docs, READMEs, comments, examples) and fix them all in the same change.
+**A fact is fixed everywhere it is stated.** When a change corrects or alters a fact — a flag, a default, a path, what a command does — search for every place that states it (help text, docs, READMEs, comments, examples) and fix them all in the same change; a list or table that leaves out the changed item states it falsely. A sentence-level correction of a fact this change made false, a quoted command output included, is in scope for whichever role is editing the file; new prose, a new section or a restructured page stays WRITER's.

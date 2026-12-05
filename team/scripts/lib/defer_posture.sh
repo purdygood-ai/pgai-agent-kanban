@@ -103,11 +103,23 @@
 # right".
 
 # ---------------------------------------------------------------------------
+# Bootstrap: the path helpers (path_builtins.sh), from this file's own
+# directory -- BASH_SOURCE[0] by parameter expansion, since the helpers are
+# not defined yet -- then that directory as `dirname` prints it, which names
+# the files sourced from beside it below.
+# ---------------------------------------------------------------------------
+_DEFER_POSTURE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DEFER_POSTURE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DEFER_POSTURE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DEFER_POSTURE_LIB_DIR}/path_builtins.sh"
+path_dirname_into _DEFER_POSTURE_LIB_DIR "${BASH_SOURCE[0]}"
+
+# ---------------------------------------------------------------------------
 # Bootstrap: ensure read_ini is available.
 # ---------------------------------------------------------------------------
 if ! command -v read_ini >/dev/null 2>&1; then
     # shellcheck source=ini_parser.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/ini_parser.sh"
+    source "${_DEFER_POSTURE_LIB_DIR}/ini_parser.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -118,7 +130,7 @@ fi
 # ---------------------------------------------------------------------------
 if ! command -v pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/error_contract.sh"
+    source "${_DEFER_POSTURE_LIB_DIR}/error_contract.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -128,8 +140,9 @@ fi
 # ---------------------------------------------------------------------------
 if ! command -v pgai_mktemp >/dev/null 2>&1; then
     # shellcheck source=temp.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/temp.sh"
+    source "${_DEFER_POSTURE_LIB_DIR}/temp.sh"
 fi
+unset _DEFER_POSTURE_LIB_DIR
 
 # ---------------------------------------------------------------------------
 # _defer_posture_capture <out_var> -- <command...>

@@ -8,15 +8,25 @@ product is a report; findings, if any, are filed as bugs on the
 target project's own lane.
 
 **Prerequisite:** a completed chomp-man demo run — you need its dev
-tree at `~/develop/pgai-chomp-man` (or wherever you put it) with at
+tree at `~/pgai-chomp-man-src` (or wherever you put it) with at
 least one shipped tag. Check:
 
 ```bash
-git -C ~/develop/pgai-chomp-man tag | tail -3
+git -C ~/pgai-chomp-man-src tag | tail -3
 ```
 
 Note the most recent tag; the intake requirement calls it
 `<YOUR-TAG>` and you will substitute it in two places.
+
+**Prerequisite: pytest.** The audit runs the Chomp-Man test suite with
+`python3 -m pytest`. Install it for the `python3` the wakes run
+(the one `shell-env` puts first on `PATH`), then check that it answers:
+
+<!-- doc-lint: skip — installs a package into the operator's Python; the harness must not change the host -->
+```bash
+python3 -m pip install 'pytest>=7' --break-system-packages   # drop the flag inside a venv
+python3 -m pytest --version
+```
 
 ## What this demonstrates
 
@@ -49,6 +59,47 @@ Note the most recent tag; the intake requirement calls it
    # then set the dev tree in the project cfg to your chomp-man tree
    ```
 
+**Before step 2, fill in the project README.** `create-project.sh` wrote
+`projects/testing-pgai-chomp-man/README.md` with `<...>` placeholders. Every
+agent reads that file on every task, and OVERWATCH writes an operator-inbox
+entry while a placeholder is left in it. Replace it with this project's facts
+(change the dev tree path if your Chomp-Man tree is elsewhere):
+
+<!-- doc-lint: skip — multi-line heredoc; the harness executes fenced commands one line at a time, and the target is a live project directory -->
+```bash
+cat > projects/testing-pgai-chomp-man/README.md <<'EOF'
+# Project: testing-pgai-chomp-man
+
+The audit lane for the Chomp-Man demo: read-only test runs at a shipped tag. Agents read this after their role file and before the task README.
+
+## Identity
+
+| Setting | Value |
+|---|---|
+| Dev tree | `~/pgai-chomp-man-src` (the Chomp-Man dev tree; tasks run in detached read-only worktrees of it) |
+| Branch prefix | none used — this workflow creates no branches or tags |
+| Remote | none — nothing is pushed or fetched |
+| Workflow | `testing-only` |
+| Orientation | the Chomp-Man repository's own `README.md` |
+
+## Tests
+
+- **Targeted run (CODER/WRITER):** none — no CODER or WRITER task runs on this project.
+- **Certification (TESTER):** `python3 -m pytest -v` from the worktree root when the tag has test files, else `python3 -m py_compile` on every `.py` file.
+- **Never:** write to the target repository, install packages, or reach the network.
+
+## Coding standard and checks
+
+- **Coding standard:** none — this project changes no code.
+- **Pre-merge checks:** none — nothing merges.
+- **Contracts:** the report lands under `projects/testing-pgai-chomp-man/artifacts/`; findings are filed as bugs on the `pgai-chomp-man` project.
+
+## Release notes
+
+None — this workflow ships no release; its report is the record.
+EOF
+```
+
 2. **Prepare the requirement**: copy
    `demos/testing-only-demo/intake/v20260714-01-chompman-fieldcheck.md`
    somewhere writable and replace both `<YOUR-TAG>` occurrences with
@@ -71,7 +122,7 @@ Note the most recent tag; the intake requirement calls it
 
    ```bash
    ls projects/testing-pgai-chomp-man/artifacts/
-   git -C ~/develop/pgai-chomp-man status --short   # still clean — the ro promise
+   git -C ~/pgai-chomp-man-src status --short   # still clean — the ro promise
    ```
 
 6. **Confirm the run closed itself** — the finalize step flips the

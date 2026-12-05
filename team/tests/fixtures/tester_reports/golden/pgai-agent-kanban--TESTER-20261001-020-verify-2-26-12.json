@@ -389,5 +389,6 @@
   "raw": {
     "recommendation": "SHIP-WITH-CONCERNS",
     "systemic_risk": "low"
-  }
+  },
+  "integration_tests": null
 }

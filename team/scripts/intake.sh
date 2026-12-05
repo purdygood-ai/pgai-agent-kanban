@@ -38,6 +38,19 @@
 # status, is not a citation.  The rule is
 # pgai_agent_kanban.lib.bug_filing.find_same_defect.
 #
+# A BUG-* draft that is a copy of a closed bug's file (status done, wont-do
+# or duplicate) is refused the same way (exit 5), naming the closed bug: the
+# same slug, and the same body apart from the title and **Bug ID:** lines and
+# the sections the pipeline writes (Status, Fixed In, Close Note, Operator
+# Answers).  A draft with that slug and a changed body is deposited as a new
+# bug.  The rule is pgai_agent_kanban.lib.bug_filing.find_closed_redraft.
+#
+# A requirements file's vX.Y.Z-<slug>.md name carries its target version.
+# One whose "## Target Version" names a different dotted version is refused
+# (exit 2) before anything is written, its message naming both versions; an
+# absent, empty or placeholder section, auto or next-patch is deposited.
+# The rule is pgai_agent_kanban.lib.filename_contract.requirements_target.
+#
 # Thin delegator: all mutation logic lives in deposit_intake() in
 # pgai_agent_kanban.ops.write (Python).  This script does only argument
 # parsing, project-root resolution, invocation via the Python module,
@@ -47,11 +60,15 @@
 #   0   File deposited successfully; prints the deposited path.
 #   1   Usage error, source file problem, or destination directory missing.
 #   2   Refused: filename does not match a known intake prefix, is not a bare
-#       file name, or is a BUG-* name off the ledger filename contract.
-#   3   PRIORITY-* or requirements target already exists (no clobber).
+#       file name, is a BUG-* name off the ledger filename contract, or is a
+#       requirements file whose ## Target Version differs from its name's.
+#   3   PRIORITY-* or requirements target already exists (no clobber), or
+#       an archived item (archive/<name>/priority/ or requirements/) holds
+#       the name; the message names that path.
 #   4   Filesystem error during copy.
-#   5   Refused: the BUG-* draft reports the same defect as a live bug; the
-#       message names the live bug's ID.  Nothing is written.
+#   5   Refused: the BUG-* draft reports the same defect as a live bug, or is
+#       a copy of a closed bug's file; the message names that bug's ID.
+#       Nothing is written.
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -102,7 +119,9 @@ _intake_usage() {
         "  - Deposited copy is always mode 644." \
         "  - Copy is atomic (temp + link into place); discovery never sees a partial file." \
         "  - PRIORITY-* and requirements: REFUSED if the target already exists" \
-        "    (no clobber)." \
+        "    (no clobber), or if an archived item in archive/<name>/priority/ or" \
+        "    archive/<name>/requirements/ holds the name (exit 3; the message" \
+        "    names the archived path)." \
         "" \
         "BUG-* numbering:" \
         "  - The name must be BUG-NNNN-<slug>.md (lower-case kebab slug, optional" \
@@ -128,9 +147,23 @@ _intake_usage() {
         "    and pane-shows-4-columns are distinct, and so are slugs differing" \
         "    by first, once or another. An ID mentioned in passing, or a remark" \
         "    on another bug's status, is not a citation." \
+        "  - A draft that is a copy of a closed bug's file (done, wont-do or" \
+        "    duplicate) is REFUSED the same way (exit 5), naming the closed bug:" \
+        "    the same slug, and the same body apart from the title and" \
+        "    '**Bug ID:**' lines and the Status, Fixed In, Close Note and" \
+        "    Operator Answers sections. The same slug with a changed body is" \
+        "    deposited as a new bug." \
+        "" \
+        "Requirements files:" \
+        "  - The vX.Y.Z in a vX.Y.Z-<slug>.md name is the target version. A" \
+        "    '## Target Version' naming a different version is REFUSED (exit 2)" \
+        "    before anything is written; the message names both. Leave the" \
+        "    section empty (or vX.Y.Z) to take the name's version, or write" \
+        "    auto / next-patch for the next free patch." \
         "" \
         "NOTE: intake.sh does NOT validate file contents or check headings" \
-        "(a BUG-* draft's body is read only for the same-defect check above)." \
+        "(a BUG-* draft's body is read only for the same-defect check above," \
+        "a requirements file's only for its '## Target Version')." \
         "The discovery pipeline checks names afterwards and quarantines a file" \
         "it keeps rejecting into" \
         "projects/<name>/rejected/ (legacy fallback: <intake>/.rejected/);" \
@@ -143,12 +176,15 @@ _intake_usage() {
         "Exit codes:" \
         "  0  File deposited (prints the deposited path)" \
         "  1  Usage error, source file problem, or destination directory missing" \
-        "  2  Refused: unknown intake prefix, not a bare file name, or a BUG-*" \
-        "     name off the ledger filename contract" \
-        "  3  PRIORITY-* or requirements target already exists (no clobber)" \
+        "  2  Refused: unknown intake prefix, not a bare file name, a BUG-*" \
+        "     name off the ledger filename contract, or a requirements file" \
+        "     whose '## Target Version' differs from its name's version" \
+        "  3  PRIORITY-* or requirements target already exists (no clobber)," \
+        "     live or archived" \
         "  4  Filesystem error during copy" \
         "  5  Refused: the BUG-* draft reports the same defect as a live bug" \
-        "     (the message names its ID); nothing is written"
+        "     or is a copy of a closed bug's file (the message names its ID);" \
+        "     nothing is written"
 }
 
 # ---------------------------------------------------------------------------

@@ -59,10 +59,10 @@
 #     Handles all three crontab states with prompts and backup:
 #       (a) No existing crontab   — install prompt, default Y.
 #       (b) PGAI entries present  — upgrade prompt, default N (conservative).
-#       (c) Non-PGAI entries only — replace prompt, default N (conservative).
-#     With force_overwrite="true" (an explicit tier) there is no prompt and
-#     nothing is replaced wholesale: only kanban-managed lines are rewritten
-#     (see merge_kanban_crontab) and every other line is kept.
+#       (c) Non-PGAI entries only — add-block prompt, default N (conservative).
+#     Cases (b) and (c), and force_overwrite="true" (an explicit tier, no
+#     prompt), never replace a crontab wholesale: only kanban-managed lines
+#     are rewritten (see merge_kanban_crontab) and every other line is kept.
 #     Backs up the existing crontab before any modification, unless it is
 #     byte-identical to the newest backup, which already holds it. After the
 #     backup step only the newest [install] crontab_backups_keep backups
@@ -71,7 +71,8 @@
 #     deleted. A count that is not a whole number of 1 or more is refused
 #     (error key safe_overwrite.invalid_crontab_backups_keep) and the
 #     crontab is left unchanged.
-#     On decline, prints recovery instructions.
+#     On decline the crontab is unchanged; case (a) prints the manual
+#     install command.
 #
 #   merge_kanban_crontab <new_template> [managed_root]
 #     Reads the current crontab on stdin and prints it with its kanban-managed
@@ -168,9 +169,13 @@ _prompt_tty() {
     # open (e.g. subshell started by a non-interactive SSH session, background
     # cron job, or pipe-wrapped invocation with no controlling terminal).
     # Using exec 3<>/dev/tty gives a definitive yes/no that respects set -e
-    # callers, and we can close fd 3 immediately after the test.
+    # callers, and we can close fd 3 immediately after the test. The braces
+    # confine the 2>/dev/null to the test: on a bare "exec 3<>/dev/tty
+    # 2>/dev/null" bash reports a failed open on the caller's stderr before
+    # the 2>/dev/null applies, and a successful open leaves stderr pointing
+    # at /dev/null for the rest of the shell.
     local _tty_ok=false
-    if exec 3<>/dev/tty 2>/dev/null; then
+    if { exec 3<>/dev/tty; } 2>/dev/null; then
         exec 3>&-
         _tty_ok=true
     fi
@@ -500,7 +505,12 @@ _safe_overwrite_crontab_backup() {
 #
 # Reads the current crontab on stdin and prints the crontab to install on
 # stdout: every line that is not kanban-managed, in its original order,
-# followed by <new_template> wrapped in a marked block.
+# with <new_template> wrapped in a marked block where the managed lines
+# were -- in place of the first marked block for <managed_root>, or of the
+# first unmarked managed line or "# Tier:" header when there is no block --
+# so an operator job below the block keeps the PATH= the block sets. With
+# no managed line at all the block is appended at the end. The block is
+# separated from the kept lines around it by one blank line.
 #
 # A line is kanban-managed when it is
 #   - inside a marked block written for the same <managed_root>:
@@ -509,13 +519,30 @@ _safe_overwrite_crontab_backup() {
 #       # END pgai-agent-kanban managed block: <managed_root>
 #     (markers are matched ignoring case and runs of whitespace; with no
 #     <managed_root> the markers carry no ": <root>" suffix),
-#   - a line naming <managed_root> as a path (followed by "/", whitespace,
-#     a quote, ";" or end of line) -- the wake, cleanup and env lines an
-#     unmarked crontab from an earlier install carries,
+#   - outside any block, a line naming <managed_root> as a path (followed by
+#     "/", whitespace, a quote, ";" or end of line) that is one of the lines
+#     the shipped templates carry: a job whose command is a script under
+#     <managed_root>/scripts/ with the name of a script a template schedules
+#     (or a wake*.sh dispatcher), a commented-out such job, or an assignment
+#     of a variable a template assigns -- what an unmarked crontab from an
+#     earlier install carries. Any other job, even one naming the root (one
+#     that only logs under <managed_root>/logs/, say), is the operator's,
 #   - a comment line identical to a comment line of <new_template> or of
 #     any <commentary_file> (the other shipped tier templates), or a
 #     "# Tier: small|medium|large" header -- the commentary an unmarked
 #     earlier install wrote around those lines.
+#
+# Opt-in lines: a template line that is a commented-out job ("# 15 4 * * *
+# ...") is an opt-in. A managed job that is that opt-in uncommented -- the
+# same text, or a job writing to the same ">> <log>" target, so an edited
+# copy counts -- is printed in the opt-in's place, uncommented, so an opt-in
+# the operator enabled stays enabled. The same text means the same text
+# apart from double quotes, and is printed as the new template writes it.
+# Job commands and log targets are read as shell words, so a quoted root
+# (one holding a space included) and an unquoted one are both recognised. Every other managed job the new
+# template does not carry is dropped; the caller lists what was dropped
+# (see _crontab_removed_lines).
+#
 # Everything else -- the operator's own jobs, MAILTO/PATH assignments, a
 # block written for a different install root -- is kept. Runs of blank
 # lines in the kept part collapse to one. The output is the same on a
@@ -545,6 +572,14 @@ merge_kanban_crontab() {
             gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
             return tolower(s)
         }
+        function unquoted(s) {
+            gsub(/"/, "", s)
+            return s
+        }
+        function uncomment(s) {
+            sub(/^[ \t]*#/, "", s); sub(/^[ \t]+/, "", s)
+            return s
+        }
         function names_root(line,    i, rest, next_char) {
             if (root == "") return 0
             rest = line
@@ -555,43 +590,291 @@ merge_kanban_crontab() {
             }
             return 0
         }
+        # Splits <s> into shell words, quotes removed: "a b"/c and a\ b/c
+        # are one word each, so a root path holding a space stays whole.
+        # Sets words[1..n] and returns n.
+        function shell_words(s,    n, i, c, word, in_word, quote) {
+            n = 0; word = ""; in_word = 0; quote = ""
+            delete words
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (quote != "") {
+                    if (c == quote) quote = ""
+                    else if (c == "\\" && quote == "\"" && i < length(s)) word = word substr(s, ++i, 1)
+                    else word = word c
+                } else if (c == " " || c == "\t") {
+                    if (in_word) { words[++n] = word; word = ""; in_word = 0 }
+                } else {
+                    in_word = 1
+                    if (c == "\"" || c == "\047") quote = c
+                    else if (c == "\\" && i < length(s)) word = word substr(s, ++i, 1)
+                    else word = word c
+                }
+            }
+            if (in_word) words[++n] = word
+            return n
+        }
+        # The command word of a cron job line (after the schedule and any
+        # leading VAR=value assignments), unquoted, or "" when <line> is not
+        # a job.
+        function job_command(line,    n, start) {
+            n = shell_words(line)
+            if (n < 1) return ""
+            if (words[1] ~ /^@[A-Za-z]+$/) start = 2
+            else {
+                if (n < 6) return ""
+                for (start = 1; start <= 5; start++)
+                    if (words[start] !~ /^[0-9*][0-9*,\/-]*$/) return ""
+            }
+            for (; start <= n; start++)
+                if (words[start] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return words[start]
+            return ""
+        }
+        function basename(path) {
+            sub(/.*\//, "", path)
+            return path
+        }
+        # The file a ">>" redirect appends to, unquoted, so a quoted and an
+        # unquoted copy of one line name the same log.
+        function log_target(line) {
+            if (!match(line, />>/)) return ""
+            if (shell_words(substr(line, RSTART + 2)) < 1) return ""
+            return words[1]
+        }
+        function assigned_var(line) {
+            if (!match(line, /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/)) return ""
+            line = substr(line, RSTART, RLENGTH - 1)
+            gsub(/[ \t]/, "", line)
+            return line
+        }
+        # Records the scripts a template line schedules and the variables it
+        # assigns, under <scripts_prefix> (the root, or the placeholder in a
+        # raw template).
+        function learn_template_line(tline, scripts_prefix,    cmd, var) {
+            cmd = job_command(uncomment(tline))
+            if (cmd != "" && index(cmd, scripts_prefix) == 1) template_scripts[basename(cmd)] = 1
+            var = assigned_var(tline)
+            if (var != "") template_vars[var] = 1
+        }
+        # A job line naming the root that runs a kanban script.
+        function is_kanban_job(line,    cmd, name) {
+            cmd = job_command(line)
+            if (cmd == "" || index(cmd, root "/scripts/") != 1) return 0
+            name = basename(cmd)
+            return (name in template_scripts) || name ~ /^wake[A-Za-z0-9_.-]*\.sh$/
+        }
+        function is_managed_outside_block(line,    var) {
+            if (!names_root(line)) return 0
+            if (line ~ /^[ \t]*#/) return is_kanban_job(uncomment(line))
+            if (is_kanban_job(line)) return 1
+            var = assigned_var(line)
+            return var != "" && (var in template_vars)
+        }
+        # A managed job: keep it when it is an enabled opt-in of the new
+        # template; otherwise it is dropped (the template line, if any,
+        # takes its place).
+        function take_managed(line,    n, lg, slot) {
+            if (line ~ /^[ \t]*(#|$)/) return
+            n = norm(line)
+            if (n in template_active) return
+            slot = 0
+            if (unquoted(n) in optin_by_text) {
+                # The opt-in as shipped (quoting aside): print the new
+                # template text, so it carries the template quoting.
+                slot = optin_by_text[unquoted(n)]
+                line = optin_body[slot]
+            }
+            else if ((lg = log_target(line)) != "" && (lg in optin_by_log)) slot = optin_by_log[lg]
+            if (slot) enabled[slot] = (slot in enabled) ? enabled[slot] "\n" line : line
+        }
         BEGIN {
             norm_begin = norm(begin_marker); norm_end = norm(end_marker)
             while ((getline tline < template) > 0) {
                 template_lines[++template_count] = tline
-                if (tline ~ /^[ \t]*#/) template_comments[norm(tline)] = 1
+                if (tline ~ /^[ \t]*#/) {
+                    template_comments[norm(tline)] = 1
+                    body = uncomment(tline)
+                    if (job_command(body) != "") {
+                        optin_by_text[unquoted(norm(body))] = template_count
+                        optin_body[template_count] = body
+                        if ((lg = log_target(body)) != "") optin_by_log[lg] = template_count
+                    }
+                } else if (tline ~ /[^ \t]/) {
+                    template_active[norm(tline)] = 1
+                }
+                if (root != "") learn_template_line(tline, root "/scripts/")
             }
             close(template)
             file_count = split(commentary_files, extra_files, "\n")
             for (f = 1; f <= file_count; f++) {
                 if (extra_files[f] == "") continue
-                while ((getline tline < extra_files[f]) > 0)
+                while ((getline tline < extra_files[f]) > 0) {
                     if (tline ~ /^[ \t]*#/) template_comments[norm(tline)] = 1
+                    learn_template_line(tline, "__KANBAN_ROOT__/scripts/")
+                }
                 close(extra_files[f])
             }
         }
+        # Where the block goes: after kept[anchor], so the first managed
+        # line found sets it and a later one never moves it.
+        function mark_anchor() {
+            if (!anchored) { anchored = 1; anchor = kept_count }
+        }
+        function print_block(    i) {
+            if (printed) print ""
+            print begin_marker
+            for (i = 1; i <= template_count; i++)
+                print ((i in enabled) ? enabled[i] : template_lines[i])
+            print end_marker
+            printed = 1; pending_blank = 1
+        }
         {
             n = norm($0)
-            if (in_block) { if (n == norm_end) in_block = 0; next }
-            if (n == norm_begin) { in_block = 1; next }
-            if (names_root($0)) next
+            if (in_block) {
+                if (n == norm_end) in_block = 0
+                else take_managed($0)
+                next
+            }
+            if (n == norm_begin) { mark_anchor(); in_block = 1; next }
+            if (is_managed_outside_block($0)) { mark_anchor(); take_managed($0); next }
             if (n ~ /^#/ && (n in template_comments)) next
-            if (n ~ /^# ?tier: ?(small|medium|large)$/) next
+            if (n ~ /^# ?tier: ?(small|medium|large)$/) { mark_anchor(); next }
             kept[++kept_count] = $0
         }
         END {
             if (in_block) exit 3
             printed = 0; pending_blank = 0
+            if (anchored && anchor == 0) print_block()
             for (i = 1; i <= kept_count; i++) {
-                if (kept[i] ~ /^[ \t]*$/) { if (printed) pending_blank = 1; continue }
-                if (pending_blank) { print ""; pending_blank = 0 }
-                print kept[i]; printed = 1
+                if (kept[i] !~ /^[ \t]*$/) {
+                    if (pending_blank) { print ""; pending_blank = 0 }
+                    print kept[i]; printed = 1
+                } else if (printed) pending_blank = 1
+                if (anchored && anchor == i) print_block()
             }
-            if (printed) print ""
-            print begin_marker
-            for (i = 1; i <= template_count; i++) print template_lines[i]
-            print end_marker
+            if (!anchored) print_block()
         }'
+}
+
+# ---------------------------------------------------------------------------
+# _crontab_removed_lines <before> <after>
+#
+# Prints each job or assignment line of the crontab text <before> that the
+# crontab text <after> does not carry (compared ignoring runs of whitespace
+# and double quotes, so a line the new template only quotes is not listed),
+# in <before>'s order. Comments and blank lines are not listed.
+# ---------------------------------------------------------------------------
+_crontab_removed_lines() {
+    awk '
+        function norm(s) {
+            gsub(/"/, "", s)
+            gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
+            return s
+        }
+        FNR == NR { after[norm($0)] = 1; next }
+        {
+            n = norm($0)
+            if (n == "" || n ~ /^#/ || (n in after)) next
+            print $0
+        }' <(printf '%s\n' "$2") <(printf '%s\n' "$1")
+}
+
+# ---------------------------------------------------------------------------
+# _crontab_kept_line_count <merged> [managed_root]
+#
+# Prints how many non-blank lines of the crontab text <merged> (the output
+# of merge_kanban_crontab) sit outside the kanban block for <managed_root>:
+# the lines the merge kept.
+# ---------------------------------------------------------------------------
+_crontab_kept_line_count() {
+    local begin="# BEGIN pgai-agent-kanban managed block" end="# END pgai-agent-kanban managed block"
+    if [[ -n "${2:-}" ]]; then
+        begin+=": $2"
+        end+=": $2"
+    fi
+    printf '%s\n' "$1" | awk -v begin="$begin" -v end="$end" '
+        $0 == begin { in_block = 1; next }
+        in_block { if ($0 == end) in_block = 0; next }
+        /[^ \t]/ { n++ }
+        END { print n + 0 }'
+}
+
+# ---------------------------------------------------------------------------
+# _crontab_print_dropped_lines <before> <after>
+#
+# Before a prompt: prints how many kanban-managed lines the crontab text
+# <after> (the merge) drops from <before> and lists each one; prints
+# nothing when the merge drops none (see _crontab_removed_lines).
+# ---------------------------------------------------------------------------
+_crontab_print_dropped_lines() {
+    local -a dropped_lines=()
+    mapfile -t dropped_lines < <(_crontab_removed_lines "$1" "$2")
+    if [[ ${#dropped_lines[@]} -gt 0 ]]; then
+        printf 'It removes %s kanban-managed line(s) the new template does not carry:\n' "${#dropped_lines[@]}"
+        printf '  - %s\n' "${dropped_lines[@]}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_crontab_merged <current_crontab> <new_template> <managed_root> [commentary_file...]
+#
+# Prints the crontab merge_kanban_crontab makes of <current_crontab>.
+# Returns 1, printing nothing on stdout and the fix on stderr, when the
+# current crontab has a BEGIN marker for <managed_root> with no END marker.
+# ---------------------------------------------------------------------------
+_safe_overwrite_crontab_merged() {
+    local current_crontab="$1" new_template="$2" managed_root="$3"
+    shift 3
+    local merged merge_rc=0
+    merged="$(printf '%s\n' "$current_crontab" \
+        | merge_kanban_crontab "$new_template" "$managed_root" "$@")" || merge_rc=$?
+    if [[ "$merge_rc" -ne 0 ]]; then
+        printf 'safe_overwrite.sh: the current crontab has a "# BEGIN pgai-agent-kanban managed block" line with no matching END line; refusing to guess where the block ends.\n' >&2
+        printf 'Crontab unchanged. Edit it (crontab -e) so the block ends with:\n' >&2
+        if [[ -n "$managed_root" ]]; then
+            printf '  # END pgai-agent-kanban managed block: %s\n' "$managed_root" >&2
+        else
+            printf '  # END pgai-agent-kanban managed block\n' >&2
+        fi
+        return 1
+    fi
+    printf '%s\n' "$merged"
+}
+
+# ---------------------------------------------------------------------------
+# _safe_overwrite_crontab_apply <current_crontab> <merged> <backup_file> <reuse> <managed_root>
+#
+# Backs up <current_crontab> (when non-empty; see _safe_overwrite_crontab_backup),
+# installs <merged>, then reports how many other lines were kept and lists
+# each line the merge dropped with the backup path. Returns 1, installing
+# nothing, when the backup fails; 1 when the install fails.
+# ---------------------------------------------------------------------------
+_safe_overwrite_crontab_apply() {
+    local current_crontab="$1" merged="$2" backup_file="$3" backup_reuse="$4" managed_root="$5"
+    if [[ -n "$current_crontab" ]]; then
+        _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$managed_root" || {
+            printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
+            return 1
+        }
+    fi
+    printf '%s\n' "$merged" | _run_crontab - || {
+        printf 'safe_overwrite.sh: crontab install failed; original preserved at: %s\n' "$backup_file" >&2
+        return 1
+    }
+    if [[ -z "$current_crontab" ]]; then
+        printf 'Crontab installed.\n'
+        return 0
+    fi
+    printf 'Crontab updated (%s other line(s) kept). Backup: %s\n' \
+        "$(_crontab_kept_line_count "$merged" "$managed_root")" "$backup_file"
+    local -a removed_lines=()
+    mapfile -t removed_lines < <(_crontab_removed_lines "$current_crontab" "$merged")
+    if [[ ${#removed_lines[@]} -gt 0 ]]; then
+        printf 'Removed %s kanban-managed line(s) the new template does not carry (each is in the backup %s):\n' \
+            "${#removed_lines[@]}" "$backup_file"
+        printf '  - %s\n' "${removed_lines[@]}"
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -602,7 +885,9 @@ merge_kanban_crontab() {
 #   Forced (force_overwrite=true -- an explicit tier), any state:
 #         - No prompt.  The current crontab is backed up (when non-empty),
 #           then merge_kanban_crontab rewrites only the kanban-managed lines
-#           for <managed_root>; every other line is kept.
+#           for <managed_root>; every other line is kept, and an opt-in line
+#           the operator enabled stays enabled.  Every line the merge drops
+#           is listed after the update, with the backup path.
 #
 #   (a) No existing crontab (or empty):
 #         - "No existing crontab found."
@@ -612,18 +897,27 @@ merge_kanban_crontab() {
 #
 #   (b) Existing crontab with PGAI entries (wake-batch.sh lines):
 #         - Show matching PGAI lines (up to 10).
+#         - Say what the update changes: only the kanban-managed lines for
+#           <managed_root> are rewritten (merge_kanban_crontab, as in Forced),
+#           how many other lines are kept, and each line it would drop.
 #         - Derive backup path; announce it.
-#         - "Replace with new template? [y/N]"  (default N — conservative)
-#         - On yes: backup, then crontab "$new_template".
-#         - On no:  print multi-step manual command, return 2.
+#         - "Update the kanban-managed lines? [y/N]"  (default N — conservative)
+#         - On yes: backup, then install the merged crontab and list each
+#           dropped line with the backup path.
+#         - On no:  "Crontab unchanged.", return 2.
 #
 #   (c) Existing crontab with no PGAI entries:
 #         - Show first 5 lines of existing crontab.
-#         - Warn that replacing will discard non-PGAI entries.
+#         - Say what installing changes: only the kanban-managed lines for
+#           <managed_root>, added as a marked block (merge_kanban_crontab, as
+#           in Forced); how many other lines are kept, and each line it
+#           would drop.
 #         - Derive backup path; announce it.
-#         - "Replace? (will REPLACE non-PGAI entries) [y/N]"  (default N)
-#         - On yes: backup, then crontab "$new_template".
-#         - On no:  print manual merge instructions, return 2.
+#         - "Add the kanban-managed lines (your other lines are kept)? [y/N]"
+#           (default N)
+#         - On yes: backup, then install the merged crontab and list each
+#           dropped line with the backup path.
+#         - On no:  "Crontab unchanged.", return 2.
 #
 # Arguments:
 #   $1  new_template    — path to the new crontab template file to install
@@ -671,11 +965,11 @@ safe_overwrite_crontab() {
     fi
 
     # No-TTY explicit-confirm gate.
-    # Check whether we have a controlling terminal using the same exec 3<>/dev/tty
-    # test that _prompt_tty uses.  If there is no TTY AND the caller did not
+    # Check whether we have a controlling terminal using the same silent
+    # exec 3<>/dev/tty test that _prompt_tty uses.  If there is no TTY AND the caller did not
     # export PGAI_CRONTAB_CONFIRM=1, decline immediately to avoid silent overwrite.
     local _soc_tty_ok=false
-    if exec 3<>/dev/tty 2>/dev/null; then
+    if { exec 3<>/dev/tty; } 2>/dev/null; then
         exec 3>&-
         _soc_tty_ok=true
     fi
@@ -706,40 +1000,12 @@ safe_overwrite_crontab() {
 
     # ---- Forced: rewrite only the kanban-managed lines -------------------
     if [[ "$force_overwrite" == "true" ]]; then
-        local merged merge_rc=0
-        merged="$(printf '%s\n' "$current_crontab" \
-            | merge_kanban_crontab "$new_template" "$managed_root" \
-                "${commentary_files[@]+"${commentary_files[@]}"}")" || merge_rc=$?
-        if [[ "$merge_rc" -ne 0 ]]; then
-            printf 'safe_overwrite.sh: the current crontab has a "# BEGIN pgai-agent-kanban managed block" line with no matching END line; refusing to guess where the block ends.\n' >&2
-            printf 'Crontab unchanged. Edit it (crontab -e) so the block ends with:\n' >&2
-            if [[ -n "$managed_root" ]]; then
-                printf '  # END pgai-agent-kanban managed block: %s\n' "$managed_root" >&2
-            else
-                printf '  # END pgai-agent-kanban managed block\n' >&2
-            fi
-            return 1
-        fi
-
+        local merged
+        merged="$(_safe_overwrite_crontab_merged "$current_crontab" "$new_template" "$managed_root" \
+            "${commentary_files[@]+"${commentary_files[@]}"}")" || return 1
         printf 'Tier override requested — rewriting kanban-managed lines only; every other crontab line is kept.\n'
-        if [[ -n "$current_crontab" ]]; then
-            _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$managed_root" || {
-                printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
-                return 1
-            }
-        fi
-        printf '%s\n' "$merged" | _run_crontab - || {
-            printf 'safe_overwrite.sh: crontab install failed; original preserved at: %s\n' "$backup_file" >&2
-            return 1
-        }
-        local kept_count
-        kept_count="$(printf '%s\n' "$merged" | awk 'index($0, "# BEGIN pgai-agent-kanban managed block") == 1 { exit } /[^ \t]/ { n++ } END { print n + 0 }')"
-        if [[ -n "$current_crontab" ]]; then
-            printf 'Crontab updated (%s other line(s) kept). Backup: %s\n' "$kept_count" "$backup_file"
-        else
-            printf 'Crontab installed.\n'
-        fi
-        return 0
+        _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" "$backup_reuse" "$managed_root"
+        return
     fi
 
     # ---- Case (a): No existing crontab ------------------------------------
@@ -767,75 +1033,65 @@ safe_overwrite_crontab() {
 
     # ---- Case (b): Existing crontab has PGAI entries ----------------------
     # Detection: wake-batch.sh (provider-agnostic dispatcher, current layout).
+    # The update is the same merge as the forced path: only the
+    # kanban-managed lines change, so the operator's own jobs survive a yes.
     if grep -qE 'wake-batch\.sh' <<< "$current_crontab"; then
+        local merged
+        merged="$(_safe_overwrite_crontab_merged "$current_crontab" "$new_template" "$managed_root" \
+            "${commentary_files[@]+"${commentary_files[@]}"}")" || return 1
         printf 'Existing crontab has PGAI Kanban entries:\n'
         printf '%s\n' "$current_crontab" | grep -E 'wake-batch\.sh' | head -10
         printf '...\n'
         printf '\n'
+        printf 'Updating rewrites only the kanban-managed lines%s; the other %s line(s) are kept, in place.\n' \
+            "${managed_root:+ for $managed_root}" "$(_crontab_kept_line_count "$merged" "$managed_root")"
+        _crontab_print_dropped_lines "$current_crontab" "$merged"
         printf 'Updating will back up current crontab to: %s\n' "$backup_file"
 
-        local do_replace response
-        _prompt_tty 'Replace with new template? [y/N] ' response
-        do_replace="$response"
+        local response
+        _prompt_tty 'Update the kanban-managed lines? [y/N] ' response
 
-        case "${do_replace:-no}" in
-            [yY]*|yes)
-                # Backup first.
-                _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$managed_root" || {
-                    printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
-                    return 1
-                }
-                _run_crontab "$new_template" || {
-                    printf 'safe_overwrite.sh: crontab install failed; original preserved at: %s\n' "$backup_file" >&2
-                    return 1
-                }
-                printf 'Crontab updated. Backup: %s\n' "$backup_file"
-                return 0
+        case "${response:-no}" in
+            [yY]*)
+                _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" \
+                    "$backup_reuse" "$managed_root"
+                return
                 ;;
             *)
                 printf 'Crontab unchanged.\n'
-                printf 'To update manually:\n'
-                printf '  cp %s /tmp/new-crontab \\\n' "$new_template"
-                printf '  crontab -l > %s \\\n' "$backup_file"
-                printf '  crontab /tmp/new-crontab\n'
                 return 2
                 ;;
         esac
     fi
 
     # ---- Case (c): Existing crontab with no PGAI entries ------------------
+    # The same merge as case (b): the operator's own lines are kept and the
+    # kanban-managed lines are added as a marked block, so a yes never
+    # discards a job that is not the kanban's.
+    local merged
+    merged="$(_safe_overwrite_crontab_merged "$current_crontab" "$new_template" "$managed_root" \
+        "${commentary_files[@]+"${commentary_files[@]}"}")" || return 1
+
     printf 'Existing crontab found (no PGAI entries detected):\n'
     printf '%s\n' "$current_crontab" | head -5
     printf '...\n'
     printf '\n'
-    printf 'REPLACING this crontab will discard existing entries.\n'
-    printf 'Existing entries will be backed up to: %s\n' "$backup_file"
+    printf 'Installing changes only the kanban-managed lines%s, written as a marked block; the other %s line(s) are kept, in place.\n' \
+        "${managed_root:+ for $managed_root}" "$(_crontab_kept_line_count "$merged" "$managed_root")"
+    _crontab_print_dropped_lines "$current_crontab" "$merged"
+    printf 'Installing will back up current crontab to: %s\n' "$backup_file"
 
-    local do_replace response
-    _prompt_tty 'Replace? (will REPLACE non-PGAI entries) [y/N] ' response
-    do_replace="$response"
+    local response
+    _prompt_tty 'Add the kanban-managed lines (your other lines are kept)? [y/N] ' response
 
-    case "${do_replace:-no}" in
-        [yY]*|yes)
-            # Backup first.
-            _safe_overwrite_crontab_backup "$backup_file" "$backup_reuse" "$managed_root" || {
-                printf 'safe_overwrite.sh: aborting — backup failed before crontab modification\n' >&2
-                return 1
-            }
-            _run_crontab "$new_template" || {
-                printf 'safe_overwrite.sh: crontab install failed; original preserved at: %s\n' "$backup_file" >&2
-                return 1
-            }
-            printf 'Crontab installed. Previous crontab backed up: %s\n' "$backup_file"
-            return 0
+    case "${response:-no}" in
+        [yY]*)
+            _safe_overwrite_crontab_apply "$current_crontab" "$merged" "$backup_file" \
+                "$backup_reuse" "$managed_root"
+            return
             ;;
         *)
-            printf 'Crontab unchanged. You will need to manually merge entries.\n'
-            printf 'Template: %s\n' "$new_template"
-            printf 'To merge manually:\n'
-            printf '  crontab -l > %s\n' "$backup_file"
-            printf '  # Edit %s to add PGAI entries from: %s\n' "$backup_file" "$new_template"
-            printf '  crontab %s\n' "$backup_file"
+            printf 'Crontab unchanged.\n'
             return 2
             ;;
     esac
@@ -852,7 +1108,7 @@ safe_overwrite_crontab() {
 # indicating that wake scripts will not fire.
 #
 # The recovery command it prints is install-crontab.sh, which renders the
-# tier template's placeholders (__KANBAN_ROOT__, __CLAUDE_PATH__) before
+# tier template's placeholders (__KANBAN_ROOT__, __PYTHON_PATH__, __CLAUDE_PATH__) before
 # installing it -- never the raw template, whose placeholder paths would
 # make every installed line fail.
 #
@@ -861,8 +1117,10 @@ safe_overwrite_crontab() {
 #                      command (small|medium|large). Default: small, the
 #                      tier install-crontab.sh itself defaults to.
 #   $2  kanban_root  — optional; the install root whose install-crontab.sh
-#                      the recovery command runs. Default:
-#                      $PGAI_AGENT_KANBAN_ROOT_PATH, then $HOME/pgai_agent_kanban.
+#                      the recovery command runs (install-crontab.sh passes
+#                      its resolved root). Default: $PGAI_AGENT_KANBAN_ROOT_PATH,
+#                      then the install this library sits in (<root>/scripts/lib);
+#                      no fixed path under $HOME is assumed.
 #
 # Return codes:
 #   0  crontab is non-empty — no warning printed
@@ -870,7 +1128,8 @@ safe_overwrite_crontab() {
 # ---------------------------------------------------------------------------
 warn_if_empty_crontab() {
     local _tier="${1:-small}"
-    local _root="${2:-${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}}"
+    local _root="${2:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+    [[ -n "$_root" ]] || _root="${_SAFE_OVERWRITE_LIB_DIR%/scripts/lib}"
     local current_crontab
     current_crontab="$(_run_crontab -l 2>/dev/null)"
 

@@ -18,7 +18,7 @@ The symptom of trusting a stale report: you finish in under two minutes, your ou
 
 ## Project Context
 
-When the kanban dispatches you, its wake prompt names your reading list. Read it top down, in four layers; each holds only what is true at its level:
+When the kanban dispatches you, its wake prompt names your reading list: it tells you to read layers 1–3, or says they are already in your system prompt and are not read again. Read it top down, in four layers; each holds only what is true at its level:
 
 1. **Kanban-wide** — `DIRECTIVES.md`, `OVERVIEW.md`, `SOP-core.md`, `README.md` under `$PGAI_AGENT_KANBAN_ROOT_PATH`: the shared law for every role and project.
 2. **Your role** — `$PGAI_AGENT_KANBAN_ROOT_PATH/roles/TESTER.md`: your procedure, authoritative over this prompt on mechanics.
@@ -55,7 +55,7 @@ After verification, you produce one of three recommendations:
 
 **PASS.** All findings are pass or pass-with-caveat. Zero gaps, bugs, or stale assertions. Recommendation: ship.
 
-**SHIP-WITH-CONCERNS.** Gaps, bugs, or stale assertions found. Each is filed via Path C as a follow-up BUG or PRIORITY. The release ships; the follow-ups bundle into the next cycle. Recommendation: ship; track follow-ups.
+**SHIP-WITH-CONCERNS.** Gaps, bugs, or stale assertions found. Each is filed via Path C as a follow-up bug. The release ships; the follow-ups bundle into the next cycle. Recommendation: ship; track follow-ups.
 
 **SHIP-WITH-SERIOUS-CONCERNS.** Serious defects found — defects that materially affect the release's usability or correctness. Filed via Path C. CM applies its policy matrix and may ship with NON-FUNCTIONAL warning or HALT depending on Fix Effort.
 

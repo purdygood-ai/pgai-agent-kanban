@@ -57,6 +57,17 @@ representative per family"):
      run-integration-tests.sh now do it.
      -> test_post_suite_cleanliness_style_check_warns_files_and_continues
 
+  4. Per-instance lints that exit 0 on findings (hygiene, dual-channel pair,
+     gate-census compliance, block-record sites) -- each writes its own
+     findings with --findings-file, which the runner merges, and runs
+     through the wrapper too, so a crash or a usage exit is one coarse
+     finding naming the lint and its exit code instead of the end of the
+     run. Representative: a stand-in script per lint name, run in the
+     runners' own remove / wrap / merge sequence.
+     -> test_crashing_per_instance_lint_is_one_finding_and_the_caller_continues,
+        test_crashing_per_instance_lint_still_merges_the_file_it_wrote,
+        test_clean_per_instance_lint_merges_only_its_own_findings
+
 Also covered: a non-empty finding detail
 (_gated_runner_build_finding previously always produced an empty "detail"
 field because its heredoc-fed `python3 -` invocation consumed stdin for the
@@ -68,6 +79,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+
+import pytest
 
 from tests.unit.shell_harness import run_bash
 
@@ -204,6 +217,95 @@ printf '%s\\n' "${{GATED_RUNNER_FINDINGS[@]}}"
     assert "git-status.sh" in result.stdout, (
         "the violation's file name must appear in the printed (user-facing) " "output"
     )
+
+
+# ---------------------------------------------------------------------------
+# Family 4: per-instance lints that exit 0 on findings
+# ---------------------------------------------------------------------------
+
+# The finding names both runners give the per-instance lints they merge.
+_PER_INSTANCE_LINTS = ("hygiene", "dual_channel_pair", "gate_census_compliance", "block_record_sites")
+
+
+def _write_per_instance_lint_stub(path: pathlib.Path, *, exit_code: int, writes: bool) -> None:
+    """A stand-in for a per-instance lint: optionally writes one finding to
+    its --findings-file, prints a diagnostic on stderr, and exits *exit_code*."""
+    path.write_text(
+        "import json\n"
+        "import sys\n"
+        "out = sys.argv[sys.argv.index('--findings-file') + 1]\n"
+        f"if {writes!r}:\n"
+        "    with open(out, 'w', encoding='utf-8') as handle:\n"
+        "        json.dump([{'lint': 'stub', 'severity': 'quality', 'summary': 'one instance', 'file': 'a.py'}], handle)\n"
+        f"print('stub lint stopped with exit {exit_code}', file=sys.stderr)\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+
+
+def _run_per_instance_lint(tmp_path: pathlib.Path, lint_name: str, stub: pathlib.Path) -> tuple[str, list[dict]]:
+    """Run *stub* the way both runners run a per-instance lint -- under
+    `set -e`, with an earlier run's findings file left at the path -- and
+    return the snippet's stdout and the accumulated findings."""
+    findings_file = tmp_path / "lint" / f"{lint_name}_unit.json"
+    findings_file.parent.mkdir(parents=True, exist_ok=True)
+    findings_file.write_text(
+        '[{"lint": "left_by_an_earlier_run", "severity": "quality", "summary": "stale"}]', encoding="utf-8"
+    )
+    script = _source(f"""
+set -e
+rm -f "{findings_file}"
+gated_runner_run_quality_lint "{lint_name}" -- \\
+  python3 {stub} --findings-file "{findings_file}"
+gated_runner_merge_findings_file "{findings_file}"
+echo "RUNNER_STILL_RUNNING=yes"
+""" + _PRINT_FINDINGS)
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RUNNER_STILL_RUNNING=yes" in result.stdout, result.stdout + result.stderr
+    findings = _findings_from(result.stdout)
+    assert "left_by_an_earlier_run" not in [f["lint"] for f in findings], findings
+    return result.stdout, findings
+
+
+@pytest.mark.parametrize("exit_code", [1, 2])
+@pytest.mark.parametrize("lint_name", _PER_INSTANCE_LINTS)
+def test_crashing_per_instance_lint_is_one_finding_and_the_caller_continues(
+    lint_name: str, exit_code: int, tmp_path: pathlib.Path
+) -> None:
+    """A per-instance lint that exits non-zero without writing its findings
+    file (a traceback, an unreadable input, a usage exit) leaves exactly one
+    quality finding naming the lint and its exit code, and the caller runs
+    on -- never an earlier run's findings file, never the end of the run."""
+    stub = tmp_path / "stub_lint.py"
+    _write_per_instance_lint_stub(stub, exit_code=exit_code, writes=False)
+    stdout, findings = _run_per_instance_lint(tmp_path, lint_name, stub)
+    assert len(findings) == 1, findings
+    (finding,) = findings
+    assert (finding["lint"], finding["severity"], finding["exit_code"]) == (lint_name, "quality", exit_code)
+    assert f"stub lint stopped with exit {exit_code}" in finding["detail"], finding
+    assert f"stub lint stopped with exit {exit_code}" in stdout, "the lint's own output still prints in full"
+
+
+@pytest.mark.parametrize("exit_code", [1, 2])
+def test_crashing_per_instance_lint_still_merges_the_file_it_wrote(exit_code: int, tmp_path: pathlib.Path) -> None:
+    """A lint that wrote its findings file before exiting non-zero yields the
+    coarse exit-code finding and, after it, every per-instance finding it wrote."""
+    stub = tmp_path / "stub_lint.py"
+    _write_per_instance_lint_stub(stub, exit_code=exit_code, writes=True)
+    _, findings = _run_per_instance_lint(tmp_path, "hygiene", stub)
+    assert [(f["lint"], f.get("exit_code")) for f in findings] == [("hygiene", exit_code), ("stub", None)], findings
+    assert findings[1]["file"] == "a.py"
+
+
+def test_clean_per_instance_lint_merges_only_its_own_findings(tmp_path: pathlib.Path) -> None:
+    """A clean exit adds no coarse finding: the merged per-instance findings
+    are exactly what the lint wrote."""
+    stub = tmp_path / "stub_lint.py"
+    _write_per_instance_lint_stub(stub, exit_code=0, writes=True)
+    stdout, findings = _run_per_instance_lint(tmp_path, "dual_channel_pair", stub)
+    assert findings == [{"lint": "stub", "severity": "quality", "summary": "one instance", "file": "a.py"}], findings
+    assert "[gated-runner] dual_channel_pair: OK" in stdout
 
 
 # ---------------------------------------------------------------------------
@@ -548,3 +650,83 @@ gated_runner_sentinel_finding sentinel_leak $'added\\t{halt}\\tWritten by halt u
     assert added["cause"].endswith("Written by halt under test t::x."), added
     for finding in (removed, added):
         assert "not repaired" in finding["cause"], finding
+
+
+# ---------------------------------------------------------------------------
+# Pre-suite snapshot removal: the runners' exit hooks delete their three
+# snapshot files, and a failed removal never fails the caller
+# ---------------------------------------------------------------------------
+
+_TEMP_LIB = "scripts/lib/temp.sh"
+_SNAPSHOT_PREFIXES = ("tmp_cleanliness_snapshot", "listener_presuite_snapshot", "sentinel_presuite_snapshot")
+
+
+def _source_temp_and_lib(snippet: str) -> str:
+    """Source temp.sh then gated_runner_lint.sh, as both runners do, and run
+    *snippet* under the runners' own strict mode."""
+    return f"set -euo pipefail\nsource {_TEMP_LIB}\nsource {_LIB}\n{snippet}"
+
+
+def _private_temp_root(tmp_path: pathlib.Path) -> dict[str, str]:
+    root = tmp_path / "framework_tmp"
+    root.mkdir()
+    return {"PGAI_AGENT_KANBAN_TEMP_DIR": str(root)}
+
+
+def test_presuite_snapshot_cleanup_removes_each_snapshot_and_skips_empty_and_absent_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+    env = _private_temp_root(tmp_path)
+    takes = "\n".join(f'{p}="$(pgai_mktemp {p})"; echo data > "${p}"' for p in _SNAPSHOT_PREFIXES)
+    names = " ".join(f'"${p}"' for p in _SNAPSHOT_PREFIXES)
+    script = _source_temp_and_lib(
+        f"{takes}\n"
+        f'gated_runner_presuite_snapshot_cleanup {names} "" "$PGAI_AGENT_KANBAN_TEMP_DIR/never-taken"\n'
+        'echo "rc=$?"\n'
+    )
+    result = run_bash(tmp_path, script, extra_env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "rc=0", result.stdout + result.stderr
+    assert result.stderr == "", "a clean removal and the no-op paths print nothing"
+    assert list(pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"]).iterdir()) == []
+
+
+def test_presuite_snapshot_cleanup_narrates_a_failed_removal_and_returns_zero(tmp_path: pathlib.Path) -> None:
+    """A snapshot whose directory cannot be written is left in place, named on
+    stderr with a removal command, and the strict-mode caller keeps going."""
+    env = _private_temp_root(tmp_path)
+    locked = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"]) / "locked"
+    locked.mkdir()
+    snapshot = locked / "sentinel_presuite_snapshot.AbC123"
+    snapshot.write_text("data\n", encoding="utf-8")
+    locked.chmod(0o555)
+    try:
+        result = run_bash(
+            tmp_path,
+            _source_temp_and_lib(f'gated_runner_presuite_snapshot_cleanup "{snapshot}"\necho "rc=$?"\n'),
+            extra_env=env,
+        )
+    finally:
+        locked.chmod(0o755)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "rc=0", result.stdout + result.stderr
+    assert snapshot.exists()
+    assert f"[gated-runner] presuite_snapshot_cleanup: could not remove {snapshot}" in result.stderr, result.stderr
+    assert f"rm -f -- '{snapshot}'" in result.stderr, result.stderr
+
+
+def test_presuite_snapshot_cleanup_leaves_a_path_outside_the_temp_root_and_returns_zero(
+    tmp_path: pathlib.Path,
+) -> None:
+    env = _private_temp_root(tmp_path)
+    outside = tmp_path / "tmp_cleanliness_snapshot.Out123"
+    outside.write_text("keep\n", encoding="utf-8")
+    result = run_bash(
+        tmp_path,
+        _source_temp_and_lib(f'gated_runner_presuite_snapshot_cleanup "{outside}"\necho "rc=$?"\n'),
+        extra_env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "rc=0", result.stdout + result.stderr
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+    assert "refusing to remove" in result.stderr, result.stderr

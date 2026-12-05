@@ -421,13 +421,6 @@
   },
   {
     "class": "provenance",
-    "content_hash": "f8bd15122233",
-    "file": "team/roles/OVERWATCH.md",
-    "justification": "usage example, sanctioned by SOP-core.md's Naming rule exception for usage EXAMPLES where a bug-shaped VALUE illustrates an interface: the bug-filed suffix shows the shape of the actions.log action-taken entry for a filed bug, not a citation of a real bug",
-    "line_hint": 143
-  },
-  {
-    "class": "provenance",
     "content_hash": "e66d73ef3bee",
     "file": "team/roles/PM.md",
     "justification": "usage example, sanctioned by SOP-core.md's Naming rule exception for usage EXAMPLES where a version-shaped VALUE illustrates an interface: the source_documents value in the plan JSON schema example shows the shape of a source-document name, not a citation of a real release",
@@ -614,5 +607,75 @@
     "file": "docs/disk-hygiene.md",
     "justification": "worked usage example illustrating which task-ID shape the active-RC guard looks for in a requirements bundle before it skips a task folder, not a citation of a real task",
     "line_hint": 227
+  },
+  {
+    "class": "provenance",
+    "content_hash": "e8beb50de9ce",
+    "file": "team/verification/verify_quarantine_visibility.sh",
+    "justification": "fixture value: the deliberately malformed priority filename this check plants to prove the quarantine path",
+    "line_hint": 262
+  },
+  {
+    "class": "provenance",
+    "content_hash": "dddf236524bf",
+    "file": "team/demos/chomp-man-demo/README.md",
+    "justification": "path to one of the demo's own sample intake files",
+    "line_hint": 129
+  },
+  {
+    "class": "provenance",
+    "content_hash": "dac9e4d25722",
+    "file": "team/demos/chomp-man-demo/README.md",
+    "justification": "path to one of the demo's own sample intake files",
+    "line_hint": 141
+  },
+  {
+    "class": "provenance",
+    "content_hash": "33f9d75c0824",
+    "file": "team/demos/chomp-man-demo/README.md",
+    "justification": "path to one of the demo's own sample intake files",
+    "line_hint": 159
+  },
+  {
+    "class": "provenance",
+    "content_hash": "b80628082d4c",
+    "file": "team/demos/chomp-man-demo/README.md",
+    "justification": "path to one of the demo's own sample intake files",
+    "line_hint": 184
+  },
+  {
+    "class": "provenance",
+    "content_hash": "cd2dce9411bc",
+    "file": "team/demos/chomp-man-demo/README.md",
+    "justification": "path to one of the demo's own sample intake files",
+    "line_hint": 194
+  },
+  {
+    "class": "provenance",
+    "content_hash": "ca09025af330",
+    "file": "team/README.md",
+    "justification": "usage example of the task-folder naming format",
+    "line_hint": 82
+  },
+  {
+    "class": "provenance",
+    "content_hash": "fe711906cdfc",
+    "file": "team/README.md",
+    "justification": "usage example of the task-folder naming format",
+    "line_hint": 83
+  },
+  {
+    "class": "provenance",
+    "content_hash": "817a727ce2c2",
+    "file": "docs/operator-api.md",
+    "justification": "operator API reference: an example request or response value (a bug filename, a task key, a report path) illustrating the documented request/response shape, not a citation of a real bug or task",
+    "line_hint": 2559
+  },
+  {
+    "class": "operator-literal",
+    "content_hash": "577ba67d7069",
+    "file": "docker/claude-abliterated/Dockerfile",
+    "justification": "the image's own container user home: useradd --create-home gives the in-image kanban account its home under /home, and usermod must move a renamed account to that same path; it names no operator's host account",
+    "line_hint": 109
   }
 ]

@@ -24,6 +24,7 @@
 #   1 -- usage error or unrecoverable configuration failure
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 

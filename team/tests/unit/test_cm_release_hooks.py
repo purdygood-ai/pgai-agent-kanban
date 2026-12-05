@@ -25,6 +25,27 @@ Covers:
       the link text); a symlink that cannot reach a 100755 regular file is
       refused with remedy commands that run as printed and clear the
       refusal, and never with `--chmod=+x` on the symlink itself.
+  (i) A release stopped by SIGTERM, SIGINT or SIGHUP inside the pre-tag hook
+      step -- after the squash commit, before the tag -- exits 143, 130 or
+      129 and its EXIT trap returns local main to the pre-release commit.
+      The test waits on the step's own progress line before signalling.
+  (j) No kanban root: with neither KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH
+      set, both resolvers refuse naming the two variables and never read a
+      project.cfg from a kanban under $HOME.
+  (k) In-repo opt-in: tier (c) runs only when project.cfg [hooks]
+      allow_in_repo_hooks is true; otherwise the resolution line says the
+      hook was found and not allowed. An allowed in-repo hook's resolution
+      line, and the runner's start line, name its path and git blob id.
+      Kanban-side hooks resolve with the key absent.
+  (l) The deep-verify phase resolves by the same three tiers
+      (deep_verify_hook, hooks/deep-verify.sh, .pgai/hooks/deep-verify.sh),
+      prints one resolution line, has no required key and never halts, and
+      names scripts/deep-verify.sh in any remedy it prints.
+  (m) Hidden copies: a hook resolved at tier (a) or (b) is followed by one
+      "also found, not used" line per lower-tier copy of the same hook name
+      (kanban-side, then in-repo), in filesystem and rc_branch mode; a
+      disallowed in-repo copy is named on the resolution line instead, and
+      a hidden copy is never refused.
 
 All tests use the shell_harness.run_bash pattern with synthetic temp directories.
 No live kanban root is touched.
@@ -34,8 +55,11 @@ from __future__ import annotations
 
 import os
 import pathlib
+import signal
 import stat
 import subprocess
+import sys
+import threading
 
 import pytest
 
@@ -71,12 +95,16 @@ def _make_sandbox(
     root: pathlib.Path,
     project_name: str,
     dev_tree: pathlib.Path | None = None,
+    *,
+    allow_in_repo_hooks: bool = True,
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     """
     Create a minimal sandbox kanban tree and an optional dev tree.
 
     Returns (kanban_root, project_kanban_dir, dev_tree_path).
     dev_tree_path is created at root/dev_tree/<project_name> unless supplied.
+    The project.cfg allows in-repo hooks ([hooks] allow_in_repo_hooks = true)
+    unless *allow_in_repo_hooks* is False, which leaves the key out.
     """
     kanban_root = root / "kanban"
     kanban_root.mkdir(parents=True, exist_ok=True)
@@ -93,7 +121,9 @@ def _make_sandbox(
     # Write a minimal project.cfg
     cfg_path = project_kanban_dir / "project.cfg"
     cfg_path.write_text(
-        "[project]\n" f"project_name = {project_name}\n" f"dev_tree_path = {dev_tree}\n",
+        "[project]\n"
+        f"project_name = {project_name}\n"
+        f"dev_tree_path = {dev_tree}\n" + ("[hooks]\nallow_in_repo_hooks = true\n" if allow_in_repo_hooks else ""),
         encoding="utf-8",
     )
 
@@ -336,11 +366,15 @@ def test_inrepo_hook_survives_project_recreation(tmp_path: pathlib.Path) -> None
     shutil.rmtree(str(project_dir))
 
     # Simulate create-project: recreate the kanban-side directory with a fresh
-    # project.cfg (no [hooks] key — as a newly registered project would have).
+    # project.cfg (no hook path keys — as a newly registered project would
+    # have), allowing in-repo hooks again.
     project_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = project_dir / "project.cfg"
     cfg_path.write_text(
-        "[project]\n" "project_name = portable-proj\n" f"dev_tree_path = {dev_tree}\n",
+        "[project]\n"
+        "project_name = portable-proj\n"
+        f"dev_tree_path = {dev_tree}\n"
+        "[hooks]\nallow_in_repo_hooks = true\n",
         encoding="utf-8",
     )
 
@@ -735,7 +769,7 @@ def test_rc_branch_aware_nonexecutable_hook_prints_full_remedy_block(
 # ---------------------------------------------------------------------------
 # (e3) release.sh's pre-tag call site: HALT reason is placeholder-free
 #
-# release.sh's own cm_halt call (Step 12c) is not a library function, so it
+# release.sh's own cm_halt call (Step 12d) is not a library function, so it
 # cannot be sourced in isolation the way cm_resolve_and_enforce_hook can.
 # Instead, this test extracts the exact call-site block verbatim from the
 # live release.sh text (between the pre-tag cm_resolve_and_enforce_hook
@@ -903,6 +937,133 @@ def test_release_sh_pre_squash_trigger_4_names_the_runner_or_the_hook(
     if runner_broken:
         assert "hook runner could not start" in result.stdout, result.stdout
         assert str(hook) not in result.stdout + result.stderr, result.stdout
+
+
+def _extract_function(path: str, name: str) -> str:
+    """The top-level function *name* from *path*, verbatim."""
+    lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"{name}() {{")
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+    return "\n".join(lines[start : end + 1])
+
+
+@pytest.mark.parametrize("is_temp, removed", [("1", True), ("0", False)])
+def test_release_exit_removes_a_materialized_hook_a_failing_hook_step_left(
+    tmp_path: pathlib.Path, is_temp: str, removed: bool
+) -> None:
+    """A pre-tag hook that fails exits the release inside its step, before the
+    step's own cleanup line: the release's EXIT trap removes the hook file
+    materialized from the RC branch, and never a hook read from a persistent path."""
+    hook = tmp_path / "cm-release-hook.materialized"
+    _write_hook(hook)
+    script = "\n".join(
+        [
+            "cm_resolve_and_enforce_hook() {"
+            f" CM_RESOLVED_HOOK_PATH={str(hook)!r}; CM_RESOLVED_HOOK_IS_TEMP={is_temp}; }}",
+            '_run_release_hook() { echo "hook $1 failed"; exit 1; }',
+            _extract_function("scripts/lib/cm/release_preflight.sh", "cm_release_cleanup_on_exit"),
+            _extract_function(_RELEASE_SH, "_cm_run_pre_tag_hook_step"),
+            "trap cm_release_cleanup_on_exit EXIT",
+            "_cm_run_pre_tag_hook_step",
+            "echo UNREACHED",
+        ]
+    )
+    result = run_bash(tmp_path, script)
+
+    assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "hook cm-release-pre-tag failed" in result.stdout and "UNREACHED" not in result.stdout
+    assert hook.exists() is not removed, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# (i) A signal between the squash and the tag rolls main back
+# ---------------------------------------------------------------------------
+
+# The status release.sh exits with when each signal stops it (128 + the signal number).
+_SIGNAL_EXITS = {signal.SIGTERM: 143, signal.SIGINT: 130, signal.SIGHUP: 129}
+
+# Exec argv[1:] with SIGINT, SIGTERM and SIGHUP at their default dispositions:
+# a runner started as a background job inherits SIGINT ignored, and bash can
+# neither trap nor act on a signal ignored when it starts.
+_DEFAULT_SIGNALS_LAUNCHER = (
+    "import os, signal, sys\n"
+    "for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
+    "    signal.signal(_sig, signal.SIG_DFL)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+# The pre-tag step's own progress line, printed before it runs the hook.
+_PRE_TAG_STEP_MARKER = "[Step 12d] Running pre-tag hook"
+
+
+@pytest.mark.parametrize("sig", list(_SIGNAL_EXITS), ids=lambda sig: sig.name)
+def test_release_stopped_by_a_signal_before_the_tag_rolls_main_back(tmp_path: pathlib.Path, sig) -> None:
+    """release.sh's signal routing, its EXIT trap and its pre-tag hook step, with
+    a hook that holds the release until signalled: the signal sent to the
+    release's process group once the step reports itself ends the release with
+    128+N, main returns to its pre-release commit and no tag is cut."""
+    repo = tmp_path / "dev_tree"
+    repo.mkdir()
+    _make_git_dev_tree(repo)
+    pre_release_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    (repo / "CHANGELOG.md").write_text("# v1.0.0\n", encoding="utf-8")
+    _git(repo, "add", "CHANGELOG.md")
+    _git(repo, "commit", "-m", "Release v1.0.0")
+    hold = tmp_path / "hold.fifo"
+    os.mkfifo(hold)
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            _extract_function("scripts/lib/cm/release_preflight.sh", "cm_release_cleanup_on_exit"),
+            _extract_function(_RELEASE_SH, "_cm_release_route_stop_signals"),
+            _extract_function(_RELEASE_SH, "_cm_run_pre_tag_hook_step"),
+            "cm_resolve_and_enforce_hook() {"
+            f" CM_RESOLVED_HOOK_PATH={str(tmp_path / 'cm-release-pre-tag.sh')!r}; CM_RESOLVED_HOOK_IS_TEMP=0; }}",
+            # The hook holds the release on a FIFO nobody writes; the EXIT trap stops it.
+            f'_run_release_hook() {{ echo "[hook $1] holding"; cat {str(hold)!r} >/dev/null & wait $!; }}',
+            f"REPO_ROOT={str(repo)!r} MAIN_BRANCH=main MAIN_SHA={pre_release_sha}",
+            "PROJECT_NAME=signal-lane PROJECT_HOOKS_DIR=/nonexistent RC_BRANCH=rc/v1.0.0",
+            "trap cm_release_cleanup_on_exit EXIT",
+            "_cm_release_route_stop_signals",
+            "_cm_run_pre_tag_hook_step",
+            f"git -C {str(repo)!r} tag v1.0.0",
+            "echo UNREACHED",
+        ]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _DEFAULT_SIGNALS_LAUNCHER, "bash", "-c", script],
+        cwd=pathlib.Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    # A release that never reaches the marker or never exits is killed whole.
+    watchdog = threading.Timer(60, lambda: os.killpg(proc.pid, signal.SIGKILL))
+    watchdog.start()
+    try:
+        seen = []
+        for line in proc.stdout:
+            seen.append(line)
+            if line.startswith(_PRE_TAG_STEP_MARKER):
+                os.killpg(proc.pid, sig)
+                break
+        rest, stderr = proc.communicate(timeout=60)
+    finally:
+        watchdog.cancel()
+    stdout = "".join(seen) + rest
+    diag = f"stdout={stdout}\nstderr={stderr}"
+
+    assert any(line.startswith(_PRE_TAG_STEP_MARKER) for line in seen), diag
+    assert proc.returncode == _SIGNAL_EXITS[sig], diag
+    assert "UNREACHED" not in stdout, diag
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "main"], capture_output=True, text=True, check=True)
+    assert head.stdout.strip() == pre_release_sha, diag
+    tags = subprocess.run(["git", "-C", str(repo), "tag", "--list"], capture_output=True, text=True, check=True)
+    assert tags.stdout.strip() == "", diag
+    assert f"Stopped (exit {_SIGNAL_EXITS[sig]}) before verification completed" in stderr, diag
 
 
 # ---------------------------------------------------------------------------
@@ -1861,3 +2022,572 @@ def test_rc_branch_unresolvable_symlink_at_spaced_cfg_path_git_rm_runs_as_printe
     )
     assert second.returncode == 0, f"refusal not cleared: stdout={second.stdout}\nstderr={second.stderr}"
     assert _global(second, "NONEXEC_FIX_CMD") == ""
+
+
+# ---------------------------------------------------------------------------
+# (j) No kanban root set: refuse, never read a kanban under $HOME
+# ---------------------------------------------------------------------------
+
+
+def _plant_home_decoy(tmp_path: pathlib.Path, project_name: str) -> pathlib.Path:
+    """A scratch HOME whose $HOME/pgai_agent_kanban declares a required cfg hook
+    for *project_name*: reading it would halt or resolve that hook. Returns HOME."""
+    home = tmp_path / "home"
+    decoy_project = home / "pgai_agent_kanban" / "projects" / project_name
+    _write_hook(decoy_project / "hooks" / "cm-release-pre-squash.sh")
+    (decoy_project / "project.cfg").write_text(
+        "[project]\n"
+        f"project_name = {project_name}\n"
+        "[hooks]\n"
+        f"cm_release_pre_squash_hook = {home}/decoy-hook.sh\n"
+        "cm_release_pre_squash_hook_required = true\n",
+        encoding="utf-8",
+    )
+    return home
+
+
+def test_no_kanban_root_refuses_without_reading_a_home_kanban(tmp_path: pathlib.Path) -> None:
+    home = _plant_home_decoy(tmp_path, "decoy-proj")
+    hooks_dir = tmp_path / "hooks"
+    dev_tree = tmp_path / "dev"
+    dev_tree.mkdir()
+    script = (
+        "unset KANBAN_ROOT PGAI_AGENT_KANBAN_ROOT_PATH\n"
+        f"{_CM_HALT_STUB}\n"
+        f"{_SOURCE_PREAMBLE}\n"
+        "_rc=0\n"
+        f"cm_resolve_and_enforce_hook decoy-proj pre-squash {str(hooks_dir)!r} {str(dev_tree)!r} || _rc=$?\n"
+        'echo "HOOKS_RC:$_rc RESOLVED_PATH:[$CM_RESOLVED_HOOK_PATH]"\n'
+        "_rc=0\n"
+        'path="$(projects_resolve_release_hook_path decoy-proj pre-squash)" || _rc=$?\n'
+        'echo "RESOLVER_RC:$_rc PATH:[$path] SOURCE:[$_PGAI_HOOK_LAST_SOURCE]"\n'
+    )
+    result = run_bash(tmp_path, script, extra_env={"HOME": str(home)})
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "HALT:" not in result.stdout, "the decoy's required-hook flag must not be read"
+    assert "hook:" not in result.stdout, "no resolution line is printed without a root"
+    assert "HOOKS_RC:1 RESOLVED_PATH:[]\n" in result.stdout, result.stderr
+    assert "RESOLVER_RC:1 PATH:[] SOURCE:[]\n" in result.stdout, result.stderr
+    assert "KANBAN_ROOT is not set and PGAI_AGENT_KANBAN_ROOT_PATH is not set either" in result.stderr
+    assert "error:   projects.kanban_root_unset\n" in result.stderr
+    assert (
+        "message: projects_resolve_release_hook_path: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset"
+        in result.stderr
+    )
+
+
+def test_pgai_root_alone_resolves_like_kanban_root(tmp_path: pathlib.Path) -> None:
+    """With only PGAI_AGENT_KANBAN_ROOT_PATH set, the project.cfg under it is read."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "pgai-only")
+    hook = kanban_root / "abs-hook.sh"
+    _write_hook(hook)
+    (project_dir / "project.cfg").write_text(
+        f"[project]\nproject_name = pgai-only\ndev_tree_path = {dev_tree}\n"
+        f"[hooks]\ncm_release_pre_squash_hook = {hook}\n",
+        encoding="utf-8",
+    )
+    script = (
+        "unset KANBAN_ROOT\n"
+        f"{_CM_HALT_STUB}\n"
+        f"{_SOURCE_PREAMBLE}\n"
+        f"cm_resolve_and_enforce_hook pgai-only pre-squash {str(project_dir / 'hooks')!r} {str(dev_tree)!r}\n"
+    )
+    result = run_bash(tmp_path, script, extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root)})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"pre-squash hook: {hook} (source: cfg)\n"
+
+
+# ---------------------------------------------------------------------------
+# (k) In-repo hooks run only when project.cfg [hooks] allow_in_repo_hooks is true
+# ---------------------------------------------------------------------------
+
+
+def _resolve_script(project: str, phase: str, hooks_dir: pathlib.Path, dev_tree: pathlib.Path, ref: str = "") -> str:
+    """Bash that resolves *phase* and echoes the resolved path and origin globals."""
+    ref_arg = f" {ref!r}" if ref else ""
+    return (
+        f"{_CM_HALT_STUB}\n"
+        f"{_SOURCE_PREAMBLE}\n"
+        "_rc=0\n"
+        f"cm_resolve_and_enforce_hook {project!r} {phase!r} {str(hooks_dir)!r} {str(dev_tree)!r}{ref_arg} || _rc=$?\n"
+        'echo "RESOLVED_PATH:$CM_RESOLVED_HOOK_PATH"\n'
+        'echo "ORIGIN:$CM_RESOLVED_HOOK_ORIGIN"\n'
+        "exit $_rc\n"
+    )
+
+
+def _commit_rc_hook(dev_tree: pathlib.Path, phase: str, mode: int = 0o755) -> str:
+    """Commit .pgai/hooks/cm-release-<phase>.sh on rc/v9.9.9, return to main; return its blob id."""
+    _make_git_dev_tree(dev_tree)
+    _git(dev_tree, "checkout", "-b", "rc/v9.9.9")
+    rel = f".pgai/hooks/cm-release-{phase}.sh"
+    _write_hook(dev_tree / rel, content="#!/usr/bin/env bash\necho in-repo-ran\n")
+    (dev_tree / rel).chmod(mode)
+    _git(dev_tree, "add", rel)
+    _git(dev_tree, "commit", "-m", "add in-repo hook")
+    _git(dev_tree, "checkout", "main")
+    return _git_out(dev_tree, "rev-parse", f"rc/v9.9.9:{rel}").strip()
+
+
+@pytest.mark.parametrize("value", [None, "false", "yes", "1"], ids=["absent", "false", "yes", "one"])
+def test_in_repo_hook_on_rc_branch_is_not_run_without_the_allowance(tmp_path: pathlib.Path, value) -> None:
+    """A committed, executable in-repo hook is found and not allowed unless the key is true."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-proj", allow_in_repo_hooks=False)
+    if value is not None:
+        with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+            fh.write(f"[hooks]\nallow_in_repo_hooks = {value}\n")
+    _commit_rc_hook(dev_tree, "pre-tag")
+
+    result = run_bash(
+        tmp_path,
+        _resolve_script("optin-proj", "pre-tag", project_dir / "hooks", dev_tree, "rc/v9.9.9"),
+        extra_env={"KANBAN_ROOT": str(kanban_root)},
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert (
+        "pre-tag hook: none configured (in-repo hook .pgai/hooks/cm-release-pre-tag.sh on rc/v9.9.9 "
+        "found and not allowed: it runs only with allow_in_repo_hooks = true under [hooks] in "
+        f"{project_dir / 'project.cfg'})\n"
+    ) in result.stdout
+    assert "RESOLVED_PATH:\n" in result.stdout
+    assert "ORIGIN:\n" in result.stdout
+
+
+def test_disallowed_non_executable_in_repo_hook_is_not_refused(tmp_path: pathlib.Path) -> None:
+    """Without the allowance a non-executable in-repo file is reported, not a release-stopping error."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-noexec", allow_in_repo_hooks=False)
+    hook = dev_tree / ".pgai" / "hooks" / "cm-release-pre-squash.sh"
+    _write_hook(hook, executable=False)
+
+    result = _run_resolve(tmp_path, kanban_root, "optin-noexec", project_dir / "hooks", dev_tree)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert f"in-repo hook {hook} found and not allowed" in result.stdout
+    assert "ERROR" not in result.stderr
+    assert "RESOLVED_PATH:\n" in result.stdout
+
+
+@pytest.mark.parametrize("value", ["true", "True"])
+def test_allowed_in_repo_hook_on_rc_branch_names_its_path_and_blob_id(tmp_path: pathlib.Path, value: str) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-allowed", allow_in_repo_hooks=False)
+    with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+        fh.write(f"[hooks]\nallow_in_repo_hooks = {value}\n")
+    blob = _commit_rc_hook(dev_tree, "pre-tag")
+
+    result = run_bash(
+        tmp_path,
+        _resolve_script("optin-allowed", "pre-tag", project_dir / "hooks", dev_tree, "rc/v9.9.9"),
+        extra_env={"KANBAN_ROOT": str(kanban_root)},
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    resolved = _global(result, "RESOLVED_PATH")
+    origin = f".pgai/hooks/cm-release-pre-tag.sh on rc/v9.9.9, blob {blob}"
+    assert (
+        f"pre-tag hook: {resolved} (source: in-repo (rc/v9.9.9); {origin}; "
+        "allowed by project.cfg [hooks] allow_in_repo_hooks)\n"
+    ) in result.stdout
+    assert f"ORIGIN:in-repo {origin}\n" in result.stdout
+
+
+def test_allowed_in_repo_hook_without_rc_branch_names_its_content_blob_id(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-fs")
+    hook = dev_tree / ".pgai" / "hooks" / "cm-release-post-tag.sh"
+    _write_hook(hook, content="#!/bin/sh\necho fs\n")
+    blob = subprocess.run(
+        ["git", "hash-object", "--", str(hook)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    result = _run_resolve(tmp_path, kanban_root, "optin-fs", project_dir / "hooks", dev_tree, phase="post-tag")
+
+    assert result.returncode == 0, result.stderr
+    assert f"post-tag hook: {hook} (source: in-repo; {hook}, blob {blob}; allowed by" in result.stdout
+
+
+def test_kanban_side_hook_runs_without_the_allowance(tmp_path: pathlib.Path) -> None:
+    """The allowance gates only tier (c): a kanban-side hook resolves with the key absent."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-kside", allow_in_repo_hooks=False)
+    hook = project_dir / "hooks" / "cm-release-pre-tag.sh"
+    _write_hook(hook)
+    _write_hook(dev_tree / ".pgai" / "hooks" / "cm-release-pre-tag.sh")
+
+    result = _run_resolve(tmp_path, kanban_root, "optin-kside", project_dir / "hooks", dev_tree, phase="pre-tag")
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"pre-tag hook: {hook} (source: kanban-side) (in-repo hook {dev_tree / '.pgai' / 'hooks' / 'cm-release-pre-tag.sh'} "
+        "found and not allowed: it runs only with allow_in_repo_hooks = true under [hooks] in "
+        f"{project_dir / 'project.cfg'})\n"
+    ) in result.stdout
+    assert "also found" not in result.stdout
+    assert f"RESOLVED_PATH:{hook}\n" in result.stdout
+
+
+def test_required_hook_with_only_a_disallowed_in_repo_hook_halts_naming_the_key(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-req", allow_in_repo_hooks=False)
+    with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+        fh.write("[hooks]\ncm_release_pre_squash_hook_required = true\n")
+    hook = dev_tree / ".pgai" / "hooks" / "cm-release-pre-squash.sh"
+    _write_hook(hook)
+
+    result = _run_resolve(tmp_path, kanban_root, "optin-req", project_dir / "hooks", dev_tree)
+
+    assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "trigger=cm-release.hook-required-missing.pre-squash" in result.stdout
+    assert f"An in-repo hook exists at {hook} but was not run" in result.stdout
+    assert "allow_in_repo_hooks is not true" in result.stdout
+
+
+def test_release_hook_runner_names_the_in_repo_origin_it_runs(tmp_path: pathlib.Path) -> None:
+    """_run_release_hook prints the repository path and blob id of the in-repo hook it runs."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "optin-run")
+    blob = _commit_rc_hook(dev_tree, "pre-tag")
+    script = "\n".join(
+        [
+            f"{_CM_HALT_STUB}",
+            f"{_SOURCE_PREAMBLE}",
+            "source scripts/lib/error_contract.sh",
+            "source scripts/lib/pp_run_ops.sh",
+            "source scripts/lib/cm/release_hook_runner.sh",
+            f"REPO_ROOT={str(dev_tree)!r} RC_BRANCH='rc/v9.9.9' ACTIVE_RC='v9.9.9' PROJECT_NAME='optin-run'",
+            f"_CM_PROJECT_ROOT={str(project_dir)!r}",
+            f"cm_resolve_and_enforce_hook optin-run pre-tag {str(project_dir / 'hooks')!r} {str(dev_tree)!r} rc/v9.9.9",
+            '_run_release_hook cm-release-pre-tag "$CM_RESOLVED_HOOK_PATH"',
+            'rm -f "$CM_RESOLVED_HOOK_PATH"',
+        ]
+    )
+
+    result = run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(kanban_root)})
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert (
+        "[cm-release] running hook cm-release-pre-tag (in-repo .pgai/hooks/cm-release-pre-tag.sh on rc/v9.9.9, "
+        f"blob {blob})...\n"
+    ) in result.stdout
+    assert "[hook cm-release-pre-tag] in-repo-ran" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# (l) The deep-verify phase: the same three tiers, no required key
+# ---------------------------------------------------------------------------
+
+
+def _dv_cfg(project_dir: pathlib.Path, dev_tree: pathlib.Path, project_name: str, hooks_lines: str = "") -> None:
+    """Write project.cfg with allow_in_repo_hooks = true plus *hooks_lines* under [hooks]."""
+    (project_dir / "project.cfg").write_text(
+        "[project]\n"
+        f"project_name = {project_name}\n"
+        f"dev_tree_path = {dev_tree}\n"
+        "[hooks]\n"
+        "allow_in_repo_hooks = true\n" + hooks_lines,
+        encoding="utf-8",
+    )
+
+
+def _resolve_dv(tmp_path: pathlib.Path, kanban_root: pathlib.Path, project_name: str, project_dir, dev_tree, ref=""):
+    """Resolve the deep-verify phase; stdout is the resolution line, then RESOLVED_PATH: and ORIGIN:."""
+    return run_bash(
+        tmp_path,
+        _resolve_script(project_name, "deep-verify", project_dir / "hooks", dev_tree, ref),
+        extra_env={"KANBAN_ROOT": str(kanban_root)},
+    )
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_deep_verify_cfg_tier_wins_when_all_three_tiers_hold_a_hook(tmp_path: pathlib.Path, absolute: bool) -> None:
+    """Tier (a) wins over (b) and (c); a relative path resolves against the dev tree."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-all")
+    cfg_hook = dev_tree / "checks" / "dv.sh"
+    _write_hook(cfg_hook)
+    _dv_cfg(project_dir, dev_tree, "dv-all", f"deep_verify_hook = {cfg_hook if absolute else 'checks/dv.sh'}\n")
+    _write_hook(project_dir / "hooks" / "deep-verify.sh")
+    _write_hook(dev_tree / ".pgai" / "hooks" / "deep-verify.sh")
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-all", project_dir, dev_tree)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert result.stdout == (
+        f"deep-verify hook: {cfg_hook} (source: cfg)\n"
+        f"deep-verify hook: also found, not used: {project_dir / 'hooks' / 'deep-verify.sh'} (source: kanban-side)\n"
+        f"deep-verify hook: also found, not used: {dev_tree / '.pgai' / 'hooks' / 'deep-verify.sh'} (source: in-repo)\n"
+        f"RESOLVED_PATH:{cfg_hook}\nORIGIN:\n"
+    )
+
+
+def test_deep_verify_kanban_side_tier_wins_when_cfg_key_unset(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-kside")
+    hook = project_dir / "hooks" / "deep-verify.sh"
+    _write_hook(hook)
+    _write_hook(dev_tree / ".pgai" / "hooks" / "deep-verify.sh")
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-kside", project_dir, dev_tree)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        f"deep-verify hook: {hook} (source: kanban-side)\n"
+        f"deep-verify hook: also found, not used: {dev_tree / '.pgai' / 'hooks' / 'deep-verify.sh'} (source: in-repo)\n"
+        f"RESOLVED_PATH:{hook}\nORIGIN:\n"
+    )
+
+
+def test_deep_verify_in_repo_hook_resolves_when_allowed(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-inrepo")
+    hook = dev_tree / ".pgai" / "hooks" / "deep-verify.sh"
+    _write_hook(hook, content="#!/bin/sh\necho dv\n")
+    blob = subprocess.run(
+        ["git", "hash-object", "--", str(hook)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-inrepo", project_dir, dev_tree)
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == (
+        f"deep-verify hook: {hook} (source: in-repo; {hook}, blob {blob}; "
+        "allowed by project.cfg [hooks] allow_in_repo_hooks)"
+    )
+    assert lines[1:] == [f"RESOLVED_PATH:{hook}", f"ORIGIN:in-repo {hook}, blob {blob}"]
+
+
+def test_deep_verify_in_repo_hook_is_found_and_not_allowed_without_the_allowance(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-noallow", allow_in_repo_hooks=False)
+    hook = dev_tree / ".pgai" / "hooks" / "deep-verify.sh"
+    _write_hook(hook)
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-noallow", project_dir, dev_tree)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        f"deep-verify hook: none configured (in-repo hook {hook} found and not allowed: it runs only with "
+        f"allow_in_repo_hooks = true under [hooks] in {project_dir / 'project.cfg'})\n"
+        "RESOLVED_PATH:\nORIGIN:\n"
+    )
+
+
+def test_deep_verify_kanban_side_hook_names_a_disallowed_in_repo_copy_on_its_resolution_line(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without the allowance the in-repo copy is named as found and not allowed, with no 'also found' line."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-kside-noallow", allow_in_repo_hooks=False)
+    hook = project_dir / "hooks" / "deep-verify.sh"
+    _write_hook(hook)
+    in_repo = dev_tree / ".pgai" / "hooks" / "deep-verify.sh"
+    _write_hook(in_repo)
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-kside-noallow", project_dir, dev_tree)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        f"deep-verify hook: {hook} (source: kanban-side) (in-repo hook {in_repo} found and not allowed: it runs "
+        f"only with allow_in_repo_hooks = true under [hooks] in {project_dir / 'project.cfg'})\n"
+        f"RESOLVED_PATH:{hook}\nORIGIN:\n"
+    )
+
+
+def test_deep_verify_with_no_hook_is_a_stated_fact_and_never_halts(tmp_path: pathlib.Path) -> None:
+    """No hook at any tier prints exactly 'none configured', returns 0 and never reaches cm_halt.
+
+    A deep_verify_hook_required line is planted to show no such key is consulted.
+    """
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-none")
+    _dv_cfg(project_dir, dev_tree, "dv-none", "deep_verify_hook_required = true\n")
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-none", project_dir, dev_tree)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert result.stdout == "deep-verify hook: none configured\nRESOLVED_PATH:\nORIGIN:\n"
+    assert "HALT" not in result.stdout
+    assert result.stderr == ""
+
+
+def test_deep_verify_resolves_without_a_cm_halt_definition(tmp_path: pathlib.Path) -> None:
+    """A deep-verify caller need not define cm_halt: the no-hook path never calls it."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-nohalt")
+    script = (
+        f"{_SOURCE_PREAMBLE}\n"
+        f"cm_resolve_and_enforce_hook dv-nohalt deep-verify {str(project_dir / 'hooks')!r} {str(dev_tree)!r}\n"
+    )
+
+    result = run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(kanban_root)})
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "deep-verify hook: none configured\n"
+
+
+def test_deep_verify_non_executable_in_repo_hook_is_refused_naming_deep_verify(tmp_path: pathlib.Path) -> None:
+    """An allowed, non-executable in-repo hook is refused as a release phase's is, with deep-verify's remedy."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-noexec")
+    hook = dev_tree / ".pgai" / "hooks" / "deep-verify.sh"
+    _write_hook(hook, executable=False)
+    script = _resolve_script("dv-noexec", "deep-verify", project_dir / "hooks", dev_tree).replace(
+        'echo "ORIGIN:', 'echo "FIX:$CM_HOOK_NONEXEC_FIX_CMD"\necho "ORIGIN:'
+    )
+
+    result = run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(kanban_root)})
+
+    assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "[deep-verify] ERROR: in-repo hook: FAIL — hook file exists but is not executable" in result.stderr
+    assert "[deep-verify] ERROR:   2. Re-run scripts/deep-verify.sh --project dv-noexec" in result.stderr
+    assert "scripts/cm/release.sh" not in result.stderr
+    assert "[cm-release]" not in result.stderr
+    assert "RESOLVED_PATH:\n" in result.stdout
+
+    subprocess.run(["bash", "-c", _global(result, "FIX")], check=True)
+    rerun = _resolve_dv(tmp_path, kanban_root, "dv-noexec", project_dir, dev_tree)
+    assert rerun.returncode == 0, rerun.stderr
+    assert rerun.stdout.startswith(f"deep-verify hook: {hook} (source: in-repo; ")
+
+
+def test_deep_verify_non_executable_in_repo_hook_on_a_ref_names_deep_verify(tmp_path: pathlib.Path) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-refnoexec")
+    _make_git_dev_tree(dev_tree)
+    rel = ".pgai/hooks/deep-verify.sh"
+    _write_hook(dev_tree / rel, executable=False)
+    (dev_tree / rel).chmod(0o644)
+    _git(dev_tree, "add", rel)
+    _git(dev_tree, "commit", "-m", "add non-executable deep-verify hook")
+
+    result = _resolve_dv(tmp_path, kanban_root, "dv-refnoexec", project_dir, dev_tree, ref="main")
+
+    assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "[deep-verify] ERROR:   1. git update-index --chmod=+x .pgai/hooks/deep-verify.sh" in result.stderr
+    assert "Re-run scripts/deep-verify.sh --project dv-refnoexec to re-resolve the deep-verify hook." in result.stderr
+    assert "or deep-verify cannot invoke it deterministically" in result.stderr
+    assert "release" not in result.stderr
+
+
+@pytest.mark.parametrize("tier", ["cfg", "kanban-side"])
+def test_deep_verify_non_executable_hook_at_cfg_or_kanban_side_matches_a_release_phase(
+    tmp_path: pathlib.Path, tier: str
+) -> None:
+    """A non-executable tier (a) or (b) hook resolves for deep-verify exactly as it does for a release phase."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "dv-parity")
+    if tier == "cfg":
+        _write_hook(dev_tree / "dv.sh", executable=False)
+        _dv_cfg(
+            project_dir,
+            dev_tree,
+            "dv-parity",
+            "deep_verify_hook = dv.sh\ncm_release_pre_tag_hook = dv.sh\n",
+        )
+    else:
+        _write_hook(project_dir / "hooks" / "deep-verify.sh", executable=False)
+        _write_hook(project_dir / "hooks" / "cm-release-pre-tag.sh", executable=False)
+
+    dv = _resolve_dv(tmp_path, kanban_root, "dv-parity", project_dir, dev_tree)
+    release = _run_resolve(tmp_path, kanban_root, "dv-parity", project_dir / "hooks", dev_tree, phase="pre-tag")
+
+    assert (dv.returncode, release.returncode) == (0, 0), f"{dv.stderr}\n{release.stderr}"
+    assert dv.stdout.splitlines()[0].endswith(f"(source: {tier})")
+    assert release.stdout.splitlines()[0].endswith(f"(source: {tier})")
+    assert dv.stderr == release.stderr == ""
+
+
+# ---------------------------------------------------------------------------
+# (m) A hook resolved at tier (a) or (b) names each copy it hides
+#
+# Every lower-tier copy of the same hook name gets one "also found, not used"
+# line after the resolution line, kanban-side first, then in-repo. A
+# disallowed in-repo copy is named on the resolution line instead. With an
+# rc_branch the in-repo copy is looked for on that branch, not the checkout.
+# ---------------------------------------------------------------------------
+
+
+def _resolve_release_phase(tmp_path: pathlib.Path, kanban_root, project_name: str, project_dir, dev_tree, ref: str):
+    return run_bash(
+        tmp_path,
+        _resolve_script(project_name, "pre-tag", project_dir / "hooks", dev_tree, ref),
+        extra_env={"KANBAN_ROOT": str(kanban_root)},
+    )
+
+
+@pytest.mark.parametrize("mode", ["filesystem", "rc_branch"])
+@pytest.mark.parametrize("case", ["kanban-side-hides-allowed", "in-repo-alone", "disallowed", "cfg-hides-both"])
+def test_release_phase_names_each_hidden_lower_tier_copy(tmp_path: pathlib.Path, mode: str, case: str) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "hidden-rel", allow_in_repo_hooks=False)
+    rel = ".pgai/hooks/cm-release-pre-tag.sh"
+    if mode == "rc_branch":
+        _commit_rc_hook(dev_tree, "pre-tag")
+        ref = "rc/v9.9.9"
+        in_repo_named = f"{rel} on {ref}"
+        assert not (dev_tree / rel).exists(), "the checkout must not hold the copy the ref holds"
+    else:
+        _write_hook(dev_tree / rel)
+        ref = ""
+        in_repo_named = str(dev_tree / rel)
+    cfg_hook = tmp_path / "ops" / "pre-tag.sh"
+    hooks_lines = "allow_in_repo_hooks = true\n" if case != "disallowed" else ""
+    if case == "cfg-hides-both":
+        _write_hook(cfg_hook)
+        hooks_lines += f"cm_release_pre_tag_hook = {cfg_hook}\n"
+    with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+        fh.write("[hooks]\n" + hooks_lines)
+    kanban_side = project_dir / "hooks" / "cm-release-pre-tag.sh"
+    if case != "in-repo-alone":
+        _write_hook(kanban_side)
+
+    result = _resolve_release_phase(tmp_path, kanban_root, "hidden-rel", project_dir, dev_tree, ref)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert result.stderr == ""
+    lines = result.stdout.splitlines()[:-2]
+    if case == "kanban-side-hides-allowed":
+        assert lines == [
+            f"pre-tag hook: {kanban_side} (source: kanban-side)",
+            f"pre-tag hook: also found, not used: {in_repo_named} (source: in-repo)",
+        ]
+    elif case == "in-repo-alone":
+        assert len(lines) == 1
+        assert lines[0].startswith("pre-tag hook: ") and "(source: in-repo" in lines[0]
+    elif case == "disallowed":
+        assert lines == [
+            f"pre-tag hook: {kanban_side} (source: kanban-side) (in-repo hook {in_repo_named} found and not "
+            f"allowed: it runs only with allow_in_repo_hooks = true under [hooks] in {project_dir / 'project.cfg'})"
+        ]
+    else:
+        assert lines == [
+            f"pre-tag hook: {cfg_hook} (source: cfg)",
+            f"pre-tag hook: also found, not used: {kanban_side} (source: kanban-side)",
+            f"pre-tag hook: also found, not used: {in_repo_named} (source: in-repo)",
+        ]
+
+
+def test_hidden_non_executable_in_repo_copy_is_reported_and_not_refused(tmp_path: pathlib.Path) -> None:
+    """A hidden copy is never refused or made executable, even when it is not executable."""
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "hidden-noexec")
+    hook = project_dir / "hooks" / "cm-release-pre-squash.sh"
+    _write_hook(hook)
+    in_repo = dev_tree / ".pgai" / "hooks" / "cm-release-pre-squash.sh"
+    _write_hook(in_repo, executable=False)
+
+    result = _run_resolve(tmp_path, kanban_root, "hidden-noexec", project_dir / "hooks", dev_tree)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert result.stderr == ""
+    assert result.stdout == (
+        f"pre-squash hook: {hook} (source: kanban-side)\n"
+        f"pre-squash hook: also found, not used: {in_repo} (source: in-repo)\n"
+        f"RESOLVED_PATH:{hook}\n"
+    )
+    assert not os.access(in_repo, os.X_OK)
+
+
+@pytest.mark.parametrize("mode", ["filesystem", "rc_branch"])
+def test_cfg_key_naming_the_in_repo_file_is_not_its_own_hidden_copy(tmp_path: pathlib.Path, mode: str) -> None:
+    kanban_root, project_dir, dev_tree = _make_sandbox(tmp_path, "hidden-self")
+    rel = ".pgai/hooks/cm-release-pre-tag.sh"
+    with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+        fh.write(f"cm_release_pre_tag_hook = {rel}\n")
+    if mode == "rc_branch":
+        _commit_rc_hook(dev_tree, "pre-tag")
+    else:
+        _write_hook(dev_tree / rel)
+
+    result = _resolve_release_phase(
+        tmp_path, kanban_root, "hidden-self", project_dir, dev_tree, "rc/v9.9.9" if mode == "rc_branch" else ""
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "(source: cfg" in result.stdout.splitlines()[0]
+    assert "also found" not in result.stdout

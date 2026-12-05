@@ -3,7 +3,8 @@
 # Single-task wake convenience wrapper.
 #
 # Delegates to wake-batch.sh with --max-tasks=1 prepended. Use for one-off
-# operator invocations where you want exactly one task processed and then exit.
+# operator invocations: it runs at most one task per registered project, the
+# projects at the same time, and then exits.
 #
 # For continuous / cron-driven multi-task processing, invoke wake-batch.sh
 # directly with the operator's preferred --max-tasks=N value (or rely on
@@ -15,14 +16,15 @@ case "${1:-}" in
 Usage: wake.sh --agent=AGENT [--max-tasks=N]
        wake.sh AGENT            # legacy positional form
 
-Convenience wrapper around wake-batch.sh that sets --max-tasks=1,
-processing exactly one task per invocation.  All arguments are forwarded
-to wake-batch.sh after the --max-tasks=1 flag is prepended.
+Convenience wrapper around wake-batch.sh that sets --max-tasks=1: it runs
+at most one task per registered project, the projects at the same time.
+All arguments are forwarded to wake-batch.sh after the --max-tasks=1 flag
+is prepended.
 
 Arguments:
   --agent=AGENT        Agent role to wake: pm|coder|writer|tester|cm|po (required)
   AGENT                Legacy positional form (deprecated; emits a warning)
-  --max-tasks=N        Override the default of 1 task per invocation
+  --max-tasks=N        Override the default of 1 task per project
   --help, -h           Print this help and exit
 
 Exit codes:

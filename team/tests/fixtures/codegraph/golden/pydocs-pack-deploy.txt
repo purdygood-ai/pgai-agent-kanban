@@ -1,0 +1,6 @@
+script tools/deploy.sh tools/deploy.sh:1
+  callers: (none)
+  callees: cd tools/deploy.sh:3, dirname tools/deploy.sh:3, pwd tools/deploy.sh:3, $DIR/../lib/helpers.sh tools/deploy.sh:4, tools/deploy.sh::ship_release tools/deploy.sh:6
+  tests: (none)
+  docs: docs/edge-cases.md:19, docs/guide.md:7
+coverage: python 100% bash 100%

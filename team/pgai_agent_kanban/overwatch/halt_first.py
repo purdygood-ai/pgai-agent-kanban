@@ -24,11 +24,15 @@ The protocol (:func:`run_halt_first`), in order
    ``past_project_halt`` — the fix whose subject is that HALT (clearing a
    chain HALT, the resolution stage) — in which case the fix runs with the
    HALT left exactly as it is. With no project HALT, an OVERWATCH repair
-   HALT is created so the project's chain starts no task while the fix
-   runs.
+   HALT is created exclusively so the project's chain starts no task while
+   the fix runs; a HALT that appears before the create defers the fix, and
+   the new HALT's modification time and size are recorded.
 5. Run the fix.
 6. Remove the repair HALT this call created (only while it still carries
-   this process's marker) and release the lock, whatever the fix did.
+   this process's marker and no operator mark, and its modification time
+   and size are the ones recorded at creation -- an operator who halted the
+   project, touched the HALT or edited it during the repair made the HALT
+   theirs) and release the lock, whatever the fix did.
 
 A deferral speaks the dual-channel contract on stderr and writes one
 ``fix-deferred`` row to the project's OVERWATCH action log, as the bash
@@ -90,7 +94,11 @@ if not __package__:
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.ops.errors import OpsError  # noqa: E402
 from pgai_agent_kanban.ops.locks import LockContended, acquire_lock, repo_lock_path  # noqa: E402
-from pgai_agent_kanban.overwatch.halt_provenance import WRITER_OVERWATCH_REPAIR, provenance_lines  # noqa: E402
+from pgai_agent_kanban.overwatch.halt_provenance import (  # noqa: E402
+    WRITER_OVERWATCH_REPAIR,
+    has_operator_mark,
+    provenance_lines,
+)
 from pgai_agent_kanban.overwatch.resolution_stage import log_action  # noqa: E402
 
 __all__ = [
@@ -210,13 +218,14 @@ def _proc_start_time(pid: str) -> str | None:
 def repair_halt_state(halt_path: Path | str) -> str:
     """``live`` for a repair HALT whose creator still runs, ``dead`` for one
     whose creator is gone, ``other`` for anything else (no file, an operator
-    or CM HALT, a malformed marker)."""
+    or CM HALT, a malformed marker, a repair HALT the operator marked as
+    theirs)."""
     try:
         text = Path(halt_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "other"
     match = _MARKER_LINE_RE.search(text)
-    if match is None:
+    if match is None or has_operator_mark(text):
         return "other"
     pid, start = match.group(1), match.group(2)
     return "live" if _proc_start_time(pid) == start else "dead"
@@ -251,7 +260,14 @@ def _op_token(op: str) -> str:
 
 
 def write_repair_halt(halt_path: Path | str, op: str) -> bool:
-    """Create *halt_path* as this process's repair HALT; False when a HALT is already there."""
+    """Create *halt_path* as this process's repair HALT; False when a HALT is already there.
+
+    The create is exclusive, so a HALT already in place is never overwritten.
+    The new HALT's modification time is set one second into the past, as
+    ``overwatch_write_repair_halt`` sets it, so any later touch or write --
+    even one in the same clock tick -- leaves a different time
+    (:func:`_repair_halt_stamp`).
+    """
     token = _op_token(op)
     start = _proc_start_time(str(os.getpid())) or "0"
     at = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -266,21 +282,48 @@ def write_repair_halt(halt_path: Path | str, op: str) -> bool:
         return False
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
+    try:
+        os.utime(halt_path, ns=(time.time_ns(), (int(time.time()) - 1) * 1_000_000_000))
+    except OSError:
+        pass
     return True
 
 
-def _remove_own_repair_halt(halt_path: Path) -> None:
-    """Remove *halt_path* only while it still carries this process's marker."""
+def _repair_halt_stamp(halt_path: Path) -> tuple[int, int] | None:
+    """*halt_path*'s (modification time in ns, size in bytes), or None when
+    it cannot be read -- ``overwatch_repair_halt_stamp`` on the bash side."""
+    try:
+        stat = os.stat(halt_path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _remove_own_repair_halt(halt_path: Path, stamp: tuple[int, int] | None = None) -> None:
+    """Remove *halt_path* only while it is still the repair HALT this process
+    wrote, untouched: its marker names this process, it carries no operator
+    mark, and its modification time and size are *stamp* (when one was
+    recorded). An operator who halted the project, touched the HALT or
+    edited it while the repair ran made it theirs, and it stays -- with one
+    stderr line saying so when only the time or size gave it away."""
     try:
         text = halt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
     match = _MARKER_LINE_RE.search(text)
-    if match is not None and match.group(1) == str(os.getpid()):
-        try:
-            os.unlink(halt_path)
-        except OSError:
-            pass
+    if match is None or match.group(1) != str(os.getpid()) or has_operator_mark(text):
+        return
+    if stamp is not None and _repair_halt_stamp(halt_path) != stamp:
+        print(
+            f"halt_first: HALT at {halt_path} kept: its modification time or content changed during the repair, "
+            "so it is now the operator's",
+            file=sys.stderr,
+        )
+        return
+    try:
+        os.unlink(halt_path)
+    except OSError:
+        pass
 
 
 def _narrate_deferral(kanban_root: Path, project: str, op: str, halt_path: Path) -> Envelope:
@@ -400,6 +443,7 @@ def run_halt_first(
 
     halt = root / "projects" / project / "HALT"
     created = False
+    stamp: tuple[int, int] | None = None
     try:
         clear_dead_repair_halt(root, project, halt)
         if halt.exists():
@@ -414,9 +458,10 @@ def run_halt_first(
                 # A HALT appeared between the check and the create (a writer
                 # not holding the repo lock): it defers the fix like any other.
                 return _narrate_deferral(root, project, op, halt)
+            stamp = _repair_halt_stamp(halt)
         value = fix()
         return Envelope(STATUS_RAN, f"{op} ran under the repo lock of project {project}", value=value)
     finally:
         if created:
-            _remove_own_repair_halt(halt)
+            _remove_own_repair_halt(halt, stamp)
         held.release()

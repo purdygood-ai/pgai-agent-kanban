@@ -15,5 +15,6 @@ config_loader: load_config: [release] deep_verify absent; applying documented de
 [<TIMESTAMP>] wake(tester): re-checking WAITING tasks for satisfied prerequisites...
 [<TIMESTAMP>] wake(tester): no WAITING tasks to re-check
 [<TIMESTAMP>] wake(tester): project harness-fixture: harness run complete (1 task(s) processed)
+[<TIMESTAMP>] wake(tester): project harness-fixture: no idle stamp: the project's chain did not run to its end this firing
 [<TIMESTAMP>] wake(tester): done: iterated 1 project(s), total elapsed=<DURATION>
 [<TIMESTAMP>] wake(tester): timing: work_begin=<EPOCH> work_end=<EPOCH> work_delta=<DURATION>

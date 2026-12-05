@@ -13,7 +13,9 @@
 # a single target (ambiguous, exit 2; not found, exit 3).
 #
 # KEY RESOLUTION (via resolve_item, called inside close_item):
-#   1. tasks/<KEY>/          — agent task (closed as DONE; --state is intake-only)
+#   1. tasks/<KEY>/          — agent task (--state wont-do writes WONT-DO through
+#                              the function wontdo.sh calls; any other closed
+#                              state writes DONE)
 #   2. bugs/<KEY>.md         — bug intake item
 #   3. priority/<KEY>.md     — priority intake item
 #   4. requirements/<KEY>.md — requirement intake item
@@ -33,9 +35,14 @@
 # Any intake status closes, needs-operator included; closing a
 # needs-operator item also closes its open operator-inbox entries.
 #
+# An intake file with no ## Status section (a requirement filed from a
+# template without one) gets the section, after ## Title when present, else
+# after the file's first "# " heading, and then the state.
+#
 # Optional flags:
-#   --note TEXT   Free-form text recorded in ## Close Note section of item
-#                 (for --state duplicate: names the surviving item).
+#   --note TEXT   Free-form text recorded in ## Close Note section of the
+#                 item or task (for --state duplicate: names the surviving
+#                 item).
 #   --dry-run     Report what would change without writing anything.
 #   --help, -h    Show help and exit 0.
 #
@@ -81,7 +88,7 @@ OPERATOR_VALID_FLAGS=(project key state note dry-run help)
 # the canonical vocabulary, so its line is given here too.
 declare -A OPERATOR_FLAG_HELP=(
     [state]="  --state STATE      Closed state: done|wont-do|duplicate (default: done)"
-    [note]="  --note TEXT        Free-form text recorded in the item's ## Close Note section (intake items only; for duplicate, names the surviving item)"
+    [note]="  --note TEXT        Free-form text recorded in the item's or task's ## Close Note section (for duplicate, names the surviving item)"
 )
 _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "$(basename "$0")" \
@@ -95,7 +102,11 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "                               as wont-do with a --note saying why)" \
     "                 duplicate   — item reports the same defect as another;" \
     "                               --note names the surviving item" \
-    "                 (For agent tasks, close always sets state to DONE.)" \
+    "  For agent tasks: --state wont-do sets WONT-DO (as wontdo.sh does);" \
+    "  no --state, done or duplicate sets DONE. The printed line names the" \
+    "  state written; --note is recorded in ## Close Note either way." \
+    "  An intake file with no ## Status section gets one (after ## Title," \
+    "  else after the first heading) before the state is written." \
     "  Any intake status closes, needs-operator included; closing a" \
     "  needs-operator item also closes its open operator-inbox entries." \
     "" \
@@ -215,7 +226,8 @@ _project_root="$(pp_project_root "${_project_value}")" || exit 1
 #     prints the dual-channel block and exits 1)
 #   - resolve_item (same resolution as delete/show/reset)
 #   - dry-run mode
-#   - ## Status/State mutation + optional ## Close Note recording
+#   - ## Status/State mutation + optional ## Close Note recording, and the
+#     line naming the state written: close: <key> closed (status: <state>)
 #   - queue/backlog marker flip
 #
 # CLI: pp_run_ops pgai_agent_kanban.ops close_item
@@ -228,9 +240,7 @@ pp_run_ops pgai_agent_kanban.ops close_item \
 
 case "${_close_rc}" in
     0)
-        if [[ "${_dry_run}" -eq 0 ]]; then
-            printf 'close: %s closed (status: %s)\n' "${_key_value}" "${_state_value}"
-        fi
+        # close_item printed "close: <key> closed (status: <state written>)".
         exit 0
         ;;
     1)
@@ -238,7 +248,7 @@ case "${_close_rc}" in
         exit 1
         ;;
     2)
-        # Ambiguous key — stderr already printed by close_item/resolve_item.
+        # Ambiguous key (nothing changed; every candidate listed) — stderr already printed by close_item.
         exit 2
         ;;
     3)

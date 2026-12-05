@@ -94,6 +94,36 @@ def _run(tmp_path: pathlib.Path, root: pathlib.Path, script: str):
     )
 
 
+def _run_without_root(tmp_path: pathlib.Path, script: str):
+    """Run *script* with neither root variable set and a scratch HOME holding a
+    decoy kanban at $HOME/pgai_agent_kanban, registering one project, decoy."""
+    home = tmp_path / "home"
+    decoy = home / "pgai_agent_kanban"
+    (decoy / "projects" / "decoy" / "bugs").mkdir(parents=True, exist_ok=True)
+    (decoy / "projects.cfg").write_text("[project:decoy]\npriority=1\n", encoding="utf-8")
+    (tmp_path / "scratch").mkdir(exist_ok=True)
+    return run_bash(
+        tmp_path,
+        _UNSET + "unset KANBAN_ROOT PGAI_AGENT_KANBAN_ROOT_PATH\n" + script,
+        timeout=60,
+        extra_env={"HOME": str(home), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "scratch")},
+    )
+
+
+def _assert_refused_without_root(result, label: str, decoy: pathlib.Path) -> None:
+    """The root-unset refusal fired under *label*, and the decoy is untouched."""
+    assert "error:   projects.kanban_root_unset\n" in result.stderr, result.stderr
+    assert f"message: {label}: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset" in result.stderr
+    assert f"remedy:  export PGAI_AGENT_KANBAN_ROOT_PATH={_TEAM_DIR}  " in result.stderr
+    assert "decoy" not in result.stdout
+    assert sorted(p.relative_to(decoy).as_posix() for p in decoy.rglob("*")) == [
+        "projects",
+        "projects.cfg",
+        "projects/decoy",
+        "projects/decoy/bugs",
+    ]
+
+
 def _resolver(check: str) -> str:
     """The name of *check*'s environment resolver function."""
     text = (_CHECKS / f"{check}.sh").read_text(encoding="utf-8")
@@ -279,3 +309,60 @@ def test_checks_parse_neither_config_themselves(check: str) -> None:
     assert "branch_prefix[[:space:]]*=" not in text
     assert "/^\\[project:" not in text
     assert 'source "$(dirname "${BASH_SOURCE[0]}")/../overwatch_config.sh"' in text
+
+
+# --- no kanban root set -------------------------------------------------------
+
+
+def test_kanban_root_reader_prefers_kanban_root_then_the_install_path(tmp_path: pathlib.Path) -> None:
+    root = _kanban(tmp_path, "[project:alpha]\npriority=1\n")
+    result = _run(
+        tmp_path,
+        root,
+        f"source '{_CONFIG}'\n"
+        'overwatch_kanban_root_into a check-x; echo "a=$a"\n'
+        'KANBAN_ROOT=/k overwatch_kanban_root_into b check-x; echo "b=$b"\n',
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"a={root}\nb=/k\n"
+
+
+def test_kanban_root_reader_refuses_without_a_root_and_its_remedy_clears_it(tmp_path: pathlib.Path) -> None:
+    result = _run_without_root(
+        tmp_path,
+        f"source '{_CONFIG}'\noverwatch_kanban_root_into r check-x\n" 'echo "rc=$? r=[${r:-}] k=[${KANBAN_ROOT:-}]"\n',
+    )
+    assert result.stdout == "rc=1 r=[] k=[]\n", result.stderr
+    _assert_refused_without_root(result, "check-x", tmp_path / "home" / "pgai_agent_kanban")
+    remedy = re.search(r"^remedy:  (.*)$", result.stderr, re.M).group(1)
+    cleared = _run_without_root(
+        tmp_path,
+        f"source '{_CONFIG}'\n{remedy}\noverwatch_kanban_root_into r check-x; echo \"rc=$? r=$r\"\n",
+    )
+    assert cleared.stdout == f"rc=0 r={_TEAM_DIR}\n", cleared.stderr
+
+
+@pytest.mark.parametrize("context", sorted(_CONTEXTS))
+@pytest.mark.parametrize("check", _ALL_CHECKS)
+def test_resolvers_refuse_without_a_kanban_root_and_never_read_home(
+    tmp_path: pathlib.Path, check: str, context: str
+) -> None:
+    result = _run_without_root(
+        tmp_path,
+        f"{_CONTEXTS[context]}source '{_CHECKS / check}.sh'\n"
+        f"{_resolver(check)}; rc=$?\n"
+        'printf "rc=%s project=%s root=%s\\n" "$rc" "${OVERWATCH_PROJECT:-}" "${KANBAN_ROOT:-}"\n',
+    )
+    assert "rc=1 project= root=\n" in result.stdout, result.stderr
+    _assert_refused_without_root(result, check, tmp_path / "home" / "pgai_agent_kanban")
+
+
+def test_deposit_bug_refuses_without_a_kanban_root_and_files_nothing(tmp_path: pathlib.Path) -> None:
+    result = _run_without_root(
+        tmp_path,
+        f"source '{_CONFIG}'\n"
+        "out=\"$(printf '## Status\\nopen\\n' | overwatch_deposit_bug check-x decoy x-detected 'X detected')\"\n"
+        'echo "rc=$? out=[$out]"\n',
+    )
+    assert result.stdout == "rc=1 out=[]\n", result.stderr
+    _assert_refused_without_root(result, "check-x", tmp_path / "home" / "pgai_agent_kanban")

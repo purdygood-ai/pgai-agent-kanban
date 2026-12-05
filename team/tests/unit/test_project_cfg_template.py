@@ -22,6 +22,11 @@ Coverage:
      project.cfg, or in a copy of project.cfg_example, makes the real
      pp_stale_lock_reap_after_wake_periods return 7: the key sits under the
      [locks] header its reader uses.
+     A project.cfg written by create_project, or by add_project for a
+     directory with none, carries the active "integration_tests = standard"
+     under [testing] with a comment naming each level, the public-release
+     level, the accepted set and the default, and pp_integration_tests reads
+     it as standard with nothing on stderr.
   5. project.cfg_example itself: an active [locks] header, no active value
      holding $ or ~, temp_dir commented, the commented ship-posture lines at
      their defaults, no develop branch / stale plugin list / stale path /
@@ -497,6 +502,37 @@ def test_commented_stale_lock_override_leaves_the_default_in_force(tmp_path, cap
     assert run.stdout.strip() == "3"
 
 
+def _create_or_add(root: pathlib.Path, how: str, name: str) -> str:
+    """create_project *name*, or add_project it for a directory with no project.cfg; its project.cfg text."""
+    if how == "create":
+        ops_projects.create_project(_ctx(root), name)
+    else:
+        (root / "projects" / name).mkdir(parents=True)
+        ops_projects.add_project(_ctx(root), name)
+    return (root / "projects" / name / "project.cfg").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["create", "add"])
+def test_new_project_cfg_sets_the_integration_level_to_standard_with_its_comment(tmp_path, capsys, how):
+    root = _root(tmp_path)
+
+    text = _create_or_add(root, how, "level-lane")
+    capsys.readouterr()
+
+    assert _value_of(text, "testing", "integration_tests") == ("standard", True)
+    lines = text.splitlines()
+    index = next(i for i, s, key, _ in _key_lines(text) if (s, key) == ("testing", "integration_tests"))
+    block = " ".join(_comment_block(lines, index))
+    assert "# Accepted: off|standard|full" in block and "# Default: standard" in block, block
+    for level in ("off", "standard", "full"):
+        assert re.search(rf"#\s+{level}\s+\S", block), f"no line saying what {level} runs: {block}"
+    assert "public release" in block, block
+
+    run = _bash(tmp_path, root, "source scripts/lib/project_paths.sh && pp_integration_tests level-lane")
+
+    assert (run.returncode, run.stdout, run.stderr) == (0, "standard\n", "")
+
+
 # ---------------------------------------------------------------------------
 # 5. project.cfg_example's own content
 # ---------------------------------------------------------------------------
@@ -528,19 +564,19 @@ def test_example_leaves_temp_dir_commented():
     assert _value_of(_example(), "project", "temp_dir")[1] is False
 
 
-def test_example_shows_the_ship_posture_defaults_commented():
+def test_example_shows_ship_posture_commented_and_not_the_retired_confirm_key():
     assert _value_of(_example(), "release", "ship_posture") == ("always", False)
-    assert _value_of(_example(), "release", "ship_posture_confirm_remote") == ("false", False)
+    assert "ship_posture_confirm_remote" not in _example()
 
 
-def test_example_ship_posture_comment_states_always_as_default_and_inherited_value():
+def test_example_ship_posture_comment_states_no_in_code_default_and_inherited_chain():
     lines = _example().splitlines()
     index = next(i for i, s, key, _ in _key_lines(_example()) if (s, key) == ("release", "ship_posture"))
     block = _comment_block(lines, index)
-    assert "# Default: always" in block, block
-    assert "# Inherits: project.cfg > kanban.cfg > always" in block, block
+    assert "# No in-code default: absent from both resolves to matrix." in block, block
+    assert "# Inherits: project.cfg > kanban.cfg" in block, block
     text = " ".join(block)
-    assert "ship_posture = matrix" in text and "ship_posture_confirm_remote" in text, text
+    assert "ship_posture = matrix" in text and "operator inbox entry" in text, text
 
 
 @pytest.mark.parametrize(

@@ -129,6 +129,21 @@ agent's invocation RCs in the span (the same RCs ``rc_count`` counts), so
 ``avg_tokens * rc_count == total_tokens`` and ``avg_tasks * rc_count ==
 total_tasks``. Averages are returned as unrounded floats.
 
+AGENT NAMES
+===========
+
+An agent name is normalised wherever a rollup's per-agent keys are read or
+written (``normalise_agent_name()``): surrounding blanks, a leading list
+marker (``-``, ``*``, ``+`` or ``1.``) and an ``agent:`` label are dropped
+and the case is folded, so ``- agent: Tester`` reads ``tester``. A name that
+is blank after that reads ``unknown``. ``select_rc_span()`` returns each
+rollup with the ``by_agent`` keys of its ``tasks``, ``tokens``, ``wall`` and
+``codegraph_queries`` blocks normalised (``normalise_rollup_agents()``):
+entries whose names normalise alike are merged, numbers summed and nested
+objects merged key by key, so they count in one row. A name that matches no
+role is kept as it reads after normalising. The rollup files are never
+rewritten.
+
 THE ONE-DECIMAL ROUNDING RULE
 =============================
 
@@ -142,6 +157,77 @@ round the binary value half-to-even and turn 2.25 into 2.2. The CLI then
 hands the rounded value to ``number_format.format_one_decimal()`` for
 thousands separation; the REST twin emits the rounded value as a JSON
 number.
+
+CODE-GRAPH ROWS
+===============
+
+``code_graph_rows()`` returns one row per registered project (``projects.cfg``,
+priority order) describing the code graph of that project's dev-tree root --
+its ``[project] dev_tree_path`` -- as the project's own cache holds it, beside
+the span's code-graph query totals. Every surface that shows the rows (the
+agent-metrics panes, the metadata pane's size lines, ``GET /agent-metrics``)
+reads them here.
+
+The figures come from ``pgai_agent_kanban.codegraph.query.recorded_status()``:
+for a built cache they are exactly what ``code-graph.sh --project <name>
+status --json`` reports for the dev tree root; for an unavailable root they
+are the verdict and census its last build recorded; with neither, only the
+project's ``[codegraph]`` settings (``enabled = false`` reads unavailable).
+Reading a row never builds, refreshes, lists or walks a checkout root and
+never runs git. Each row is a JSON-ready dict:
+
+    {"project": str, "root": str,
+     "state": "available" | "partial" | "unavailable" | "not built",
+     "reason": str,        # why: the verdict's reason, or why nothing is built
+     "rule": str,          # the census rule that decided the state ("" if none)
+     "files": {"indexed": int, "seen": int},
+     "nodes": int, "edges": int,
+     "coverage": {...} | None,  # status --json's coverage block
+     "sizes": {...} | None,     # status --json's size census
+     "updated_at": str,    # the last build or refresh ("" when none)
+     "commit": str,
+     "census_source": "graph" | "last_build" | "none",
+     "docs": {"state": "indexed" | "off" | "not indexed", "reason": str,
+              "files": int, "skipped": int, "mentions": int, "unresolved": int},
+     "codegraph_queries": int,
+     "queries_by_role": {"pm": int, "coder": int, "writer": int, "tester": int},
+     "health": str}        # the dev tree graph's last health check, as the panes print it
+
+``coverage`` and ``sizes`` are None exactly when no census is known
+(``census_source`` ``none``): a project never built, or one turned off before
+any build recorded a census. A project whose dev tree is not configured or is
+not a directory reads ``not built`` with the refusal's message as its reason.
+
+``docs`` is the ``docs`` object ``status --json`` reports: ``indexed`` with the
+doc tables' counts, ``off`` when the last build ran with ``doc_links = false``,
+and ``not indexed`` with a reason for a graph that is unavailable or not built
+(a project whose dev tree cannot be located carries the row's own reason).
+``state_label()`` renders the state as the panes print it: ``available``,
+``partial``, ``unavailable (<reason>)`` or ``not built``.
+
+``health`` is read from the project's health record
+(``projects/<name>/codegraph/health.json``, written by
+``pgai_agent_kanban.codegraph.health``) and nothing else: reading it runs no
+probe, no build and no git. ``health_label()`` renders the record:
+``healthy 14m ago`` or ``repaired 14m ago`` (the age of the record's
+``checked_at``, in the panes' Refreshed format), ``degraded (<reason>)``,
+``n/a`` (the verdict ``not applicable``), or ``not checked`` when the project
+has no readable record. A verdict outside those (``build in progress``) reads
+as itself. The age is measured when the row is read.
+
+``codegraph_queries`` is that project's own total: the sum of each shipped
+rollup's ``codegraph_queries.total`` over the span ``select_rc_span()``
+selects from the project's ``metrics/rc/`` -- the same rollups its averages
+use -- and 0 when no rollup in the span carries the field. Rows are never
+blended across projects.
+
+``queries_by_role`` splits the same span by role: each of :data:`CODE_GRAPH_ROLES`
+(``pm``, ``coder``, ``writer``, ``tester``) is the sum of the shipped rollups'
+``codegraph_queries.by_agent`` entry for that role -- the runs that role's task
+query records counted -- and 0 when none carries one. A rollup whose block has
+no ``by_agent`` object adds to ``codegraph_queries`` and to no role; running
+the aggregator for that RC again writes it. Other agents' runs count in the
+total only.
 
 USAGE:
 
@@ -164,12 +250,16 @@ USAGE:
     # invocations in the window is simply absent from the returned dict --
     # callers render its row as all '--' or, for the REST twin, omit it
     # from the JSON 'agents' array.
+    rows = code_graph_rows(kanban_root, RcSpan.last(10))
+    # rows[0]["state"] == "available", rows[0]["codegraph_queries"] == 42
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
+import re
 import sys
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -191,20 +281,90 @@ if not __package__:
 from pgai_agent_kanban.lib import semver  # noqa: E402
 
 __all__ = [
+    "CODE_GRAPH_NOT_BUILT",
+    "CODE_GRAPH_NOT_CHECKED",
+    "CODE_GRAPH_ROLES",
     "SHIPPED_OUTCOME",
     "RcSpan",
     "RcSpanSelection",
     "is_shipped",
+    "normalise_agent_name",
+    "normalise_rollup_agents",
     "round_one_decimal",
     "total_tokens",
     "compute_agent_averages",
     "select_rc_span",
     "load_rc_window",
+    "span_codegraph_queries",
+    "span_codegraph_queries_by_role",
+    "code_graph_row",
+    "code_graph_rows",
+    "health_label",
+    "state_label",
 ]
 
 # The one rollup ``outcome`` value that counts an RC as shipped. See the
 # module docstring's "WHICH RCS COUNT AS SHIPPED" section.
 SHIPPED_OUTCOME = "shipped"
+
+
+# ---------------------------------------------------------------------------
+# Agent names (see the module docstring's "AGENT NAMES")
+# ---------------------------------------------------------------------------
+
+# A leading list marker and an ``agent:`` label, each optional, blanks around them allowed.
+_AGENT_MARKUP_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:agent\s*:\s*)?", re.IGNORECASE)
+
+# What a name blank after normalising reads as; the task readers' own word for an agent they cannot name.
+_UNNAMED_AGENT = "unknown"
+
+# The rollup blocks whose ``by_agent`` object is keyed by agent name.
+_AGENT_KEYED_BLOCKS = ("tasks", "tokens", "wall", "codegraph_queries")
+
+
+def normalise_agent_name(name: object) -> str:
+    """*name* without surrounding blanks, a leading list marker or an ``agent:`` label, case folded.
+
+    ``"- agent: Tester"`` and ``" tester "`` both read ``tester``; a name blank after that reads ``unknown``.
+    """
+    text = _AGENT_MARKUP_RE.sub("", str(name), count=1).strip().casefold()
+    return text or _UNNAMED_AGENT
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _merge_agent_entries(first: Any, second: Any) -> Any:
+    """Two entries for one agent as one: numbers summed, objects merged key by key, anything else the first."""
+    if _is_number(first) and _is_number(second):
+        return first + second
+    if isinstance(first, dict) and isinstance(second, dict):
+        merged = dict(first)
+        for key, value in second.items():
+            merged[key] = _merge_agent_entries(merged[key], value) if key in merged else value
+        return merged
+    return first
+
+
+def normalise_rollup_agents(rollup: dict[str, Any]) -> dict[str, Any]:
+    """*rollup* with every agent-keyed ``by_agent`` object keyed by :func:`normalise_agent_name`.
+
+    Entries whose names normalise alike are merged (:func:`_merge_agent_entries`). *rollup* itself is not
+    changed; a block that is not an object, or has no ``by_agent`` object, is kept as it is.
+    """
+    result = dict(rollup)
+    for block_name in _AGENT_KEYED_BLOCKS:
+        block = rollup.get(block_name)
+        by_agent = block.get("by_agent") if isinstance(block, dict) else None
+        if not isinstance(by_agent, dict):
+            continue
+        merged: dict[str, Any] = {}
+        for agent, entry in by_agent.items():
+            name = normalise_agent_name(agent)
+            merged[name] = _merge_agent_entries(merged[name], entry) if name in merged else entry
+        result[block_name] = {**block, "by_agent": merged}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +681,8 @@ def select_rc_span(rc_dir: pathlib.Path, span: RcSpan) -> RcSpanSelection:
     taking a slot. The scan stops at the first rollup outside the span:
     once ``last(n)`` holds `n` shipped rollups, or at the first version
     below a ``since_version()`` bound. An unreadable or non-object file is
-    skipped with a stderr warning and counts toward neither figure.
+    skipped with a stderr warning and counts toward neither figure. Each
+    selected rollup's agent names are normalised (``normalise_rollup_agents()``).
 
     Returns an empty selection (no error) when `rc_dir` does not exist or
     holds no matching files -- the read-only, missing-data-renders-a-
@@ -548,7 +709,7 @@ def select_rc_span(rc_dir: pathlib.Path, span: RcSpan) -> RcSpanSelection:
         if data is None:
             continue
         if is_shipped(data):
-            rollups.append(data)
+            rollups.append(normalise_rollup_agents(data))
         else:
             excluded += 1
 
@@ -571,3 +732,186 @@ def load_rc_window(rc_dir: pathlib.Path, window: int) -> list[dict[str, Any]]:
     if isinstance(window, bool) or not isinstance(window, int) or window < 1:
         return []
     return select_rc_span(rc_dir, RcSpan.last(window)).rollups
+
+
+# ---------------------------------------------------------------------------
+# Code-graph rows (see the module docstring's "CODE-GRAPH ROWS")
+# ---------------------------------------------------------------------------
+
+#: The state of a row whose project has no graph and no recorded verdict.
+CODE_GRAPH_NOT_BUILT = "not built"
+
+#: The health of a row whose project has no readable health record.
+CODE_GRAPH_NOT_CHECKED = "not checked"
+
+#: The roles a row's ``queries_by_role`` always names, in the order it names them.
+CODE_GRAPH_ROLES = ("pm", "coder", "writer", "tester")
+
+# The docs state of a row whose graph is not offered or not read (codegraph.builder.DOCS_NOT_INDEXED).
+_DOCS_NOT_INDEXED = "not indexed"
+
+# The query outcomes that name a row's state themselves; any other reads the graph's own state.
+_OUTCOME_STATES = {"unavailable": "unavailable", "not_built": CODE_GRAPH_NOT_BUILT}
+
+# The builder refusal of a malformed project name: no record path is built from such a name.
+_PROJECT_INVALID = "codegraph_build.project_invalid"
+
+
+def span_codegraph_queries(rc_dir: pathlib.Path, span: RcSpan) -> int:
+    """The code-graph query total over the shipped rollups `span` selects under `rc_dir`; 0 when none counts any."""
+    return _span_query_counts(rc_dir, span)[0]
+
+
+def span_codegraph_queries_by_role(rc_dir: pathlib.Path, span: RcSpan) -> dict[str, int]:
+    """Each of :data:`CODE_GRAPH_ROLES`' code-graph query total over the shipped rollups `span` selects under
+    `rc_dir`, from each rollup's ``codegraph_queries.by_agent``; a role no rollup counts reads 0."""
+    return _span_query_counts(rc_dir, span)[1]
+
+
+def _span_query_counts(rc_dir: pathlib.Path, span: RcSpan) -> tuple[int, dict[str, int]]:
+    """(the query total, the per-role totals) over the shipped rollups `span` selects under `rc_dir`."""
+    # Imported here: lib.metrics imports this module, so a top-level import would be circular.
+    from pgai_agent_kanban.lib.metrics.common import codegraph_query_by_agent, codegraph_query_total
+
+    total, by_role = 0, dict.fromkeys(CODE_GRAPH_ROLES, 0)
+    for rollup in select_rc_span(rc_dir, span).rollups:
+        total += codegraph_query_total(rollup)
+        for agent, count in codegraph_query_by_agent(rollup).items():
+            if agent in by_role:
+                by_role[agent] += count
+    return total, by_role
+
+
+def _not_indexed_docs(reason: str) -> dict[str, Any]:
+    """The ``docs`` object of a row whose graph is not read: ``not indexed`` with *reason*, every count 0."""
+    return {"state": _DOCS_NOT_INDEXED, "reason": reason, "files": 0, "skipped": 0, "mentions": 0, "unresolved": 0}
+
+
+def _not_built_row(project: str, reason: str, queries: tuple[int, dict[str, int]], health: str) -> dict[str, Any]:
+    """A row for a project whose dev-tree root cannot be located, so nothing about its graph is known."""
+    total, by_role = queries
+    return {
+        "project": project,
+        "root": "",
+        "state": CODE_GRAPH_NOT_BUILT,
+        "reason": reason,
+        "rule": "",
+        "files": {"indexed": 0, "seen": 0},
+        "nodes": 0,
+        "edges": 0,
+        "coverage": None,
+        "sizes": None,
+        "updated_at": "",
+        "commit": "",
+        "census_source": "none",
+        "docs": _not_indexed_docs(reason),
+        "codegraph_queries": total,
+        "queries_by_role": by_role,
+        "health": health,
+    }
+
+
+def health_label(record: dict[str, Any] | None, now: datetime.datetime | str | None = None) -> str:
+    """A health record as the panes print it: ``healthy 14m ago``, ``repaired 14m ago``, ``degraded (<reason>)``,
+    ``n/a`` or, with no record, ``not checked``; any other verdict reads as itself.
+
+    The age is the record's ``checked_at`` before *now* (default: the current time), in the Refreshed
+    column's format; a record with no readable time prints its verdict alone. The text is one line.
+    """
+    # Imported here: the health module loads the code graph, and lib.metrics imports this module.
+    from pgai_agent_kanban.codegraph import health
+    from pgai_agent_kanban.lib.metrics.agents import refresh_age
+    from pgai_agent_kanban.lib.text import one_line
+
+    if not isinstance(record, dict):
+        return CODE_GRAPH_NOT_CHECKED
+    verdict = one_line(record.get("verdict") or "") or CODE_GRAPH_NOT_CHECKED
+    if verdict in (health.VERDICT_HEALTHY, health.VERDICT_REPAIRED):
+        moment = record.get("checked_at")
+        age = refresh_age(moment if isinstance(moment, str) else "", now)
+        return verdict if age == refresh_age("") else f"{verdict} {age}"
+    if verdict == health.VERDICT_DEGRADED:
+        reason = one_line(record.get("reason") or "")
+        return f"{verdict} ({reason})" if reason else verdict
+    if verdict == health.VERDICT_NOT_APPLICABLE:
+        return "n/a"
+    return verdict
+
+
+def _recorded_health(kanban: pathlib.Path, project: str, now: datetime.datetime | str | None) -> str:
+    """*project*'s health field, read from its health record alone; never probes, builds or runs git."""
+    from pgai_agent_kanban.codegraph import health
+
+    return health_label(health.read_record(project, kanban_root=kanban), now)
+
+
+def code_graph_row(
+    kanban_root: str | pathlib.Path, project: str, span: RcSpan, *, now: datetime.datetime | str | None = None
+) -> dict[str, Any]:
+    """The code-graph row of one project's dev-tree root, with its own query totals over `span`.
+
+    Never builds, refreshes, lists or walks a checkout root, and never runs git. *now* is the time the
+    health field's age is measured to (default: the current time).
+    """
+    # Imported here so the metrics surfaces that never show a row do not pay for loading the code graph.
+    import sqlite3
+
+    from pgai_agent_kanban.codegraph import builder, query
+
+    kanban = pathlib.Path(kanban_root)
+    queries = _span_query_counts(kanban / "projects" / project / "metrics" / "rc", span)
+    try:
+        status = query.recorded_status(project, kanban_root=kanban)
+    except builder.BuildRefused as exc:
+        health = CODE_GRAPH_NOT_CHECKED if exc.error == _PROJECT_INVALID else _recorded_health(kanban, project, now)
+        return _not_built_row(project, exc.message, queries, health)
+    except (sqlite3.Error, OSError) as exc:
+        reason = f"the code graph of project {project!r} cannot be read ({exc})"
+        return _not_built_row(project, reason, queries, _recorded_health(kanban, project, now))
+    outcome = status["outcome"]
+    known = status["census_source"] != "none"
+    return {
+        "project": project,
+        "root": status["root"],
+        "state": _OUTCOME_STATES.get(outcome, status["state"]),
+        "reason": status["reason"] if outcome in _OUTCOME_STATES else status["state_reason"],
+        "rule": status["rule"],
+        "files": dict(status["files"]),
+        "nodes": status["nodes"],
+        "edges": status["edges"],
+        "coverage": status["coverage"] if known else None,
+        "sizes": status["sizes"] if known else None,
+        "updated_at": status["updated_at"],
+        "commit": status["commit"],
+        "census_source": status["census_source"],
+        "docs": dict(status["docs"]),
+        "codegraph_queries": queries[0],
+        "queries_by_role": queries[1],
+        "health": _recorded_health(kanban, project, now),
+    }
+
+
+def code_graph_rows(
+    kanban_root: str | pathlib.Path,
+    span: RcSpan,
+    projects: list[str] | None = None,
+    *,
+    now: datetime.datetime | str | None = None,
+) -> list[dict[str, Any]]:
+    """One code-graph row per project: `projects` in the order given, else every project ``projects.cfg``
+    registers, in priority order (none when it is absent or unparseable). *now* is the time each row's
+    health age is measured to (default: the current time)."""
+    from pgai_agent_kanban.lib.metrics.common import registered_projects
+
+    kanban = pathlib.Path(kanban_root)
+    names = registered_projects(kanban) if projects is None else list(projects)
+    return [code_graph_row(kanban, name, span, now=now) for name in names]
+
+
+def state_label(row: dict[str, Any]) -> str:
+    """A row's state as the panes print it: ``available``, ``partial``, ``unavailable (<reason>)``, ``not built``."""
+    state = str(row.get("state", ""))
+    reason = str(row.get("reason", "")).strip()
+    if state == "unavailable" and reason:
+        return f"unavailable ({reason})"
+    return state

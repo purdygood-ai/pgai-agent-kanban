@@ -169,10 +169,9 @@
 #                                 a release-state.md (see above)
 #   OVERWATCH_LOCK_WAIT_SECONDS — whole seconds a held repo lock is retried
 #                                 before a write is declined (default 0)
-# Invoked directly, KANBAN_ROOT defaults to
-# ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban} and
-# OVERWATCH_PROJECT to the single registered project (an error when several
-# are registered).
+# Invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH (an
+# error naming both when neither is set) and OVERWATCH_PROJECT to the single
+# registered project (an error when several are registered).
 #
 # Usage:
 #   bash check-block-triage.sh [--dry-run] [--help]
@@ -203,7 +202,7 @@ _CBTR_SELF_FILE="${_CBTR_SELF_DIR}/$(basename "${BASH_SOURCE[0]:-$0}")"
 # ---------------------------------------------------------------------------
 _cbtr_resolve_env() {
     if [[ -z "${KANBAN_ROOT:-}" ]]; then
-        KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+        projects_kanban_root_into KANBAN_ROOT check-block-triage || return 1
     fi
     export KANBAN_ROOT
     if [[ ! -d "${KANBAN_ROOT}" ]]; then
@@ -244,6 +243,7 @@ _cbtr_load_libs() {
         "overwatch_halt_first_fix:overwatch_protocol.sh"
         "pp_block_triage:project_paths.sh"
         "projects_cfg_list:projects.sh"
+        "projects_kanban_root_into:projects.sh"
         "pgai_lock_read_provenance:lock_provenance.sh"
         "kanban_task_id_pattern:task_ids.sh"
         "pp_run_ops:pp_run_ops.sh"

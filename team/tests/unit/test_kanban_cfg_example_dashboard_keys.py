@@ -5,9 +5,10 @@ Drift guard between the [dashboard] keys the dashboard scripts read and
 what kanban.cfg_example documents for them.
 
 Each dashboard script reads its kanban.cfg [dashboard] keys with
-``read_ini <kanban.cfg> dashboard <key> <default>``, the last argument
-being the in-script default an install with no such line runs on. For
-every key below:
+``read_ini <kanban.cfg> dashboard <key> <default>`` or
+``read_ini_into <var> <kanban.cfg> dashboard <key> <default>``, the last
+argument being the in-script default an install with no such line runs on.
+For every key below:
 
   - kanban.cfg_example's [dashboard] section sets it to that default, so a
     freshly seeded kanban.cfg behaves exactly as one without the line;
@@ -31,7 +32,7 @@ _REPO_ROOT = _TEAM_DIR.parent
 _CFG_EXAMPLE = _REPO_ROOT / "kanban.cfg_example"
 _SCRIPTS = _TEAM_DIR / "scripts"
 
-# key -> the default every reader passes to read_ini.
+# key -> the default every reader passes to read_ini or read_ini_into.
 _DASHBOARD_KEYS = {
     "session_name": "pgai-kanban-dashboard",
     "refresh_seconds": "5",
@@ -46,6 +47,7 @@ _DASHBOARD_KEYS = {
     "color_header": "cyan",
     "color_halt": "red",
     "color_ok": "green",
+    "pane_debug_log_max_bytes": "1048576",
 }
 
 
@@ -63,8 +65,8 @@ def _dashboard_section() -> list[str]:
 
 
 def _readers(key: str) -> dict[str, set[str]]:
-    """script path -> the read_ini defaults it passes for [dashboard] <key>."""
-    pattern = re.compile(rf"read_ini\s+\S+\s+dashboard\s+{re.escape(key)}\s+\"?([^\s\")]+)")
+    """script path -> the read_ini / read_ini_into defaults it passes for [dashboard] <key>."""
+    pattern = re.compile(rf"(?:read_ini|read_ini_into\s+\S+)\s+\S+\s+dashboard\s+{re.escape(key)}\s+\"?([^\s\")]+)")
     found: dict[str, set[str]] = {}
     for path in sorted(_SCRIPTS.rglob("*.sh")):
         for match in pattern.finditer(path.read_text(encoding="utf-8", errors="replace")):

@@ -155,8 +155,16 @@ def test_refusal_ledger_reads_the_latest_record_from_an_install_root(
     ], _explain(proc)
 
 
+@pytest.mark.parametrize(
+    ("dispatched_ids", "returned_ids", "session_fields"),
+    [
+        ("", "", (None, [])),
+        ('"" "" id-1', 'id-1 "" id-2', ("id-1", ["id-1", None, "id-2"])),
+    ],
+    ids=["without-session-ids", "with-session-ids"],
+)
 def test_dispatch_ledger_appends_and_reads_from_an_install_root(
-    tmp_path: pathlib.Path, install_root: pathlib.Path
+    tmp_path: pathlib.Path, install_root: pathlib.Path, dispatched_ids: str, returned_ids: str, session_fields: tuple
 ) -> None:
     task_dir = tmp_path / "tasks" / "CODER-20260101-001-install-root-task"
 
@@ -166,8 +174,8 @@ def test_dispatch_ledger_appends_and_reads_from_an_install_root(
         f"""\
         source "{install_root}/scripts/lib/overwatch_protocol.sh"
         AGENT=coder ACTIVE_PROVIDER=claude
-        dispatch_record_append "{task_dir}" dispatched /logs/coder-batch.log 12
-        dispatch_record_append "{task_dir}" returned /logs/coder-batch.log 12 80 0
+        dispatch_record_append "{task_dir}" dispatched /logs/coder-batch.log 12 {dispatched_ids}
+        dispatch_record_append "{task_dir}" returned /logs/coder-batch.log 12 80 0 {returned_ids}
         dispatch_record_latest "{task_dir}"
         """,
     )
@@ -181,3 +189,4 @@ def test_dispatch_ledger_appends_and_reads_from_an_install_root(
         ("dispatched", None, None),
         ("returned", 80, 0),
     ]
+    assert (records[0]["session_id"], records[1]["session_ids"]) == session_fields

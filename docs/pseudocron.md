@@ -12,29 +12,39 @@ redundant; if you are testing pseudocron, remove the crontab first:
 crontab -l > ~/crontab-backup.txt && crontab -r
 ```
 
-Note that the installers re-apply a crontab by default when pseudocron is
-your scheduler: pass `--no-system-cron` to `install.sh`; for `upgrade.sh`,
-answer N at the crontab prompt (it prompts even under `--force`), or pass
-`--wake-tier none` when you are not changing tiers.
+Note that a fresh `install.sh` installs a crontab by default: pass
+`--no-system-cron` when pseudocron is your scheduler. Over an existing
+install, `install.sh --force` and `upgrade.sh` leave the crontab untouched
+unless you pass `--wake-tier`, except that `upgrade.sh` puts a 3.12+ python3
+folder first on the managed block's `PATH` line when the kanban cron jobs
+would find an older one there. `upgrade.sh` always keeps `pseudocron.cfg` as
+it is; `install.sh --force` keeps it too unless you pass `--wake-tier`.
 
 ## Setup
 
 `install.sh` (or `scripts/install-pseudocron.sh`) puts three files in place:
 
-- `pseudocron.cfg` — the job table (same entries as the crontab tier)
+- `pseudocron.cfg` — the job table: the crontab tier's jobs, with the two
+  cleanup jobs hourly (see "Maintenance jobs" below)
 - `pseudocron.env` — environment for dispatched jobs
 - `scripts/pseudocron.py` — the loop
 
-Edit `pseudocron.env` and fill in real values. **Literal values only — no
-`$VAR` references.** The parser performs no shell expansion; a value like
+Every job runs on the scheduler's own environment, inherited from whatever
+launched it, with `pseudocron.env`'s variables laid over it. The installed
+file sets nothing, so the jobs get the launch environment unchanged; edit it
+only for a value that environment lacks. **Literal values only — no `$VAR`
+references.** The parser performs no shell expansion; a value like
 `$HOME/pgai_agent_kanban` is passed through as a literal dollar-sign string.
-The three that matter:
+The two that most often need setting, for a scheduler a system init starts:
 
 ```ini
-PGAI_AGENT_KANBAN_ROOT_PATH=/home/you/pgai_agent_kanban
 HOME=/home/you
 PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 ```
+
+Leave `PGAI_AGENT_KANBAN_ROOT_PATH` out of the file: the scheduler needs it in
+its launch environment (see "Running" below), and the jobs inherit it from
+there.
 
 `HOME` is how the provider CLI finds its credential store (e.g. `~/.claude`
 for OAuth); `PATH` must include wherever the provider CLI and your Python
@@ -78,7 +88,7 @@ dollar-sign literal through and the job will fail at run time.
 
 Templates ship this form. `team/templates/install/pseudocron-{small,
 medium,large}.cfg.example` all use ROOT-RELATIVE commands, and
-`install-pseudocron.sh` copies the chosen tier template directly into
+`install-pseudocron.sh` writes the chosen tier template into
 `$PGAI_AGENT_KANBAN_ROOT_PATH/pseudocron.cfg` — no placeholder
 substitution step. When you author a new custom job by hand, write it in
 the same form and it will inherit the same relocation guarantee.
@@ -101,19 +111,65 @@ ROOT-RELATIVE form, regenerate it from the current tier template:
 team/scripts/install-pseudocron.sh --wake-tier <small|medium|large> --yes
 ```
 
-Passing `--wake-tier` explicitly makes the script overwrite the existing
-`pseudocron.cfg` after backing it up (the backup is written to
-`~/.pseudocron.cfg.before-install-<timestamp>.bak`). The new cfg uses
-ROOT-RELATIVE commands and inherits the cwd guarantee described above.
-`pseudocron.env` is not touched — operator customizations there are
-preserved.
+Passing `--wake-tier` explicitly over an existing `pseudocron.cfg` backs
+the file up to `~/.pseudocron.cfg.before-install-<timestamp>.bak` and
+rewrites it from the tier template (a file the rewrite would not change is
+left alone):
 
-If you have hand-authored custom jobs in the old cfg (schedule entries
-you added beyond what the tier template produced), copy those entries
-from the backup into the newly-installed `pseudocron.cfg` after
-rewriting each command to the ROOT-RELATIVE form — drop the leading
-absolute prefix that used to precede `scripts/` or `logs/`, and leave
-the rest of the line intact.
+- **Kept:** an opt-in line the template ships commented out and you
+  enabled (the same text, or a job writing to the same `>> <log>`) stays
+  enabled in its place. Your own jobs and comments are kept as written, in
+  their order, after the template under
+  `# --- Operator lines kept from the previous pseudocron.cfg ---`.
+- **Replaced:** the wake lines and every other template line become the
+  new tier's, in ROOT-RELATIVE form.
+- **Dropped:** the old tier's kanban jobs (a script under `scripts/` that
+  a shipped template schedules, or a `wake*.sh` dispatcher, absolute-path
+  forms included) and the shipped templates' comments. The script lists
+  each dropped job line in its output with the backup path.
+
+A rerun with the same tier changes nothing, and `--dry-run` prints the
+merged file and the lines it would drop. `pseudocron.env` is not touched —
+operator customizations there are preserved.
+
+A kept job of your own still carries its old absolute path. Rewrite each
+one in `pseudocron.cfg` to the ROOT-RELATIVE form — drop the leading
+absolute prefix that used to precede `scripts/` or `logs/`, and leave the
+rest of the line intact.
+
+## Maintenance jobs
+
+Cleanup runs out of the box: every tier template ends with two active
+cleanup lines under `MAINTENANCE JOBS`:
+
+```
+0 scripts/cleanup/cleanup.sh >> logs/cron-cleanup.log 2>&1
+30 scripts/cleanup/cleanup_logs.sh >> logs/cron-cleanup-logs.log 2>&1
+```
+
+A job line has only a minute field, so each fires once an hour:
+
+- **Minute 0, the full cleanup.** `cleanup.sh` with no `--project` runs
+  once per project registered in `projects.cfg`. Its steps include the
+  trivial-log purge, log retention, debug-log rotation and the temp purge.
+- **Minute 30, the log cleanup.** `cleanup_logs.sh` prunes small stale
+  agent logs, rotates `logs/cron-*.log` and `logs/pseudocron.log`, caps the
+  batch-log count, then runs the temp purge.
+
+Hourly is more often than the crontab tiers (a weekly full cleanup, a daily
+log cleanup), and both scripts' headers call it safe: every step acts by age
+or after a lock probe, so a run with nothing due removes nothing. Running
+more often does not shorten any retention. What each run bounds, and what it
+never touches, is in [disk-hygiene.md](disk-hygiene.md#log-bounds-on-a-pseudocron-host).
+
+**To stop one, comment its line out.** `pseudocron.py` reads
+`pseudocron.cfg` once, at startup, so restart it after any edit.
+
+**A `pseudocron.cfg` written by an older template** carries both lines
+commented out, and `upgrade.sh` never changes the file. On such a host no
+cleanup runs until you act. Uncomment the two lines and restart pseudocron,
+or regenerate the file from the tier template as "Migrating an existing
+absolute-path pseudocron.cfg" above describes; your own jobs are kept.
 
 ## Running
 
@@ -131,19 +187,29 @@ python3 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py" >> "$PGAI_AGENT_KAN
 ```
 
 It is a foreground process; wrap it in tmux, a container entrypoint, or
-systemd. In tmux, pass the variable into the session with `-e`, because a
-tmux server that is already running does not see what you exported in
-your own shell:
+systemd. In tmux, use the session command `container-up.sh` runs in the
+kanban container: the scheduler's output shows in the session's pane
+(`tmux attach -t pseudocron`) and is appended to `logs/pseudocron.log`, and
+the session ends with the scheduler's exit status. On a host, also pass the
+variable into the session with `-e`, because a tmux server that is already
+running does not see what you exported in your own shell:
 
 ```bash
 tmux new -d -s pseudocron -e PGAI_AGENT_KANBAN_ROOT_PATH="$PGAI_AGENT_KANBAN_ROOT_PATH" \
-  'python3 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py" >> "$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log" 2>&1'
+  "bash -c 'python3 \"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py\" 2>&1 \
+    | { trap \"\" HUP; exec tee -a \"$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log\"; }; \
+    exit \"\${PIPESTATUS[0]}\"'"
 ```
 
 On startup it prints two banner lines — `N jobs loaded` (the tier's job
-count) and `N vars loaded` (your env file parsed; if this is 0, fix
-pseudocron.env before anything else). Each dispatch then logs a
-`<timestamp> fired (minute=NN): <command>` heartbeat line.
+count) and `N vars loaded` (the active lines in `pseudocron.env`). A fresh
+install logs `0 vars loaded`, and that is not a fault: the installed file sets
+nothing, and the jobs run on the scheduler's own environment. A fault shows as
+an `ERROR pseudocron` line (an unresolved kanban root or a missing
+`pseudocron.cfg`, and the scheduler exits) or as `0 jobs loaded` (nothing is
+scheduled). Each minute a job is due, it then logs one
+`<timestamp> fired (minute=NN): <command>` heartbeat line per job due that
+minute.
 
 A minimal systemd unit, for container/service deployments. Its
 `Environment=` line is what supplies the required root:

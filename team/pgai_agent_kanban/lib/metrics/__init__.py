@@ -14,6 +14,7 @@ the REST routes and the operator scripts print the same bytes:
     metrics-report.sh --format jsonl rc_rollups_jsonl()             history
     dashboard/costs.sh              cost_block(), rc_label(),       costs_pane
                                     sum_amounts()
+    GET /costs, dashboard/costs.sh  stale_rollup_warnings()         costs
     dashboard/metrics.sh            metrics_pane_lines()            metrics_pane
     GET /agent-metrics,             compute_agent_averages()        lib.agent_metrics
     agent-metrics.sh                (rendered by agents.main())     (agents)
@@ -30,7 +31,7 @@ release-metrics sidecar ledgers (the blocked-interval ledger).
 
 from ..agent_metrics import compute_agent_averages
 from .common import TextResult, color_enabled
-from .costs import cost_report
+from .costs import cost_report, stale_rollup_warnings
 from .costs_pane import cost_block, rc_label, render_cost_block, sum_amounts
 from .history import history_csv, rc_rollups_jsonl, read_history_csv, show_metrics
 from .metrics_pane import metrics_pane_lines
@@ -51,5 +52,6 @@ __all__ = [
     "read_history_csv",
     "render_cost_block",
     "show_metrics",
+    "stale_rollup_warnings",
     "sum_amounts",
 ]

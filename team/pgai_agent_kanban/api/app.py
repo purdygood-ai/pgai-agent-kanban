@@ -7,7 +7,7 @@ wired with:
   - GET /health          — service liveness check; returns kanban root, installed
                            version (read from the VERSION file per-request), and
                            running version (baked once at app startup).
-  - GET /docs            — auto-generated Swagger UI (FastAPI default, loopback-only).
+  - GET /docs            — auto-generated Swagger UI (FastAPI default).
   - GET /status          — kanban status summary (kanban-status.sh).
   - GET /show            — show a task or intake item (show.sh).
   - GET /test-report     — show a TESTER verification report (show-test-report.sh).
@@ -24,6 +24,15 @@ wired with:
   - GET /dashboard/{pane} — render a named dashboard pane.
   - GET /skills          — skills in the staging directory and their state in
                            each provider home (skills_install, in process).
+  - GET /providers       — each agent provider as a wake sees it: CLI, login,
+                           model, effort, running sessions (provider_status,
+                           in process).
+  - GET /agents          — the staged provider agent files and their state in
+                           each provider home (agents_install, in process).
+  - GET /projects/{name}/codegraph/{status,where,callers,callees,file,tests-for,impact,extractors,map,pack}
+                         — a project's code graph, read-only (codegraph.query,
+                           codegraph.impact, codegraph.extractor_listing,
+                           codegraph.repomap and codegraph.pack, in process).
   - POST /operations/halt          — halt.sh (per-project HALT signal).
   - POST /operations/unhalt        — unhalt.sh (remove per-project HALT).
   - POST /operations/halt-after    — halt-after.sh (soft-drain HALT-AFTER signal).
@@ -36,15 +45,21 @@ wired with:
   - POST /operations/intake        — intake.sh (deposit intake file into project).
   - POST /operations/unwind-rc     — unwind-rc.sh (unwind an in-flight RC).
 
-Security note: no authentication or TLS in this release.  The service binds
-to loopback only; access from elsewhere is via SSH tunnel or SOCKS proxy.
-Authentication and TLS are documented as future work.
+Security note: no authentication or TLS.  By default the service binds to
+loopback only; access from elsewhere is via SSH tunnel or SOCKS proxy.  How
+it is exposed is the operator's choice through two kanban.cfg ``[api]`` keys
+(``pgai_agent_kanban.api.config`` describes both): ``localhost_only`` and
+``allowed_origins``.
 
-Trust model -- three layers, each holding the same loopback story:
+Trust model -- three layers; with the defaults each holds the same loopback
+story:
 
   1. Bind layer: uvicorn listens on a loopback address only (main.py refuses
-     to start on anything else), so no packet from another host reaches the
-     socket.
+     to start on anything else) while ``localhost_only`` is true, so no
+     packet from another host reaches the socket.  With
+     ``localhost_only = false`` it binds every interface (or the configured
+     non-loopback ``host``) and warns at start that anyone who can reach the
+     port can change state.
 
   2. Host layer (``LoopbackHostMiddleware``, outermost): every request --
      read or mutating, any route, including the CORS preflight -- must carry
@@ -55,8 +70,10 @@ Trust model -- three layers, each holding the same loopback story:
      resolves the attacker's hostname to 127.0.0.1 and sends the request to
      the socket with the attacker's hostname in ``Host``, same-origin from
      the browser's point of view, so CORS never applies.  The Host check is
-     what turns that request away.  The allow-list is fixed by design and is
-     not a tunable -- widening it is exactly the exposure this layer closes.
+     what turns that request away.  The allow-list is fixed by design; the
+     layer is installed while ``localhost_only`` is true and left out when
+     the operator sets it false, since a server bound beyond loopback is
+     addressed by names this layer cannot know.
 
   3. Content-type layer (``JsonMutationMiddleware``, innermost): a request
      with a mutating method (anything but GET, HEAD, OPTIONS) must carry
@@ -76,11 +93,13 @@ framework-wide pytest fixture in ``team/tests/conftest.py``
 ``base_url`` instead, so the suite runs against the production allow-list
 exactly as an operator's browser or curl does.
 
-CORS: browser pages served from any loopback origin (127.0.0.1 or localhost,
-any port) may call the API.  Non-loopback origins receive no CORS headers.
-The open-wildcard origin form is intentionally not used; the loopback-regex form
-is required because the UI's serving port is operator-chosen.  The loopback
-story holds at the CORS layer exactly as it holds at the bind layer.
+CORS (``allowed_origins``): by default browser pages served from any
+loopback origin (127.0.0.1 or localhost, any port) may call the API, matched
+by a regex because the UI's serving port is operator-chosen; any other
+origin receives no CORS headers.  The key can instead list exact origins
+(alone or beside ``localhost``) or be ``none``, which leaves the CORS layer
+out so no response carries an ``access-control-allow-origin`` header.  The
+open-wildcard origin form is never used.
 """
 
 import importlib.resources
@@ -94,13 +113,16 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .config import ApiConfig, load_api_config
+from .config import LOCALHOST_ORIGINS, ApiConfig, load_api_config
 from .dependencies import warn_unknown_query_params
 from .reads import router as reads_router
+from .routers.agents import router as agents_router
 from .routers.board import router as board_router
+from .routers.codegraph import router as codegraph_router
 from .routers.logs import router as logs_router
 from .routers.operations import router as operations_router
 from .routers.projects import router as projects_router
+from .routers.providers import router as providers_router
 from .routers.skills import router as skills_router
 from .routers.traces import router as traces_router
 
@@ -364,6 +386,32 @@ class JsonMutationMiddleware:
         await response(scope, receive, send)
 
 
+# The allow_origin_regex [api] allowed_origins = localhost stands for:
+# http(s)://127.0.0.1[:<port>] and http(s)://localhost[:<port>].
+_LOCALHOST_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$"
+
+
+def _cors_options(allowed_origins: tuple[str, ...]) -> dict | None:
+    """Return the ``CORSMiddleware`` keyword arguments for *allowed_origins*, or None.
+
+    None (an empty tuple, ``allowed_origins = none``) means no CORS layer at
+    all, so no response carries an ``access-control-allow-origin`` header.
+    The :data:`LOCALHOST_ORIGINS` entry becomes the loopback origin regex;
+    every other entry is matched exactly.  Methods are GET and POST, every
+    request header is allowed, and credentials are never allowed.
+    """
+    if not allowed_origins:
+        return None
+    exact = [origin for origin in allowed_origins if origin != LOCALHOST_ORIGINS]
+    return {
+        "allow_origins": exact,
+        "allow_origin_regex": _LOCALHOST_ORIGIN_REGEX if LOCALHOST_ORIGINS in allowed_origins else None,
+        "allow_methods": ["GET", "POST"],
+        "allow_headers": ["*"],
+        "allow_credentials": False,
+    }
+
+
 def create_app(cfg: ApiConfig | None = None) -> FastAPI:
     """Create and return a configured FastAPI application.
 
@@ -392,16 +440,21 @@ def create_app(cfg: ApiConfig | None = None) -> FastAPI:
     app = FastAPI(
         title="pgai-agent-kanban operator API",
         description=(
-            "Localhost-only REST API exposing the pgai-agent-kanban operator "
-            "command surface.  A route calls the shared pgai_agent_kanban.ops "
+            "REST API exposing the pgai-agent-kanban operator command surface.  "
+            "By default it binds a loopback address and answers only a loopback "
+            "Host header; [api] localhost_only = false in kanban.cfg binds it "
+            "beyond loopback.  It has no authentication or TLS.  A route calls the shared pgai_agent_kanban.ops "
             "function its operator script runs, in process, and returns the "
-            "result in a JSON envelope.  Only four routes start a process: "
+            "result in a JSON envelope.  Four routes start an operator script: "
             "GET /dashboard/{pane} runs the pane's dashboard render script for "
             "the metrics, attention, header and status-window panes only (the "
             "input and queue panes render in process), "
             "POST /operations/wake-now runs wake-now.sh, "
             "POST /operations/deep-verify launches deep-verify.sh detached, and "
-            "POST /operations/cold-build-now launches cold-build-now.sh detached."
+            "POST /operations/cold-build-now launches cold-build-now.sh detached.  "
+            "An in-process route still starts a process where its ops function "
+            "does: for example, the CM routes run git, and GET /status, GET /board "
+            "and the dashboard input pane read a project's release tags through git."
         ),
         version=_read_icd_version(),
     )
@@ -410,8 +463,10 @@ def create_app(cfg: ApiConfig | None = None) -> FastAPI:
     # there, so the LAST one added is the OUTERMOST):
     #
     #   LoopbackHostMiddleware   -- outermost: a foreign Host is refused before
-    #                               CORS can answer its preflight.
-    #   CORSMiddleware           -- answers the loopback preflight itself.
+    #                               CORS can answer its preflight.  Installed
+    #                               only while [api] localhost_only is true.
+    #   CORSMiddleware           -- answers an allowed origin's preflight.
+    #                               Not installed when allowed_origins = none.
     #   JsonMutationMiddleware   -- innermost: a mutating request without a
     #                               JSON content type is refused before routing.
     #
@@ -421,20 +476,12 @@ def create_app(cfg: ApiConfig | None = None) -> FastAPI:
     # production allow-list is the one every test runs under.
     app.add_middleware(JsonMutationMiddleware)
 
-    # CORS: allow browser pages served from any loopback origin to call the
-    # API.  The regex matches http(s)://127.0.0.1[:<port>] and
-    # http(s)://localhost[:<port>].  Non-loopback origins receive no
-    # Access-Control-Allow-Origin header.  Credentials are disabled;
-    # the loopback-only bind and Host guards are the primary access control.
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
-        allow_methods=["GET", "POST"],
-        allow_headers=["*"],
-        allow_credentials=False,
-    )
+    cors = _cors_options(cfg.allowed_origins)
+    if cors is not None:
+        app.add_middleware(CORSMiddleware, **cors)
 
-    app.add_middleware(LoopbackHostMiddleware, bind_port=cfg.port)
+    if cfg.localhost_only:
+        app.add_middleware(LoopbackHostMiddleware, bind_port=cfg.port)
 
     # Store config on app.state so endpoints can access it without a module-
     # level singleton (friendlier to test isolation).
@@ -498,6 +545,15 @@ def create_app(cfg: ApiConfig | None = None) -> FastAPI:
 
     # Register the skills listing endpoint (GET /skills).
     app.include_router(skills_router)
+
+    # Register the provider report endpoint (GET /providers).
+    app.include_router(providers_router)
+
+    # Register the agent-file listing endpoint (GET /agents).
+    app.include_router(agents_router)
+
+    # Register the read-only code-graph endpoints (GET /projects/{name}/codegraph/*).
+    app.include_router(codegraph_router)
 
     # Register mutation endpoints (halt family, reset, close, wontdo, delete,
     # intake, unwind-rc) under /operations/*.

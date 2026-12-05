@@ -23,7 +23,9 @@ What is proven here:
      the data project, a compact pane with no data project or a missing one
      refused with no text rendered, details header colour from the data
      project's halt state.
-  6. The provider reader's values and fall-backs, and the halt pair.
+  6. The provider reader's values and fall-backs, the bash reader giving
+     the same answers, the accepted providers being exactly the wake
+     scripts that ship (the test harness aside), and the halt pair.
 
 Boards are throwaway directories under ``tmp_path``; the renderer is fed
 plain dicts shaped like ``ops.read.get_queues`` results where a board is not
@@ -32,7 +34,9 @@ needed.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import subprocess
 import time
 
 import pytest
@@ -41,11 +45,15 @@ from pgai_agent_kanban.dashboard import queue_pane
 from pgai_agent_kanban.dashboard.halt_state import halt_flag_and_text
 from pgai_agent_kanban.dashboard.queue_details import empty_queue_details
 from pgai_agent_kanban.dashboard.task_counts import QUEUE_ROLES, QUEUE_STATS
-from pgai_agent_kanban.lib.active_provider import read_active_provider
+from pgai_agent_kanban.lib.active_provider import VALID_PROVIDERS, read_active_provider
 from pgai_agent_kanban.lib.palette import ansi_code
 from pgai_agent_kanban.ops import read as ops_read
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.errors import NotFound, Refused
+
+_SCRIPTS = pathlib.Path(__file__).resolve().parents[2] / "scripts"
+_PROVIDER_SH = _SCRIPTS / "lib" / "active_provider.sh"
+_WAKE_DIR = _SCRIPTS / "wake"
 
 _PLAIN = {"TERM": "dumb"}
 _COLOR = {"TERM": "xterm-256color"}
@@ -334,16 +342,19 @@ def test_missing_fallback_data_project_takes_the_global_halt_for_the_header(regi
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("cfg", "provider", "warning_fragment"),
-    [
-        (None, "claude", "kanban.cfg not found"),
-        ("[providers]\nactive = gemini\n", "gemini", None),
-        ("[providers]\nactive =  CO DEX \n", "codex", None),
-        ("[providers]\n", "claude", "unset or empty"),
-        ("[providers]\nactive = openai\n", "claude", "unrecognized provider 'openai'"),
-    ],
-)
+_READER_CASES = [
+    (None, "claude", "kanban.cfg not found"),
+    ("[providers]\nactive = codex\n", "codex", None),
+    ("[providers]\nactive =  CO DEX \n", "codex", None),
+    ("[providers]\n", "claude", "unset or empty"),
+    ("[providers]\nactive = openai\n", "claude", "unrecognized provider 'openai'"),
+    # A provider with no wake script is not recognized, whatever CLI is installed.
+    ("[providers]\nactive = gemini\n", "claude", "unrecognized provider 'gemini'"),
+    ("[providers]\nactive = harness\n", "claude", "unrecognized provider 'harness'"),
+]
+
+
+@pytest.mark.parametrize(("cfg", "provider", "warning_fragment"), _READER_CASES)
 def test_read_active_provider(tmp_path: pathlib.Path, cfg, provider: str, warning_fragment) -> None:
     if cfg is not None:
         (tmp_path / "kanban.cfg").write_text(cfg, encoding="utf-8")
@@ -353,6 +364,36 @@ def test_read_active_provider(tmp_path: pathlib.Path, cfg, provider: str, warnin
         assert warning == ""
     else:
         assert warning_fragment in warning
+
+
+@pytest.mark.parametrize(("cfg", "provider", "warning_fragment"), _READER_CASES)
+def test_the_bash_reader_answers_as_the_python_reader_does(
+    tmp_path: pathlib.Path, cfg, provider: str, warning_fragment
+) -> None:
+    """lib/active_provider.sh's read_active_provider, the one wake-batch.sh dispatches on."""
+    if cfg is not None:
+        (tmp_path / "kanban.cfg").write_text(cfg, encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1" && read_active_provider "$2"', "bash", str(_PROVIDER_SH), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)},
+        timeout=30,
+    )
+    assert (result.returncode, result.stdout) == (0, f"{provider}\n"), result.stderr
+    if warning_fragment is None:
+        assert result.stderr == ""
+    else:
+        assert warning_fragment in result.stderr
+    if warning_fragment and warning_fragment.startswith("unrecognized"):
+        assert "valid values: claude codex;" in result.stderr
+
+
+def test_the_accepted_providers_are_the_wake_scripts_that_ship() -> None:
+    """Every accepted provider has scripts/wake/<provider>.sh, and every wake script but the test harness is one."""
+    shipped = {path.stem for path in _WAKE_DIR.glob("*.sh") if path.stem != "harness"}
+    assert set(VALID_PROVIDERS) == shipped
+    assert len(VALID_PROVIDERS) == len(shipped)
 
 
 def test_halt_pair_for_a_project_directory_that_does_not_exist(tmp_path: pathlib.Path) -> None:

@@ -14,10 +14,10 @@
 # -----------------
 # The posture is read once per release through pp_ship_posture
 # (team/scripts/lib/project_paths.sh), which applies the project.cfg-then-
-# kanban.cfg chain (the built-in default is "always" when neither sets the
-# key) and the remote-lane guard (a push_to_remote = true lane stays on
-# "matrix" unless ship_posture_confirm_remote = true), and always answers
-# "matrix" or "always".
+# kanban.cfg chain to the one [release] ship_posture key (no built-in
+# value: absent or unrecognized resolves to "matrix" and leaves one
+# operator inbox entry for the project), and always answers "matrix" or
+# "always".
 #   matrix — the ship-policy matrix as written: every HALT row halts. Under
 #            matrix nothing in this file prints a line or changes a value,
 #            so the release's output, exit code, HALT file and release-state
@@ -63,7 +63,8 @@
 #   cm_ship_posture_passes <posture> <trigger>
 #       Pure. Status 0 when <posture> ships through <trigger>, 1 otherwise.
 #   cm_ship_posture_read
-#       Sets _SHIP_POSTURE from pp_ship_posture for PROJECT_NAME.
+#       Sets _SHIP_POSTURE from pp_ship_posture for PROJECT_NAME (with
+#       --no-inbox under --decide-only).
 #   cm_ship_posture_pass_pattern_stop <release_notes_dir> <pattern_check_output>
 #       Step 4c. Status 0 when the posture ships through trigger 8 (after
 #       filing the pattern bug and recording the event); 1 when the caller
@@ -82,7 +83,7 @@
 #       line per recorded stop under the file's "## Known Issues". Does
 #       nothing, and prints nothing, when no stop was shipped through.
 #   cm_release_append_auto_ship_events
-#       release_finalize.sh's Step 12 post-write block. Appends every
+#       release_close.sh's Step 12 post-write steps. Appends every
 #       recorded Auto-Ship Event to release-state.md.
 #
 # Globals set for later stages
@@ -98,7 +99,7 @@
 #                          entry each, in the order they happened.
 #
 # Deferred write: the events are recorded in Steps 4c/4d but appended only
-# at release_finalize.sh's Step 12 post-write block, beside the Operator
+# at release_close.sh's Step 12 post-write steps, beside the Operator
 # Override event — a release that halts later, at a mechanical gate,
 # leaves no Auto-Ship Event behind, because it did not ship.
 #
@@ -112,7 +113,9 @@
 # Sourced here: team/scripts/lib/operator_inbox_notice.sh —
 #   operator_inbox_notice (the inbox entry a failed notes or event write
 #   leaves; see cm_ship_posture_stamp_notes and
-#   cm_release_append_auto_ship_events)
+#   cm_release_append_auto_ship_events); release_record_once.sh —
+#   cm_release_record_missing (an event already appended is not appended
+#   again)
 # Globals read: PROJECT_NAME, ACTIVE_RC, KANBAN_ROOT, RELEASE_STATE,
 # _CM_PROJECT_ROOT, and the _TESTER_* / _HAS_LARGE_FIX_EFFORT values Step 4d
 # sets. No inline Python: every Python call goes through a module.
@@ -124,6 +127,8 @@ fi
 
 # shellcheck source=../operator_inbox_notice.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../operator_inbox_notice.sh"
+# shellcheck source=release_record_once.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_record_once.sh"
 
 # The triggers the always posture ships through. Everything else halts.
 _CM_SHIP_POSTURE_COVERED_TRIGGERS=(2 3 8)
@@ -178,15 +183,20 @@ cm_ship_posture_passes() {
 }
 
 # Helper: read the project's ship posture once, into _SHIP_POSTURE.
-# pp_ship_posture prints its own warning line for an unrecognized value or
-# a cfg-set always on an unconfirmed remote lane and answers "matrix";
-# anything other than "always" here, including a resolver that is
-# unavailable or fails, reads as "matrix" (the fail-safe answer, not the
-# default: an unset key resolves to "always" in pp_ship_posture). Prints one line under always and nothing under matrix.
+# pp_ship_posture prints its own warning line for an absent or unrecognized
+# value and answers "matrix"; anything other than "always" here, including
+# a resolver that is unavailable or fails, reads as "matrix" (the fail-safe
+# answer). Under --decide-only, which writes nothing, the resolver leaves
+# no operator inbox entry for an unset posture. Prints one line under always
+# and nothing under matrix.
 cm_ship_posture_read() {
   _SHIP_POSTURE="matrix"
   if declare -F pp_ship_posture >/dev/null 2>&1; then
-    _SHIP_POSTURE="$(pp_ship_posture "$PROJECT_NAME")" || _SHIP_POSTURE="matrix"
+    local -a flags=()
+    if [[ "${_CM_DECIDE_ONLY:-false}" == "true" ]]; then
+      flags=(--no-inbox)
+    fi
+    _SHIP_POSTURE="$(pp_ship_posture "${flags[@]+"${flags[@]}"}" "$PROJECT_NAME")" || _SHIP_POSTURE="matrix"
   fi
   [[ "$_SHIP_POSTURE" == "always" ]] || _SHIP_POSTURE="matrix"
   if [[ "$_SHIP_POSTURE" == "always" ]]; then
@@ -329,7 +339,7 @@ cm_ship_posture_stamp_notes() {
     "The release notes ${notes_file} for ${ACTIVE_RC:-this release} are missing the auto-ship line(s) for ${stops}. Add them by hand and commit the file?" \
     "The release continued without the line(s): it had passed every gate by then, so a notes write that failed does not stop it." \
     "Run \`${by_hand% }\` and commit ${notes_file} in its repository."
-  echo "[cm-release] WARNING: the auto-ship line(s) could not be added to ${notes_file}; the release continues. Add them by hand and commit the file: python3 $KANBAN_ROOT/pgai_agent_kanban/cm/auto_ship_notes.py ${notes_file} ${stop_args[*]}" >&2
+  echo "[cm-release] WARNING: the auto-ship line(s) could not be added to ${notes_file}; the release continues. Add them by hand and commit the file: ${by_hand% }" >&2
   return 0
 }
 
@@ -354,23 +364,27 @@ _cm_ship_posture_inbox_notice() {
   return 0
 }
 
-# release_finalize.sh's Step 12 post-write block: append every recorded
+# release_close.sh's Step 12 post-write steps: append every recorded
 # Auto-Ship Event to release-state.md through write_rc_state.py
 # auto-ship-event, in the order the events happened. The release has
 # already been tagged by then, so a writer failure is a WARNING naming the
 # command that appends the event by hand, and one operator inbox entry
 # naming the file and that command, never an exit — the remaining steps
-# still run. Prints nothing when no event was recorded. Then, at the
-# same point, an unverified ship's operator inbox entry
-# (cm_verification_retry_after_ship, release_verification_retry.sh).
+# still run. Prints nothing when no event was recorded. An event whose
+# version and trigger release-state.md already holds is not appended again
+# (cm_release_record_missing narrates the skip), so a re-run after a kill
+# adds none. Then, at the same point, an unverified ship's operator inbox
+# entry (cm_verification_retry_after_ship, release_verification_retry.sh).
 cm_release_append_auto_ship_events() {
   local entry timestamp trigger error_key filed_bug
   local -a bug_args
   for entry in "${_CM_AUTO_SHIP_EVENTS[@]}"; do
     IFS=$'\t' read -r timestamp trigger error_key filed_bug <<< "$entry"
+    cm_release_record_missing "$RELEASE_STATE" "Auto-Ship Event" "Version: ${ACTIVE_RC}" "Trigger: ${trigger}" \
+      || continue
     bug_args=()
     [[ -n "$filed_bug" ]] && bug_args=(--filed-bug "$filed_bug")
-    if python3 "$KANBAN_ROOT/pgai_agent_kanban/cm/write_rc_state.py" auto-ship-event "$RELEASE_STATE" \
+    if pp_run_ops pgai_agent_kanban.cm.write_rc_state auto-ship-event "$RELEASE_STATE" \
         --version "$ACTIVE_RC" --trigger "$trigger" --error-key "$error_key" \
         --ship-posture "${_SHIP_POSTURE:-always}" --tester-task "${_TESTER_TASK_ID:-none}" \
         --timestamp "$timestamp" "${bug_args[@]}"; then
@@ -382,7 +396,7 @@ cm_release_append_auto_ship_events() {
         "${ACTIVE_RC:-The release} shipped, but its Auto-Ship Event for trigger ${trigger} (${error_key}) is missing from ${RELEASE_STATE}. Append it by hand?" \
         "The release had already been tagged, so the remaining release steps ran; ${RELEASE_STATE} has no record that the ship posture shipped through this stop." \
         "Run \`${by_hand}\`."
-      echo "[cm-release] WARNING: the Auto-Ship Event for trigger ${trigger} could not be appended to ${RELEASE_STATE}; the release has shipped. Append it by hand: python3 $KANBAN_ROOT/pgai_agent_kanban/cm/write_rc_state.py auto-ship-event ${RELEASE_STATE} --version ${ACTIVE_RC} --trigger ${trigger} --error-key ${error_key} --ship-posture ${_SHIP_POSTURE:-always} --tester-task ${_TESTER_TASK_ID:-none} --timestamp ${timestamp}${filed_bug:+ --filed-bug ${filed_bug}}" >&2
+      echo "[cm-release] WARNING: the Auto-Ship Event for trigger ${trigger} could not be appended to ${RELEASE_STATE}; the release has shipped. Append it by hand: ${by_hand}" >&2
     fi
   done
   if declare -F cm_verification_retry_after_ship >/dev/null 2>&1; then

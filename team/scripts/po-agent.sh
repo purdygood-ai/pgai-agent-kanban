@@ -23,7 +23,7 @@
 #   means no writes; --output means write a draft file).
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #
 # Optional sourced files (in kanban root):
 #   bashrc  — personal shell config
@@ -45,7 +45,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" ||
 # operator's environment).  Capture it before sourcing optional user config.
 TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
-if [[ ! -d "$TEAM_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$TEAM_ROOT" && ! -d "$TEAM_ROOT" ]]; then
   echo "ERROR: kanban root not found: $TEAM_ROOT" >&2
   echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run install.sh" >&2
   exit 1
@@ -135,7 +136,9 @@ The PO subagent expands the brief into a full requirements document and
 creates a PM ticket for decomposition.
 
 Options:
-  --project <name>  Project name (required in full mode; not needed with --output)
+  --project <name>  Project whose tasks/ folder numbers the PM ticket (default:
+                    \$PGAI_PROJECT_NAME); used only for that sequence number. Full
+                    mode refuses when neither is set; --output does not use it.
   --dry-run         Preview what would happen without invoking the subagent
   --output <dir>    Draft mode: write the expanded document to <dir>/ instead of
                     creating a PM ticket.  The dir is created if missing.  An

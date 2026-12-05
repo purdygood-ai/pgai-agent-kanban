@@ -35,6 +35,7 @@ from pgai_agent_kanban.lib.provider_pause import (
     detect,
     marker_path,
     parse_reset,
+    peek,
     record,
 )
 from tests.fixtures.log_stub import make_log_stub_fragment
@@ -218,6 +219,19 @@ def test_check_reports_paused_then_ended_once_then_clear(tmp_path):
     assert check(tmp_path, "claude", _NOW + datetime.timedelta(hours=2)).state == "clear"
 
 
+def test_peek_answers_as_check_does_and_removes_nothing(tmp_path):
+    record(tmp_path, "claude", UsageLimit("usage limit", _NOW + datetime.timedelta(hours=1), "default"), _NOW)
+    marker = marker_path(tmp_path, "claude")
+
+    assert peek(tmp_path, "claude", _NOW).state == "paused"
+    assert peek(tmp_path, "codex", _NOW).state == "clear"
+    ended = peek(tmp_path, "claude", _NOW + datetime.timedelta(hours=1))
+    assert ended.state == "ended" and ended.fields["resumes_at"] == "2026-10-11T13:00:00+00:00"
+    assert marker.exists(), "peek never removes the marker"
+    marker.write_text("provider=claude\nresumes_at=not a time\n", encoding="utf-8")
+    assert peek(tmp_path, "claude", _NOW).state == "ended" and marker.exists()
+
+
 def _cli(*args: str, cwd: pathlib.Path) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pgai_agent_kanban.lib.provider_pause", *args],
@@ -285,6 +299,7 @@ _FUNCS = [
     "_wake_transition_disarm",
     "_wake_transition_on_signal",
     "handle_working_after_exit",
+    "agent_block_provider_lines",
     "wake_usage_limit_requeue_cap",
     "wake_record_usage_limit_pause",
     "wake_usage_limit_requeue_reset",
@@ -307,6 +322,7 @@ def _extract(func_names: list[str]) -> str:
             "wake_task_state.sh",
             "wake_task_transition.sh",
             "wake_lifecycle.sh",
+            "wake_agent_block_scan.sh",
             "wake_provider_pause.sh",
         )
     )
@@ -328,11 +344,15 @@ def _extract(func_names: list[str]) -> str:
 class _Wake:
     """A tmp_path kanban root with one WORKING task and the real functions."""
 
-    def __init__(self, tmp_path: pathlib.Path) -> None:
+    def __init__(self, tmp_path: pathlib.Path, project: str | None = None) -> None:
         self.root = tmp_path / "kanban"
         self.root.mkdir()
         self.task_id = "CODER-20261011-001-usage-probe"
-        task_dir = self.root / "tasks" / self.task_id
+        # With *project*, the task sits in the multi-project layout and the
+        # blocked-ledger close (block_record.sh) is loaded, as in a wake.
+        self.project = project
+        tasks = self.root / "projects" / project / "tasks" if project else self.root / "tasks"
+        task_dir = tasks / self.task_id
         task_dir.mkdir(parents=True)
         self.status = task_dir / "status.md"
         self.status.write_text(
@@ -359,6 +379,7 @@ class _Wake:
             source "{_LIB}/atomic_write.sh"
             source "{_LIB}/temp.sh"
             source "{_LIB}/pp_run_ops.sh"
+            {f'source "{_LIB}/block_record.sh"' if self.project else ""}
             BACKLOG="{self.backlog}"
         """) + make_log_stub_fragment(self.wake_log) + "\n" + _extract(_FUNCS) + exports + body
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, cwd=_TEAM_DIR)
@@ -397,6 +418,23 @@ def test_usage_limit_with_a_reset_time_pauses_and_requeues_without_a_retry(tmp_p
     assert marker["task"] == wake.task_id
     narration = wake.wake_log.read_text(encoding="utf-8")
     assert f"fleet-wide dispatch pause recorded until {_iso(reset)}" in narration
+
+
+def test_usage_limit_requeue_closes_an_open_ledger_block(tmp_path):
+    from pgai_agent_kanban.metrics.blocked_ledger import append_block_start, parse_records
+
+    wake = _Wake(tmp_path, project="demo")
+    ledger = wake.root / "projects" / "demo" / "metrics" / "blocked-intervals.jsonl"
+    append_block_start(str(ledger), "no-rc", f"task:{wake.task_id}", "2026-10-11T00:00:00+00:00")
+    log = wake.agent_log("Claude usage limit reached.")
+
+    result = wake.run(f'classify() {{ {_CLASSIFY}; }}\nclassify "{wake.task_id}" "{wake.status}" "{log}"\n')
+
+    assert result.returncode == 0, result.stderr
+    assert wake.section("State") == "BACKLOG"
+    records = parse_records(str(ledger))
+    assert [r["kind"] for r in records] == ["block-start", "block-end"], f"{records}\n{result.stderr}"
+    assert (records[1]["class"], records[1]["reason_code"]) == ("any", "usage_limit_requeue")
 
 
 def test_usage_limit_without_a_reset_time_uses_the_configured_default(tmp_path):

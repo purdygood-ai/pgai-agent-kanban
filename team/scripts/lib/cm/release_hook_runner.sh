@@ -28,6 +28,8 @@
 #     — cm_release_stop_inbox_entry, for --inbox only.
 #   The release globals REPO_ROOT, ACTIVE_RC, PROJECT_NAME, _CM_PROJECT_ROOT,
 #   RC_BRANCH and KANBAN_ROOT, read when a hook runs.
+#   CM_RESOLVED_HOOK_ORIGIN / CM_RESOLVED_HOOK_ORIGIN_FOR (cm_release_hooks.sh),
+#     read to name an in-repo hook's repository path and blob id when it runs.
 #   CM_HOOK_TIMEOUT_SECONDS, the hook's limit; unset or blank takes the
 #   default from config_loader.sh's config_release_hook_timeout_seconds_default,
 #   sourced from this tree when the caller has not.
@@ -112,7 +114,13 @@ _run_release_hook() {
     _hook_timeout="$(config_release_hook_timeout_seconds_default)" || true
   fi
 
-  echo "[cm-release] running hook ${hook_name}..."
+  # An in-repo hook runs from a materialized copy; name the repository path
+  # and blob id it came from (set by cm_resolve_and_enforce_hook for this path).
+  if [[ -n "${CM_RESOLVED_HOOK_ORIGIN:-}" && "${CM_RESOLVED_HOOK_ORIGIN_FOR:-}" == "$hook_path" ]]; then
+    echo "[cm-release] running hook ${hook_name} (${CM_RESOLVED_HOOK_ORIGIN})..."
+  else
+    echo "[cm-release] running hook ${hook_name}..."
+  fi
   local _hook_rc=0 _hook_env=(env -u PYTHONPATH ${PYTHONPATH+"PYTHONPATH=$PYTHONPATH"})  # the caller's PYTHONPATH, not pp_run_ops'
   (
     cd "$REPO_ROOT"

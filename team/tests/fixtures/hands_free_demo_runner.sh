@@ -49,6 +49,8 @@ _HFDR_SCRIPTS_DIR="$(cd "${_HFDR_SCRIPT_DIR}/../../scripts" && pwd)"
 
 # shellcheck source=../../scripts/lib/error_contract.sh
 source "${_HFDR_LIB_DIR}/error_contract.sh"
+# shellcheck source=../../scripts/lib/temp.sh
+source "${_HFDR_LIB_DIR}/temp.sh"
 # shellcheck source=../../scripts/lib/gated_runner_lint.sh
 source "${_HFDR_LIB_DIR}/gated_runner_lint.sh"
 
@@ -143,12 +145,14 @@ fi
 # too, so this fixture never sweeps the real team/tests/ or team/config/
 # trees in as a side effect (lint_hygiene.py's default --config-dirs is
 # team/config/ relative to its own real repo root, which this fixture's
-# unpinned --repo-root would otherwise resolve to).
-_HFDR_EMPTY_PROSE_DIR="$(mktemp -d)"
-_HFDR_EMPTY_CODE_DIR="$(mktemp -d)"
-_HFDR_EMPTY_TEST_TREE_DIR="$(mktemp -d)"
-_HFDR_EMPTY_CONFIG_DIR="$(mktemp -d)"
-_HFDR_HYGIENE_FINDINGS="$(mktemp)"
+# unpinned --repo-root would otherwise resolve to). Each is made under the
+# kanban temp root (pgai_temp_dir), never in bare /tmp, whatever TMPDIR the
+# caller's environment carries.
+_HFDR_EMPTY_PROSE_DIR="$(pgai_mktemp_d hands-free-demo-prose)"
+_HFDR_EMPTY_CODE_DIR="$(pgai_mktemp_d hands-free-demo-code)"
+_HFDR_EMPTY_TEST_TREE_DIR="$(pgai_mktemp_d hands-free-demo-test-tree)"
+_HFDR_EMPTY_CONFIG_DIR="$(pgai_mktemp_d hands-free-demo-config)"
+_HFDR_HYGIENE_FINDINGS="$(pgai_mktemp hands-free-demo-hygiene-findings)"
 trap 'rm -rf "${_HFDR_EMPTY_PROSE_DIR}" "${_HFDR_EMPTY_CODE_DIR}" "${_HFDR_EMPTY_TEST_TREE_DIR}" "${_HFDR_EMPTY_CONFIG_DIR}"; rm -f "${_HFDR_HYGIENE_FINDINGS}"' EXIT
 
 echo "Running hygiene lint (provenance class) against prose-dir=${PROSE_DIR:-<none>} code-dir=${CODE_DIR:-<none>}..."

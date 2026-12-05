@@ -25,8 +25,8 @@
 #   KANBAN_ROOT      — absolute path to the kanban root
 #   OVERWATCH_PROJECT — project name (e.g. "pgai-agent-kanban")
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT must be set explicitly when invoking directly; the script
 # exits non-zero with an error naming OVERWATCH_PROJECT if it is unset.
 #
@@ -58,7 +58,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../overwatch_config.sh"
 # ---------------------------------------------------------------------------
 _cef_resolve_env() {
     if [[ -z "${KANBAN_ROOT:-}" ]]; then
-        KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+        overwatch_kanban_root_into KANBAN_ROOT check-empty-files || return 1
     fi
     if [[ ! -d "${KANBAN_ROOT}" ]]; then
         echo "check-empty-files: KANBAN_ROOT does not exist: ${KANBAN_ROOT}" >&2

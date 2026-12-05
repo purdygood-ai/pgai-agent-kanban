@@ -75,6 +75,13 @@ to 220 columns clears the notice.
 A rebuild in one test replaces the session on the same tmux server, which
 is kept alive across it, so it never races that server's exit.
 
+And reflows of one window run one at a time: ten alternating 120/220-column
+resize-window calls with no delay, crossing the workbench threshold, end --
+on every run of a repeated loop -- with the same panes in the same order
+and at the same sizes as one reflow at the final width; and two
+board-reflow.sh runs started together for one window never move or resize
+panes at the same time.
+
 And the column set (the builder's seventh argument):
   - "merged" builds BUGS, PRIORITIES, REQUIREMENTS and one AGENTS column:
     fixed geometry at 160x48 and 237x60 without a workbench and at 220x50
@@ -1007,3 +1014,154 @@ def test_legend_bar_shows_the_board_notice_until_a_reflow_clears_it(
     _wait_for_board_notice(tmux_socket, "operator", present=False)
     cleared, _width = _render_legend_pane(tmux_socket, "operator", root, home)
     assert cleared == legend, f"after the notice is cleared the bar shows {cleared!r}, not the legend {legend!r}"
+
+
+def _operator_pane_ids(tmux_socket: tuple[str, str]) -> list[str]:
+    real_tmux, socket_name = tmux_socket
+    return subprocess.run(
+        [real_tmux, "-L", socket_name, "list-panes", "-t", f"{_SESSION}:operator", "-F", "#{pane_id}"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout.split()
+
+
+def _reflows_running(socket_name: str) -> bool:
+    """Whether a board-reflow.sh the private server started is still running
+    (read from /proc: its command line, and the TMUX variable naming this
+    server's socket in its environment)."""
+    for proc in pathlib.Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if (
+                b"board-reflow.sh" in (proc / "cmdline").read_bytes()
+                and socket_name.encode() in (proc / "environ").read_bytes()
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _wait_for_reflows_to_settle(tmux_socket: tuple[str, str]) -> None:
+    """Wait until no reflow of this server is running and the operator window's
+    recorded size is its size, on polls spanning at least a second."""
+    real_tmux, socket_name = tmux_socket
+    deadline = time.monotonic() + 3 * _REFLOW_WAIT_S
+    settled_since = None
+    while time.monotonic() < deadline:
+        sizes = subprocess.run(
+            [
+                real_tmux,
+                "-L",
+                socket_name,
+                "display-message",
+                "-p",
+                "-t",
+                f"{_SESSION}:operator",
+                "#{window_width}x#{window_height} #{@pgai_board_size}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.split()
+        if not _reflows_running(socket_name) and len(sizes) == 2 and sizes[0] == sizes[1]:
+            settled_since = settled_since or time.monotonic()
+            if time.monotonic() - settled_since >= 1:
+                return
+        else:
+            settled_since = None
+        time.sleep(0.1)
+    pytest.fail(f"the operator window's reflows never settled; windows {_window_names(tmux_socket)}")
+
+
+def test_rapid_alternating_resizes_end_with_the_layout_one_reflow_gives_at_the_final_width(
+    tmux_socket: tuple[str, str],
+) -> None:
+    narrow = _build_board_windows(tmux_socket, 120, 50, operator_workbench_args="0 0", operator_column_set="merged")
+    pct0_at_120 = [tuple(p) for p in narrow.operator]
+    built = _build_board_windows(
+        tmux_socket, 220, 50, operator_workbench_args=_WORKBENCH_ARGS, operator_column_set="merged"
+    )
+    build_geometry = [tuple(p) for p in built.operator]
+    built_ids = _operator_pane_ids(tmux_socket)
+    workbench_id = built_ids[int(built.operator_panes["workbench"])]
+    _install_reflow_hook(tmux_socket, "operator")
+
+    # Each run is ten resize-window calls alternating between the two widths,
+    # no delay between them, ending at the run's final width.
+    for final in (220, 120, 220):
+        other = 120 if final == 220 else 220
+        widths = [other, final] * 5
+        for width in widths:
+            _resize_window(tmux_socket, "operator", width, 50)
+        _wait_for_reflows_to_settle(tmux_socket)
+
+        geometry = _operator_geometry(tmux_socket)
+        ids = _operator_pane_ids(tmux_socket)
+        context = f"after resizes {widths}: geometry {geometry}, panes {ids}, windows {_window_names(tmux_socket)}"
+        if final == 220:
+            assert geometry == build_geometry, context
+            assert ids == built_ids, context
+            assert _PARKED_WORKBENCH_WINDOW not in _window_names(tmux_socket), context
+        else:
+            assert geometry == pct0_at_120, context
+            assert ids == [pane for pane in built_ids if pane != workbench_id], context
+            assert _PARKED_WORKBENCH_WINDOW in _window_names(tmux_socket), context
+
+
+def test_two_reflows_started_together_never_move_or_resize_panes_at_the_same_time(
+    tmux_socket: tuple[str, str], tmp_path: pathlib.Path
+) -> None:
+    narrow = _build_board_windows(tmux_socket, 120, 50, operator_workbench_args="0 0", operator_column_set="merged")
+    pct0_at_120 = [tuple(p) for p in narrow.operator]
+    _build_board_windows(tmux_socket, 220, 50, operator_workbench_args=_WORKBENCH_ARGS, operator_column_set="merged")
+    real_tmux, socket_name = tmux_socket
+    # No hook is installed: the two reflows below are the only ones.
+    _resize_window(tmux_socket, "operator", 120, 50)
+
+    # A tmux on PATH that records, per reflow, when each pane move or resize
+    # starts and ends, holding each one open briefly so overlapping reflows
+    # would interleave their calls.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.log"
+    wrapper = bin_dir / "tmux"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$1" in\n'
+        "  resize-pane|break-pane|join-pane)\n"
+        f'    echo "$REFLOW_TAG $1 begin" >> {calls}; sleep 0.05\n'
+        f'    {real_tmux} -L {socket_name} -f /dev/null "$@"; rc=$?\n'
+        f'    echo "$REFLOW_TAG $1 end" >> {calls}; exit "$rc" ;;\n'
+        "esac\n"
+        f'exec {real_tmux} -L {socket_name} -f /dev/null "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "temp")
+    env.pop("TMUX", None)
+
+    reflows = [
+        subprocess.Popen(
+            ["bash", str(_BOARD_REFLOW_SH), "--window", f"{_SESSION}:operator"],
+            env={**env, "REFLOW_TAG": tag},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for tag in ("A", "B")
+    ]
+    outputs = [reflow.communicate(timeout=120) for reflow in reflows]
+    assert [reflow.returncode for reflow in reflows] == [0, 0], outputs
+    assert outputs == [("", ""), ("", "")], outputs
+
+    tags = [line.split()[0] for line in calls.read_text(encoding="utf-8").splitlines()]
+    runs = [tag for index, tag in enumerate(tags) if index == 0 or tags[index - 1] != tag]
+    assert sorted(runs) == ["A", "B"], f"the two reflows' pane moves and resizes interleaved: {tags}"
+    assert _operator_geometry(tmux_socket) == pct0_at_120

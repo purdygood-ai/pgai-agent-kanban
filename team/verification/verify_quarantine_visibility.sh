@@ -23,7 +23,11 @@
 #                  dev_tree_path (PGAI_PROJECT_NAME, else pgai-agent-kanban,
 #                  read through project_paths.sh); with neither the run is
 #                  refused and the remedy names --dev-tree
-#   --kanban-root  $PGAI_AGENT_KANBAN_ROOT_PATH, else $HOME/pgai_agent_kanban
+#   --kanban-root  PGAI_AGENT_KANBAN_ROOT_PATH, else the root the shell-env
+#                  of the install this script sits in exports
+#                  (<root>/verification/ -> <root>/shell-env); with none of
+#                  them the run is refused before any root is read and the
+#                  remedy names --kanban-root
 #
 # Exit code:
 #   0 — all checks passed
@@ -45,7 +49,7 @@ header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 # Argument parsing
 # ---------------------------------------------------------------------------
 DEV_TREE=""
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+KANBAN_ROOT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -66,6 +70,33 @@ _VQV_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _VQV_SELF="${_VQV_SELF_DIR}/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=lib/verification_common.sh
 source "${_VQV_SELF_DIR}/lib/verification_common.sh"
+
+# The kanban root: --kanban-root, else PGAI_AGENT_KANBAN_ROOT_PATH, else the
+# root exported by the shell-env of the install this script sits in. No
+# fixed path (none under HOME) is ever assumed, and nothing under a root is
+# read before one is named.
+if [[ -z "$KANBAN_ROOT" ]]; then
+    KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+fi
+_VQV_SHELL_ENV="$(cd "${_VQV_SELF_DIR}/.." && pwd)/shell-env"
+if [[ -z "$KANBAN_ROOT" && -f "$_VQV_SHELL_ENV" ]]; then
+    # A subshell, so whatever else shell-env sets stays out of this run.
+    KANBAN_ROOT="$(
+        set +e +u
+        unset PGAI_AGENT_KANBAN_ROOT_PATH
+        # shellcheck source=/dev/null
+        source "$_VQV_SHELL_ENV" >/dev/null 2>&1
+        printf '%s' "${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+    )" || KANBAN_ROOT=""
+fi
+if [[ -z "$KANBAN_ROOT" ]]; then
+    # BLOCK-WORTHY: with no kanban root named, any root the run read would be a guess at another install.
+    pgai_emit_error_contract "verify_quarantine_visibility.kanban_root_unset" \
+        "verify_quarantine_visibility: no kanban root named -- --kanban-root was not given, PGAI_AGENT_KANBAN_ROOT_PATH is unset and no shell-env exporting it was found at ${_VQV_SHELL_ENV}. No root was read and no check ran. Pass --kanban-root with the install to use (the remedy names an example path)." \
+        "bash $(printf '%q' "$_VQV_SELF")${DEV_TREE:+ --dev-tree $(printf '%q' "$DEV_TREE")} --kanban-root /srv/pgai_agent_kanban"
+    # CENSUS-ANCHOR: verify-quarantine-visibility-04
+    exit 1
+fi
 
 if [[ -z "$DEV_TREE" ]]; then
     DEV_TREE="$(KANBAN_ROOT="$KANBAN_ROOT" verification_dev_tree)"

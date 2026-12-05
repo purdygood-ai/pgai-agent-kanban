@@ -46,7 +46,8 @@ Every row below carries exactly one of three classes.
   **warn + file a bug + continue**. `roles/CM.md` ("Quality-class lint findings
   are non-blocking") is the authoritative enumeration of this class: provenance,
   anti-pattern, orphan-test, help-presence, doc/CHANGELOG/ICD-freshness,
-  API-parity, dual-channel-pair, and every other static lint.
+  dual-channel-pair, and every other static lint outside the runners'
+  fatal gates (API-parity, row 34, is one of those gates).
 - **AGENT-RESOLVABLE** — Fatal to the current done-claim, but self-serviceable
   by the agent in the same session (re-merge, re-commit, reword the offending
   line, or suppress it in the allowlist sidecar with a justification, then
@@ -141,7 +142,7 @@ reports a row whose Decision is missing or outside this set as
 | # | Site | Source (path · locator) | Trigger | Class | Decision | Converted |
 |---|---|---|---|---|---|---|
 | 1 | Wake provider dispatch | `team/scripts/wake-batch.sh` · provider `exit 1` | Active provider's `wake/<provider>.sh` missing or not executable | BLOCK-WORTHY | none | n/a |
-| 2 | Env-bootstrap source abort | `team/scripts/wake-batch.sh`, `run-*-tests.sh`, `ship-rc.sh` · `source lib/env_bootstrap.sh \|\| exit 1` | Bootstrap prelude cannot be located or sourced | BLOCK-WORTHY | none | n/a |
+| 2 | Env-bootstrap source abort | `team/scripts/wake-batch.sh`, `run-*-tests.sh`, `ship-rc.sh`, `cm/release.sh`, `cm/finalize-release.sh`, `cm/cancel-rc.sh` · `source lib/env_bootstrap.sh \|\| exit 1` | Bootstrap prelude cannot be located or sourced | BLOCK-WORTHY | none | n/a |
 | 3 | Global HALT guard | `team/scripts/lib/discovery.sh` · `${TEAM_ROOT}/HALT` check | Operator/CM global HALT flag present | BLOCK-WORTHY | none | n/a |
 | 4 | Per-project HALT guard | `team/scripts/lib/discovery.sh` · `pp_project_halted` | Per-project `projects/<name>/HALT` flag present | BLOCK-WORTHY | none | n/a |
 | 5 | Active-RC single-flight guard | `team/scripts/lib/discovery_guards.sh` · `_disc_active_rc_blocks` | An RC is in flight; refuses to queue PM / bundle | BLOCK-WORTHY | none | n/a |
@@ -155,7 +156,7 @@ reports a row whose Decision is missing or outside this set as
 | 13 | Pre-squash hook gate | `team/scripts/cm/release.sh` · `trigger-4.pre-squash-hook-not-executable` / `-failed` / `-runner-failed` | Project pre-squash hook non-executable or exits non-zero, or the hook runner cannot start it (`-runner-failed`: the hook does not run and the stop names the runner, not the hook). The HALT also writes one operator inbox entry carrying its error key, reason and remedy, after the HALT file and HALT Event; a failed inbox write is narrated and never changes the HALT, the HALT Event or the exit status | BLOCK-WORTHY | verb(resolution-stage) | n/a |
 | 14 | Squash conflict | `team/scripts/lib/cm/release_resolve.sh` · `release-resolve-squash-conflict-01` | Squash into main left a conflict the UD/DU auto-resolver cannot clear. It is never merged by hand: the squash is backed out, and when the resolution matrix's squash-conflict rows match (nothing tagged, no approval gate, attempts below the retry ceiling) the RC is cancelled and its cargo returned for rebundling through the resolution stage's CANCEL-AND-REBUNDLE drill, with one operator inbox entry naming every conflicting path and the RC's tip commit; no HALT, exit 5. When no row matches, the trigger 5 HALT is written with the cancel as its remedy, and the inbox entry says why | AGENT-RESOLVABLE | verb(resolution-stage) | n/a |
 | 15 | Tag-points-at-wrong-commit | `team/scripts/lib/cm/release_finalize.sh` · `trigger-5b.tag-points-at-wrong-commit` | Existing tag does not point at the squash commit | BLOCK-WORTHY | verb(resolution-stage) | n/a |
-| 16 | Push refused after the tag | `team/scripts/lib/cm/release_resolve.sh` · `release-resolve-push-lag-01` / `team/scripts/cm/finalize-release.sh` · `cm-finalize-release-push-lag-01` | The remote refuses the RC-branch delete or the main and tag push once the release is tagged locally. Never a HALT: the release and finalize-release.sh exit 0 with a dual-channel notice, the release appends a `## Push Lag Event` to release-state.md, and the commits and tag stay ahead of the remote in git, where the push-lag check (push-watchdog.sh, check-push-lag.sh) pushes them once the remote accepts | CONVERT | none | yes |
+| 16 | Push refused after the tag | `team/scripts/lib/cm/release_resolve.sh` · `release-resolve-push-lag-01` / `team/scripts/cm/finalize-release.sh` · `cm-finalize-release-push-lag-01` | The remote refuses the RC-branch delete or the main and tag push once the release is tagged locally. Never a HALT: the release and finalize-release.sh exit 0 with a dual-channel notice, the release appends a `## Push Lag Event` to release-state.md, and the commits and tag stay ahead of the remote in git. check-push-lag.sh pushes them once the remote accepts only for `push_to_remote = true`; for any other value the notice says nothing retries them and names push-watchdog.sh, which pushes them when run | CONVERT | none | yes |
 | 17 | Tag-exists-on-remote | `team/scripts/lib/cm/release_resolve.sh` · `release-resolve-tag-on-remote-01` | The release tag is already on the remote when Step 13 checks before cutting it (it reached the remote after Step 1's fetch, from a concurrent or repeated run). The release stops before the tag with exit 6 and one operator inbox entry naming the tag (cancel the RC, or remove a stray remote tag); no HALT, and nothing changes locally: main returns to its pre-release commit, no tag is cut, the RC branch and release-state.md are untouched | BLOCK-WORTHY | inbox | n/a |
 | 18 | Last-3-RCs NON-FUNCTIONAL | `team/scripts/lib/cm/release_ship_policy.sh` · `trigger-8.last-3-rcs-non-functional` | Three consecutive RCs shipped NON-FUNCTIONAL. Under `ship_posture = always` it files a bug naming the pattern, ships, and records an Auto-Ship Event instead of halting | BLOCK-WORTHY | verb(resolution-stage) | n/a |
 | 19 | Release-notes status-stamp guard | `team/scripts/lib/cm/release_ship_policy.sh` · `trigger-9.*` (4 sub-sites) | Placeholder survived / stamp failed / no `## Status` heading | BLOCK-WORTHY | verb(resolution-stage) | n/a |
@@ -185,7 +186,7 @@ reports a row whose Decision is missing or outside this set as
 | 43 | Dual-channel pair | `team/scripts/lint_dual_channel_pair.py` (via run-unit-tests.sh and run-integration-tests.sh), findings merged per-instance via `gated_runner_merge_findings_file` -- the lint itself always exits 0 -- one per call site missing a field | Refusal narration missing a dual-channel pair | CONVERT | none | yes |
 | 44 | Skip-cites-real-bug gate | `team/scripts/lint_skip_bug_gate.sh` (via run-unit-tests.sh and run-integration-tests.sh), findings merged per-instance via `gated_runner_merge_findings_file` -- the gate itself exits 0 on findings, a missing tests directory included -- one per placeholder citation and per skip citing an unfiled bug; only a malformed command line exits 2; a targeted `--files` run fails on any entry (row 72) | Placeholder skip citation, or cited `BUG-NNNN` with no file | CONVERT | none | yes |
 | 45 | Coding-standards audit | `team/scripts/audit_coding_standards.sh` (no gated-runner call site; run by hand), per-instance findings written with `--findings-file` -- the audit itself exits 0 on findings, a missing repo root or `team/scripts/` included -- one per FINDINGS or MANUAL-REVIEW-REQUIRED directive; only a malformed command line exits 2 | MANUAL-REVIEW-REQUIRED / FINDINGS in the audit | CONVERT | none | yes |
-| 46 | Coder stale-literal check | `team/scripts/coder-stale-literal-check.sh` (no gated-runner call site; CODER runs it by hand), per-instance findings written with `--findings-file` -- the check itself exits 0 on findings, and when it cannot run (missing helper library, not a git repository, a `--diff` range git cannot resolve) its section says so -- one per test or recorded-output line holding a changed literal; only a malformed command line exits 1 | Stale literal / residue in changed code | CONVERT | none | yes |
+| 46 | Coder stale-literal check | `team/scripts/coder-stale-literal-check.sh` (no gated-runner call site; CODER runs it by hand), per-instance findings written with `--findings-file` -- the check itself exits 0 on findings, and when it cannot run (missing helper library, not a git repository, a `--diff` range git cannot resolve, a range holding no committed change) its section says so -- one per test or recorded-output line holding a literal the diff removed or changed; only a malformed command line exits 1 | Stale literal / residue in changed code | CONVERT | none | yes |
 | 47 | doc-lint — cmd suite | `team/scripts/harness/doc-lint.sh` (no gated-runner call site; run by hand), per-instance findings written with `--findings-file` -- the harness itself exits 0 on findings -- one per failing fenced command; only a malformed command line exits 2 | Fenced documented command exits non-zero | CONVERT | none | yes |
 | 48 | doc-lint — links suite | `team/scripts/harness/doc-lint.sh` (no gated-runner call site; run by hand), per-instance findings written with `--findings-file` -- the harness itself exits 0 on findings -- one per unresolved link; only a malformed command line exits 2 | Relative Markdown link does not resolve | CONVERT | none | yes |
 | 49 | doc-lint — fossil-greps suite | `team/scripts/harness/doc-lint.sh` (no gated-runner call site; run by hand), per-instance findings written with `--findings-file` -- the harness itself exits 0 on findings -- one per matching line; only a malformed command line exits 2 | Known internal-residue pattern matches | CONVERT | none | yes |
@@ -201,7 +202,7 @@ reports a row whose Decision is missing or outside this set as
 | 59 | Dashboard pane-arm handshake timeout | `team/scripts/dashboard/create.sh` (`dashboard-create-pane-arm-timeout-01`) | One or more panes did not report their signal trap armed within the bounded readiness-handshake timeout | BLOCK-WORTHY | none | n/a |
 | 60 | Stale gated-runner findings-file claim | `team/scripts/lib/gated_runner_lint.sh` · `gated_runner_assert_findings_claim` (`gated-runner-stale-findings-claim-01`) | The findings file's run-identity sidecar no longer matches the token this invocation claimed it with -- a concurrent invocation of a gated runner reclaimed the same host-wide temp path in between | BLOCK-WORTHY | none | n/a |
 | 61 | Chain lock ownership reverification | `team/scripts/lib/lock_provenance.sh` · `pgai_lock_reverify_or_narrate` (`lock-provenance-reverify-01`) | A chain's cheap, read-only re-check of its own project repo lock, run at every mutating phase boundary (agent dispatch, the post-agent merge check, the queue-marker write), finds a different holder's provenance on disk -- the chain was reaped and its lock reacquired by another process while it kept running | BLOCK-WORTHY | none | n/a |
-| 62 | Non-CM remote git verb refused | `team/scripts/lib/git_boundary_guard.sh` · `git_boundary_guard_enforce` (`git-boundary-guard-01`) | The `git` shim on a non-CM task's PATH (`team/scripts/wake/git-guard/git`) sees `fetch`, `pull`, or `push` invoked under a role other than `cm` against a destination that does not resolve inside the framework's own throwaway temp root -- the boundary `team/SOP-core.md` ("Git Repositories: Roles and Boundaries") states as CM-only. The destination is the token `_git_boundary_guard_find_destination` finds after the subcommand, skipping every fetch/pull/push option this scan currently recognizes as consuming a SEPARATE value of its own (`--depth`, `--deepen`, `-o`/`--server-option`/`--push-option`, `-j`/`--jobs`, `--upload-pack`, `--receive-pack`, `--shallow-since`, `--shallow-exclude`, `--negotiation-tip`, `--filter`, `--refmap`, `--repo`, `--exec`, `-s`/`--strategy`, `-X`/`--strategy-option`, `-m`/`--message`) so an option's own value ahead of the remote name is not mistaken for the destination -- this list is defence in depth, not a closed set, and any value-consuming option it does not name is still a residual instance of the same misreading. A destination that resolves under `$PGAI_AGENT_KANBAN_TEMP_DIR` -- or, when that configured root is exactly `<parent>/projects/<name>` with nothing after `<name>` AND `<parent>` itself resolves at or below the framework's own temp root as `team/scripts/lib/temp.sh`'s `pgai_configured_temp_root` resolves it (kanban.cfg's `[paths]` `tmp_root`/`tmp_subdir`, or its self-locate/hard-coded fallback -- never inferred from the configured root's own text), under `<parent>` (never a root that merely contains a `projects` path component elsewhere, has one or more components after `<name>`, or whose stripped `<parent>` is empty, `/`, or otherwise not framework-owned territory, all of which compare against the root exactly as configured, un-widened) -- (a test fixture's own bare repository, for instance) passes through unrefused and unrecorded, same as any other non-boundary verb, and so does a destination the probe proves is unreachable altogether -- a remote name that was never configured, or a `-C` directory that no longer exists (`_git_boundary_guard_is_unreachable_destination`) -- but only when the repository path itself (`repo_path`, never a value derived from the destination scan) also resolves under that same bound (`_git_boundary_guard_path_under_temp_root`): the real git invocation this shim hands off to would fail identically without ever touching a network, so recording it was noise, not a crossing, but only when the repository itself is the throwaway kind every such fixture already is. The same unreachable-destination probe result against a repository outside that root is refused and recorded like any other unresolved destination, regardless of which option (listed or not) produced the false destination token: enumerating every value-consuming option can never be complete, since the set is git's own and grows, but binding the exemption to the repository's own location closes the class without depending on the list above at all. | BLOCK-WORTHY | none | n/a |
+| 62 | Non-CM remote git verb refused | `team/scripts/lib/git_boundary_guard.sh` · `git_boundary_guard_enforce` (`git-boundary-guard-01`) | A guard against mistakes, not a security boundary. The `git` shim on a non-CM task's PATH (`team/scripts/wake/git-guard/git`) sees a remote verb -- `fetch`, `pull`, `push`, `ls-remote`, `send-pack`, `fetch-pack`, `remote update`, `remote prune`, `submodule update`, `remote show` (naming a remote, without `-n`), `remote add -f`, `remote set-head --auto`, `archive --remote` or a `submodule foreach` whose command carries a remote verb, read after resolving an alias (`-c alias.<name>=<value>`, the repository's configured alias, a chain of them, or the `git` words of a shell alias) -- invoked under a role other than `cm` against a destination that does not resolve inside the framework's own throwaway temp root -- the boundary `team/SOP-core.md` ("Git Repositories: Roles and Boundaries") states as CM-only. The destination is the token `_git_boundary_guard_find_destination` finds after the subcommand, skipping every fetch/pull/push option this scan currently recognizes as consuming a SEPARATE value of its own (`--depth`, `--deepen`, `-o`/`--server-option`/`--push-option`, `-j`/`--jobs`, `--upload-pack`, `--receive-pack`, `--shallow-since`, `--shallow-exclude`, `--negotiation-tip`, `--filter`, `--refmap`, `--repo`, `--exec`, `-s`/`--strategy`, `-X`/`--strategy-option`, `-m`/`--message`) so an option's own value ahead of the remote name is not mistaken for the destination -- this list is defence in depth, not a closed set, and any value-consuming option it does not name is still a residual instance of the same misreading. A destination that resolves under a fixture-local root -- `$PGAI_AGENT_KANBAN_TEMP_DIR`, the framework's own temp root as `team/scripts/lib/temp.sh`'s `pgai_configured_temp_root` resolves it (kanban.cfg's `[paths]` `tmp_root`/`tmp_subdir`, or its self-locate/hard-coded fallback) whatever that override says, or `$PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT` (the test conftest's session scratch root; blank or `/` adds no root) -- (a test fixture's own bare repository, for instance) passes through unrefused and unrecorded, same as any other non-boundary verb, and so does a destination the probe proves is unreachable altogether -- a remote name that was never configured, or a `-C` directory that no longer exists (`_git_boundary_guard_is_unreachable_destination`) -- but only when the repository path itself (`repo_path`, never a value derived from the destination scan) also resolves under that same bound (`_git_boundary_guard_path_under_temp_root`): the real git invocation this shim hands off to would fail identically without ever touching a network, so recording it was noise, not a crossing, but only when the repository itself is the throwaway kind every such fixture already is. The same unreachable-destination probe result against a repository outside that root is refused and recorded like any other unresolved destination, regardless of which option (listed or not) produced the false destination token: enumerating every value-consuming option can never be complete, since the set is git's own and grows, but binding the exemption to the repository's own location closes the class without depending on the list above at all. | BLOCK-WORTHY | none | n/a |
 | 63 | Post-suite scratch-tests sweep | `team/scripts/run-integration-tests.sh` (`run-integration-tests-scratch-sweep-01`), `team/scripts/run-unit-tests.sh` (`run-unit-tests-scratch-sweep-01`), via `lib/temp.sh`'s `pgai_temp_cleanup_tests`, recorded per instance by `gated_runner_run_instance_check` -- one finding per leftover entry the sweep could not remove -- and never changing the runner's exit | A read-only leftover directory under `${PGAI_AGENT_KANBAN_TEMP_DIR}/tests`, left behind by an aborted or crashed earlier run, makes the post-suite scratch sweep's `rm -rf` fail -- under `set -euo pipefail` that failure aborts the whole runner even though every test passed and no lint was fatal | CONVERT | none | yes |
 | 64 | Container-engine-free lint (per-RC sweep set) | `team/scripts/lint_container_engine_free.py` (via `run-unit-tests.sh` · `container-engine-free-lint-01`; via `run-integration-tests.sh` · `container-engine-free-lint-01`) | A test module collected by `run-unit-tests.sh` or `run-integration-tests.sh` (`team/tests/unit/`, `team/tests/integration/`, `team/pgai_agent_kanban/api/tests/`) invokes or probes a container engine (`docker`/`podman`) -- a runaway build-and-container cost paid on every RC. The deep-verify tier (`team/tests/cold/`) is the only lane entitled to do that | BLOCK-WORTHY | none | n/a |
 | 65 | Sentinel leak assertion (HALT / HALT-AFTER / DEFER-LOW-BUGS) | `team/scripts/run-unit-tests.sh`, `team/scripts/run-integration-tests.sh` (via `lib/sentinel_leak_check.sh`), recorded per instance by `gated_runner_run_instance_check` -- one finding per added, changed or removed sentinel -- and never changing the runner's exit | A HALT, HALT-AFTER or DEFER-LOW-BUGS file on the LIVE kanban root (root or project scope) was added, changed or removed between the pre-suite snapshot and the end of the suite -- a fixture resolved the live root instead of its synthetic board; reported and left in place, never repaired | CONVERT | none | yes |
@@ -222,9 +223,28 @@ reports a row whose Decision is missing or outside this set as
 | 80 | Section-parser ratchet lint | `team/scripts/lint_section_parsers.py` (via `run-unit-tests.sh` and `run-integration-tests.sh` · `section-parsers-01`), findings merged per-instance via `gated_runner_merge_findings_file` -- the lint itself always exits 0 | A non-test Python file under `team/pgai_agent_kanban`, `team/pm-agent` or `team/scripts`, or a non-test bash file under `team/scripts`, finds a `## ` section by detecting its heading itself (`startswith("## ")`, a `== "## ..."` comparison, a pattern anchored on `^##`, `re.match("##...")`) outside `task_status.read_section` and `read_md_field`, and `team/config/section-parser-allowlist.txt` does not name the site as one that reads no value, or an entry there names no site | CONVERT | none | yes |
 | 81 | Board builder: unknown column set | `team/scripts/dashboard/lib/board_window.sh` · `dashboard_build_board_window` (`dashboard-board-window-column-set-01`) | The shared board builder is asked for a column set other than `split` (3 + 5 columns) or `merged` (3 + 1 columns); it emits `dashboard-board-window.unknown-column-set` and returns 1 before any split, leaving the window single-pane and its pane-index variables empty | BLOCK-WORTHY | none | n/a |
 | 82 | Board reflow: no window named | `team/scripts/dashboard/board-reflow.sh` (`dashboard-board-reflow-usage-01`) | The board-window reflow script is run with an unknown argument or without `--window`; it emits `dashboard-board-reflow.usage` and exits 2 before any tmux call, moving and resizing no pane | BLOCK-WORTHY | none | n/a |
+| 83 | Firing-level global HALT | `team/scripts/wake-batch.sh` · before the provider read (`wake-batch-global-halt-01`) and after the `--sleep` stagger (`wake-batch-global-halt-02`) | A chain-role firing (pm, coder, writer, tester, cm, po) finds `<kanban root>/HALT`; it writes its firing line ending `done: completed=0 reason="HALT present at <path>"` and exits 0, starting no batch | BLOCK-WORTHY | none | n/a |
+| 84 | Firing-level project HALT | `team/scripts/wake-batch.sh` · per project before any batch starts (`wake-batch-project-halt-01`) and when every project is skipped (`wake-batch-project-halt-02`) | A chain-role firing finds `<kanban root>/projects/<name>/HALT` and a current halt marker `<kanban root>/locks/wake-halt-<agent>-<name>.stamp` (none of the HALT, the project's `release-state.md`, `kanban.cfg` and `projects.cfg` newer than it); the project gets no batch and the firing line names it; when no batch starts at all the firing line ends `done: completed=0 reason="HALT present at <path>[, <path>...]"` and the firing exits 0 | BLOCK-WORTHY | none | n/a |
+| 85 | Firing-level nothing-changed skip | `team/scripts/wake-batch.sh` · per project before any batch starts (`wake-batch-idle-skip-01`) and when no batch starts (`wake-batch-idle-skip-02`) | A chain-role firing finds the project's idle stamp `<kanban root>/locks/wake-idle-<agent>-<name>.stamp` standing (read with `mapfile`: its expiry still ahead, every path it lists present and none newer than it); the project gets no batch and the firing line names it; when no batch starts at all the firing line ends `done: completed=0 reason="nothing changed since the last idle pass: project <name> (idle stamp <path>)[, ...]"` and the firing exits 0 | BLOCK-WORTHY | none | n/a |
+| 86 | Prompt files cannot be written | `team/scripts/lib/wake_driver_prompt_files.sh` · `_wd_prompt_files_unwritable` (`wake-driver-prompt-files-01`) | With `[providers] prompt_files` on, the body cannot be written to the task's prompt files (no space, an unwritable logs folder); one `wake-driver-prompt-files.unwritable` contract names the folder and the error. A body under 120,000 bytes is delivered in argv for that call, as with the key false; a body of 120,000 bytes or more fails the call without starting the provider (exit 1, the task left WORKING for finalize's zero-progress requeue). No refusal memo, HALT or BLOCKED is written, so the batch serves its next task | CONVERT | none | yes |
+| 87 | Interrupted close names another Active RC | `team/scripts/lib/cm/release_resume.sh` · `release-resume-active-rc-mismatch-01` | A tagged release whose close was interrupted is resumed (no RC branch, the tag at main's head, its close marker present), or a close reaches Step 12, while `release-state.md`'s Active RC names a different version. Exit 1 with the dual-channel `cm-release.close-active-rc-mismatch` error and one operator inbox entry naming the close marker; no HALT file, and on a resume no other file is written, so the marker still lists the finished post-tag steps | BLOCK-WORTHY | inbox | n/a |
+| 88 | Release HALT under `--detailed-exit` | `team/scripts/lib/cm/detailed_exit.sh` · `release-detailed-exit-halt-01` | `cm/release.sh --detailed-exit` reaches any HALT `cm_halt` (`release_preflight.sh`) writes. The HALT file, the `release-state.md` HALT Event and the operator inbox entry are written and the dual-channel block printed as without the flag; the run then exits 7 instead of 1. Under `--decide-only` the HALT decision still exits 3 (`release-decide-only-halt-01`), and every other exit status keeps its meaning except the approval-gate refusal's 9 (row 99). The HALT itself is decided at its trigger's own row | BLOCK-WORTHY | none | n/a |
+| 89 | Second open RC under `--detailed-exit` | `team/scripts/cm/open-rc.sh` · `open-rc-active-rc-exists-02` | `cm/open-rc.sh --detailed-exit` finds an Active RC it cannot resume; the `cm-open-rc.active-rc-exists` refusal (`open-rc-active-rc-exists-01`) prints its dual-channel block as without the flag and exits 8 instead of 1; the refusal is recorded in the project's `refusal-ledger.md` and nothing else is changed | BLOCK-WORTHY | none | n/a |
+| 90 | Release run in a diagnosis session | `team/scripts/cm/release.sh` · `release-diagnosis-refused-01` | `cm/release.sh` runs with `PGAI_CM_DIAGNOSIS=1` and without `--decide-only`. Exit 1 with the dual-channel `cm-release.diagnosis-session-refused` error, on stderr only, naming the task's `logs/release.log` under `<kanban root>/projects/<project>/tasks/<task id>/`, which its remedy prints, before any project or repository state is read; nothing is written. `--help` and `--decide-only` still run | BLOCK-WORTHY | none | n/a |
+| 91 | Open-RC run in a diagnosis session | `team/scripts/cm/open-rc.sh` · `open-rc-diagnosis-refused-01` | `cm/open-rc.sh` runs with `PGAI_CM_DIAGNOSIS=1`. Exit 1 with the dual-channel `cm-open-rc.diagnosis-session-refused` error, on stderr only, naming the task's `logs/open-rc.log` under `<kanban root>/projects/<project>/tasks/<task id>/`, which its remedy prints, before any project or repository state is read; nothing is written. `--help` still runs | BLOCK-WORTHY | none | n/a |
+| 92 | Provider CLI refuses the stack flag | `team/scripts/lib/wake_driver_stack_fallback.sh` · `_wd_run_provider_with_stack_flag_fallback` (`wake-driver-stack-fallback-01`) | With `[providers] stack_in_system_prompt` true, a call exits non-zero and its output refuses `--append-subagent-system-prompt-file` as an unknown option (`claude_cli_rejected_stack_flag`, `provider_claude.sh`; never the row 67 signature, which keeps its own handling) while the task still reads WORKING. One `wake-driver-stack-flag-refused` contract names the key; the call is made once more without the flag and with the "read the governance stack" body, inside the same watchdog budget, and a batch memo (`wake-batch-<agent>-<epoch>.<pid>/stack-flag-refused` under the framework temp root) makes the key read false for the rest of the wake batch. A second failure is the call's own result | CONVERT | none | yes |
+| 93 | Live temp check | `team/scripts/run-unit-tests.sh` (via `lib/gated_runner_lint.sh`'s `gated_runner_live_temp_check` and `pgai_agent_kanban.testing.live_temp`), recorded per instance by `gated_runner_run_instance_check` -- one finding per new entry -- and, under the default `[testing] live_temp_check = warn`, never changing the runner's exit | An entry appeared in the live temp root's top level or `projects/` between the listing taken just before pytest and the end of the suite that no wake, dashboard, cron or agent in a concurrent wake makes (not on the temp name list, not a provider session folder, not an agent scratch folder such as `sandbox-XXXXXX` or `tester055-bugs-XXXX`, not a registered project's runner scratch root `pgai_<name>_tmp` such as `pgai_myapp_tmp` while `projects.cfg` registers a project, not a project registered in `projects.cfg`) -- a test wrote the live root by literal path instead of the run's scratch root. `off` takes no listing; under `fail` row 94 exits | CONVERT | none | yes |
+| 94 | Live temp check under `fail` | `team/scripts/run-unit-tests.sh` · `run-unit-tests-live-temp-fail-01` | With `[testing] live_temp_check = fail`, every test passed but row 93 found at least one entry. Exit 1 with the dual-channel `run-unit-tests.live-temp-entries` error naming the count and the live root; the remedy lists each entry. An invariant the operator opted into: the default `warn` only records the findings | BLOCK-WORTHY | none | n/a |
+| 95 | Unit-run scratch root unavailable | `team/scripts/run-unit-tests.sh` · `run-unit-tests-scratch-root-01` | The per-run scratch root (`pgai-test-run.XXXXXX` in `/tmp`, or in `PGAI_TEST_TEMP_PARENT`) cannot be made. Exit 2 before pytest with the dual-channel `run-unit-tests.scratch-root-unavailable` error and a `runner_incomplete` finding: without it the suite would write the live temp root | BLOCK-WORTHY | none | n/a |
+| 96 | Dashboard state remover: path outside the state folder | `team/scripts/dashboard/lib/state_dir.sh` · `dashboard_state_remove` (`dashboard-state-remove-01`) | `dashboard_state_remove`, which `kill.sh` removes a session's dashboard state and the whole state folder through, is given a path that, with symlinks resolved and `..` collapsed, is neither `<kanban root>/logs/dashboard` nor inside it (the kanban root, its `logs/`, a symlink leading out, a blank path). It emits `dashboard-state.remove-outside-state-folder` and returns 1 before any `rm`, removing nothing | BLOCK-WORTHY | none | n/a |
+| 97 | Dashboard session whose build never finished | `team/scripts/dashboard/create.sh` (`dashboard-create-session-incomplete-01`) | A tmux session of the dashboard's name exists without the `@pgai_build_complete` marker the build sets as its last step (an earlier run stopped after `new-session`, or one is still building it). It emits `dashboard_create.session_incomplete` naming the `kill.sh --session` and `create.sh` commands that rebuild it, and exits 1 without attaching | BLOCK-WORTHY | none | n/a |
+| 98 | Dashboard attach to a session whose build never finished | `team/scripts/dashboard/attach.sh` (`dashboard-attach-session-incomplete-01`) | `attach.sh` finds the tmux session of the dashboard's name without the `@pgai_build_complete` marker the build sets as its last step (an earlier `create.sh` stopped after `new-session`, or one is still building it). It emits `dashboard_attach.session_incomplete` naming the `kill.sh --session` and `create.sh` commands that rebuild it, and exits 1 without attaching | BLOCK-WORTHY | none | n/a |
+| 99 | Release of an RC whose approval gate is not DONE | `team/scripts/lib/cm/release_approval_gate.sh` · `release-approval-gate-01` | `cm/release.sh`, right after the preflight and before the ship policy and the squash, finds the HUMAN-APPROVE task of the RC's current open (`pgai_agent_kanban.cm.approval_gate`; a gate an earlier, cancelled open left behind does not count) in any state but `DONE`, or cannot read the gates. Exit 1 (9 under `--detailed-exit`) with the dual-channel `cm-release.approval-gate-not-done` (or `cm-release.approval-gate-unreadable`) error naming each gate and its state; the remedy names `cancel-rc.sh` and, for a gate not yet decided, `close.sh`. The RC branch, main and the tags are unchanged and nothing but the refusal-ledger record is written; under `--decide-only` that record is not written either and the run exits 1. An RC with no gate of its own releases as before. The refusal returns the project's working copy to the branch the run found it on. `ship-rc` (script and `POST /operations/ship-rc`) applies the same gate with the same key, message and remedy (`team/pgai_agent_kanban/cm/ship.py` · `ship-rc-approval-gate-01`) | BLOCK-WORTHY | none | n/a |
+| 100 | Dashboard session of another install | `team/scripts/dashboard/create.sh` (`dashboard-create-session-of-another-install-01`), `attach.sh` (`dashboard-attach-session-of-another-install-01`), `detach.sh` (`dashboard-detach-session-of-another-install-01`), `kill.sh` (`dashboard-kill-session-of-another-install-01`) | The tmux session of the dashboard's name is stamped (`@pgai_kanban_root`, which `create.sh` sets right after `new-session`) with a kanban root other than this install's: two installs on one tmux server resolved the same session name. Each script emits `dashboard_<script>.session_of_another_install` naming both roots, with a remedy naming its own `--session` command and `[dashboard] session_name` with a concrete name for this install, and exits 1 without attaching to, detaching or killing the session. An unstamped session (built by an earlier version) is this install's | BLOCK-WORTHY | none | n/a |
+| 101 | Dashboard session name tmux would rename | `team/scripts/dashboard/create.sh` (`dashboard-create-session-name-invalid-01`) | The resolved session name (`--session`, `PGAI_DASHBOARD_SESSION_NAME` or `[dashboard] session_name`) holds `.` or `:`, which tmux stores under another name, so the build could not find the session it created and `kill.sh` could not name it. It emits `dashboard_create.session_name_invalid` with the `create.sh --session` command for the name with those characters made `-`, and exits 1 before any tmux call | BLOCK-WORTHY | none | n/a |
 
-**Rollup: 82 sites, 0 unclassified.**
-38 BLOCK-WORTHY, 39 CONVERT, 5 AGENT-RESOLVABLE.
+**Rollup: 101 sites, 0 unclassified.**
+54 BLOCK-WORTHY, 42 CONVERT, 5 AGENT-RESOLVABLE.
 
 Rows 13, 19, and 22 each fold more than one `cm_halt` call site of the same
 family into a single row (pre-squash executable/failed; the four `trigger-9`
@@ -339,8 +359,9 @@ reason and remedy.
     run, exactly as the exceeded-ceiling sites in `discovery_guards.sh`
     block. The `pm-agent.sh` anchor sits on the manual queue's one ceiling
     refusal, which an exceeded ceiling also reaches. Correcting the value
-    (`set-version-ceiling.sh --project <name> --show` names it) clears the
-    block on the next run.
+    (the refusal's `grep -n` remedy shows every ceiling line, `max_patch`
+    included; `set-version-ceiling.sh --show` prints all three, a malformed
+    one marked invalid) clears the block on the next run.
 
 82. **Board reflow: no window named** — Approval/invariant-by-design:
     the reflow moves the workbench pane between windows and resizes
@@ -349,6 +370,83 @@ reason and remedy.
     before any tmux call rather than guessing which window to
     rearrange. Re-running it with `--window <session>:<window>`
     (create.sh's hook passes the operator window's id) clears it.
+
+83. **Firing-level global HALT** — Approval-by-design: the same operator
+    stop as row 3, tested by the firing before it reads the provider or
+    the registry, and again after its stagger sleep, so a halted firing
+    starts no batch. The exit uses shell builtins only: it prints no
+    dual-channel block, because loading the emitter starts programs, and
+    its firing line carries the reason instead. Removing the HALT clears
+    it on the next firing.
+
+84. **Firing-level project HALT** — Approval-by-design: the same project
+    stop as row 4, tested by the firing with shell builtins once a batch
+    for the project has recorded the HALT in the blocked-interval ledger
+    and written the halt marker. A change to the HALT, the project's
+    `release-state.md`, `kanban.cfg` or `projects.cfg` starts the batch
+    once more; removing the HALT starts it on the next firing, and that
+    batch removes the marker. `[wake] idle_full_pass_minutes = 0` turns
+    the marker off.
+
+85. **Firing-level nothing-changed skip** — Invariant-by-design: a pass
+    whose inputs are the same as those of a clean idle pass finds nothing
+    again, so the firing skips it with shell builtins. Only a clean idle
+    pass writes the stamp -- no dispatch, no open entry in the role's queue
+    -- and any change to an input, the stamp's expiry, or a stamp that
+    cannot be read starts the batch, so the skip hides no work.
+    `[wake] idle_full_pass_minutes = 0` turns the stamp off.
+
+87. **Interrupted close names another Active RC** — Approval/invariant-by-design:
+    finishing the close writes Active RC `none`, which would erase another
+    version's record if that version is the one `release-state.md` names; the
+    tag stands, the close marker keeps the finished steps, and the inbox entry
+    carries the command that clears a stale field and runs the release again.
+
+88. **Release HALT under `--detailed-exit`** — The same stop as each HALT
+    trigger's own row, which is where its class is justified: the flag
+    changes only the status a scripted caller reads (7, where a plain run
+    exits 1), never what the HALT writes.
+
+89. **Second open RC under `--detailed-exit`** — The same RC-state
+    invariant as `open-rc-active-rc-exists-01`: a project has one open RC
+    at a time. The flag changes only the status (8, where a plain run exits
+    1), so a scripted caller can tell this refusal from the others.
+
+90. **Release run in a diagnosis session** — Approval-by-design: a
+    diagnosis session looks into a release the wake already ran, and a
+    second run would write over the HALT file, `release-state.md` and
+    branches it is reading. `--decide-only` writes nothing, so it still runs.
+
+91. **Open-RC run in a diagnosis session** — Approval-by-design, as row 90:
+    a second open would write over the `release-state.md`, branch and
+    per-RC record the session is looking into.
+
+97. **Dashboard session whose build never finished** — Invariant-by-design,
+    as row 59: create.sh hands the operator only a session whose build
+    finished -- every pane built and armed, the activation hook installed --
+    and a session without the build's closing marker carries no such
+    guarantee. Tearing it down unasked could kill a build still running in
+    another terminal or the state an operator is inspecting, so the run
+    refuses and names the rebuild instead; running it clears the refusal.
+
+98. **Dashboard attach to a session whose build never finished** — The
+    same invariant as row 97 at the second entry point to the session:
+    attach.sh joins only a session whose build finished, and refuses one
+    without the closing marker with the same rebuild remedy.
+
+99. **Release of an RC whose approval gate is not DONE** — Approval-by-design:
+    a release whose brief asked for human approval ships only once that
+    approval is given. A rejected (WONT-DO) or undecided gate stops the
+    release before anything changes, and a gate that cannot be read fails
+    closed; cancelling the RC, or approving the gate, clears it.
+
+100. **Dashboard session of another install** — Destructive and
+    state-corrupting: a session stamped with another install's root is
+    that install's running dashboard. Killing it destroys it and orphans
+    its state; attaching or detaching acts on it under this install's
+    name. The four entry points refuse it and name a session of this
+    install's own, by `--session` or `[dashboard] session_name`; using
+    that name clears it.
 
 ## CONVERT notes
 
@@ -373,7 +471,8 @@ ships `KNOWN-BUGS` and files a bug quoting them, as an unreadable report value
 already did. A push
 the remote refused after the tag (row 16) leaves the release complete
 locally; it records push lag, and the push-lag check delivers the release
-once the remote accepts.
+once the remote accepts when `push_to_remote = true` (otherwise the notice
+names push-watchdog.sh to run by hand).
 
 The lint rows (30–33, 35–53 and the later ratchet lints) are quality-class
 static findings: each names a `file:line`/artifact and a fix, and none carries
@@ -475,9 +574,9 @@ the refusal for sites that have no such key (see "Anchor markers" below).
 Both resolve by name, so no entry below encodes a position. The `<CLASS>`
 half is unchanged:
 `BLOCK-WORTHY` for hooks/git-operation/tag/version/HALT/RC-state gates
-(`cm/release.sh` and its five extracted stages under `lib/cm/`
+(`cm/release.sh` and its extracted stages under `lib/cm/`
 — `release_preflight.sh`, `release_ship_policy.sh`, `release_squash.sh`,
-`release_notes.sh`, `release_finalize.sh` — plus `ship-rc.sh`,
+`release_notes.sh`, `release_finalize.sh`, `release_close.sh` — plus `ship-rc.sh`,
 `cm/finalize-release.sh`, `lib/dev_tree.sh`, `lib/wake_common.sh`,
 `lib/wake_bootstrap.sh`, `verify-perproject-devtree-gate.sh`,
 `run-{unit,integration,gated}-tests.sh`, `wake-batch.sh` — rows 1–2, 26–29),
@@ -535,7 +634,9 @@ and each index entry below names the file its own refusal occupies:
 
 **Not every entry is lint-consumed.** The lint's default scan surface is a
 maintained include-list (`_CENSUS_BASH_FILES` / `_CENSUS_PYTHON_FILES` in
-`team/scripts/lint_gate_census_compliance.py`), and the `lib/cm/` stage files
+`team/scripts/lint_gate_census_compliance.py`, plus every `*.sh` in
+`team/verification/` and `team/scripts/cleanup/`, which `_CENSUS_BASH_GLOBS`
+takes whole), and the `lib/cm/` stage files
 and `lib/wake_bootstrap.sh` are not on it. Their entries below are inventory —
 they record where each refusal lives, but no sweep of those files ever asks
 whether the refusal is annotated. Adding those files to `_CENSUS_BASH_FILES`
@@ -628,9 +729,9 @@ its own Block Record and is never reported. Quality class like this one:
 it always exits 0. The fix is the `block_record_write … || log` line every
 wake block site carries.
 
-The three DEEP-VERIFY tier scripts carry ten such markers between them —
-`deep-verify-02` in `team/scripts/deep-verify.sh`,
-`deep-verify-freshness-check-01` through `-06` in
+The three DEEP-VERIFY tier scripts carry eighteen such markers between them —
+`deep-verify-02` through `-07` in `team/scripts/deep-verify.sh`,
+`deep-verify-freshness-check-01` through `-09` in
 `team/scripts/deep-verify-freshness-check.sh`, and `run-cold-build-tests-01`
 through `-03` in `team/scripts/run-cold-build-tests.sh`. (`deep-verify.sh`
 also carried a belt-and-suspenders `projects_cfg_has` check behind the
@@ -639,20 +740,20 @@ resolver always refuses first, which made the site dead code, so its
 marker and Locator Index entry were removed together rather than kept as
 an unreachable inventory item.) Every one is indexed below under the
 same rule: one line per marker, in the token form, at the class the site
-declares for itself. Nine of the ten declare `BLOCK-WORTHY` in an inline
-comment directly above the refusal. The tenth, `run-cold-build-tests-01`,
+declares for itself. Seventeen of the eighteen declare `BLOCK-WORTHY` in an inline
+comment directly above the refusal. The eighteenth, `run-cold-build-tests-01`,
 is the env-bootstrap source abort — rollup row 2, which classes that same
 `source lib/env_bootstrap.sh || exit 1` prelude `BLOCK-WORTHY` across every
 runner that carries it — so it is indexed `BLOCK-WORTHY` from its row
 rather than from an inline comment it does not have.
 
-None of the three files is on `_CENSUS_BASH_FILES`, so these ten entries are
+None of the three files is on `_CENSUS_BASH_FILES`, so these eighteen entries are
 inventory in the same sense as the `lib/cm/` stages above: they record where each
 refusal lives, and the lint does not scan those files for unannotated gates.
 Each token names the marker sitting directly above the refusal — the `exit N`
 itself, or, for `run-cold-build-tests-01`, the `source ... || exit 1` line.
 
-`team/scripts/lib/wake_task_transition.sh` carries a twelfth such marker,
+`team/scripts/lib/wake_task_transition.sh` carries another such marker,
 `# CENSUS-ANCHOR: atomic-transition-01`, directly above the `return 1` that
 refuses `transition_task_state`'s queue-marker write when it fails after the
 `## State` write already succeeded — the site rolls the state write back
@@ -771,7 +872,8 @@ the same lock. The remaining two,
 `locks-release-holder-not-released-01` and `-02`, are the two exit-5 sites
 of the `--force` path, which never swaps a live holder's file out from
 under it. `--force` sends the recorded holder pid SIGTERM so its own exit
-path releases the lock, then waits up to `kill_grace_seconds`; `-01` fires
+path releases the lock, then waits up to twice `kill_grace_seconds` plus
+10 seconds; `-01` fires
 when the holder cannot be signalled from this account at all, `-02` when
 it is still alive and still holding after that wait.
 Declared `BLOCK-WORTHY` inline: the override was requested but cannot be
@@ -782,7 +884,16 @@ is dead). Two sites, two tokens, one machine key
 (`release_locks.holder_not_released`) and one class — the same refusal
 doctrine applied to both ways the signal can fail to land.
 
-The same file carries a seventh marker, `locks-acquire-provenance-01`, in
+`locks-release-holder-unverified-01` (`release_locks.holder_unverified`,
+exit 5), in `_verify_holder`, refuses `--force` against a held lock whose
+recorded pid cannot be shown to be its holder: the record's `pid_start`
+does not match the pid's start time and the pid has no descriptor open on
+the lock file. Declared `BLOCK-WORTHY` inline: signalling it could stop an
+unrelated process that reused the number. Nothing is signalled and the
+file is left in place; the remedy lists the processes holding the lock
+file open.
+
+The same file also carries a marker, `locks-acquire-provenance-01`, in
 `acquire_lock` — the Python form of `pgai_lock_acquire` that the archive
 uses to take a project's repo lock. It refuses an acquisition naming a
 blank `holder`, `pid`, `op` or `task` (`lock.provenance.incomplete`, the
@@ -843,7 +954,7 @@ guards direct callers. The other two are verification unable to run:
 `unwind-release-state-empty-01` (`unwind_rc.state_empty`, an empty
 release-state.md) and `unwind-state-unreadable-01`
 (`unwind_rc.state_unreadable`, a release-state.md, task README, queue,
-requirements file, plan marker or tasks directory that exists but cannot
+requirements file or tasks directory that exists but cannot
 be read), each refused before anything is changed rather than read as
 empty. `unwind-project-unresolved-01` prints the project
 resolver's own `project_resolve.not_found` / `.ambiguous` block (no single
@@ -864,7 +975,7 @@ always a typo, and destructive; `force` bypasses this one check). Same
 inventory posture as the markers above: `cm/unwind.py` is not on
 `_CENSUS_PYTHON_FILES`.
 
-`team/pgai_agent_kanban/cm/ship.py` carries fourteen markers in `ship_rc`
+`team/pgai_agent_kanban/cm/ship.py` carries sixteen markers in `ship_rc`
 and its helpers (plus `ship-rc-git-remote-name-01`, described with the other
 `git_remote_name` refusals below), the one implementation `ship-rc.sh` (through `pp_run_ops`)
 and `POST /operations/ship-rc` both call; each declares `BLOCK-WORTHY`
@@ -881,7 +992,19 @@ a pre-squash or pre-tag hook that is not executable
 (`ship-rc.pre-squash-hook-failed`). `ship-rc-hook-library-unavailable-01`
 (`ship_rc.hook_library_unavailable`) prints its own block when the shared
 release-hook library cannot be loaded, so no hook could be resolved or
-enforced. The other eleven print the plain `ERROR:` lines the CLI has always
+enforced. `ship-rc-approval-gate-01` is row 99's gate on this path: an RC
+whose counted approval gate is not DONE (or cannot be read) is refused
+before any branch or tag changes, with `cm/release.sh`'s own
+`cm-release.approval-gate-not-done` (or `cm-release.approval-gate-unreadable`)
+block from `pgai_agent_kanban.cm.approval_gate`, recorded in the refusal
+ledger; its remedy re-runs `ship-rc.sh` once the gate is approved.
+`ship-rc-active-rc-mismatch-01` (`ship_rc.active_rc_mismatch`) refuses a
+version that is not the Active RC while `release-state.md` names another
+one, dual-channel naming both versions and recorded in the refusal ledger,
+before any branch, tag or state file changes (a dry run reports it too and
+records nothing): the post-ship reset would otherwise erase the open
+candidate's record. The other
+eleven print the plain `ERROR:` lines the CLI has always
 printed, which the REST twin lifts under its fallback key `ship_rc.refused`:
 `ship-rc-version-format-invalid-01` (a key that is not `vX.Y.Z`),
 `ship-rc-branch-prefix-01` (a configured `branch_prefix` that cannot form a
@@ -930,7 +1053,65 @@ it is refused rather than guessed. Read-only callers (the released-version
 lookups, the dashboard, `check-push-lag.sh` and `cm/push-watchdog.sh`)
 resolve `--quiet` and skip their remote step with one narrated line rather
 than refusing; they add no refusal site. Inventory in the same sense as the
-CM verb markers above.
+CM verb markers above, except `open-rc-git-remote-name-01`: `cm/open-rc.sh`
+is on `_CENSUS_BASH_FILES`.
+
+`team/scripts/cm/open-rc.sh` is on the default scan, so a new unannotated
+refusal in it is reported. Besides `open-rc-git-remote-name-01` and
+`open-rc-cancelled-record-not-archived-01`, twelve markers pin its refusals.
+Each is declared `BLOCK-WORTHY` inline and prints a `cm-open-rc.*` block
+through the shared emitter after the plain `ERROR:` lines the script has
+always printed. All twelve refuse before anything is written:
+`open-rc-project-required-01` (no project named),
+`open-rc-dev-tree-unresolved-01` (no usable `dev_tree_path`),
+`open-rc-version-format-invalid-01` (a version that is not `vX.Y.Z`),
+`open-rc-release-state-missing-01` (no project-scoped `release-state.md`),
+`open-rc-active-rc-exists-01` (a project has one open RC at a time),
+`open-rc-branch-exists-local-01` and `open-rc-branch-exists-remote-01` (the
+RC branch already exists; the remote check runs only on a pushing project),
+`open-rc-tag-exists-01` (the version is already tagged) and
+`open-rc-version-not-greater-01` (the version is not above the last
+release) and `open-rc-main-branch-missing-01` (a project that does not push
+has no local or remote-tracking `<prefix>main` to cut the RC from; the remedy
+is the `git branch` command that creates it), `open-rc-repo-lock-busy-01`
+(another process still holds the project's repo lock after `[wake]
+lock_wait_seconds`; the remedy re-runs with a longer wait) and
+`open-rc-repo-lock-unavailable-01` (the repo lock cannot be taken at all).
+Two more have table rows: `open-rc-active-rc-exists-02` (row 89,
+the same refusal's exit 8 under `--detailed-exit`) and
+`open-rc-diagnosis-refused-01` (row 91). Its `trap 'exit 130' INT`, `trap 'exit 143' TERM` and
+`trap 'exit 129' HUP` lines are not refusal sites: the lint's SITE-TYPE scope
+skips a signal trap whose action is the exit.
+
+Four more CM scripts that run on the autonomous loop are on the default scan
+the same way: `cm/open-doc.sh` and `cm/finalize.sh` (the document
+workflow's CM bookends), `cm/push-watchdog.sh` (run from cron) and
+`cm/cancel-rc.sh` (which the release resolver runs with `--yes`). Each of
+their refusals is declared `BLOCK-WORTHY` inline, prints a dual-channel
+block through the shared emitter after the plain `ERROR:` lines the script
+has always printed, keeps its exit 1, and refuses before anything is
+written. `cm/open-doc.sh`: `open-doc-project-name-invalid-01` (a name that
+is not lowercase letters, digits and hyphens),
+`open-doc-version-missing-01` (no version argument and no
+`PGAI_TARGET_VERSION`) and `open-doc-version-invalid-01` (a version that is
+not `vX.Y.Z`). `cm/finalize.sh`: `finalize-project-name-invalid-01`,
+`finalize-version-invalid-01`, `finalize-scratch-dir-missing-01` and
+`finalize-working-dir-missing-01` (open-doc has not run for the version, so
+there is nothing to package), `finalize-polish-artifacts-unset-01` and
+`finalize-polished-missing-01` (no WRITER `polished.md` to publish;
+finalize never falls back to the scratch copy). `cm/push-watchdog.sh`:
+`push-watchdog-library-missing-projects-01`,
+`push-watchdog-library-missing-project-paths-01`,
+`push-watchdog-library-missing-release-refs-01` and
+`push-watchdog-library-missing-push-decision-01` (an incomplete install).
+The emitter lives in the same lib directory those four report missing, so
+the watchdog loads it only when present and always prints its plain line.
+`cm/cancel-rc.sh`: `cancel-rc-project-required-01` (no project named) and
+`cancel-rc-env-bootstrap-01` (the root prelude refused; rollup row 2, as are
+`release-env-bootstrap-01` in `cm/release.sh` and
+`cm-finalize-release-env-bootstrap-01` in `cm/finalize-release.sh`). Its
+flag-parsing refusals are operator-CLI usage the lint's SITE-TYPE scope
+skips, and the cancel itself refuses in `cm/cancel.py`, above.
 
 `team/scripts/lib/wake_task_id_gate.sh` carries two markers.
 `# CENSUS-ANCHOR: wake-task-id-gate-malformed-queue-id-01` sits directly
@@ -1014,14 +1195,17 @@ not scan this file today.
 `# CENSUS-ANCHOR: zero-progress-cap-01`, directly above the
 `if transition_task_state "$task_id" "$task_status" "BLOCKED"; then` in
 `zero_progress_advance_or_escalate` — the shared decision-and-transition
-core `reconcile_stale_active` (`wake_reconcile_sweeps.sh`) and
-`handle_working_after_exit`'s non-transient fallback (`wake_lifecycle.sh`)
-both call. Below the durable zero-progress cap it resets a task to BACKLOG
+core four callers share: `reconcile_stale_active`
+(`wake_reconcile_sweeps.sh`), `handle_working_after_exit`'s non-transient
+fallback (`wake_lifecycle.sh`), `wake_record_usage_limit_pause`'s
+usage-limit requeue past its cap (`wake_provider_pause.sh`), and
+`_wd_budget_stop_no_progress`'s budget stop at an unchanged branch tip
+(`wake_task_budget.sh`). Below the durable zero-progress cap it resets a task to BACKLOG
 for another automatic attempt; at the cap it stops resetting and raises the
 task to BLOCKED + Needs Human=yes instead, naming the count and the ceiling
 via the shared dual-channel error contract — an invariant-by-design stop
 (a task that has learned nothing in N consecutive cycles is not healed by
-another automatic reset). Both callers share this one physical site, so
+another automatic reset). All four callers share this one physical site, so
 there is exactly one anchor for the escalation rather than one per caller.
 `overwatch_protocol.sh` is not on `_CENSUS_BASH_FILES`, so this entry is
 inventory in the same sense as the other fourteen: it records where the
@@ -1150,17 +1334,29 @@ inventory in the same sense as the eighteen above: they record where each
 refusal lives and its declared class, and the lint does not scan these
 files today.
 
-`team/pgai_agent_kanban/ops/write.py` carries two more markers for the
+`team/pgai_agent_kanban/ops/write.py` carries three more markers for the
 configuration verbs whose functions both the scripts (through `pp_run_ops`)
 and the REST routes call: `ceiling-invalid-value-01` in `set_version_ceiling`
-(`set_version_ceiling.invalid_ceiling`, a `--minor` / `--major` value that is
-not a non-negative integer, refused before project.cfg is touched) and
+(`set_version_ceiling.invalid_ceiling`, a `--patch` / `--minor` / `--major`
+value that is not a non-negative integer, refused before project.cfg is touched),
+`integration-level-invalid-value-01` in `set_integration_tests`
+(`set_integration_tests.invalid_level`, a `--level` value that is not `off`,
+`standard` or `full`, refused before project.cfg is touched) and
 `switch-provider-unknown-01` in `switch_provider`
 (`switch_provider.unknown_provider`, a provider with no wake script, refused
-before kanban.cfg is touched). Both declare `BLOCK-WORTHY` inline: each keeps
-a value the reader downstream cannot use (discovery's version gate, the
-wake dispatcher) out of the operator's config. Inventory: a `raise`, not a
-`sys.exit`; `set-version-ceiling.sh` and `switch-provider.sh` exit 1 on them.
+before kanban.cfg is touched). All three declare `BLOCK-WORTHY` inline: each
+keeps a value the reader downstream cannot use (discovery's version gate,
+the gated runner's level, the wake dispatcher) out of the operator's config;
+the gated runner would read an unknown level as `standard` with a warning on
+every run. Inventory: a `raise`, not a `sys.exit`; `set-version-ceiling.sh`,
+`set-integration-tests.sh` and `switch-provider.sh` exit 1 on them.
+`set-integration-tests.sh` carries two refusal sites of its own, ahead of
+the ops call: `set-integration-tests-root-missing-01`
+(`set_integration_tests.kanban_root_missing`, exit 3, `BLOCK-WORTHY`: with
+no kanban root there is no project.cfg to read or write) and
+`set-integration-tests-level-required-01`
+(`set_integration_tests.level_required`, exit 1, `AGENT-RESOLVABLE`: a
+`--level` with no value, which the caller corrects on its next call).
 
 The same file also carries `write-close-invalid-state-01`, in
 `_check_close_state`. `close_item` calls it first, before the key is
@@ -1212,13 +1408,58 @@ directory, so a name that is a path could land outside it. Inventory: a
 `raise`, not a `sys.exit`; `intake.sh` exits 2 on it.
 `write-intake-bug-same-defect-01`, in `_refuse_same_defect`, refuses a
 BUG-* draft that reports the same defect as a bug at `open`, `running` or
-`needs-operator` (`lib/bug_filing.py`'s `find_same_defect`), under
-`intake.same_defect`, before any number is claimed or anything is written;
-the message names the live bug's ID and the remedy prints its file.
+`needs-operator` (`lib/bug_filing.py`'s `find_same_defect`), or that is a
+copy of a closed bug's file (`find_closed_redraft`: the same slug and body),
+under `intake.same_defect`, before any number is claimed or anything is
+written; the message names the matched bug's ID and the remedy prints its file.
 `intake.sh` and `POST /operations/intake` both reach it through
 `deposit_intake`. Declared `AGENT-RESOLVABLE` inline: the filer cites the
 live bug, or rewords a draft that reports a different defect, in the same
 session. Inventory: a `raise`, not a `sys.exit`; `intake.sh` exits 5 on it.
+`write-intake-target-version-mismatch-01`, in
+`_refuse_target_version_mismatch`, refuses a requirements file whose
+`## Target Version` names a dotted version other than the one its
+`vX.Y.Z-<slug>.md` name carries, under `requirements.target_version_mismatch`,
+naming both versions, before anything is written; the remedy renames the
+staged file to the version its section names and re-runs `intake.sh`. The
+rule is `lib/filename_contract.py`'s `requirements_target`, which discovery
+applies too: `discovery-step-requirements-version-mismatch-01`, in
+`team/scripts/lib/discovery_step_requirements.sh`, refuses the same file
+already in `requirements/` (while its `## Status` is not `running`) under the
+same key and queues nothing, and `pm-agent-target-version-mismatch-01`, in
+`team/scripts/pm-agent.sh`, refuses it on a hand run before anything is
+written (discovery's own call passes `--target-as-written`, taking the
+version it resolved). All three are declared `BLOCK-WORTHY` inline: the
+file asks for two versions, and planning either releases the work under a
+version the operator did not name. Inventory: a `raise` (`intake.sh` exits 2),
+a logged skip and an exit 1. `pm-agent-target-version-write-failed-01`, in
+the same script, refuses to queue a ticket when the version it chose cannot
+be written into the file's `## Target Version`, under
+`pm-agent.target-version-write-failed`, before the ticket is written; it is
+declared `BLOCK-WORTHY` inline as state-corrupting, as the discovery write
+it mirrors (`discovery-step-requirements-01`) is.
+`write-intake-archived-name-taken-01`, in `_refuse_archived_name`, refuses
+a PRIORITY-* or requirements file whose name an archived item already holds
+(`archive/<project>/priority/` or `archive/<project>/requirements/`), under
+`intake.archived_name_taken`, naming the archived path, before anything is
+written; the remedy renames the staged file to a name neither the project nor
+its archive holds and re-runs `intake.sh`. Declared `BLOCK-WORTHY` inline:
+the archive move never replaces an archived copy, so a live file under that
+name would stop every later archive run. Inventory: a `raise` whose message
+carries the no-clobber marker, so `intake.sh` exits 3 and the operator API
+answers 409, as for a live target that exists.
+
+`write-reset-worktree-cleanup-incomplete-01`, in `_require_worktree_gone`,
+ends a forced reset's stale-worktree cleanup: when the task's worktree
+registration or on-disk directory is still present after the remove, prune
+and rm -rf, it refuses under `reset.worktree_cleanup_incomplete` before the
+reset changes the task, naming what is left; the remedy is the
+`git worktree remove --force`, `prune` and `list` line for the real dev tree
+and path. `reset.sh --force` and `POST /operations/reset` both reach it
+through `reset_item`. Declared `BLOCK-WORTHY` inline: resetting over a
+worktree still registered would report a cleanup that did not happen and
+leave the feature branch pinned. Inventory: a `raise`, not a `sys.exit`;
+`reset.sh` exits 1 on it.
 
 `team/pgai_agent_kanban/ops/projects.py` carries five markers. Two are in
 `remove_project`'s Active-RC guard, the one function `remove-project.sh`
@@ -1310,8 +1551,19 @@ to notice a partial environment. This is a distinct site from rollup row 2
 (the `source lib/env_bootstrap.sh || exit 1` callers use to invoke this
 prelude in the first place) — row 2 covers the prelude being unreachable;
 this marker covers an optional file the prelude itself sources going bad.
-`env_bootstrap.sh` is not on `_CENSUS_BASH_FILES`, and this site is a
-function `return`, not a script-terminating `exit`, so this entry is
+A second marker, `# CENSUS-ANCHOR: env-bootstrap-root-unset-01`, sits
+directly above the `return 1` taken when no root resolves from any source
+(no `--kanban-root`, neither root variable, no shell-env exporting one) and
+the caller did not ask for `--help`: one dual-channel block
+(`env_bootstrap.kanban_root_unset`) whose remedy re-runs the same command
+with `PGAI_AGENT_KANBAN_ROOT_PATH` set to the derived root when that is an
+install (it holds `kanban.cfg` and `VERSION`), else with `--kanban-root`
+naming the default install location, recorded into no project's refusal
+ledger. Declared `BLOCK-WORTHY` inline: with no
+root there is no kanban state to act on, and guessing one could act on the
+wrong install.
+`env_bootstrap.sh` is not on `_CENSUS_BASH_FILES`, and these sites are
+function-level `return`s, not script-terminating `exit`s, so this entry is
 inventory in the same sense as `wake_task_transition.sh`'s
 `atomic-transition-01` above: it records where the refusal lives and its
 declared class, and the lint does not scan this file or this refusal shape
@@ -1434,6 +1686,13 @@ these two entries are inventory in the same sense as the other markers in
 this file: they record where each refusal lives and its declared class,
 and the lint does not scan this file today.
 
+`discovery-steps-tag-check-undefined-01` in `discovery_compute_next_patch`
+(`discovery_steps.sh`) refuses with `discovery.tag-check-undefined` when the
+release-tag check `_disc_git_tag_exists` is not defined, rather than
+treating every candidate patch slot as untagged. It is declared
+`BLOCK-WORTHY` inline: answering without the tag check could hand out a
+version that is already released.
+
 `team/pgai_agent_kanban/task_status.py` carries two markers of its own —
 `# CENSUS-ANCHOR: task-status-invalid-state-01` directly above the `raise
 TaskStatusError(...)` in `validate_state` that refuses a `--state` value
@@ -1531,6 +1790,25 @@ found and the sweep carries on; the remedy shows what the worktree holds
 is on the lint's default lists, so the entries are inventory in the same
 sense as the markers above.
 
+`team/scripts/lib/overwatch-checks/check-orphan-rc-branches.sh` carries
+`# CENSUS-ANCHOR: orphan-rc-branches-tip-moved-01` (key
+`overwatch.orphan_rc_branch_tip_moved`): the orphan-RC-branch check keeps a
+branch whose tip is no longer the commit it proved released, whether the
+move is seen when the tip is re-read under the repo lock or when the delete
+pinned to the proven commit refuses. Declared `CONVERT` inline: the branch
+is kept exactly as found and the next sweep proves its new tip; the remedy
+shows where the branch points now (`git -C <the dev tree> for-each-ref
+refs/heads/<the branch>`, interpolated). The same file carries
+`# CENSUS-ANCHOR: orphan-rc-branches-remote-kept-01` (key
+`overwatch.orphan_rc_remote_branch_kept`): for a project that pushes, the
+remote delete is leased on the proven commit, and a remote branch the lease
+finds at another commit is kept. Declared `CONVERT` inline: the remote branch
+is left exactly as found, the local delete stands, and one operator-inbox
+entry names the branch; the remedy shows the remote tip (`git -C <the dev
+tree> ls-remote <the remote> refs/heads/<the branch>`, interpolated). The
+file is not on the lint's default lists, so the entries are inventory in the
+same sense as the markers above.
+
 `team/scripts/lib/wake_driver.sh` carries a marker,
 `# CENSUS-ANCHOR: wake-driver-systemic-block-01`, directly above the
 `pgai_emit_error_contract` call (key `wake.dispatch_held_systemic_block`)
@@ -1550,6 +1828,27 @@ task-local block never holds it. Its remedy prints the blockers and Block
 Records of the tasks behind the hold. `wake_driver.sh` is not on
 `_CENSUS_BASH_FILES`, so the entry is inventory: it records where the hold
 lives and its declared class.
+
+`team/scripts/lib/wake_dispatch_gates.sh` carries a marker,
+`# CENSUS-ANCHOR: wake-dispatch-gates-model-preflight-01`, directly above
+the `pgai_emit_error_contract` call (key `wake.model_preflight_failed`) in
+`_wd_refuse_model_preflight`, which every dispatch site of a wake chain
+reaches through `wd_model_preflight_or_refuse` when the provider's model
+preflight fails: the chain's own start, the idle pass and the
+post-discovery dispatch. Declared `BLOCK-WORTHY` in an inline comment: a
+model the provider refuses fails every task dispatched on it, so the role
+dispatches nothing for the project until the preflight passes. The queue is
+left untouched, the message and remedy name the model and its
+`[models.<provider>] <role>` key in `kanban.cfg`, and one operator-inbox
+entry per project, role and model stays open (`--once`). A failure the
+provider reports as its CLI unable to run (not installed, printing nothing,
+not logged in) is refused the same way, but its message, remedy and entry
+name installing or logging in to that CLI, not the model. A failure the
+provider reports as its CLI too old for the model (row 68) is refused the
+same way, but its log line, message, remedy and entry name updating that CLI
+(`claude update`), never the model or `kanban.cfg`. A failure the
+provider reports as a usage or rate limit writes neither. The file is not on
+`_CENSUS_BASH_FILES`, so the entry is inventory.
 
 `team/pgai_agent_kanban/overwatch/block_storm.py` carries one marker,
 `# CENSUS-ANCHOR: block-storm-config-01`, directly above the single
@@ -1707,14 +2006,18 @@ marker above.
 sites. `archive-move-destination-exists-01` (`archive.destination_exists`)
 refuses a move whose destination already exists, leaving both copies as
 they are. `archive-run-lock-busy-01` (`archive.repo_lock_busy`) is the
-skip when a process outside the run's own wake chain holds the project's
-repo lock: nothing moves and the holder's four provenance fields are named.
+skip when the project's repo lock is held by a recorded holder that is not
+the run's own process or one of its ancestors: nothing moves and the
+holder's four provenance fields are named.
 Who reaches it depends on the caller. Release finalize's Step 16c asks the
 run to accept its chain's hold (`--accept-chain-lock`), so a lock whose
 recorded holder pid is the run's own process or one of its ancestors -- the
 wake chain CM ships from -- is worked under and never reaches this site;
-Step 16c skips here only when another writer holds the lock, or when the
-run cannot read its own process ancestry. `scripts/archive.sh` and
+Step 16c skips here when another writer holds the lock, when the run
+cannot read its own process ancestry, or when the release was started
+outside its own chain's process tree (its chain's pid is then not an
+ancestor); its warning names the recorded holder and claims nothing about
+where it is. `scripts/archive.sh` and
 `POST /operations/archive` do not ask, so any other holder, a wake chain
 included, skips them here. `archive-run-failed-01`
 (`archive.run_failed`) is the report of a run stopped at a failing item.
@@ -1787,11 +2090,12 @@ checks it is writable and re-runs the same import. The script is not on the
 lint's bash scan list; the entries are inventory in the same sense as the
 markers above.
 
-`team/scripts/cleanup/cleanup.sh` carries three path guards, each declared
+`team/scripts/cleanup/cleanup.sh` carries two path guards, each declared
 `BLOCK-WORTHY` inline and each refusing dual-channel with exit 1 before any
-step runs. `cleanup-root-mismatch-01` (`cleanup.root_mismatch`) refuses when
-`KANBAN_ROOT` and `PGAI_AGENT_KANBAN_ROOT_PATH` name different roots: the
-deleting steps would act on a root neither variable unambiguously named.
+step runs. A `KANBAN_ROOT` that differs from `PGAI_AGENT_KANBAN_ROOT_PATH`
+is not one of them: the shared prelude (`env_bootstrap.sh`) decides between
+the two by its stated order and points both at the winner, so every step
+acts on one root.
 `cleanup-project-root-export-mismatch-01`
 (`cleanup.project_root_export_mismatch`) refuses an exported
 `PGAI_PROJECT_ROOT` that does not match the reconciled project root, which
@@ -1806,22 +2110,68 @@ are `WORKING` and must survive, so a tasks directory the caller did not
 sandbox could let a live agent's worktree be purged. The inline comment
 carries that justification.
 
+`team/scripts/lib/python_version_guard.sh` carries a second marker,
+`python-version-guard-02`, in `pgai_python_command_check`, which
+`team/scripts/lib/pp_run_ops.sh` runs before every module in both its entry
+styles: a python3 on PATH older than 3.12 prints the three-line block (error
+key `python_version_guard.too_old`, a message naming that python3's path and
+version and the module that did not run, a remedy making a 3.12 virtualenv
+whose python3 leads PATH) and returns 1 without importing any kanban module,
+so an operator verb refuses rather than tracebacks. Declared `BLOCK-WORTHY`
+inline: the module would fail on import part-way through. It records into no
+refusal ledger, because the ledger itself runs through `pp_run_ops` on the
+same interpreter.
+
+Its Python twin, `python-floor-too-old-01` in
+`team/pgai_agent_kanban/lib/python_floor.py`'s `require_python`, is what a
+Python script run directly calls before its other imports
+(`team/pm-agent/pm_materialize.py` does): an interpreter older than 3.12
+prints the same `python_version_guard.too_old` block -- the message naming
+the interpreter's path, its version and the program, the remedy re-running
+the same command line under the newest python3.N (N >= 12) on PATH -- and
+exits 1 instead of an import traceback. Declared `BLOCK-WORTHY` inline: the
+program cannot start on that interpreter.
+
+A fourth marker, `cleanup-python-version-01`, sits above the `exit 1` taken
+when the python3 on PATH is older than 3.12 (the wake's own check,
+`python_version_guard.sh`): it prints the FATAL line, then the dual-channel
+refusal (`python_version_guard.too_old`), and writes an operator-inbox
+entry, before the first Python call and before any step runs. Declared `BLOCK-WORTHY` inline: every step reads
+state through package Python, and an older interpreter would fail each one
+part-way through a deleting run. The script sources the root's `shell-env`
+before the check, even when cron presets the root, so the python3 checked is
+the one `shell-env` puts first on PATH, else the one the crontab PATH line
+reaches first, which `install-crontab.sh` leads with the folder of a 3.12+
+interpreter.
+
+A fifth marker, `cleanup-root-unresolved-01`, sits on the
+`source lib/env_bootstrap.sh || exit 1` prelude: the env-bootstrap source
+abort of rollup row 2, declared `BLOCK-WORTHY` inline; the prelude prints its
+own refusal, so the site prints none. A sixth,
+`cleanup-archive-dir-not-writable-01` (`cleanup.archive_dir_not_writable`,
+exit 1), refuses a non-dry run whose briefs archive directory exists but is
+not writable: after its `ERROR: archive directory not writable` line it
+prints the dual-channel block, whose remedy shows the directory's owner and
+mode and makes it writable, and stops before Step 0. Declared `BLOCK-WORTHY`
+inline: Step 5 would fail part-way through moving briefs.
+
 `cleanup.sh` has no refusal for a missing project. With neither
 `--project` nor `PGAI_PROJECT_NAME`, it re-invokes itself once per project
 registered in `projects.cfg`. Each per-project run prints its own refusals.
 The loop only records which project failed and returns the first failing
-run's exit status, so it adds no refusal site. The script is not on the lint's bash scan list;
-the three entries are inventory in the same sense as the markers above.
+run's exit status, so it adds no refusal site. The script is on the lint's
+default scan (`_CENSUS_BASH_GLOBS` takes `team/scripts/cleanup/` whole), so
+the six entries are lint-consumed, not inventory.
 
-`team/scripts/cleanup/cleanup_logs.sh` carries two markers. The first,
+`team/scripts/cleanup/cleanup_logs.sh` carries six markers. The first,
 `# CENSUS-ANCHOR: cleanup-logs-unknown-argument-01`, sits directly above the
 exit that refuses an argument the script does not define
 (`cleanup_logs.unknown_argument`, exit 2, naming the argument and the
 accepted `--dry-run` and `--help`, with a `--dry-run` remedy). Declared
 `BLOCK-WORTHY` in an inline comment: an unknown argument may be an
 operator expecting a narrower or safer run than the default prune, so it
-is refused before anything is deleted rather than ignored. Inventory in
-the same sense as the `cleanup.sh` markers above.
+is refused before anything is deleted rather than ignored. Lint-consumed,
+like the `cleanup.sh` markers above.
 
 The second, `# CENSUS-ANCHOR: cleanup-logs-log-dir-not-found-01`, sits
 directly above the exit that refuses a run whose `$KANBAN_ROOT/logs/agents`
@@ -1833,15 +2183,52 @@ the wake scripts never logged to, so the run refuses rather than reporting
 "pruned 0" for a root it was never pointed at. Nothing is deleted. The
 remedy is runnable for both causes: when `KANBAN_ROOT` is the default root,
 `mkdir -p` of the log directory followed by a `--dry-run` preview; otherwise
-a `--dry-run` preview with `KANBAN_ROOT` set to the default root. The script
-is not on the lint's bash scan list; pass `--bash-dirs team/scripts/cleanup`
-to check it.
+a `--dry-run` preview with `KANBAN_ROOT` set to the default root.
+
+The third, `# CENSUS-ANCHOR: cleanup-logs-python-version-01`, sits above the
+`exit 1` taken after argument parsing when the python3 on PATH is older than
+3.12: the same refusal `python_version_guard.sh` gives the wake and the
+sweep (the FATAL line, then the dual-channel refusal, and an
+operator-inbox entry), before anything is deleted. Declared `BLOCK-WORTHY` inline: a
+crontab PATH line that reaches an older python3 runs every kanban job on it
+on the wrong interpreter, and this job's log says so too.
+
+The fourth, `# CENSUS-ANCHOR: cleanup-logs-temp-purge-failed-01`, sits above
+the `exit 1` taken after the log prune when the temp purge it runs
+(`cleanup.sh --temp-only`) exits non-zero (`cleanup_logs.temp_purge_failed`,
+naming that exit status, with a `cleanup.sh --temp-only --dry-run` remedy).
+Declared `BLOCK-WORTHY` inline: the purge printed its own refusal above, and
+the job's exit status carries it so its cron log shows a failed run. The
+prune before it already ran.
+
+The fifth, `# CENSUS-ANCHOR: cleanup-logs-log-bounds-failed-01`, sits above
+the `exit 1` taken after the temp purge when the log bounds
+(`pgai_agent_kanban.cleanup.log_rotate`, run between the prune and the
+purge) exited non-zero (`cleanup_logs.log_bounds_failed`, naming that exit
+status, with a `cleanup_logs.sh --dry-run` remedy): a cron-log rename or a
+batch-log deletion failed, each named on a WARNING line above, or the module
+could not run. Declared `BLOCK-WORTHY` inline: the logs stay unbounded, so
+the job's cron log shows a failed run; the prune and the temp purge still
+ran.
+
+The sixth, `# CENSUS-ANCHOR: cleanup-logs-root-unresolved-01`, sits on the
+`source lib/env_bootstrap.sh || exit 1` prelude: the env-bootstrap source
+abort of rollup row 2, declared `BLOCK-WORTHY` inline; the prelude prints its
+own refusal before anything is deleted. The script is on the lint's default
+scan, like every `team/scripts/cleanup/*.sh` file.
+
+`team/scripts/cleanup/test-cleanup.sh` carries one marker,
+`test-cleanup-root-unresolved-01`, on the same prelude, declared
+`BLOCK-WORTHY` inline: with no root there are no wake locks to check, and the
+prelude prints its own refusal.
 
 `team/scripts/lib/cm/release_archive.sh`, release finalize's post-release
-archive step, adds no refusal site. Whatever the archive run returns, the
-step narrates it on a `[Step 16c]` line and returns 0, so the release's exit
-status is unchanged. The refusals it can surface are the archive's own
-sites listed above. Its `--accept-chain-lock` request adds none either:
+archive step, adds one CONVERT site, `release-archive-refused-01`: the
+`[Step 16c] WARNING` line it prints when the archive refuses (exit 1).
+Whatever the archive run returns, the step narrates it on a `[Step 16c]`
+line and returns 0, so the release's exit status is unchanged. The refusals
+it can surface are the archive's own sites listed above. Its
+`--accept-chain-lock` request adds none:
 working under the wake chain's own hold is the path that avoids
 `archive-run-lock-busy-01`, not a new refusal, and a lock held by any
 other writer still reaches that site unchanged in class.
@@ -2010,8 +2397,29 @@ nothing is swept and nothing is written. Unlike the pure operator-CLI utilities,
 line is also driven by the loop itself -- the on-BLOCK nudge runs
 `overwatch-sweep.sh --only block-triage --lock-wait 60` -- which is why the
 sites are inventoried rather than left as unmarked usage errors.
+A fifth marker, `overwatch-sweep-python-version-01`, sits above the `exit 1`
+taken when the python3 on PATH is older than 3.12 (the wake's own check,
+`python_version_guard.sh`): it prints the FATAL line, then the dual-channel
+refusal, and writes an operator-inbox entry; no check runs.
+A sixth, `overwatch-sweep-registry-unparseable-01`, sits above the `exit 1`
+taken when `projects.cfg` exists but is not a readable file, or has content
+from which no project can be read; a missing `projects.cfg`, or one holding
+only comments and blank lines, is no refusal: one line naming
+`scripts/create-project.sh`, exit 0.
 `overwatch-sweep.sh` is not on `_CENSUS_BASH_FILES`, so these entries are
 inventory in the same sense as the rest of this section.
+
+`team/scripts/overwatch-revert.sh` carries two markers, both refusals of a
+live revert that restore nothing. `overwatch-revert-lock-busy-01`
+(`overwatch_revert.repo_lock_busy`) refuses while another holder has the
+project's repo lock, since a wake chain or an OVERWATCH fix may be writing
+the files the revert would copy over. `overwatch-revert-changed-since-01`
+(`overwatch_revert.changed_since_firing`) refuses when a target was written
+after the firing, or an inbox entry the firing added has been answered or
+closed since, naming each; the remedy re-runs the revert with `--force`.
+Both are declared `BLOCK-WORTHY` inline: restoring over later work destroys
+it. Both return 2 to `main`, which exits 2; the script is not on
+`_CENSUS_BASH_FILES`, so these entries are inventory.
 
 `team/scripts/harness/strangers-path-check.sh` carries one marker of its
 own, `strangers-path-check-stage-failed-01`, directly above the final
@@ -2045,17 +2453,18 @@ check it with `--bash-dirs team/scripts`.
 
 `team/scripts/lib/container_tier.sh` carries one marker,
 `container-tier-unknown-image-01`, directly above the `exit` of
-`container_tier_select_images`: the image-selection step the four
+`container_tier_select_images`: the image-selection step the
 container-tier harnesses (`run-cold-build-tests.sh`,
-`run-three-host-matrix.sh`, `harness/strangers-path-check.sh`,
-`deep-verify.sh`) run before their first engine command. It refuses with
+`run-three-host-matrix.sh`, `harness/strangers-path-check.sh`) run before
+their first engine command. It refuses with
 the stable key `container_tier.unknown_image` and exit 3 when `--image`
 (or `kanban.cfg [release] container_images`) names an image
-`team/config/container-images.txt` does not declare. Declared
-`BLOCK-WORTHY` inline: an invariant by design -- the manifest is the one
-declared list of images the tier builds, so an undeclared name is never
-guessed at; nothing is built, pulled or started, and the remedy is the
-same command with `--image all`. The operator-only check in
+`team/config/container-images.txt` does not declare and no
+`docker/<flavor>/Dockerfile` provides; the message lists the declared
+images and the other buildable flavors. Declared `BLOCK-WORTHY` inline: an
+invariant by design -- the tier builds a declared flavor or one with its
+own Dockerfile, so any other name is never guessed at; nothing is built,
+pulled or started, and the remedy is the same command with `--image all`. The operator-only check in
 `container_tier_require_operator` is not a refusal site: an unauthorized
 call (no `PGAI_CONTAINER_TIER=1` or `--operator-approved`, or any call
 inside an agent wake) prints one `SKIPPED` line keyed
@@ -2071,7 +2480,7 @@ missing or second FLAVOR, an `--engine` other than docker or podman, or a
 malformed `--tag`), `docker-build-unknown-flavor-01`
 (`docker_build.unknown_flavor`, exit 2: no `docker/<flavor>/Dockerfile`; the
 message lists the valid flavors and the remedy is a `--dry-run` of the first
-one), `docker-build-cli-pins-unreadable-01`
+one `team/config/container-images.txt` declares), `docker-build-cli-pins-unreadable-01`
 (`docker_build.cli_pins_unreadable`, exit 1: `docker/cli-versions.env` cannot
 supply both pinned versions, so the build is refused rather than run
 unpinned), and `docker-build-engine-not-found-01`
@@ -2080,13 +2489,74 @@ checked only after the operator-only gate). An unauthorized build is the
 container tier's `SKIPPED` narration above, not a refusal. `docker/` is not
 on `_CENSUS_BASH_FILES`; check it with `--bash-dirs docker`.
 
+`team/scripts/cleanup/purge-old-files.sh` (installed as
+`scripts/cleanup/purge-old-files.sh`) takes its root through the shared
+prelude and carries nine markers of its own, each declared `BLOCK-WORTHY`
+inline and each exiting 1 before anything is deleted.
+`purge-old-files-root-unresolved-01` sits on the
+`source lib/env_bootstrap.sh || exit 1` prelude, which prints its own
+refusal. `purge-old-files-root-missing-01`
+(`purge_old_files.kanban_root_missing`, exit 1): the resolved root is not a
+directory, so nothing is read or deleted; the remedy re-runs the script with
+`--kanban-root`. Declared `BLOCK-WORTHY` inline: guessing another root could
+delete from the wrong install. `purge-old-files-python-version-01` (exit 1)
+sits above the exit taken when the python3 on PATH is older than 3.12: the
+shared guard prints its FATAL line and the `python_version_guard.too_old`
+refusal before anything is listed. Declared `BLOCK-WORTHY` inline: the
+helpers read closed and task states through package Python, so a run on an
+older interpreter would list and delete on a partial picture. The rest each
+keep their `ERROR:` lines and add the dual-channel block:
+`purge-old-files-helper-missing-01` (`purge_old_files.helper_missing`:
+`lib/purge-helpers.sh` is absent), `purge-old-files-verbose-with-quiet-01`
+(`purge_old_files.verbose_with_quiet`: both output modes were given),
+`purge-old-files-project-not-found-01` (`purge_old_files.project_not_found`:
+`--project` names no project directory; purging every project instead would
+exceed the request), `purge-old-files-projects-dir-missing-01`
+(`purge_old_files.projects_dir_missing`: the root has no `projects/`),
+`purge-old-files-archive-staging-failed-01`
+(`purge_old_files.archive_staging_failed`) and
+`purge-old-files-archive-tar-failed-01` (`purge_old_files.archive_tar_failed`):
+under `--archive` the tarball every deletion depends on could not be built,
+so pass 2 never runs. The script is on the lint's default scan through
+`_CENSUS_BASH_GLOBS`, like every `team/scripts/cleanup/*.sh` file.
+
+`team/scripts/lib/metrics_aggregator.py` (`metrics-aggregator-no-root-01`)
+and `team/pm-agent/aggregate_tokens.py` (`aggregate-tokens-no-root-01`) each
+end a run named no kanban root -- no `--kanban-root`, neither root variable
+-- with one usage line naming `--kanban-root` and exit 2, rather than a
+traceback. Both are declared `BLOCK-WORTHY` inline: there is no task data to
+read and nowhere to write a rollup. The line is argparse's own usage-error
+shape (`<prog>: error: ...`), built by `pgai_agent_kanban.env.no_root_line`,
+not the three-line emitter block. `team/pm-agent/pm_status.py`
+(`pm-status-no-root-01`) ends the same way, its line naming `--team-root`,
+its own root flag: with no `--team-root`, neither root variable and (without
+`--project`) no `PGAI_PROJECT_ROOT` there is no tasks directory to read.
+
+`docker/entrypoint.sh` (repository only; every Dockerfile copies it to
+`/entrypoint.sh`) carries four markers, each declared `BLOCK-WORTHY` inline
+(an invariant by design: the launcher's mount contract) and each firing at
+container startup before any shell starts. Each exits 1, prints its block
+through the shared emitter with a remedy run on the host, and records into no
+project's refusal ledger, because no project is resolved yet:
+`entrypoint-kanban-root-01` (`entrypoint.kanban_root_missing`:
+`PGAI_AGENT_KANBAN_ROOT_PATH` is unset or names no directory),
+`entrypoint-kanban-root-access-01` (`entrypoint.kanban_root_access_denied`:
+the root exists but this user cannot read, write or search it, or cannot
+search a folder above it; the message names both numeric ids),
+`entrypoint-home-01` (`entrypoint.home_missing`: `HOME` is unset or names no
+directory), and `entrypoint-install-root-01` (one site, two keys:
+`entrypoint.root_is_checkout` when the mounted root has `team/scripts/` but no
+`scripts/pseudocron.py`, `entrypoint.root_not_install` when it has neither).
+`docker/` is not on `_CENSUS_BASH_FILES`; check it with `--bash-dirs docker`.
+
 `team/scripts/container-up.sh` (installed as `scripts/container-up.sh`)
-carries seven markers, each declared `BLOCK-WORTHY` inline. Every one fires
+carries six markers, each declared `BLOCK-WORTHY` inline. Every one fires
 after the operator-only gate (an unauthorized or in-wake call is the
 container tier's `SKIPPED` narration, not a refusal), and none writes or
 removes a HALT file: `container-up-usage-01` (`container_up.usage`, exit 2:
-an unknown argument, a missing value, `--image` in place of `--image-tag`, or
-a `--heartbeat-timeout` that is not whole seconds);
+an unknown argument, a missing value, `--image` in place of `--image-tag`,
+`--flavor` together with `--image-tag`, or a `--heartbeat-timeout` that is
+not whole seconds);
 `container-up-host-cron-01` (`container_up.host_cron_wake_lines`, exit 1,
 before any engine call: the invoking user's crontab carries a kanban wake
 line, so cron already drives the board -- cron XOR pseudocron, no override
@@ -2095,16 +2565,88 @@ wake lines); `container-up-crontab-check-01`
 (`container_up.crontab_check_failed`, exit 1: the wake-line check itself
 could not run, so a second scheduler cannot be ruled out);
 `container-up-engine-not-found-01` (`container_up.engine_not_found`, exit 1);
-`container-up-image-missing-01` (`container_up.image_missing`, exit 1: the
-image is not in the engine's store; the script never builds or pulls, and
-the remedy is a `docker/build.sh` command); `container-up-engine-failed-01`
+`container-up-engine-failed-01`
 (`container_up.engine_failed`, exit 1: a state query, process listing,
 `rm`, `run` or scheduler start failed, or the container exited right after
 its run, naming the engine's own error); and
 `container-up-heartbeat-unconfirmed-01`
 (`container_up.heartbeat_unconfirmed`, exit 1: no heartbeat within
 `--heartbeat-timeout`; the container and scheduler are left running and "up"
-is not claimed). Check it with `--bash-dirs team/scripts`.
+is not claimed). Check it with `--bash-dirs team/scripts`. Its image
+refusals (`container_up.image_missing`, `container_up.image_not_buildable`,
+`container_up.build_failed`) fire in `lib/container_image_ensure.sh`, below.
+
+`team/scripts/lib/container_image_ensure.sh` (installed as
+`scripts/lib/container_image_ensure.sh`) carries six markers, each declared
+`BLOCK-WORTHY` inline, five in `container_image_ensure` -- the image step of
+every command that starts the kanban container, run only when a container is
+about to be started -- and one in `container_image_require_kanban`, which
+that step and the commands that exec into a running container share. Each key is the calling command's prefix (`container_up`,
+`container_shell`) plus the name below, and none writes or removes a HALT file:
+`container-image-ensure-missing-01` and `container-image-ensure-missing-02`
+(`.image_missing`, exit 1, without `--build` or `--rebuild`: the image is not
+in the engine's store and nothing is built or pulled; for
+`pgai-kanban:latest` or a flavor tag the remedy is the same command with
+`--build`, for another `pgai-kanban` tag it builds the first declared flavor
+with `scripts/container-build.sh` and tags that image with the name asked
+for, and for an image that is not a `pgai-kanban` name it is
+`scripts/container-build.sh` with the first declared flavor);
+`container-image-ensure-not-buildable-01` (`.image_not_buildable`, exit 1:
+`--build` on a missing image, or `--rebuild` on any image, that is not a
+`pgai-kanban` name; nothing is built or pulled); and
+`container-image-ensure-build-failed-01` (`.build_failed`, exit 1:
+`scripts/container-build.sh` failed under `--build` or `--rebuild`, so
+nothing is started; the message names the flavor and the remedy re-runs that
+build); `container-image-ensure-missing-03` (`.image_missing`, exit 1:
+`scripts/container-build.sh` exited 0 but the image is still not in the
+store, so no "built" line is printed and nothing is started; the remedy
+re-runs that build); and `container-image-ensure-not-kanban-01`
+(`.not_kanban_image`, exit 1: the image about to be run, or the image of the
+running container about to be exec'd into, does not configure the entrypoint
+`["/entrypoint.sh"]` every flavor's Dockerfile sets; nothing is started or
+exec'd, and the remedy is `scripts/container-up.sh --flavor FLAVOR --build`
+for the flavor whose Dockerfile is built on that image, else the first
+declared flavor, preceded by `scripts/container-down.sh` for a running
+container). Check it with `--bash-dirs team/scripts/lib`.
+
+`team/scripts/lib/container_mounts.sh` (installed as
+`scripts/lib/container_mounts.sh`) carries one marker, declared
+`BLOCK-WORTHY` inline: `container-mounts-temp-root-01`
+(`container_mounts.temp_root_unavailable`, return 1, which
+`container-up.sh` and `container-shell.sh` turn into exit 1 before any
+engine call: the kanban temp root the root resolves is not a directory and
+could not be created, so it cannot be bind-mounted and nothing is started;
+the remedy exports `PGAI_AGENT_KANBAN_TEMP_DIR` naming the first of
+`~/.cache/pgai_kanban_tmp` and `~/pgai_kanban_tmp` this user can create or
+use; when neither is usable it exports a new private directory made by
+`mktemp -d` under `${TMPDIR:-/tmp}` if that is writable, and otherwise lists
+the home and `${TMPDIR:-/tmp}` with `ls -ld` and asks for a directory this
+user can write to be exported, naming no path as creatable; each form says to
+run the launcher again from the same shell).
+Check it with `--bash-dirs team/scripts/lib`.
+
+`team/scripts/container-build.sh` (installed as `scripts/container-build.sh`)
+carries six markers, each declared `BLOCK-WORTHY` inline. Every one but the
+usage refusal fires after the operator-only gate (an in-wake call is the
+container tier's `SKIPPED` narration, not a refusal; `--dry-run` runs
+anywhere and starts no engine command), and none writes or removes a HALT
+file: `container-build-usage-01` (`container_build.usage`, exit 2: an unknown
+option, a missing or malformed value, `--image`, nothing to build, or
+`--list` combined with a build); `container-build-no-checkout-01`
+(`container_build.no_checkout`, exit 1: no checkout resolved from
+`--dev-tree`, `PGAI_DEV_TREE_PATH` or kanban.cfg `[paths] dev_tree_path`, or
+it holds no `docker/build.sh`; the remedy is the same command with
+`--dev-tree` and an example path); `container-build-unknown-flavor-01`
+(`container_build.unknown_flavor`, exit 2: a named or `--latest` flavor the
+checkout has no `docker/<flavor>/Dockerfile` for; the remedy is the command
+with `--list`); `container-build-engine-not-found-01`
+(`container_build.engine_not_found`, exit 1);
+`container-build-engine-failed-01` (`container_build.engine_failed`, exit 1:
+the image listing `--list` reads failed); and
+`container-build-build-failed-01` (`container_build.build_failed`, exit 1,
+after every requested flavor was attempted: one or more failed to build, or
+the default tag could not be set as asked; the remedy rebuilds just the
+failed flavors). Check it with `--bash-dirs team/scripts`.
 
 `team/scripts/container-down.sh` (installed as `scripts/container-down.sh`)
 carries five markers, each declared `BLOCK-WORTHY` inline. Every one fires
@@ -2149,6 +2691,27 @@ running" there would be a guess); and `container-status-report-failed-01`
 (`container_status.report_failed`, exit 1: the lifecycle module could not
 assemble the report). Check it with `--bash-dirs team/scripts`.
 
+`team/scripts/container-shell.sh` (installed as `scripts/container-shell.sh`)
+carries three markers, each declared `BLOCK-WORTHY` inline:
+`container-shell-usage-01` (`container_shell.usage`, exit 2, before any
+engine call: `--flavor` given with `--image-tag`, or a `--flavor` value that
+is not a flavor name; the remedy is `--help`);
+`container-shell-engine-failed-01` (`container_shell.engine_failed`, exit 1:
+the state query for the managed container failed with anything other than "no
+such container", naming the engine's own error, so attaching versus starting a
+temporary container cannot be decided); and `container-shell-new-required-01`
+(`container_shell.new_required`, exit 2: `--image-tag`, `--flavor`,
+`--build`, `--rebuild` or `--mount` given without `--new` while the managed
+container runs -- each only applies to a new container; nothing is built or
+started, and the remedy is the same command with `--new`). Neither of the
+last two fires under `--new`, which skips the managed-container lookup, and a
+managed container that is absent or stopped is not refused: a temporary
+container starts. Before a temporary container's run, its image refusals
+(`container_shell.image_missing`, `container_shell.image_not_buildable`,
+`container_shell.build_failed`) fire in `lib/container_image_ensure.sh`,
+above; without `--build` the missing image's remedy is the same command with
+`--build`. Check it with `--bash-dirs team/scripts`.
+
 `team/scripts/lib/project_paths.sh` carries a further marker of its own,
 `# CENSUS-ANCHOR: overwatch-resolve-invalid-01`, directly above the
 `return 1` in `pp_overwatch_resolve` that refuses when the `[release]
@@ -2189,6 +2752,36 @@ treats the refusal as a safety refusal that leaves the task unchanged and
 logs it — so it never stops a wake or a release. Absence is not a fault:
 it resolves to the shipped default, `true`. Inventory in the same sense as
 the file's other markers.
+
+`team/scripts/lib/projects.sh` carries one marker,
+`# CENSUS-ANCHOR: projects-kanban-root-unset-01`, directly above the
+`return 1` in `projects_kanban_root_into`, the one reader of the kanban root
+the projects registry, the OVERWATCH configuration readers
+(`overwatch_kanban_root_into` in `overwatch_config.sh`) and the
+block-triage, blocked-tasks and empty-files checks share. It refuses when
+neither `KANBAN_ROOT` nor `PGAI_AGENT_KANBAN_ROOT_PATH` is set (key
+`projects.kanban_root_unset`, its message prefixed with the caller's label),
+and its remedy exports the root of the install the library sits in.
+Declared `BLOCK-WORTHY` inline: with no root named there is no projects.cfg
+to read or write, and any guessed path would act on another install. It
+writes nothing and never creates a directory. `projects.sh` is not on
+`_CENSUS_BASH_FILES`, so the entry is reconciled by the reverse
+locator-resolution check.
+
+`team/scripts/lib/wake_entry.sh` carries a second marker,
+`# CENSUS-ANCHOR: wake-entry-kanban-root-unset-01`, directly above the
+`exit 1` that ends a provider wake shim started with
+`PGAI_AGENT_KANBAN_ROOT_PATH` unset (key `wake_entry.kanban_root_unset`).
+`wake-batch.sh` exports that variable through `env_bootstrap.sh` before it
+runs the shim, and a shim run by hand reads it from the `shell-env` of the
+install it sits in, so the refusal fires only when neither names a root; its remedy
+re-runs the shim with the variable set to the install the library sits in.
+`team/scripts/wake/harness.sh`, the integration-test wake provider, carries
+the same refusal under `# CENSUS-ANCHOR: wake-harness-kanban-root-unset-01`
+(key `wake_harness.kanban_root_unset`). Both are declared `BLOCK-WORTHY`
+inline: with no kanban root named there is no queue, lock or log to work
+in, and any guessed path would act on another install. Each starts nothing
+and writes nothing.
 
 `team/pgai_agent_kanban/api/routers/operations.py` carries a marker of its
 own, `# CENSUS-ANCHOR: operations-cancel-rc-confirm-01`, directly above the
@@ -2282,11 +2875,13 @@ locator-resolution check alone.
 
 One more API-layer refusal in the same file,
 `operations-container-image-unknown-01`, sits in `_unknown_image_refusal`,
-the image check `post_deep_verify` and `post_cold_build_now` run on the
+the image check `post_cold_build_now` runs on the
 body's optional `image` field before dispatch: a name
-`team/config/container-images.txt` does not declare is refused at HTTP 422
-with the dual-channel triple (`container_tier.unknown_image`, the harness's
-own key; a message naming the undeclared images and the declared list and
+`team/config/container-images.txt` does not declare and no
+`docker/<flavor>/Dockerfile` of the tree the kanban's deep-verify hook builds provides is
+refused at HTTP 422 with the dual-channel triple
+(`container_tier.unknown_image`, the harness's own key; a message naming the
+unknown images, the declared list and the other buildable flavors and
 saying nothing was built, pulled, started or spawned; and a runnable `curl`
 remedy re-sending the caller's body with `image` set to `"all"`), on a real
 call and a `dry_run` alike. Declared `BLOCK-WORTHY` inline: the same
@@ -2295,6 +2890,30 @@ invariant by design `lib/container_tier.sh`'s
 because a detached child's own refusal would reach only a log file the HTTP
 caller never reads. Inventory in the same sense as the entries above: a
 `return` in a file the missing-signal scan does not walk.
+
+Beside it, `operations-deep-verify-operator-approved-01` is
+`post_deep_verify`'s check on the body's optional `args` (the hook
+arguments): an entry that is `--operator-approved` (or
+`--operator-approved=<value>`) is refused at HTTP 422 with the dual-channel
+triple (`deep_verify.operator_approved_in_args`; a message saying no request
+field grants the container tier's operator authorization, which over HTTP is
+`PGAI_CONTAINER_TIER=1` in the API server's own environment, and that
+nothing was spawned; and a runnable `curl` remedy re-sending the caller's
+body without that entry, as a `dry_run`), on a real call and a `dry_run`
+alike. Declared `BLOCK-WORTHY` inline: an invariant by design -- the
+container tier is operator-only, and the kanban's deep-verify hook would
+read the word as that authorization. Inventory in the same sense as the
+entries above.
+
+After it, `operations-deep-verify-nul-arg-01` refuses an `args` entry holding
+a NUL character, which no process argument can carry, at HTTP 422 with the
+dual-channel triple (`deep_verify.nul_in_args`; a message naming each
+offending entry by position and its JSON-escaped value and saying nothing was
+spawned; and a runnable `curl` remedy re-sending the caller's body without
+those entries, as a `dry_run`), on a real call and a `dry_run` alike, so the
+detached spawn never fails after the response promised a run. Declared
+`BLOCK-WORTHY` inline, as its sibling refusals in the same route are.
+Inventory in the same sense as the entries above.
 
 Six more markers in `routers/operations.py` inventory the refusals a route
 that calls its `ops.write` function in process reproduces from its CLI
@@ -2440,10 +3059,10 @@ once carried an inline comment would either abort a batch mid-run with an
 arithmetic error or bound it by a number nobody chose — refusing before any
 task is selected is the earlier and louder of the two failures. The remedy
 is the `sed` edit (or the `export`, for an environment override) that
-restores the digits the value started with, else the key's default; when
-that default cannot be read either, the remedy removes the setting (the
-`sed` that deletes the line, or the `unset`) and never writes an empty
-value. Beside it, `# CENSUS-ANCHOR: config-loader-wake-default-01` sits
+restores the key's default, never the digits the value started with
+(`90m` is not 90 seconds); when that default cannot be read, the remedy
+removes the setting (the `sed` that deletes the line, or the `unset`) and
+never writes an empty value. Beside it, `# CENSUS-ANCHOR: config-loader-wake-default-01` sits
 above the `return 1` that refuses a `[wake]` key whose default is read
 through an accessor (`max_runtime_seconds`, `max_task_seconds`) when
 neither the environment nor the cfg sets it and the accessor cannot run.
@@ -2586,7 +3205,7 @@ change is fixed in the same session, and never blocks an RC by itself --
 nothing in the release path reads either pre-merge exit file.
 
 `team/scripts/run-gated-suites.sh` runs both gated runners inside one
-`[testing] workers` budget and carries six anchors. Each refusal happens
+`[testing] workers` budget and carries eight anchors. Each refusal happens
 before either suite starts. `run-gated-suites-env-bootstrap-01`
 (`BLOCK-WORTHY`) is the same unreachable-bootstrap exit every runner
 carries. `run-gated-suites-testing-config-01` (`BLOCK-WORTHY`) follows a
@@ -2598,7 +3217,12 @@ beside it, verification cannot run. `run-gated-suites-out-dir-01`
 directory that cannot be written leaves the suites' exit codes and logs
 nowhere to land. `run-gated-suites-args-01` (key
 `run-gated-suites.unrecognized-argument`) and `run-gated-suites-args-02` (key
-`run-gated-suites.out-dir-missing`) are `AGENT-RESOLVABLE` argv refusals.
+`run-gated-suites.out-dir-missing`) are `AGENT-RESOLVABLE` argv refusals,
+as is `run-gated-suites-args-03` (key `run-gated-suites.detached-usage`): a
+`--start`, `--wait` or `--stop` line with a flag that form does not take.
+`run-gated-suites-detached-missing-01` (`BLOCK-WORTHY`, key
+`run-gated-suites.detached-runner-missing`): without `run-detached.sh` beside
+it, a run longer than one tool call can be neither started nor waited on.
 
 `team/scripts/api-server.sh` carries `# CENSUS-ANCHOR: api-server-stop-target-not-api-01`,
 directly above the `return 1` in `_signal_api_server_group` that refuses to
@@ -2620,6 +3244,18 @@ into exit 1, so the entry is inventory in the same sense as the
 reconciles the marker against this index.
 
 `team/scripts/api-server.sh` also carries
+`# CENSUS-ANCHOR: api-server-stop-other-install-01`, in the same helper,
+directly above the `return 1` that refuses an API server whose kanban root is
+not this install's. `start` puts the root on the server's command line
+(`--kanban-root`); an untracked port occupant is signalled only when that
+label names this root, and a pidfile pid only when it carries no label or
+this root's. Declared `BLOCK-WORTHY` inline and emitted under
+`api-server.stop.other_install_server`: two installs share the default port,
+and signalling the other's server stops something this script does not own.
+The message names the pid, the port, the root it found and the `[api] port`
+setting; the remedy starts this install's API on another port.
+
+`team/scripts/api-server.sh` also carries
 `# CENSUS-ANCHOR: api-server-port-unresolved-01`, directly above the `exit 1`
 that follows port resolution. Every subcommand takes the API port from
 `load_api_config` (`PGAI_API_PORT` if set, else `kanban.cfg [api] port`, else
@@ -2629,7 +3265,8 @@ probe or signal under the stable key `api-server.port.unresolved`, declared
 `BLOCK-WORTHY` inline: probing a guessed port would report a live server as
 not running, or stop another kanban's API server. The remedy is the resolver
 command itself, with the real kanban root and package root interpolated, so
-the operator sees the underlying error.
+the operator sees the underlying error. Each path in it is quoted with
+`printf '%q'`, so it runs as printed under a root that holds a space.
 
 `team/scripts/restamp-fixed-in.sh` and the module it drives,
 `team/pgai_agent_kanban/cm/fixed_in_restamp.py`, carry one marker each. The
@@ -2660,11 +3297,136 @@ autonomous loop never invokes this operator back-fill -- so both entries are
 inventory in the same sense as the rest of this section, reconciled by the
 reverse locator-resolution check.
 
+`team/pgai_agent_kanban/codegraph/builder.py` carries two markers. The
+first, `codegraph-builder-01`, sits above the one raise every code-graph build refusal
+goes through: a malformed project name (`codegraph_build.project_invalid`),
+a project with no directory (`codegraph_build.project_missing`), no checkout
+root given and none configured (`codegraph_build.root_unconfigured`), a
+relative configured root (`codegraph_build.root_relative`), a root that is
+not a directory (`codegraph_build.root_missing`), and a cache that would sit
+inside the checkout root (`codegraph_build.cache_inside_root`). It is
+`BLOCK-WORTHY`: each refusal comes before the first write, which would
+otherwise put a graph where it does not belong or write inside a checkout.
+The second, `codegraph-builder-02`, sits above the emitter of the module's
+cache-removal command line (`remove-root`, `sweep`), which exits 2 for a
+malformed project (`codegraph_build.project_invalid`) or no kanban root
+(`codegraph_build.kanban_root_unset`). It is `BLOCK-WORTHY`: it removes
+nothing, since no cache directory could be named for certain. The module is
+not on `_CENSUS_PYTHON_FILES`, so both entries are reconciled by the reverse
+locator-resolution check.
+
+`team/pgai_agent_kanban/codegraph/health.py` carries one marker,
+`codegraph-health-01`, above the emitter of the health check's command line,
+which exits 2 for a malformed project (`codegraph_build.project_invalid`), a
+project with no directory (`codegraph_build.project_missing`) or no kanban
+root (`codegraph_health.kanban_root_unset`). It is `BLOCK-WORTHY`: it checks
+and writes nothing, since there is no project whose graph it could record.
+A dev-tree root the builder refuses is not a refusal here: it is recorded as
+a `degraded` verdict. The module is not on `_CENSUS_PYTHON_FILES`, so the
+entry is reconciled by the reverse locator-resolution check.
+
+`team/pgai_agent_kanban/codegraph/census.py` carries four markers.
+`codegraph-config-01` and `codegraph-config-02` sit above the raises that
+refuse a `[codegraph] enabled` value other than `auto`, `true` or `false`
+(`codegraph_config.invalid_enabled`) and a `[codegraph] min_coverage_pct`
+value that is not a number from 0 to 100
+(`codegraph_config.invalid_min_coverage_pct`). Each names the value and the
+file, with a `sed` remedy scoped to the `[codegraph]` section that writes
+the default. Both are `CONVERT`: the refusal becomes the reason of an
+`unavailable` graph state, so the code graph is not offered for that
+project and nothing else stops. `codegraph-config-03` sits above the
+warning for a `[codegraph] map_budget_lines`, `pack_budget_lines` or
+`doc_list_budget_lines` value that is not a non-negative whole number
+(`codegraph_config.invalid_map_budget_lines`,
+`codegraph_config.invalid_pack_budget_lines`,
+`codegraph_config.invalid_doc_list_budget_lines`): one line carrying the key,
+the message naming the value and the file, and the same scoped `sed`
+remedy. It is `CONVERT`: the budget resolves to its default and the graph
+state is unaffected. `codegraph-config-04` sits above the warning for a
+`[codegraph] doc_links` value other than `true` or `false`, or a `doc_paths`
+or `doc_exclude` value with a blank entry or a pattern with an unclosed `[`
+(`codegraph_config.invalid_doc_links`, `codegraph_config.invalid_doc_paths`,
+`codegraph_config.invalid_doc_exclude`): one line in the same form, its
+remedy writing the key's default. It is `CONVERT`: the value resolves to its
+default and the graph state is unaffected. The module is not on
+`_CENSUS_PYTHON_FILES`, so all four entries are reconciled by the reverse
+locator-resolution check.
+
+`team/pgai_agent_kanban/codegraph/__main__.py` carries five markers. The first,
+`codegraph-cli-01`, sits above the one emitter every code-graph command-line
+refusal goes through. It prints the error contract on stderr and ends with
+exit 2 for a missing `--project` (`codegraph_cli.project_missing`), a blank
+subject (`codegraph_cli.argument_invalid`), `impact --json --tests-only`
+(`codegraph_cli.output_conflict`), no kanban root in the
+environment (`codegraph_cli.kanban_root_unset`) and the builder's
+project and root refusals. It ends with exit 3 for a project that cannot
+provide a checkout root (`root_unconfigured`, `root_relative`,
+`cache_inside_root`) or a build that failed (`codegraph_cli.build_failed`).
+It is `BLOCK-WORTHY`: a refusal answers nothing and builds nothing, because
+the question names nothing the graph can be asked about. The second,
+`codegraph-cli-02`, sits above the raise that refuses `pack` given no
+`--symbol` and no `--file` (`codegraph_cli.pack_names_missing`), with a
+remedy that reruns `pack --symbol main`; the raise goes through the same
+emitter and exits 2. It is `BLOCK-WORTHY`: a pack of no names answers
+nothing, so it is refused before the graph is read or built. The third,
+`codegraph-cli-03`, sits above the raise that refuses `health` given
+`--root` (`codegraph_cli.health_root_given`), with a remedy that reruns
+`health` without it; the raise goes through the same emitter and exits 2. It
+is `BLOCK-WORTHY`: the health record is the dev-tree root's alone, so it is
+refused before any probe runs or anything is written. The fourth,
+`codegraph-cli-04`, sits above the raise that refuses `docs-for` given no
+form, neither a SYMBOL nor `--file`, `--for-changes` or `--unresolved`
+(`codegraph_cli.docs_for_form_missing`), with a remedy that reruns
+`docs-for --unresolved`, or `docs-for --for-changes` with the `--changed` or
+`--base` given. The fifth, `codegraph-cli-05`, sits above the raise that
+refuses `docs-for` given two forms, or `--changed` or `--base` with a form
+other than `--for-changes` (`codegraph_cli.docs_for_form_conflict`), with a
+remedy that reruns the first form given alone. Both go through the same
+emitter and exit 2, and both are `BLOCK-WORTHY`: a question of no form or of
+two answers nothing anyone asked, so it is refused before the graph is read
+or built. The module is not on `_CENSUS_PYTHON_FILES`, so all five entries
+are reconciled by the reverse locator-resolution check.
+
+`team/pgai_agent_kanban/codegraph/changes.py` carries one marker,
+`codegraph-changes-01`, above the one raise every refusal to read impact's or
+`docs-for --for-changes`'s changed files from git goes through: a root that
+is not a git checkout (`codegraph_changes.not_a_checkout`), a `--base` that
+names no commit or a default base that cannot be found
+(`codegraph_changes.base_unresolved`), an
+`Active RC` the release-state loader refuses
+(`codegraph_changes.release_state_invalid`), and a `git diff` or
+`git ls-files` that fails (`codegraph_changes.diff_failed`). Each raises the
+builder's refusal, so the verb ends with exit 2 and the REST route with 422,
+and each remedy reruns the subcommand that asked, `impact` or
+`docs-for --for-changes`, with a base or a changed-file list that resolves;
+a message that names the reader names that subcommand. It is
+`BLOCK-WORTHY`: impact or docs-for answers nothing rather than answer from
+a guessed base. The module is not on `_CENSUS_PYTHON_FILES`, so the
+entry is reconciled by the reverse locator-resolution check.
+
+`team/pgai_agent_kanban/api/routers/codegraph.py` carries one marker,
+`codegraph-api-01`, above the one response every refusal of the read-only
+code-graph routes goes through, `{project, error, message, remedy,
+warnings}`: the builder's project and root refusals (`codegraph_build.*`,
+422, 404 or 409), a blank subject or a depth below 1
+(`codegraph_api.argument_invalid`, 422), a graph that cannot be read
+(`codegraph_api.read_failed`, 500), and a `root` that is neither the
+project's dev tree nor a root in its `codegraph/roots/index.tsv`
+(`codegraph_api.root_not_allowed`, 403). It is `BLOCK-WORTHY`: a refused
+request reads nothing under the root, and the root allow-list keeps an HTTP
+caller from pointing the graph's file reads at any directory on the host.
+The module is not on `_CENSUS_PYTHON_FILES`, so the entry is reconciled by
+the reverse locator-resolution check.
+
 <!-- CENSUS-LOCATOR-INDEX-BEGIN -->
 docker/build.sh:docker-build-usage-01 BLOCK-WORTHY
 docker/build.sh:docker-build-unknown-flavor-01 BLOCK-WORTHY
 docker/build.sh:docker-build-cli-pins-unreadable-01 BLOCK-WORTHY
 docker/build.sh:docker-build-engine-not-found-01 BLOCK-WORTHY
+docker/entrypoint.sh:entrypoint-kanban-root-01 BLOCK-WORTHY
+docker/entrypoint.sh:entrypoint-kanban-root-access-01 BLOCK-WORTHY
+docker/entrypoint.sh:entrypoint-home-01 BLOCK-WORTHY
+docker/entrypoint.sh:entrypoint-install-root-01 BLOCK-WORTHY
 install.sh:install-skill-staging-unwritable-01 BLOCK-WORTHY
 install.sh:install-stamp-helper-missing-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/adapter.py:api-adapter-shell-out-timeout-01 AGENT-RESOLVABLE
@@ -2679,6 +3441,9 @@ team/pgai_agent_kanban/api/routers/operations.py:operations-unwind-rc-confirm-02
 team/pgai_agent_kanban/api/routers/operations.py:operations-ship-rc-confirm-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/routers/operations.py:operations-deep-verify-project-required-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/routers/operations.py:operations-container-image-unknown-01 BLOCK-WORTHY
+team/pgai_agent_kanban/api/routers/operations.py:operations-deep-verify-operator-approved-01 BLOCK-WORTHY
+team/pgai_agent_kanban/api/routers/operations.py:operations-deep-verify-nul-arg-01 BLOCK-WORTHY
+team/pgai_agent_kanban/api/routers/operations.py:operations-wake-now-unknown-agent-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/routers/operations.py:operations-halt-after-until-scope-mismatch-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/routers/operations.py:operations-halt-after-until-malformed-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/routers/operations.py:operations-halt-global-kanban-root-missing-01 BLOCK-WORTHY
@@ -2692,7 +3457,10 @@ team/pgai_agent_kanban/api/routers/operations.py:operations-project-value-invali
 team/pgai_agent_kanban/api/validation.py:validation-not-component-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/read.py:ops-read-queues-project-missing-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/read.py:ops-read-queues-no-project-01 BLOCK-WORTHY
+team/pgai_agent_kanban/dashboard/main_window.py:main-window-no-kanban-root-01 BLOCK-WORTHY
+team/pgai_agent_kanban/dashboard/main_window.py:main-window-kanban-root-missing-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/read.py:ops-read-test-report-outside-tree-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/read.py:ops-read-status-project-unresolved-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/rc_state.py:verify-rc-state-dev-tree-path-unset-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/rc_state.py:verify-rc-state-project-config-unloadable-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/rc_state.py:verify-rc-state-project-directory-missing-01 BLOCK-WORTHY
@@ -2705,14 +3473,20 @@ team/pgai_agent_kanban/ops/write.py:defer-arm-until-required-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:defer-arm-until-malformed-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:defer-project-not-found-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:ceiling-invalid-value-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/write.py:integration-level-invalid-value-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:switch-provider-unknown-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:write-close-invalid-state-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:write-close-duplicate-pointer-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:write-needs-operator-refusal-01 AGENT-RESOLVABLE
 team/pgai_agent_kanban/ops/write.py:write-ride-along-refusal-01 AGENT-RESOLVABLE
+team/pgai_agent_kanban/ops/write.py:write-wontdo-not-a-task-01 AGENT-RESOLVABLE
 team/pgai_agent_kanban/ops/write.py:write-intake-filename-not-bare-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:write-intake-bug-name-malformed-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/write.py:write-intake-bug-same-defect-01 AGENT-RESOLVABLE
+team/pgai_agent_kanban/ops/write.py:write-intake-target-version-mismatch-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/write.py:write-intake-archived-name-taken-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/write.py:write-halt-after-token-invalid-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/write.py:write-reset-worktree-cleanup-incomplete-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/projects.py:projects-remove-active-rc-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/projects.py:projects-remove-active-rc-invalid-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/projects.py:projects-create-name-invalid-01 BLOCK-WORTHY
@@ -2725,6 +3499,7 @@ team/pgai_agent_kanban/ops/locks.py:locks-release-not-found-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-ambiguous-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-holder-alive-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-holder-not-released-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/locks.py:locks-release-holder-unverified-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-holder-not-released-02 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-orphan-holder-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-orphan-not-released-01 BLOCK-WORTHY
@@ -2770,6 +3545,8 @@ team/pgai_agent_kanban/cm/ship.py:ship-rc-fidelity-gate-divergence-01 BLOCK-WORT
 team/pgai_agent_kanban/cm/ship.py:ship-rc-halt-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/ship.py:ship-rc-hook-failure-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/ship.py:ship-rc-hook-library-unavailable-01 BLOCK-WORTHY
+team/pgai_agent_kanban/cm/ship.py:ship-rc-approval-gate-01 BLOCK-WORTHY
+team/pgai_agent_kanban/cm/ship.py:ship-rc-active-rc-mismatch-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/ini.py:ini-name-rule-missing-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/provider_signatures.py:provider-signatures-table-unreadable-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/defer_posture.py:defer-posture-campaign-unparseable-01 BLOCK-WORTHY
@@ -2784,6 +3561,7 @@ team/pgai_agent_kanban/api/app.py:app-host-not-loopback-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/app.py:app-content-type-not-json-01 BLOCK-WORTHY
 team/pgai_agent_kanban/api/generate_icd.py:generate-icd-published-baseline-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/fixed_in_restamp.py:fixed-in-restamp-01 BLOCK-WORTHY
+team/pgai_agent_kanban/cm/scripted_run.py:scripted-run-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/read_state_field.py:release-state-validators-01 BLOCK-WORTHY
 team/pgai_agent_kanban/overwatch/resolution_stage.py:lane-a-rewrite-precondition-01 BLOCK-WORTHY
 team/pgai_agent_kanban/overwatch/block_record.py:block-record-refusal-01 CONVERT
@@ -2830,19 +3608,48 @@ team/scripts/archive.sh:archive-cli-option-value-required-01 BLOCK-WORTHY
 team/scripts/archive.sh:archive-cli-project-required-01 BLOCK-WORTHY
 team/scripts/audit_coding_standards.sh:audit-coding-standards-01 CONVERT
 team/scripts/audit_coding_standards.sh:audit-coding-standards-02 CONVERT
+team/scripts/cleanup/cleanup.sh:cleanup-archive-dir-not-writable-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup.sh:cleanup-kanban-root-value-01 BLOCK-WORTHY
 team/scripts/cleanup/cleanup.sh:cleanup-project-root-export-mismatch-01 BLOCK-WORTHY
-team/scripts/cleanup/cleanup.sh:cleanup-root-mismatch-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup.sh:cleanup-python-version-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup.sh:cleanup-root-unresolved-01 BLOCK-WORTHY
 team/scripts/cleanup/cleanup.sh:cleanup-tasks-dir-export-mismatch-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-log-bounds-failed-01 BLOCK-WORTHY
 team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-log-dir-not-found-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-python-version-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-root-unresolved-01 BLOCK-WORTHY
+team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-temp-purge-failed-01 BLOCK-WORTHY
 team/scripts/cleanup/cleanup_logs.sh:cleanup-logs-unknown-argument-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-root-unresolved-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-root-missing-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-helper-missing-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-verbose-with-quiet-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-python-version-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-project-not-found-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-projects-dir-missing-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-archive-staging-failed-01 BLOCK-WORTHY
+team/scripts/cleanup/purge-old-files.sh:purge-old-files-archive-tar-failed-01 BLOCK-WORTHY
+team/scripts/cleanup/test-cleanup.sh:test-cleanup-root-unresolved-01 BLOCK-WORTHY
 team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-temp-sh-missing-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-kanban-root-value-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-worktree-value-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-worktree-unusable-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-project-root-value-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-root-unresolved-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-script-under-test-missing-01 BLOCK-WORTHY
+team/scripts/cleanup/test-stale-artifact-branches.sh:test-stale-artifact-branches-smoke-failed-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-usage-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-host-cron-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-crontab-check-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-engine-not-found-01 BLOCK-WORTHY
-team/scripts/container-up.sh:container-up-image-missing-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-engine-failed-01 BLOCK-WORTHY
 team/scripts/container-up.sh:container-up-heartbeat-unconfirmed-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-usage-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-no-checkout-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-unknown-flavor-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-engine-not-found-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-engine-failed-01 BLOCK-WORTHY
+team/scripts/container-build.sh:container-build-build-failed-01 BLOCK-WORTHY
 team/scripts/container-down.sh:container-down-usage-01 BLOCK-WORTHY
 team/scripts/container-down.sh:container-down-kanban-root-missing-01 BLOCK-WORTHY
 team/scripts/container-down.sh:container-down-stop-timeout-invalid-01 BLOCK-WORTHY
@@ -2853,11 +3660,23 @@ team/scripts/container-status.sh:container-status-kanban-root-missing-01 BLOCK-W
 team/scripts/container-status.sh:container-status-engine-not-found-01 BLOCK-WORTHY
 team/scripts/container-status.sh:container-status-engine-failed-01 BLOCK-WORTHY
 team/scripts/container-status.sh:container-status-report-failed-01 BLOCK-WORTHY
+team/scripts/container-shell.sh:container-shell-engine-failed-01 BLOCK-WORTHY
+team/scripts/container-shell.sh:container-shell-new-required-01 BLOCK-WORTHY
+team/scripts/container-shell.sh:container-shell-usage-01 BLOCK-WORTHY
 team/scripts/cm/finalize-release.sh:cm-finalize-release-repo-root-01 BLOCK-WORTHY
+team/scripts/cm/finalize-release.sh:cm-finalize-release-env-bootstrap-01 BLOCK-WORTHY
+team/scripts/dashboard/attach.sh:dashboard-attach-session-incomplete-01 BLOCK-WORTHY
+team/scripts/dashboard/attach.sh:dashboard-attach-session-of-another-install-01 BLOCK-WORTHY
 team/scripts/dashboard/board-reflow.sh:dashboard-board-reflow-usage-01 BLOCK-WORTHY
 team/scripts/dashboard/create.sh:dashboard-create-pane-arm-timeout-01 BLOCK-WORTHY
+team/scripts/dashboard/create.sh:dashboard-create-session-incomplete-01 BLOCK-WORTHY
+team/scripts/dashboard/create.sh:dashboard-create-session-of-another-install-01 BLOCK-WORTHY
+team/scripts/dashboard/create.sh:dashboard-create-session-name-invalid-01 BLOCK-WORTHY
+team/scripts/dashboard/detach.sh:dashboard-detach-session-of-another-install-01 BLOCK-WORTHY
+team/scripts/dashboard/kill.sh:dashboard-kill-session-of-another-install-01 BLOCK-WORTHY
 team/scripts/dashboard/generate_window_docs.py:generate-window-docs-check-drift-01 CONVERT
 team/scripts/dashboard/lib/board_window.sh:dashboard-board-window-column-set-01 BLOCK-WORTHY
+team/scripts/dashboard/lib/state_dir.sh:dashboard-state-remove-01 BLOCK-WORTHY
 team/scripts/dashboard/lint_pane_refresh_cadence.py:lint-pane-refresh-cadence-violation-01 CONVERT
 team/scripts/dashboard/lint_tmux_format_jobs.py:lint-tmux-format-jobs-01 CONVERT
 team/scripts/generate_measured_pace_docs.py:generate-measured-pace-docs-check-drift-01 CONVERT
@@ -2877,30 +3696,49 @@ team/scripts/cm/release.sh:operator-force-wake-context-01 BLOCK-WORTHY
 team/scripts/cm/release.sh:release-git-step-failure-01 BLOCK-WORTHY
 team/scripts/cm/release.sh:overwatch-lane-b-intent-unmatched-01 BLOCK-WORTHY
 team/scripts/cm/release.sh:release-decide-only-override-refused-01 BLOCK-WORTHY
+team/scripts/cm/release.sh:release-diagnosis-refused-01 BLOCK-WORTHY
 team/scripts/cm/release.sh:release-verification-requeued-01 AGENT-RESOLVABLE
+team/scripts/cm/release.sh:release-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/api-server.sh:api-server-stop-target-not-api-01 BLOCK-WORTHY
+team/scripts/api-server.sh:api-server-stop-other-install-01 BLOCK-WORTHY
 team/scripts/api-server.sh:api-server-port-unresolved-01 BLOCK-WORTHY
 team/scripts/coder-stale-literal-check.sh:coder-stale-literal-check-lib-missing-01 CONVERT
 team/scripts/coder-stale-literal-check.sh:coder-stale-literal-check-not-a-repo-01 CONVERT
 team/scripts/coder-stale-literal-check.sh:coder-stale-literal-check-bad-range-01 CONVERT
+team/scripts/coder-stale-literal-check.sh:coder-stale-literal-check-empty-range-01 CONVERT
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-01 BLOCK-WORTHY
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-02 BLOCK-WORTHY
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-03 BLOCK-WORTHY
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-04 BLOCK-WORTHY
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-05 BLOCK-WORTHY
 team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-06 BLOCK-WORTHY
+team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-07 BLOCK-WORTHY
+team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-08 BLOCK-WORTHY
+team/scripts/deep-verify-freshness-check.sh:deep-verify-freshness-check-09 BLOCK-WORTHY
 team/scripts/deep-verify.sh:deep-verify-02 BLOCK-WORTHY
+team/scripts/deep-verify.sh:deep-verify-03 BLOCK-WORTHY
+team/scripts/deep-verify.sh:deep-verify-04 BLOCK-WORTHY
+team/scripts/deep-verify.sh:deep-verify-05 BLOCK-WORTHY
+team/scripts/deep-verify.sh:deep-verify-06 BLOCK-WORTHY
+team/scripts/deep-verify.sh:deep-verify-07 BLOCK-WORTHY
 team/scripts/defer.sh:defer-arm-project-required-01 BLOCK-WORTHY
 team/scripts/halt-after.sh:halt-after-project-required-01 BLOCK-WORTHY
 team/scripts/halt-after.sh:halt-after-until-malformed-01 BLOCK-WORTHY
 team/scripts/halt-after.sh:halt-after-until-scope-mismatch-01 BLOCK-WORTHY
 team/scripts/halt-global.sh:halt-global-kanban-root-missing-01 BLOCK-WORTHY
 team/scripts/halt-global.sh:halt-global-sentinel-create-failed-01 BLOCK-WORTHY
+team/scripts/set-integration-tests.sh:set-integration-tests-root-missing-01 BLOCK-WORTHY
+team/scripts/set-integration-tests.sh:set-integration-tests-level-required-01 AGENT-RESOLVABLE
+team/scripts/wontdo.sh:wontdo-note-required-01 AGENT-RESOLVABLE
+team/scripts/kanban-status.sh:kanban-status-unknown-argument-01 BLOCK-WORTHY
+team/scripts/harness/deep-verify-hook.sh:deep-verify-hook-01 BLOCK-WORTHY
 team/scripts/harness/doc-lint.sh:doc-lint-suite-required-01 CONVERT
 team/scripts/harness/doc-lint.sh:doc-lint-suite-unknown-01 CONVERT
 team/scripts/harness/engine-behavior-baseline.sh:engine-behavior-baseline-temp-sh-missing-01 BLOCK-WORTHY
 team/scripts/harness/helloworld-flow-check.sh:helloworld-flow-check-temp-sh-missing-01 BLOCK-WORTHY
+team/scripts/harness/setup-matrix-check.sh:setup-matrix-check-usage-01 BLOCK-WORTHY
 team/scripts/harness/strangers-path-check.sh:strangers-path-check-stage-failed-01 BLOCK-WORTHY
+team/scripts/import-kanban-config.sh:import-kanban-config-entry-not-exported-01 BLOCK-WORTHY
 team/scripts/import-kanban-config.sh:import-kanban-config-temp-sh-missing-01 BLOCK-WORTHY
 team/scripts/import-project.sh:import-project-name-01 BLOCK-WORTHY
 team/scripts/import-project.sh:import-project-archive-name-01 BLOCK-WORTHY
@@ -2911,12 +3749,18 @@ team/scripts/import-project.sh:import-project-staging-01 BLOCK-WORTHY
 team/scripts/inbox.sh:inbox-sh-project-resolve-01 AGENT-RESOLVABLE
 team/scripts/inbox.sh:inbox-sh-refusal-01 AGENT-RESOLVABLE
 team/scripts/metrics-report.sh:metrics-report-inbox-01 AGENT-RESOLVABLE
+team/scripts/measure-starts.sh:measure-starts-strace-missing-01 BLOCK-WORTHY
+team/pgai_agent_kanban/reports/process_starts.py:process-starts-target-refused-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_decide_only.sh:release-decide-only-halt-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_decide_only.sh:release-decide-only-requeue-01 AGENT-RESOLVABLE
+team/scripts/lib/cm/detailed_exit.sh:release-detailed-exit-halt-01 BLOCK-WORTHY
+team/scripts/lib/cm/release_approval_gate.sh:release-approval-gate-01 BLOCK-WORTHY
+team/scripts/lib/cm/release_archive.sh:release-archive-refused-01 CONVERT
+team/scripts/lib/cm/release_close.sh:release-close-release-state-write-failure-01 BLOCK-WORTHY
+team/scripts/lib/cm/release_close.sh:release-close-unknown-step-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_finalize.sh:release-finalize-git-remote-name-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_finalize.sh:release-finalize-git-tag-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_finalize.sh:release-finalize-pretag-version-mismatch-01 BLOCK-WORTHY
-team/scripts/lib/cm/release_finalize.sh:release-finalize-release-state-write-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_hook_runner.sh:release-hook-runner-hook-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_hook_runner.sh:release-hook-runner-start-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_notes.sh:release-notes-changelog-bug-token-leak-01 BLOCK-WORTHY
@@ -2936,6 +3780,7 @@ team/scripts/lib/cm/release_preflight.sh:release-preflight-no-rc-branch-01 BLOCK
 team/scripts/lib/cm/release_preflight.sh:release-preflight-project-required-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_preflight.sh:release-preflight-rc-repush-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_preflight.sh:release-preflight-release-state-missing-01 BLOCK-WORTHY
+team/scripts/lib/cm/release_resume.sh:release-resume-active-rc-mismatch-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_ship_policy.sh:release-ship-policy-stamp-commit-failure-01 BLOCK-WORTHY
 team/scripts/lib/cm/release_resolve.sh:release-resolve-push-lag-01 CONVERT
 team/scripts/lib/cm/release_resolve.sh:release-resolve-squash-conflict-01 AGENT-RESOLVABLE
@@ -2958,8 +3803,16 @@ team/scripts/lib/config_loader.sh:config-loader-runaway-threshold-01 BLOCK-WORTH
 team/scripts/lib/config_loader.sh:config-loader-testing-coverage-01 BLOCK-WORTHY
 team/scripts/lib/config_loader.sh:config-loader-testing-pre-merge-cap-01 BLOCK-WORTHY
 team/scripts/lib/config_loader.sh:config-loader-testing-workers-01 BLOCK-WORTHY
+team/scripts/lib/config_loader.sh:config-loader-wake-boolean-01 BLOCK-WORTHY
 team/scripts/lib/config_loader.sh:config-loader-wake-default-01 BLOCK-WORTHY
 team/scripts/lib/config_loader.sh:config-loader-wake-integer-01 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-build-failed-01 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-missing-01 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-missing-02 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-missing-03 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-not-buildable-01 BLOCK-WORTHY
+team/scripts/lib/container_image_ensure.sh:container-image-ensure-not-kanban-01 BLOCK-WORTHY
+team/scripts/lib/container_mounts.sh:container-mounts-temp-root-01 BLOCK-WORTHY
 team/scripts/lib/container_tier.sh:container-tier-unknown-image-01 BLOCK-WORTHY
 team/scripts/lib/defer_posture.sh:defer-posture-campaign-malformed-until-01 BLOCK-WORTHY
 team/scripts/lib/defer_posture.sh:defer-posture-campaign-unparseable-01 BLOCK-WORTHY
@@ -2986,16 +3839,25 @@ team/scripts/lib/discovery_steps.sh:discovery-steps-bug-mint-governor-01 CONVERT
 team/scripts/lib/discovery_steps.sh:discovery-steps-priority-item-shape-01 CONVERT
 team/scripts/lib/discovery_steps.sh:discovery-steps-priority-mint-governor-01 CONVERT
 team/scripts/lib/discovery_steps.sh:discovery-steps-stuck-bundle-01 CONVERT
+team/scripts/lib/discovery_steps.sh:discovery-steps-tag-check-undefined-01 BLOCK-WORTHY
 team/scripts/lib/discovery_step_requirements.sh:discovery-step-requirements-01 BLOCK-WORTHY
 team/scripts/lib/discovery_step_requirements.sh:discovery-step-requirements-ceiling-unreadable-01 BLOCK-WORTHY
+team/scripts/lib/discovery_step_requirements.sh:discovery-step-requirements-version-mismatch-01 BLOCK-WORTHY
 team/scripts/pm-agent.sh:pm-agent-01 BLOCK-WORTHY
 team/scripts/pm-agent.sh:pm-agent-ceiling-unreadable-01 BLOCK-WORTHY
+team/scripts/pm-agent.sh:pm-agent-target-version-mismatch-01 BLOCK-WORTHY
+team/scripts/pm-agent.sh:pm-agent-target-version-write-failed-01 BLOCK-WORTHY
+team/pm-agent/aggregate_tokens.py:aggregate-tokens-no-root-01 BLOCK-WORTHY
 team/pm-agent/pm_materialize.py:pm-materialize-01 BLOCK-WORTHY
 team/pm-agent/pm_materialize.py:pm-materialize-02 BLOCK-WORTHY
 team/pm-agent/pm_materialize.py:pm-materialize-03 BLOCK-WORTHY
 team/pm-agent/pm_materialize.py:pm-materialize-04 BLOCK-WORTHY
 team/pm-agent/pm_materialize.py:pm-materialize-05 BLOCK-WORTHY
+team/pm-agent/pm_status.py:pm-status-no-root-01 BLOCK-WORTHY
 team/scripts/lib/env_bootstrap.sh:env-bootstrap-claude-env-01 BLOCK-WORTHY
+team/scripts/lib/env_bootstrap.sh:env-bootstrap-root-unset-01 BLOCK-WORTHY
+team/scripts/lib/env_bootstrap.sh:env-bootstrap-root-value-01 BLOCK-WORTHY
+team/scripts/lib/metrics_aggregator.py:metrics-aggregator-no-root-01 BLOCK-WORTHY
 team/scripts/lib/gated_runner_args.sh:gated-runner-args-workers-flag-01 AGENT-RESOLVABLE
 team/scripts/lib/gated_runner_args.sh:gated-runner-args-pre-merge-01 AGENT-RESOLVABLE
 team/scripts/lib/gated_runner_args.sh:gated-runner-args-pre-merge-02 AGENT-RESOLVABLE
@@ -3016,6 +3878,8 @@ team/scripts/lib/lock_provenance.sh:lock-stale-threshold-floor-01 CONVERT
 team/scripts/lib/overwatch_protocol.sh:zero-progress-cap-01 BLOCK-WORTHY
 team/scripts/lib/overwatch_protocol.sh:overwatch-fix-deferred-halt-01 BLOCK-WORTHY
 team/scripts/lib/overwatch_lib.sh:overwatch-lib-firing-lock-held-01 BLOCK-WORTHY
+team/scripts/lib/overwatch-checks/check-orphan-rc-branches.sh:orphan-rc-branches-tip-moved-01 CONVERT
+team/scripts/lib/overwatch-checks/check-orphan-rc-branches.sh:orphan-rc-branches-remote-kept-01 CONVERT
 team/scripts/lib/overwatch-checks/check-stale-worktrees.sh:stale-worktrees-kept-01 CONVERT
 team/scripts/lib/overwatch-checks/check-stale-worktrees.sh:stale-worktrees-state-changed-01 CONVERT
 team/scripts/lib/overwatch-checks/check-changelog-drift.sh:check-changelog-drift-backup-failed-01 CONVERT
@@ -3025,6 +3889,10 @@ team/scripts/lib/project_paths.sh:git-remote-name-invalid-02 BLOCK-WORTHY
 team/scripts/lib/project_paths.sh:overwatch-resolve-invalid-01 BLOCK-WORTHY
 team/scripts/lib/project_paths.sh:project-resolve-ambiguous-01 BLOCK-WORTHY
 team/scripts/lib/project_paths.sh:project-resolve-not-found-01 BLOCK-WORTHY
+team/scripts/lib/projects.sh:projects-kanban-root-unset-01 BLOCK-WORTHY
+team/scripts/lib/python_version_guard.sh:python-version-guard-01 BLOCK-WORTHY
+team/scripts/lib/python_version_guard.sh:python-version-guard-02 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/python_floor.py:python-floor-too-old-01 BLOCK-WORTHY
 team/scripts/lib/wake_bootstrap.sh:wake-bootstrap-claude-env-01 BLOCK-WORTHY
 team/scripts/lib/wake_bootstrap.sh:wake-bootstrap-load-config-failure-01 BLOCK-WORTHY
 team/scripts/lib/wake_bootstrap.sh:wake-bootstrap-python-version-01 BLOCK-WORTHY
@@ -3032,8 +3900,16 @@ team/scripts/lib/wake_bootstrap.sh:wake-bootstrap-require-file-missing-01 BLOCK-
 team/scripts/lib/wake_common.sh:wake-common-01 BLOCK-WORTHY
 team/scripts/lib/wake_common.sh:wake-common-overwatch-halt-01 BLOCK-WORTHY
 team/scripts/lib/wake_project.sh:wake-project-block-triage-halt-01 BLOCK-WORTHY
+team/scripts/lib/wake_project.sh:wake-project-dev-tree-missing-01 BLOCK-WORTHY
 team/scripts/lib/wake_driver_invoke.sh:wake-driver-invoke-01 CONVERT
+team/scripts/lib/wake_driver_prompt_files.sh:wake-driver-prompt-files-01 CONVERT
+team/scripts/lib/wake_driver_stack_fallback.sh:wake-driver-stack-fallback-01 CONVERT
 team/scripts/lib/wake_driver.sh:wake-driver-systemic-block-01 BLOCK-WORTHY
+team/scripts/lib/wake_dispatch_gates.sh:wake-dispatch-gates-model-preflight-01 BLOCK-WORTHY
+team/scripts/lib/wake_entry.sh:wake-entry-extra-positional-01 BLOCK-WORTHY
+team/scripts/lib/wake_entry.sh:wake-entry-kanban-root-unset-01 BLOCK-WORTHY
+team/scripts/wake/harness.sh:wake-harness-kanban-root-unset-01 BLOCK-WORTHY
+team/scripts/lib/wake_lock_wait.sh:wake-lock-wait-repo-lock-refused-01 BLOCK-WORTHY
 team/scripts/lib/provider_claude.sh:provider-claude-01 BLOCK-WORTHY
 team/scripts/lib/provider_claude.sh:provider-claude-02 BLOCK-WORTHY
 team/scripts/lib/wake_lifecycle.sh:completion-gate-empty-commit-01 AGENT-RESOLVABLE
@@ -3065,8 +3941,12 @@ team/scripts/lint_skip_bug_gate.sh:lint-skip-bug-gate-files-usage-01 CONVERT
 team/scripts/lint_skip_bug_gate.sh:lint-skip-bug-gate-tests-dir-missing-01 CONVERT
 team/scripts/lint_test_anti_patterns.py:lint-test-anti-patterns-01 CONVERT
 team/scripts/lint_upgrade_no_temp_copy_guard.py:upgrade-no-temp-copy-guard-01 CONVERT
+team/scripts/overwatch-revert.sh:overwatch-revert-changed-since-01 BLOCK-WORTHY
+team/scripts/overwatch-revert.sh:overwatch-revert-lock-busy-01 BLOCK-WORTHY
 team/scripts/overwatch-sweep.sh:overwatch-sweep-invalid-lock-wait-01 BLOCK-WORTHY
 team/scripts/overwatch-sweep.sh:overwatch-sweep-option-value-required-01 BLOCK-WORTHY
+team/scripts/overwatch-sweep.sh:overwatch-sweep-python-version-01 BLOCK-WORTHY
+team/scripts/overwatch-sweep.sh:overwatch-sweep-registry-unparseable-01 BLOCK-WORTHY
 team/scripts/overwatch-sweep.sh:overwatch-sweep-unknown-argument-01 BLOCK-WORTHY
 team/scripts/overwatch-sweep.sh:overwatch-sweep-unknown-check-01 BLOCK-WORTHY
 team/scripts/recover-rejected.sh:recover-rejected-origin-unknown-01 BLOCK-WORTHY
@@ -3080,6 +3960,8 @@ team/scripts/run-cold-build-tests.sh:run-cold-build-tests-02 BLOCK-WORTHY
 team/scripts/run-cold-build-tests.sh:run-cold-build-tests-03 BLOCK-WORTHY
 team/scripts/run-gated-suites.sh:run-gated-suites-args-01 AGENT-RESOLVABLE
 team/scripts/run-gated-suites.sh:run-gated-suites-args-02 AGENT-RESOLVABLE
+team/scripts/run-gated-suites.sh:run-gated-suites-args-03 AGENT-RESOLVABLE
+team/scripts/run-gated-suites.sh:run-gated-suites-detached-missing-01 BLOCK-WORTHY
 team/scripts/run-gated-suites.sh:run-gated-suites-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/run-gated-suites.sh:run-gated-suites-out-dir-01 BLOCK-WORTHY
 team/scripts/run-gated-suites.sh:run-gated-suites-runner-missing-01 BLOCK-WORTHY
@@ -3096,6 +3978,7 @@ team/scripts/run-integration-tests.sh:run-integration-tests-targeted-files-05 AG
 team/scripts/run-integration-tests.sh:run-integration-tests-testing-config-01 BLOCK-WORTHY
 team/scripts/run-integration-tests.sh:run-integration-tests-testing-config-02 BLOCK-WORTHY
 team/scripts/run-integration-tests.sh:run-integration-tests-testing-config-03 BLOCK-WORTHY
+team/scripts/run-integration-tests.sh:run-integration-tests-tier-flags-01 AGENT-RESOLVABLE
 team/scripts/run-three-host-matrix.sh:run-three-host-matrix-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/run-unit-tests.sh:api-parity-census-gate-01 BLOCK-WORTHY
 team/scripts/run-unit-tests.sh:run-unit-tests.api-parity-census-gate BLOCK-WORTHY
@@ -3107,6 +3990,8 @@ team/scripts/run-unit-tests.sh:run-unit-tests.dockerfile-static-lint BLOCK-WORTH
 team/scripts/run-unit-tests.sh:run-unit-tests-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/run-unit-tests.sh:run-unit-tests-pytest-failure-01 BLOCK-WORTHY
 team/scripts/run-unit-tests.sh:run-unit-tests-pytest-missing-01 BLOCK-WORTHY
+team/scripts/run-unit-tests.sh:run-unit-tests-live-temp-fail-01 BLOCK-WORTHY
+team/scripts/run-unit-tests.sh:run-unit-tests-scratch-root-01 BLOCK-WORTHY
 team/scripts/run-unit-tests.sh:run-unit-tests-scratch-sweep-01 CONVERT
 team/scripts/run-unit-tests.sh:run-unit-tests-targeted-files-05 AGENT-RESOLVABLE
 team/scripts/run-unit-tests.sh:run-unit-tests-testing-config-01 BLOCK-WORTHY
@@ -3116,8 +4001,10 @@ team/scripts/ship-rc.sh:ship-rc-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/undefer.sh:undefer-project-required-01 BLOCK-WORTHY
 team/scripts/unhalt-global.sh:unhalt-global-kanban-root-missing-01 BLOCK-WORTHY
 team/scripts/unhalt-global.sh:unhalt-global-sentinel-remove-failed-01 BLOCK-WORTHY
+team/scripts/upgrade.sh:upgrade-cron-python-01 BLOCK-WORTHY
 team/scripts/upgrade.sh:upgrade-dev-tree-older-01 BLOCK-WORTHY
 team/scripts/upgrade.sh:upgrade-partial-deposit-01 BLOCK-WORTHY
+team/scripts/upgrade.sh:upgrade-same-version-01 BLOCK-WORTHY
 team/scripts/upgrade.sh:upgrade-stamp-helper-missing-01 BLOCK-WORTHY
 team/scripts/verdict-report.sh:verdict-report-details-requires-project-01 BLOCK-WORTHY
 team/scripts/verify-perproject-devtree-gate.sh:verify-perproject-devtree-gate-assertions-failed-01 BLOCK-WORTHY
@@ -3130,6 +4017,12 @@ team/scripts/wake-batch.sh:wake-batch-agent-undetermined-01 BLOCK-WORTHY
 team/scripts/wake-batch.sh:wake-batch-previous-firing-running-01 BLOCK-WORTHY
 team/scripts/wake-batch.sh:wake-batch-registry-unreadable-01 BLOCK-WORTHY
 team/scripts/wake-batch.sh:wake-batch-project-name-not-plain-01 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-global-halt-01 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-global-halt-02 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-project-halt-01 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-project-halt-02 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-idle-skip-01 BLOCK-WORTHY
+team/scripts/wake-batch.sh:wake-batch-idle-skip-02 BLOCK-WORTHY
 team/scripts/wake-now.sh:wake-now-agent-all-mutually-exclusive-01 BLOCK-WORTHY
 team/scripts/wake-now.sh:wake-now-agent-required-01 BLOCK-WORTHY
 team/scripts/wake-now.sh:wake-now-agent-value-required-01 BLOCK-WORTHY
@@ -3140,13 +4033,46 @@ team/scripts/why.sh:why-project-not-found-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/refusal_ledger.py:refusal-ledger-unregistered-project-01 CONVERT
 team/pgai_agent_kanban/lib/git_remote.py:git-remote-name-invalid-01 BLOCK-WORTHY
 team/scripts/cm/open-rc.sh:open-rc-git-remote-name-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-cancelled-record-not-archived-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-project-required-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-dev-tree-unresolved-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-version-format-invalid-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-release-state-missing-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-active-rc-exists-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-active-rc-exists-02 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-diagnosis-refused-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-branch-exists-local-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-branch-exists-remote-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-tag-exists-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-version-not-greater-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-main-branch-missing-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-repo-lock-busy-01 BLOCK-WORTHY
+team/scripts/cm/open-rc.sh:open-rc-repo-lock-unavailable-01 BLOCK-WORTHY
+team/scripts/cm/open-doc.sh:open-doc-project-name-invalid-01 BLOCK-WORTHY
+team/scripts/cm/open-doc.sh:open-doc-version-missing-01 BLOCK-WORTHY
+team/scripts/cm/open-doc.sh:open-doc-version-invalid-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-project-name-invalid-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-version-invalid-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-scratch-dir-missing-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-working-dir-missing-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-polish-artifacts-unset-01 BLOCK-WORTHY
+team/scripts/cm/finalize.sh:finalize-polished-missing-01 BLOCK-WORTHY
+team/scripts/cm/push-watchdog.sh:push-watchdog-library-missing-projects-01 BLOCK-WORTHY
+team/scripts/cm/push-watchdog.sh:push-watchdog-library-missing-project-paths-01 BLOCK-WORTHY
+team/scripts/cm/push-watchdog.sh:push-watchdog-library-missing-release-refs-01 BLOCK-WORTHY
+team/scripts/cm/push-watchdog.sh:push-watchdog-library-missing-push-decision-01 BLOCK-WORTHY
+team/scripts/cm/cancel-rc.sh:cancel-rc-project-required-01 BLOCK-WORTHY
+team/scripts/cm/cancel-rc.sh:cancel-rc-env-bootstrap-01 BLOCK-WORTHY
 team/scripts/init-project-git-repo.sh:init-project-git-repo-git-remote-name-01 BLOCK-WORTHY
+team/scripts/init-project-git-repo.sh:init-project-git-repo-no-first-commit-01 BLOCK-WORTHY
+team/scripts/init-project-git-repo.sh:init-project-git-repo-branch-create-01 BLOCK-WORTHY
 team/scripts/lib/refusal_ledger.sh:refusal-ledger-unregistered-project-02 CONVERT
 team/tests/conftest.py:tests-conftest-live-projects-leak-01 BLOCK-WORTHY
 team/scripts/lib/safe_overwrite.sh:safe-overwrite-crontab-backups-keep-01 BLOCK-WORTHY
 team/verification/verify_quarantine_visibility.sh:verify-quarantine-visibility-01 BLOCK-WORTHY
 team/verification/verify_quarantine_visibility.sh:verify-quarantine-visibility-02 BLOCK-WORTHY
 team/verification/verify_quarantine_visibility.sh:verify-quarantine-visibility-03 BLOCK-WORTHY
+team/verification/verify_quarantine_visibility.sh:verify-quarantine-visibility-04 BLOCK-WORTHY
 team/verification/verify_script_exec_bits.sh:verify-script-exec-bits-01 BLOCK-WORTHY
 team/verification/verify_script_exec_bits.sh:verify-script-exec-bits-02 BLOCK-WORTHY
 team/verification/verify_script_exec_bits.sh:verify-script-exec-bits-03 BLOCK-WORTHY
@@ -3160,10 +4086,42 @@ team/scripts/migrations/migrate_v2.53.1_to_v2.53.2.sh:migrate-runner-cfg-project
 team/scripts/migrations/migrate_v2.53.1_to_v2.53.2.sh:migrate-runner-cfg-positional-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/cfg_key_seed.py:cfg-key-seed-not-a-file-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/cfg_key_seed.py:cfg-key-seed-write-01 BLOCK-WORTHY
-team/pgai_agent_kanban/lib/skills_install.py:skills-install-usage-01 BLOCK-WORTHY
+team/scripts/migrations/migrate_v3.5.6_to_v3.5.7.sh:migrate-posture-seed-root-missing-01 BLOCK-WORTHY
+team/scripts/migrations/migrate_v3.5.6_to_v3.5.7.sh:migrate-posture-seed-project-value-01 BLOCK-WORTHY
+team/scripts/migrations/migrate_v3.5.6_to_v3.5.7.sh:migrate-posture-seed-positional-01 BLOCK-WORTHY
+team/scripts/migrations/migrate_v3.5.6_to_v3.5.7.sh:migrate-posture-seed-project-unknown-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/ship_posture_seed.py:ship-posture-seed-write-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/provider_install.py:provider-install-usage-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/skills_install.py:skills-install-write-01 BLOCK-WORTHY
 team/pgai_agent_kanban/lib/skills_install.py:skills-install-changed-left-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/skills_install.py:skills-install-nothing-installed-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/detached_run.py:detached-run-usage-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/detached_run.py:detached-run-name-running-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/detached_run.py:detached-run-unknown-name-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/detached_run.py:detached-run-os-error-01 BLOCK-WORTHY
 team/scripts/install-skills.sh:install-skills-usage-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/agents_install.py:agents-install-not-written-01 BLOCK-WORTHY
+team/pgai_agent_kanban/lib/agents_install.py:agents-install-changed-left-01 BLOCK-WORTHY
+team/scripts/install-agents.sh:install-agents-usage-01 BLOCK-WORTHY
+team/scripts/install-agents.sh:install-agents-staging-missing-01 BLOCK-WORTHY
+team/scripts/install-agents.sh:install-agents-home-unwritable-01 BLOCK-WORTHY
+team/scripts/install-agents.sh:install-agents-nothing-deployed-01 BLOCK-WORTHY
+team/pgai_agent_kanban/ops/provider_status.py:provider-status-root-unset-01 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/builder.py:codegraph-builder-01 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/builder.py:codegraph-builder-02 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/health.py:codegraph-health-01 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/census.py:codegraph-config-01 CONVERT
+team/pgai_agent_kanban/codegraph/census.py:codegraph-config-02 CONVERT
+team/pgai_agent_kanban/codegraph/census.py:codegraph-config-03 CONVERT
+team/pgai_agent_kanban/codegraph/census.py:codegraph-config-04 CONVERT
+team/pgai_agent_kanban/codegraph/__main__.py:codegraph-cli-01 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/__main__.py:codegraph-cli-02 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/__main__.py:codegraph-cli-03 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/__main__.py:codegraph-cli-04 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/__main__.py:codegraph-cli-05 BLOCK-WORTHY
+team/scripts/code-graph.sh:code-graph-01 BLOCK-WORTHY
+team/pgai_agent_kanban/codegraph/changes.py:codegraph-changes-01 BLOCK-WORTHY
+team/pgai_agent_kanban/api/routers/codegraph.py:codegraph-api-01 BLOCK-WORTHY
 <!-- CENSUS-LOCATOR-INDEX-END -->
 
 ## Coverage statement

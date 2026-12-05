@@ -146,6 +146,53 @@ class TestGetDeepVerifyStatus:
         assert status["latest"]["verdict"] == "failed-to-build"
         assert status["latest"]["commit"] == "bbbbbbb"
 
+    def test_hook_run_and_older_records_each_carry_their_own_fields(self, tmp_path: pathlib.Path) -> None:
+        from pgai_agent_kanban.deep_verify.ledger import DeepVerifyRecord, append_record
+
+        project_root = _make_project(tmp_path)
+        ledger_path = str(project_root / "deep-verify-ledger.md")
+        append_record(
+            ledger_path,
+            DeepVerifyRecord(
+                timestamp="2026-01-01T00:00:00+00:00",
+                project="demo",
+                version="v1.0.0",
+                commit="aaaaaaa",
+                verdict="built",
+                detail="docker/debian: built",
+                images="debian",
+            ),
+        )
+        append_record(
+            ledger_path,
+            DeepVerifyRecord(
+                timestamp="2026-01-08T00:00:00+00:00",
+                project="demo",
+                version="v1.1.0",
+                commit="bbbbbbb",
+                verdict="failed",
+                hook="/srv/hooks/deep-verify.sh",
+                hook_source="cfg",
+                hook_args=["one", "two words"],
+                failed_checks=["alpha", "beta"],
+                partial_reasons=["no image selected"],
+                notes=["docker/debian: built"],
+            ),
+        )
+
+        status = get_deep_verify_status(OpsContext(kanban_root=tmp_path), "demo")
+
+        older, hook_run = status["entries"]
+        assert (older["verdict"], older["images"], older["detail"]) == ("built", "debian", "docker/debian: built")
+        assert (older["hook"], older["failed_checks"]) == (None, [])
+        assert hook_run["verdict"] == "failed"
+        assert (hook_run["hook"], hook_run["hook_source"]) == ("/srv/hooks/deep-verify.sh", "cfg")
+        assert hook_run["hook_args"] == ["one", "two words"]
+        assert hook_run["failed_checks"] == ["alpha", "beta"]
+        assert hook_run["partial_reasons"] == ["no image selected"]
+        assert hook_run["notes"] == ["docker/debian: built"]
+        assert status["latest"] == hook_run
+
     @pytest.mark.parametrize(
         "raw_value,expected_mode",
         [

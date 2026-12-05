@@ -14,19 +14,31 @@ whatever the wake environment had already exported, so Steps 1-6 acted on
 the live install while the caller believed they had sandboxed the run.
 
 These tests pin the reconciliation: the two variables are reconciled once,
-before any destructive step runs. Three scenarios:
+by the shared prelude (env_bootstrap.sh), before any destructive step runs.
+Three scenarios:
 
-  1. Both set and disagreeing -- refuses dual-channel, naming both
-     variables, and leaves a decoy "live" root byte-identical.
+  1. Both set and disagreeing -- PGAI_AGENT_KANBAN_ROOT_PATH wins (the
+     prelude's stated order), one stderr line names both, every step acts
+     on that root, and a decoy "live" KANBAN_ROOT is left byte-identical.
   2. Only PGAI_AGENT_KANBAN_ROOT_PATH set (KANBAN_ROOT entirely absent from
      the environment) -- KANBAN_ROOT is derived from the override, so a
      single override sandboxes the whole run.
-  3. Both entirely unset -- the script still fails closed (pre-existing
-     behavior, preserved unchanged by the reconciliation), rather than silently
-     defaulting into a destructive run against $HOME/pgai_agent_kanban.
-     HOME is pointed at a decoy directory for this one test so a
-     regression cannot reach the real live install even if the
-     fail-closed guard breaks.
+  3. Both entirely unset -- the root comes from env_bootstrap.sh, as for
+     every other entry point: run from an installed root whose shell-env
+     exports it, a --dry-run names that root; run where no root resolves
+     (the dev tree has no shell-env), it stops with env_bootstrap.sh's
+     error before any step, never defaulting into $HOME/pgai_agent_kanban.
+     HOME is pointed at a decoy directory so a regression cannot reach the
+     real live install even if the fail-closed guard breaks.
+
+A --kanban-root with no directory after it -- an option-shaped word such as
+--dry-run, or nothing -- is refused by cleanup.sh's own parser with the
+dual-channel kanban_root.needs_directory block before the root bootstrap,
+so --dry-run is never taken as the root and nothing under any root changes.
+
+purge-old-files.sh, which resolves its root the same way, is run from such
+an install with its shell-env moved aside: both of its root refusals name
+that install's root in their remedy, never $HOME/pgai_agent_kanban.
 
 A fourth and fifth scenario cover a residual seam the KANBAN_ROOT /
 PGAI_AGENT_KANBAN_ROOT_PATH reconciliation above does not close:
@@ -70,9 +82,13 @@ import os
 import pathlib
 import time
 
+import pytest
+
 from tests.unit.shell_harness import run_bash
 
 _CLEANUP_SCRIPT = "scripts/cleanup/cleanup.sh"
+_TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
+_BOOTSTRAP_REFUSAL = "PGAI_AGENT_KANBAN_ROOT_PATH not set — shell-env missing or broken at"
 
 
 def _snapshot(root: pathlib.Path) -> set[str]:
@@ -93,78 +109,55 @@ def _seed_decoy_root(root: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Scenario 1 — both roots set and disagreeing: refuse, decoy untouched
+# Scenario 1 — both roots set and disagreeing: the stated order decides
 # ---------------------------------------------------------------------------
 
 
-def test_disagreeing_roots_refuse_dual_channel_and_leave_decoy_untouched(
-    tmp_path: pathlib.Path,
-) -> None:
+def _run_with_disagreeing_roots(tmp_path: pathlib.Path, *args: str):
+    """Run cleanup.sh with PGAI_AGENT_KANBAN_ROOT_PATH on a sandbox and KANBAN_ROOT on a seeded decoy."""
     decoy_root = tmp_path / "decoy_live_root"
     _seed_decoy_root(decoy_root)
     sandbox_root = tmp_path / "sandbox_root"
     sandbox_root.mkdir()
-
     before = _snapshot(decoy_root)
-
     result = run_bash(
         tmp_path,
-        f"bash {_CLEANUP_SCRIPT} --project demo --dry-run",
+        f"bash {_CLEANUP_SCRIPT} --project demo {' '.join(args)}",
         extra_env={
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(sandbox_root),
             "KANBAN_ROOT": str(decoy_root),
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp"),
+            "PGAI_TASKS_DIR": "",
+            "PGAI_PROJECT_ROOT": "",
         },
     )
+    return result, decoy_root, sandbox_root, before
 
-    assert result.returncode != 0, (
-        "expected a refusal when KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH "
-        f"disagree; got exit {result.returncode}\n"
-        f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
-    )
 
-    # Dual-channel error contract: stable key, plain message, runnable remedy.
-    assert "error:" in result.stderr
-    assert "message:" in result.stderr
-    assert "remedy:" in result.stderr
-    # Both variables are named so the operator knows exactly what disagreed.
-    assert str(decoy_root) in result.stderr
-    assert str(sandbox_root) in result.stderr
+def test_disagreeing_roots_use_the_canonical_root_and_leave_the_decoy_untouched(
+    tmp_path: pathlib.Path,
+) -> None:
+    result, decoy_root, sandbox_root, before = _run_with_disagreeing_roots(tmp_path, "--dry-run")
 
-    # No Step header or summary "log written to:" line ever fired.
-    assert "Step 1" not in result.stdout
-    assert "Step 2" not in result.stdout
-    assert "Step 3" not in result.stdout
-    assert "log written to:" not in result.stdout
+    assert "cleanup.root_mismatch" not in result.stderr, "a difference between the two is refused nowhere"
+    # One line names both values and the root in use.
+    notice = [line for line in result.stderr.splitlines() if line.startswith("env_bootstrap: KANBAN_ROOT")]
+    assert len(notice) == 1, result.stderr
+    assert str(decoy_root) in notice[0] and f"using {sandbox_root}" in notice[0]
+    # The run read the canonical root (its project's missing release state is reported there).
+    absent_state = sandbox_root / "projects" / "demo" / "release-state.md"
+    assert f"release-state.md not found at {absent_state}" in result.stdout, result.stdout
 
-    # The decoy "live" root is byte-identical to before the invocation.
     after = _snapshot(decoy_root)
     assert before == after, f"decoy root changed: added={after - before}, removed={before - after}"
     assert (decoy_root / "logs" / "agents" / "existing.log").read_text() == "pre-existing content\n"
 
 
-def test_disagreeing_roots_refuse_even_without_dry_run(tmp_path: pathlib.Path) -> None:
-    """The refusal fires before any destructive action, so it does not
-    depend on --dry-run being present -- a non-dry-run invocation with
-    disagreeing roots must refuse just as loudly."""
-    decoy_root = tmp_path / "decoy_live_root"
-    _seed_decoy_root(decoy_root)
-    sandbox_root = tmp_path / "sandbox_root"
-    sandbox_root.mkdir()
+def test_disagreeing_roots_never_reach_the_decoy_without_dry_run(tmp_path: pathlib.Path) -> None:
+    """A deleting run with disagreeing roots acts on the canonical root alone."""
+    result, decoy_root, _sandbox_root, before = _run_with_disagreeing_roots(tmp_path)
 
-    before = _snapshot(decoy_root)
-
-    result = run_bash(
-        tmp_path,
-        f"bash {_CLEANUP_SCRIPT} --project demo",
-        extra_env={
-            "PGAI_AGENT_KANBAN_ROOT_PATH": str(sandbox_root),
-            "KANBAN_ROOT": str(decoy_root),
-            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp"),
-        },
-    )
-
-    assert result.returncode != 0
+    assert "cleanup.root_mismatch" not in result.stderr
     after = _snapshot(decoy_root)
     assert before == after, f"decoy root changed: added={after - before}, removed={before - after}"
 
@@ -236,8 +229,190 @@ def test_both_roots_unset_fails_closed_without_home_fallback(tmp_path: pathlib.P
         "cleanup.sh must not silently default into $HOME/pgai_agent_kanban "
         "when both KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are unset"
     )
+    assert _BOOTSTRAP_REFUSAL in result.stderr, result.stderr
     assert "Step 1" not in result.stdout
     assert "log written to:" not in result.stdout
+
+
+def _installed_root(tmp_path: pathlib.Path) -> pathlib.Path:
+    """An install-shaped root not under HOME: the repo's scripts/ and package linked in, a shell-env exporting
+    the root, one registered project with a release state."""
+    root = tmp_path / "installed_elsewhere"
+    (root / "logs" / "agents").mkdir(parents=True)
+    (root / "scripts").symlink_to(_TEAM_DIR / "scripts", target_is_directory=True)
+    (root / "pgai_agent_kanban").symlink_to(_TEAM_DIR / "pgai_agent_kanban", target_is_directory=True)
+    (root / "shell-env").write_text(f'export PGAI_AGENT_KANBAN_ROOT_PATH="{root}"\n', encoding="utf-8")
+    (root / "projects.cfg").write_text("[project:demo]\npriority = 1\n", encoding="utf-8")
+    (root / "projects" / "demo" / "tasks").mkdir(parents=True)
+    (root / "projects" / "demo" / "release-state.md").write_text(
+        "# Release State\n\n## Active RC\nnone\n\n## RC Opened At\nnone\n\n## RC Opened By Task\nnone\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_both_roots_unset_acts_on_the_installed_root_it_was_run_from(tmp_path: pathlib.Path, monkeypatch) -> None:
+    root = _installed_root(tmp_path)
+    decoy_home = tmp_path / "decoy_home"
+    decoy_home.mkdir()
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+
+    result = run_bash(
+        tmp_path,
+        f"unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT PGAI_PROJECT_NAME\nbash {root / _CLEANUP_SCRIPT} --dry-run",
+        extra_env={"HOME": str(decoy_home), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")},
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert f"Step 1: prune old log files from {root}/logs/agents" in result.stdout, result.stdout
+    assert f"log written to:        {root}/logs/agents/cleanup-" in result.stdout, result.stdout
+    assert list(decoy_home.iterdir()) == [], "the run wrote under HOME"
+
+
+def _run_with_no_root_exported(tmp_path: pathlib.Path, monkeypatch, argv: str):
+    """Run this checkout's cleanup.sh with *argv*, no root variable exported and HOME on an empty decoy."""
+    decoy_home = tmp_path / "decoy_home"
+    decoy_home.mkdir()
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    result = run_bash(
+        tmp_path,
+        f"unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT PGAI_PROJECT_NAME\nbash {_CLEANUP_SCRIPT} {argv}",
+        extra_env={"HOME": str(decoy_home), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")},
+    )
+    return result, decoy_home
+
+
+@pytest.mark.parametrize(
+    "argv",
+    ["--kanban-root {root} --dry-run", "--dry-run --kanban-root={root}"],
+    ids=["option-first", "equals-form-last"],
+)
+def test_the_kanban_root_option_names_the_root_with_no_root_exported_and_no_shell_env(
+    tmp_path: pathlib.Path, monkeypatch, argv: str
+) -> None:
+    """The run acts on the root --kanban-root names, wherever it sits; the checkout the script runs from has no
+    shell-env, so no other source could name a root."""
+    root = _installed_root(tmp_path)
+    (root / "shell-env").unlink()
+    assert not (_TEAM_DIR / "shell-env").exists()
+
+    result, decoy_home = _run_with_no_root_exported(tmp_path, monkeypatch, argv.format(root=root))
+
+    assert result.returncode == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert f"Step 1: prune old log files from {root}/logs/agents" in result.stdout, result.stdout
+    assert f"log written to:        {root}/logs/agents/cleanup-" in result.stdout, result.stdout
+    assert "unknown argument" not in result.stderr
+    assert list(decoy_home.iterdir()) == [], "the run wrote under HOME"
+
+
+@pytest.mark.parametrize(
+    ("argv", "refusal"),
+    [
+        ("--kanban-root {root} --dry-run --bogus", "ERROR: unknown argument: --bogus"),
+        ("--dry-run --kanban-root", "ERROR: --kanban-root requires a directory"),
+    ],
+    ids=["unknown-argument", "option-without-value"],
+)
+def test_a_bad_argument_beside_the_kanban_root_option_is_refused_before_any_step(
+    tmp_path: pathlib.Path, monkeypatch, argv: str, refusal: str
+) -> None:
+    root = _installed_root(tmp_path)
+    (root / "shell-env").unlink()
+    before = _snapshot(root)
+
+    result, _decoy_home = _run_with_no_root_exported(tmp_path, monkeypatch, argv.format(root=root))
+
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert refusal in result.stderr, result.stderr
+    assert "Step" not in result.stdout
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    ("argv", "named", "fixed"),
+    [
+        ("--kanban-root --dry-run", "got '--dry-run'", "--kanban-root {d} --dry-run"),
+        ("--dry-run --kanban-root", "nothing followed it", "--dry-run --kanban-root {d}"),
+        ("--kanban-root=--dry-run", "got '--dry-run'", "--kanban-root {d} --dry-run"),
+    ],
+    ids=["option-shaped-word", "nothing-after", "option-shaped-joined"],
+)
+def test_a_kanban_root_with_no_directory_after_it_is_refused_dual_channel_and_changes_nothing(
+    tmp_path: pathlib.Path, monkeypatch, argv: str, named: str, fixed: str
+) -> None:
+    """The root the environment names would let a run proceed if the parser fell through; it is left unchanged,
+    and the refusal comes before any later module can print its own 'not set' line."""
+    root = _installed_root(tmp_path)
+    before = _snapshot(root)
+    decoy_home = tmp_path / "decoy_home"
+    decoy_home.mkdir()
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    script = root / _CLEANUP_SCRIPT
+
+    result = run_bash(
+        tmp_path,
+        f"unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT PGAI_PROJECT_NAME\nbash {script} {argv}",
+        extra_env={
+            "HOME": str(decoy_home),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp"),
+        },
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert "error:   kanban_root.needs_directory" in result.stderr, result.stderr
+    message = next(line for line in result.stderr.splitlines() if line.startswith("message:"))
+    assert "--kanban-root needs a directory" in message and named in message, message
+    remedy = next(line for line in result.stderr.splitlines() if line.startswith("remedy:"))
+    assert remedy == f"remedy:  {script} {fixed.format(d=decoy_home / 'pgai_agent_kanban')}", remedy
+    assert "realpath" not in result.stderr, result.stderr
+    assert "not set" not in result.stderr, result.stderr
+    assert "Step" not in result.stdout
+    assert _snapshot(root) == before
+    assert list(decoy_home.iterdir()) == [], "the refusal wrote under HOME"
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [([], "env_bootstrap.kanban_root_unset"), (["--kanban-root", "MISSING"], "purge_old_files.kanban_root_missing")],
+    ids=["no-root", "root-missing"],
+)
+def test_purge_root_refusal_remedy_names_the_install_it_was_run_from(
+    tmp_path: pathlib.Path, monkeypatch, args: list[str], error: str
+) -> None:
+    """purge-old-files.sh run from an install outside HOME, with no root variable and its shell-env moved
+    aside, refuses with a remedy naming that install's root, never $HOME/pgai_agent_kanban."""
+    root = _installed_root(tmp_path)
+    (root / "shell-env").rename(root / "shell-env.aside")
+    # kanban.cfg and VERSION are what mark the tree as an install the remedy may name.
+    (root / "kanban.cfg").write_text("", encoding="utf-8")
+    (root / "VERSION").write_text("v0.0.1\n", encoding="utf-8")
+    decoy_home = tmp_path / "decoy_home"
+    decoy_home.mkdir()
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    argv = " ".join(str(tmp_path / "missing_root") if arg == "MISSING" else arg for arg in args)
+    before = _snapshot(root)
+
+    result = run_bash(
+        tmp_path,
+        f"unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT PGAI_PROJECT_NAME\n"
+        f"bash {root / 'scripts' / 'cleanup' / 'purge-old-files.sh'} {argv}",
+        extra_env={"HOME": str(decoy_home), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")},
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert f"error:   {error}" in result.stderr, result.stderr
+    remedy = next(line for line in result.stderr.splitlines() if line.startswith("remedy:"))
+    assert str(root) in remedy and str(decoy_home) not in remedy, remedy
+    assert _snapshot(root) == before
+    assert list(decoy_home.iterdir()) == [], "the refusal wrote under HOME"
 
 
 # ---------------------------------------------------------------------------

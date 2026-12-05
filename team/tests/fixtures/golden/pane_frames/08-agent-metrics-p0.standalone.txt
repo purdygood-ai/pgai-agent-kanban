@@ -1,0 +1,13 @@
+[0;36m[1m=== Agent Metrics: project-a (last 10 RCs) ===[0m
+
+  [2m(no metrics yet)[0m
+
+[0;36m[1m=== Agent Metrics: project-b (last 10 RCs) ===[0m
+
+  [2m(no metrics yet)[0m
+
+[0;36m[1m=== CODE GRAPH (last 10 RCs) ===[0m
+
+[2mproject-a  not built[0m
+[2mproject-b  not built[0m
+

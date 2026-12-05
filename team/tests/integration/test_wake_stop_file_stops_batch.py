@@ -32,6 +32,15 @@ Coverage
      -- a batch that starts while the file already exists dispatches
      nothing and exits 0 naming the file; removing the file (the
      operator's action) lets the next batch dispatch normally.
+  3. test_unconfigured_stop_file_is_read_at_the_kanban_root_and_the_old_place
+     -- with neither STOP_FILE nor [wake] stop_file set, a file at
+     <kanban root>/STOP stops the batch naming that path, and so does one
+     at <temp root>/wakeup/stop, its log line adding "old location; move
+     it to <kanban root>/STOP".
+  4. test_configured_stop_file_is_the_only_path_read
+     -- with STOP_FILE or [wake] stop_file naming a third path, files at
+     <kanban root>/STOP and <temp root>/wakeup/stop stop nothing; the
+     third path does.
 
 Choreography (test 1)
 ---------------------
@@ -78,6 +87,8 @@ import subprocess
 import sys
 import textwrap
 import time
+
+import pytest
 
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
@@ -259,13 +270,16 @@ def _install_stub_provider(
 
         # Complete the task the way a real agent turn would: the status.md
         # path comes from the real prompt text ("Read the status at <path>",
-        # emitted by _wd_build_task_prompt in wake_driver_invoke.sh).
+        # emitted by _wd_build_task_prompt in wake_driver_prompt.sh).
         prompt=""
         _prev=""
         for _a in "$@"; do
           [[ "$_prev" == "-p" ]] && prompt="$_a"
           _prev="$_a"
         done
+        # A hand-over names the prompt files: the prompt is their joined text.
+        _handover_re='"Read (.+) in full, in order, and follow it[.]"'
+        [[ "$prompt" =~ $_handover_re ]] && prompt="$(cat ${{BASH_REMATCH[1]//, then / }})"
         status_path="$(printf '%s\\n' "$prompt" | grep -oE 'Read the status at [^[:space:]]+' | head -n1 | awk '{{print $NF}}')"
         if [[ -n "$status_path" && -f "$status_path" ]]; then
           cat > "$status_path" <<STATUSEOF
@@ -314,29 +328,32 @@ def _install_stub_provider(
     return bin_dir, control_dir, sync_dir
 
 
+def _temp_root(tmp_path: pathlib.Path) -> pathlib.Path:
+    return tmp_path / "kanban_scratch" / "pgai_kanban_tmp"
+
+
 def _wake_env(
     tmp_path: pathlib.Path,
     root: pathlib.Path,
     *,
     stub_bin_dir: pathlib.Path,
-    stop_file: pathlib.Path,
+    stop_file: pathlib.Path | None,
 ) -> dict:
+    """The wake's environment; *stop_file* None leaves STOP_FILE unset."""
     home_dir = tmp_path / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
-    return build_scrubbed_env(
-        home_dir=home_dir,
-        extra_path_dirs=(stub_bin_dir,),
-        extra_env={
-            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
-            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "kanban_scratch" / "pgai_kanban_tmp"),
-            "STOP_FILE": str(stop_file),
-            # No pause between tasks: the boundary after the first task is
-            # what every assertion is about, not the sleep before it.
-            "PAUSE_BETWEEN_TASKS": "0",
-            "MAX_TASK_SECONDS": str(_PER_TASK_WATCHDOG_SECONDS),
-            "KILL_GRACE_SECONDS": "5",
-        },
-    )
+    extra_env = {
+        "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+        "PGAI_AGENT_KANBAN_TEMP_DIR": str(_temp_root(tmp_path)),
+        # No pause between tasks: the boundary after the first task is
+        # what every assertion is about, not the sleep before it.
+        "PAUSE_BETWEEN_TASKS": "0",
+        "MAX_TASK_SECONDS": str(_PER_TASK_WATCHDOG_SECONDS),
+        "KILL_GRACE_SECONDS": "5",
+    }
+    if stop_file is not None:
+        extra_env["STOP_FILE"] = str(stop_file)
+    return build_scrubbed_env(home_dir=home_dir, extra_path_dirs=(stub_bin_dir,), extra_env=extra_env)
 
 
 # ---------------------------------------------------------------------------
@@ -560,3 +577,68 @@ def test_batch_started_while_stop_file_exists_dispatches_nothing_until_operator_
     assert _task_state(root, "writer-first", "writer") == "DONE", log
     assert _task_state(root, "writer-second", "writer") == "DONE", log
     assert "stop file present" not in log, f"no stop-file narration expected once the file is gone.\n{log}"
+
+
+# ---------------------------------------------------------------------------
+# Tests 3 and 4: where the wake looks for the stop file
+# ---------------------------------------------------------------------------
+
+
+def _touch(path: pathlib.Path) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    return path
+
+
+def test_unconfigured_stop_file_is_read_at_the_kanban_root_and_the_old_place(tmp_path: pathlib.Path) -> None:
+    root = _build_kanban_root(tmp_path)
+    new_place = root / "STOP"
+    old_place = _temp_root(tmp_path) / "wakeup" / "stop"
+    bin_dir, control_dir, _sync_dir = _install_stub_provider(tmp_path, stop_file=new_place, mode="plain")
+    env = _wake_env(tmp_path, root, stub_bin_dir=bin_dir, stop_file=None)
+
+    _touch(new_place)
+    rc, log = _run_wake(root, "writer", env)
+    assert rc == 0, f"writer batch exited {rc}, expected 0.\n{log}"
+    assert (
+        f"stop file present at {new_place} -- stopping the batch before project writer-first" in log
+    ), f"expected the default <kanban root>/STOP to stop the batch.\n{log}"
+    assert "old location" not in log, log
+    assert _dispatched_projects(control_dir) == [], log
+    assert new_place.exists(), log
+
+    new_place.unlink()
+    _touch(old_place)
+    rc, log = _run_wake(root, "writer", env)
+    assert rc == 0, f"writer batch exited {rc}, expected 0.\n{log}"
+    assert (
+        f"stop file present at {old_place} (old location; move it to {new_place}) "
+        "-- stopping the batch before project writer-first" in log
+    ), f"expected the old place to stop the batch, naming the move.\n{log}"
+    assert _dispatched_projects(control_dir) == [], log
+    assert old_place.exists(), f"the wake removed the stop file at the old place.\n{log}"
+    assert not new_place.exists(), f"the wake created or moved a stop file to {new_place}.\n{log}"
+
+
+@pytest.mark.parametrize("configured_by", ["environment", "key"])
+def test_configured_stop_file_is_the_only_path_read(tmp_path: pathlib.Path, configured_by: str) -> None:
+    root = _build_kanban_root(tmp_path)
+    third = tmp_path / "operator" / "stop-here"
+    bin_dir, control_dir, _sync_dir = _install_stub_provider(tmp_path, stop_file=third, mode="plain")
+    if configured_by == "key":
+        with (root / "kanban.cfg").open("a", encoding="utf-8") as cfg:
+            cfg.write(f"stop_file = {third}\n")
+    env = _wake_env(tmp_path, root, stub_bin_dir=bin_dir, stop_file=third if configured_by == "environment" else None)
+    ignored = (_touch(root / "STOP"), _touch(_temp_root(tmp_path) / "wakeup" / "stop"))
+
+    rc, log = _run_wake(root, "writer", env)
+    assert rc == 0, f"writer batch exited {rc}, expected 0.\n{log}"
+    assert "stop file present" not in log, f"only {third} may stop dispatch once it is configured.\n{log}"
+    assert _dispatched_projects(control_dir) == ["writer-first", "writer-second"], log
+    assert all(path.exists() for path in ignored), log
+
+    _touch(third)
+    rc, log = _run_wake(root, "writer", env)
+    assert rc == 0, f"writer batch exited {rc}, expected 0.\n{log}"
+    assert f"stop file present at {third} -- stopping the batch before project writer-first" in log, log
+    assert "old location" not in log, log

@@ -21,10 +21,12 @@
 #   RC version key (vX.Y.Z):
 #     Scans tasks/ for TESTER tasks whose name encodes that version (the
 #     naming convention is TESTER-YYYYMMDD-NNN-verify-X-Y-Z where dots
-#     are replaced with dashes).  Selects the latest such task (highest
-#     task number / most recent date) and prints its artifacts/report.md.
-#     When multiple TESTER tasks verify the same RC, the highest task
-#     number wins (the most recent re-run).
+#     are replaced with dashes; the name ends with that slug or continues
+#     with "-", so v0.93.1 never matches -verify-0-93-10 or
+#     -verify-0-93-11-hotfix).  Selects the lexically greatest folder
+#     name -- the most recent date first, then the highest task number on
+#     that date -- and prints its artifacts/report.md.  When multiple
+#     TESTER tasks verify the same RC, that latest folder wins.
 #
 # Exit codes:
 #   0   Report emitted to stdout successfully.
@@ -69,9 +71,10 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "" \
     "  vX.Y.Z (RC version, e.g. v1.0.0):" \
     "    Finds TESTER tasks whose name encodes that RC version" \
-    "    (naming convention: TESTER-...-verify-X-Y-Z)." \
-    "    Selects the latest task (highest task number / most recent)" \
-    "    and prints its artifacts/report.md." \
+    "    (naming convention: TESTER-...-verify-X-Y-Z, optionally followed" \
+    "    by -<suffix>; v0.93.1 never matches -verify-0-93-10)." \
+    "    Selects the lexically greatest folder name (most recent date" \
+    "    first, then highest task number) and prints its artifacts/report.md." \
     "" \
     "Exit codes:" \
     "  0  Report emitted to stdout" \

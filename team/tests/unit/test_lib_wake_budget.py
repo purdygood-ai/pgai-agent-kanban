@@ -163,9 +163,9 @@ def test_load_config_needs_no_accessor_when_both_keys_are_set(tmp_path: pathlib.
 def test_bad_value_with_no_readable_default_removes_the_setting(
     tmp_path: pathlib.Path, cfg_text: str, env: dict, remedy: str
 ) -> None:
-    """A value with no leading digits normally suggests the default; when the
-    default cannot be read, the remedy removes the setting instead of
-    writing an empty value."""
+    """A bad value normally suggests the default; when the default cannot
+    be read, the remedy removes the setting instead of writing an empty
+    value."""
     _cfg, result = _load_config_with_accessor_down(tmp_path, cfg_text, **env)
 
     assert result.returncode == 1

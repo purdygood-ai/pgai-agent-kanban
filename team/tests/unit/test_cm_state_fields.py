@@ -672,3 +672,81 @@ def test_close_out_recovers_from_corrupt_json(tmp_path: Path, write_fn, expected
     payload = json.loads(state_file.read_text())
     assert payload["outcome"] == expected_outcome
     assert payload["rc"] == "v0.1.0"
+
+
+def test_write_ship_records_integration_tests_and_a_later_ship_keeps_them(tmp_path: Path) -> None:
+    """The level is recorded when given; a ship write without it (Step 14's
+    after a push) leaves the recorded level as it is."""
+    state_file = tmp_path / "v0.1.0.json"
+    level = {"level": "standard", "not_run": 69}
+    write_ship(str(state_file), "v0.1.0", "2026-06-01T00:00:00Z", integration_tests=level)
+    write_ship(str(state_file), "v0.1.0", "2026-06-01T01:00:00Z")
+    payload = json.loads(state_file.read_text())
+    assert (payload["integration_tests"], payload["closed_at"]) == (level, "2026-06-01T01:00:00Z")
+    write_ship(str(tmp_path / "v0.2.0.json"), "v0.2.0", "2026-06-01T00:00:00Z")
+    assert "integration_tests" not in json.loads((tmp_path / "v0.2.0.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        pytest.param(
+            ["--integration-level", "standard", "--integration-not-run", "69"],
+            {"level": "standard", "not_run": 69},
+            id="level_and_count",
+        ),
+        pytest.param(
+            ["--integration-level", "full", "--integration-not-run", "unknown"],
+            {"level": "full", "not_run": None},
+            id="unknown_count_is_null",
+        ),
+        pytest.param(
+            ["--integration-level", "not reported"], {"level": "not reported", "not_run": None}, id="not_reported"
+        ),
+        pytest.param([], None, id="no_level_adds_nothing"),
+    ],
+)
+def test_ship_cli_records_the_integration_level_as_given(tmp_path: Path, options: list, expected) -> None:
+    state_file = tmp_path / "v0.1.0.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pgai_agent_kanban.cm.write_rc_state",
+            "ship",
+            str(state_file),
+            "v0.1.0",
+            "2026-06-01T00:00:00Z",
+            *options,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(Path(__file__).resolve().parents[2]),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(state_file.read_text())
+    assert (payload["outcome"], payload.get("integration_tests")) == ("shipped", expected)
+
+
+def test_ship_cli_refuses_a_count_without_a_level(tmp_path: Path) -> None:
+    state_file = tmp_path / "v0.1.0.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pgai_agent_kanban.cm.write_rc_state",
+            "ship",
+            str(state_file),
+            "v0.1.0",
+            "2026-06-01T00:00:00Z",
+            "--integration-not-run",
+            "3",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(Path(__file__).resolve().parents[2]),
+    )
+    assert result.returncode == 2 and "--integration-not-run needs --integration-level" in result.stderr
+    assert not state_file.exists()

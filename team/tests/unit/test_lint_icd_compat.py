@@ -174,12 +174,13 @@ class TestIcdCompatPositive:
     def test_clean_tree_passes(self, capsys: pytest.CaptureFixture[str]) -> None:
         """check_compat() returns True for the committed docs/api/icd.json.
 
-        At the current contract version (ICD 1.23.0), icd.json was regenerated
-        and icd-v1.23.0.json was frozen as a byte-identical copy. SUPPORTED lists
-        1.0.0 through 1.23.0. The compat gate must pass because icd.json (1.23.0)
+        At the current contract version (ICD 1.43.1), icd.json was regenerated
+        and icd-v1.43.1.json was frozen as a byte-identical copy. SUPPORTED lists
+        1.0.0 through 1.43.1. The compat gate must pass because icd.json (1.43.1)
         is a superset of every older baseline (no paths or response fields
-        removed and no request field became required; the latest change adds
-        one optional request field, discard_branch on POST /operations/reset).
+        removed and no request field became required; the latest change
+        documents POST /operations/deep-verify's refusal of an ``args`` entry
+        holding a NUL character).
 
         Args:
             capsys: pytest capture fixture for inspecting stdout/stderr.
@@ -195,7 +196,7 @@ class TestIcdCompatPositive:
         assert result is True, (
             "check_compat() returned False for the committed artifacts.\n"
             f"Captured stderr: {capsys.readouterr().err}\n"
-            "icd.json (1.23.0) must be a compatible superset of every older baseline — "
+            "icd.json (1.43.1) must be a compatible superset of every older baseline — "
             "no path, response field or optional request field was removed."
         )
 
@@ -217,11 +218,11 @@ class TestIcdCompatPositive:
         )
 
     def test_baseline_byte_equality(self) -> None:
-        """docs/api/baselines/icd-v1.23.0.json is byte-identical to docs/api/icd.json.
+        """docs/api/baselines/icd-v1.43.1.json is byte-identical to docs/api/icd.json.
 
-        At the current contract version (ICD 1.23.0), the freeze is
-        icd-v1.23.0.json.  The frozen baseline must be byte-identical to the
-        current artifact.  icd-v1.0.0.json through icd-v1.22.0.json intentionally
+        At the current contract version (ICD 1.43.1), the freeze is
+        icd-v1.43.1.json.  The frozen baseline must be byte-identical to the
+        current artifact.  icd-v1.0.0.json through icd-v1.43.0.json intentionally
         differ (they are older, published baselines, not the current version).
 
         This is a structural check, not a compat check; it verifies the freeze was
@@ -230,27 +231,27 @@ class TestIcdCompatPositive:
         Note: When the ICD version is bumped in a future RC, repoint this test at
         the new current version — the prior version's baseline stays frozen.
         """
-        baseline = _BASELINES_DIR / "icd-v1.23.0.json"
+        baseline = _BASELINES_DIR / "icd-v1.43.1.json"
         assert baseline.exists(), (
             f"Baseline file does not exist: {baseline}\n"
-            "Run the baseline freeze step to create docs/api/baselines/icd-v1.23.0.json "
+            "Run the baseline freeze step to create docs/api/baselines/icd-v1.43.1.json "
             "as a byte-identical copy of docs/api/icd.json after regeneration."
         )
         current_bytes = _ICD_ARTIFACT.read_bytes()
         baseline_bytes = baseline.read_bytes()
         assert current_bytes == baseline_bytes, (
-            "docs/api/baselines/icd-v1.23.0.json is NOT byte-identical to docs/api/icd.json.\n"
+            "docs/api/baselines/icd-v1.43.1.json is NOT byte-identical to docs/api/icd.json.\n"
             f"Current size: {len(current_bytes)} bytes\n"
             f"Baseline size: {len(baseline_bytes)} bytes\n"
             "The frozen baseline must be an exact copy of the current artifact at this RC."
         )
 
     def test_supported_manifest_contains_all_versions(self) -> None:
-        """docs/api/baselines/SUPPORTED contains '1.0.0' through '1.23.0'.
+        """docs/api/baselines/SUPPORTED contains '1.0.0' through '1.43.1'.
 
-        The ICD minor bump (1.22.0 → 1.23.0) removes nothing: 1.0.0 through 1.22.0
+        The ICD patch bump (1.43.0 → 1.43.1) removes nothing: 1.0.0 through 1.43.0
         are kept in SUPPORTED so the compat gate continues to prove backward
-        compatibility. The 1.23.0 entry reflects the new freeze.
+        compatibility. The 1.43.1 entry reflects the new freeze.
 
         Args: none — reads the committed manifest file.
         """
@@ -295,16 +296,45 @@ class TestIcdCompatPositive:
             "1.21.2",
             "1.21.3",
             "1.22.0",
+            "1.23.0",
+            "1.23.1",
+            "1.24.0",
+            "1.25.0",
+            "1.26.0",
+            "1.27.0",
+            "1.28.0",
+            "1.29.0",
+            "1.30.0",
+            "1.31.0",
+            "1.32.0",
+            "1.32.1",
+            "1.33.0",
+            "1.33.1",
+            "1.34.0",
+            "1.34.1",
+            "1.35.0",
+            "1.36.0",
+            "1.37.0",
+            "1.38.0",
+            "1.39.0",
+            "1.39.1",
+            "1.39.2",
+            "1.39.3",
+            "1.40.0",
+            "1.41.0",
+            "1.42.0",
+            "1.42.1",
+            "1.43.0",
         ):
             assert version in lines, (
                 f"SUPPORTED manifest is missing '{version}'.\n"
                 f"Got: {lines!r}\n"
                 f"ICD {version} must remain in SUPPORTED — kept as a prior version."
             )
-        assert "1.23.0" in lines, (
-            f"SUPPORTED manifest is missing '1.23.0'.\n"
+        assert "1.43.1" in lines, (
+            f"SUPPORTED manifest is missing '1.43.1'.\n"
             f"Got: {lines!r}\n"
-            "ICD 1.23.0 must be added to SUPPORTED after the minor bump."
+            "ICD 1.43.1 must be added to SUPPORTED after the patch bump."
         )
 
 

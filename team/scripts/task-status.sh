@@ -7,7 +7,9 @@
 # writing, and dual-channel error emission live in task_status.py. This
 # wrapper carries no business logic: it delegates to the shared
 # pp_run_ops helper (which resolves a correct, cwd-independent PYTHONPATH)
-# and forwards every argument to the Python entry point unchanged.
+# and forwards every argument to the Python entry point unchanged, except
+# --kanban-root DIR, which the shared start-up (lib/env_bootstrap.sh)
+# consumes and exports as the root.
 #
 # Usage:
 #   task-status.sh --project <name> --key <task-id> --state <STATE> \
@@ -23,7 +25,8 @@
 #       --section <heading> --body <text>
 #
 #   task-status.sh render <path/to/status.md> [--section <heading> --body <text>]... \
-#       [--skip-missing] [--insert-after <heading>]... [--collapse-blank-lines]
+#       [--skip-missing] [--insert-after <heading>]... [--wake-note <text>] \
+#       [--collapse-blank-lines]
 #
 # <STATE> must be one of: BACKLOG|WAITING|WORKING|BLOCKED|DONE|WONT-DO
 # (see team/scripts/lib/validate_state.sh for the sibling bash validator of
@@ -84,7 +87,11 @@
 # the heading is absent. render prints the file with section bodies
 # replaced (## State accepted, nothing validated), a section upserted
 # (--insert-after), or blank-line runs cut to one, and writes nothing: the
-# caller commits the output through its own atomic writer. Both report a
+# caller commits the output through its own atomic writer. render
+# --wake-note <text> appends <text> to ## Summary as a "[wake] <text>" line
+# below what the section holds -- the note every wake requeue leaves, so the
+# agent's own Summary is kept; past a fixed size the oldest [wake] notes are
+# dropped first, never the agent's text. Both report a
 # failure as one plain stderr line with exit 1 rather than a dual-channel
 # refusal; render's missing-section line is "Could not update ## <heading>
 # block".
@@ -104,6 +111,11 @@
 # directory.
 
 set -euo pipefail
+# The shared start-up: resolves the kanban root (--kanban-root, the root
+# variables, else this install's shell-env, sourced once) before the
+# Python entry point reads it.
+# shellcheck source=lib/env_bootstrap.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
 _SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
@@ -116,6 +128,7 @@ fi
 # shellcheck source=lib/pp_run_ops.sh
 source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
 
-# Forward all arguments unchanged — task_status.py owns argument parsing,
+# Forward the arguments (--kanban-root already consumed by env_bootstrap.sh)
+# — task_status.py owns argument parsing,
 # validation, and the dual-channel error contract on bad input.
 pp_run_ops pgai_agent_kanban.task_status "$@"

@@ -11,6 +11,9 @@ check-leaked-listeners.sh stops only listeners that are really leaked:
      logged under the project whose temp area holds it -- never under
      another project swept in the same firing.
   4. overwatch-sweep.sh scans /proc once per sweep, not once per project.
+  5. A listener whose task has no folder in this install -- another install
+     sharing the temp root and a project name -- is listed once as not this
+     install's and never signalled.
 
 Each fixture listener is a short-lived sleeping process bound to an
 ephemeral loopback port, started in its own session (so it is not in the
@@ -101,10 +104,11 @@ class Sandbox:
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp),
         }
 
-    def check(self, project: str):
+    def check(self, project: str, prelude: str = ""):
         script = textwrap.dedent(f"""\
             set -uo pipefail
             unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT PGAI_PROJECT_NAME OVERWATCH_LEAKED_LISTENER_SCAN
+            {prelude}
             source {_PROTOCOL}
             export OVERWATCH_PROJECT={project}
             source {_CHECK}
@@ -210,3 +214,30 @@ def test_sweep_scans_for_listeners_once_for_all_projects(sandbox_factory, tmp_pa
     assert "killed-leaked-listener" in box.actions("b")
     assert "killed-leaked-listener" not in box.actions("a")
     assert not list(box.temp.glob(".leaked-listener-scan.*")), "the sweep's scan file was left behind"
+
+
+def test_listener_of_another_installs_task_is_listed_once_and_never_signalled(
+    sandbox_factory, tmp_path: pathlib.Path
+) -> None:
+    box = sandbox_factory("0")
+    other_task = "CODER-20261012-003-other"
+    other_root = tmp_path / "kanban-b"
+    other_status = other_root / "projects" / "a" / "tasks" / other_task / "status.md"
+    other_status.parent.mkdir(parents=True)
+    other_status.write_text("# Status\n\n## State\nWORKING\n", encoding="utf-8")
+    foreign = box.listener("a", other_task)
+    own = box.listener("a", _DONE)
+    kills = tmp_path / "kill-calls"
+    stub = f'kill() {{ printf "%s\\n" "$*" >> {kills}; builtin kill "$@"; }}'
+
+    result = box.check("a", prelude=stub)
+
+    assert "RC=0" in result.stdout, result.stderr
+    calls = kills.read_text(encoding="utf-8") if kills.exists() else ""
+    assert str(foreign.pid) not in calls.split(), calls
+    assert foreign.poll() is None, "another install's listener was signalled"
+    listed = [line for line in result.stderr.splitlines() if f"pid={foreign.pid} " in line]
+    assert len(listed) == 1 and "not this install's" in listed[0], result.stderr
+    assert str(own.pid) in calls.split(), calls
+    assert _ended(own), result.stderr
+    assert f"pid:{own.pid}" in box.actions("a")

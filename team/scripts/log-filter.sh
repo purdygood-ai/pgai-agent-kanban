@@ -36,8 +36,9 @@
 #   NO_COLOR=1 — disables all ANSI codes
 #   PGAI_LOG_FILTER_VERBOSE=1 — disable noise filtering (show all lines)
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 # shellcheck source=lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/header_help.sh"
 # shellcheck source=lib/error_contract.sh

@@ -39,7 +39,8 @@ Acceptance criteria exercised, one success and one refusal per route:
      the caller with the same machine key, message and remedy the CLI
      prints, and ``force`` clears the live-holder refusal.
   4. Every new route carries exactly the dependency set the existing action
-     routes carry (loopback-only access, no auth dependency to add or omit),
+     routes carry (loopback-only access by default, no auth dependency to add
+     or omit),
      so an unauthenticated call is treated identically on all of them.
   5. The census rows for the three verbs carry real REST columns and the
      DualChannelShellEnvelope schema; no active action verb is ABSENT.
@@ -74,7 +75,7 @@ Design notes:
     (PGAI_AGENT_KANBAN_ROOT_PATH), the same split the rest of this suite
     uses. A route that calls its ``pgai_agent_kanban.ops`` function in
     process (halt, unhalt, halt-after, defer, undefer, set-version-ceiling,
-    switch-provider, add-project, remove-project) acts on
+    set-integration-tests, switch-provider, add-project, remove-project) acts on
     ``ApiConfig.kanban_root``, so its tests use ``ops_client``, whose config
     names the sandbox itself.
   - cancel-rc's success path replaces cm.cancel.cancel_rc: the real cancel
@@ -150,6 +151,41 @@ def _write_lock(root: pathlib.Path, name: str, pid: int) -> pathlib.Path:
     return lock
 
 
+def _start_live_holder(root: pathlib.Path, name: str) -> tuple[pathlib.Path, subprocess.Popen]:
+    """Start a subprocess that acquires lock *name* through lock_provenance.sh and holds its flock.
+
+    The holder is never this test process's own pid, which a forced release's
+    SIGTERM would end; its exit trap performs its own release. The caller
+    stops it.
+    """
+    lock = root / "locks" / f"{name}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    ready = root / f"{name}-holder-ready"
+    holder_script = (
+        f'source "{_SCRIPTS_DIR}/lib/lock_provenance.sh"\n'
+        "trap 'exit 0' TERM\n"
+        'fd=""\n'
+        f'pgai_lock_acquire "{lock}" test-holder "$$" wake none fd || exit 97\n'
+        f'touch "{ready}"\n'
+        "while true; do sleep 0.1; done\n"
+    )
+    holder = subprocess.Popen(["bash", "-c", holder_script], cwd=str(_TEAM_DIR))
+    deadline = time.time() + 5
+    while not ready.exists() and time.time() < deadline and holder.poll() is None:
+        time.sleep(0.05)
+    if not ready.exists():
+        _stop_holder(holder)
+        raise AssertionError(f"the holder never acquired {lock} (exit {holder.returncode})")
+    return lock, holder
+
+
+def _stop_holder(holder: subprocess.Popen) -> None:
+    """Kill *holder* if it is still running and reap it."""
+    if holder.poll() is None:
+        holder.kill()
+    holder.wait(timeout=5)
+
+
 def _dead_pid() -> int:
     """Return the pid of a process that has already exited (so kill -0 fails)."""
     proc = subprocess.Popen(["true"])
@@ -219,6 +255,7 @@ _OPS_ROUTES = frozenset(
         "/operations/defer",
         "/operations/undefer",
         "/operations/set-version-ceiling",
+        "/operations/set-integration-tests",
         "/operations/switch-provider",
         "/operations/create-project",
         "/operations/add-project",
@@ -248,11 +285,11 @@ def _assert_dual_channel(body: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-_STUB_COLD_LANE = """\
+# The project's deep-verify hook, which cold-build-now.sh's run reaches:
+# slow, then passes.
+_HOOK_SLOW_PASS = """\
 #!/usr/bin/env bash
 sleep 3
-echo "[cold-build] [docker] [claude-code] Image built successfully: tag:test"
-echo "Cold-build lane PASSED"
 exit 0
 """
 
@@ -262,23 +299,15 @@ class TestColdBuildNow:
         self,
         client: TestClient,
         sandbox_root: pathlib.Path,
-        tmp_path: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _register_project(sandbox_root, "proj")
-        stub = tmp_path / "slow_cold_lane.sh"
-        stub.write_text(_STUB_COLD_LANE, encoding="utf-8")
-        stub.chmod(0o755)
-        monkeypatch.setenv("PGAI_DEEP_VERIFY_COLD_LANE_CMD", str(stub))
-        # The stubbed lane stands in for the container tier, which runs only
-        # with operator authorization and never inside an agent wake.
-        monkeypatch.setenv("PGAI_CONTAINER_TIER", "1")
+        project_dir = _register_project(sandbox_root, "proj")
+        hook = project_dir / "hooks" / "deep-verify.sh"
+        hook.parent.mkdir(parents=True)
+        hook.write_text(_HOOK_SLOW_PASS, encoding="utf-8")
+        hook.chmod(0o755)
         monkeypatch.delenv("PGAI_AGENT_WAKE_ACTIVE", raising=False)
         monkeypatch.setenv("PGAI_DEV_TREE_PATH", str(_REPO_ROOT))
-        # The REST twin passes no --image, so the operator's kanban.cfg
-        # default is what selects the images the backgrounded run builds.
-        with (sandbox_root / "kanban.cfg").open("a", encoding="utf-8") as cfg:
-            cfg.write("\n[release]\ncontainer_images = all\n")
 
         started = time.monotonic()
         resp = client.post("/operations/cold-build-now", json={"project": "proj"})
@@ -287,14 +316,14 @@ class TestColdBuildNow:
         assert resp.status_code == 200, resp.json()
         body = resp.json()
         assert elapsed < 2.0, (
-            f"POST /operations/cold-build-now took {elapsed:.2f}s; the stubbed "
-            "lane sleeps 3s, so the route must have blocked on it."
+            f"POST /operations/cold-build-now took {elapsed:.2f}s; the "
+            "hook sleeps 3s, so the route must have blocked on it."
         )
         assert set(body) == {"exit_code", "stdout", "stderr", "warnings"}, body
         assert body["exit_code"] == 0
         assert "started for proj" in body["stdout"], body
         assert "no verdict" in body["stdout"], body
-        assert "Verdict: built" not in body["stdout"], body
+        assert "Verdict: passed" not in body["stdout"], body
 
         ledger = sandbox_root / "projects" / "proj" / "deep-verify-ledger.md"
         deadline = time.monotonic() + 15
@@ -302,11 +331,11 @@ class TestColdBuildNow:
         while time.monotonic() < deadline:
             if ledger.exists():
                 text = ledger.read_text(encoding="utf-8")
-                if "Verdict: built" in text:
+                if "Verdict: passed" in text:
                     break
             time.sleep(0.2)
-        assert "Verdict: built" in text, (
-            f"backgrounded cold-build-now run never wrote a built verdict to " f"{ledger}; ledger: {text!r}"
+        assert "Verdict: passed" in text, (
+            f"backgrounded cold-build-now run never wrote a passed verdict to " f"{ledger}; ledger: {text!r}"
         )
 
     def test_missing_project_is_refused_dual_channel_and_spawns_nothing(self, client: TestClient) -> None:
@@ -411,7 +440,7 @@ class TestCancelRc:
         )
 
         resp = client.post("/operations/cancel-rc", json={"project": "proj", "key": "v1.2.0", "yes": True})
-        assert resp.status_code == 500, resp.json()
+        assert resp.status_code == 409, resp.json()
         body = resp.json()
         _assert_dual_channel(body)
         assert body["exit_code"] == cli.returncode
@@ -521,16 +550,23 @@ class TestReleaseLocks:
     def test_live_holder_is_refused_until_force_is_given(
         self, ops_client: TestClient, sandbox_root: pathlib.Path
     ) -> None:
-        lock = _write_lock(sandbox_root, "repo-wake-proj", os.getpid())
-
-        refused = ops_client.post("/operations/release-locks", json={"release": "repo-wake-proj"})
-        assert refused.status_code == 409, refused.json()
-        body = refused.json()
-        _assert_dual_channel(body)
-        assert body["exit_code"] == 4
-        assert body["error"] == "release_locks.holder_alive"
-        assert "--force" in body["remedy"]
-        assert "pid=" in lock.read_text(encoding="utf-8"), "a refused release must change nothing"
+        """A holder that really holds the lock's flock is refused 409 without
+        ``force``; the record and the holder are left as they were."""
+        lock, holder = _start_live_holder(sandbox_root, "repo-wake-proj")
+        try:
+            record = lock.read_text(encoding="utf-8")
+            refused = ops_client.post("/operations/release-locks", json={"release": "repo-wake-proj"})
+            assert refused.status_code == 409, refused.json()
+            body = refused.json()
+            _assert_dual_channel(body)
+            assert body["exit_code"] == 4
+            assert body["error"] == "release_locks.holder_alive"
+            assert "--force" in body["remedy"]
+            assert f"pid={holder.pid}" in record, record
+            assert lock.read_text(encoding="utf-8") == record, "a refused release must change nothing"
+            assert holder.poll() is None, "a refused release must not signal the holder"
+        finally:
+            _stop_holder(holder)
 
     def test_force_signals_a_live_holder_instead_of_swapping_its_file(
         self, ops_client: TestClient, sandbox_root: pathlib.Path
@@ -540,32 +576,15 @@ class TestReleaseLocks:
         a real subprocess (never this test process's own pid, which the
         signal would end) that acquired the lock through lock_provenance.sh,
         so its exit trap performs the release."""
-        lock = sandbox_root / "locks" / "repo-wake-proj.lock"
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        ready = sandbox_root / "holder-ready"
-        holder_script = (
-            f'source "{_SCRIPTS_DIR}/lib/lock_provenance.sh"\n'
-            "trap 'exit 0' TERM\n"
-            'fd=""\n'
-            f'pgai_lock_acquire "{lock}" test-holder "$$" wake none fd || exit 97\n'
-            f'touch "{ready}"\n'
-            "while true; do sleep 0.1; done\n"
-        )
-        holder = subprocess.Popen(["bash", "-c", holder_script], cwd=str(_TEAM_DIR))
+        lock, holder = _start_live_holder(sandbox_root, "repo-wake-proj")
         try:
-            deadline = time.time() + 5
-            while not ready.exists() and time.time() < deadline:
-                time.sleep(0.05)
-            assert ready.exists(), "the holder never acquired the lock"
             forced = ops_client.post("/operations/release-locks", json={"release": "repo-wake-proj", "force": True})
             assert forced.status_code == 200, forced.json()
             assert f"sent SIGTERM to live holder pid {holder.pid}" in forced.json()["stdout"]
             holder.wait(timeout=5)
             assert not lock.exists(), "the holder's own release removes the file; the verb must never swap it"
         finally:
-            if holder.poll() is None:
-                holder.kill()
-                holder.wait(timeout=5)
+            _stop_holder(holder)
 
     def test_missing_release_is_refused_dual_channel_and_spawns_nothing(self, client: TestClient) -> None:
         with patch("subprocess.run") as mock_run:
@@ -712,8 +731,8 @@ class TestAuthorizationMatchesExistingActionRoutes:
         with patch("subprocess.run"), patch("subprocess.Popen"):
             reference = client.post("/operations/halt", json={})
             resp = client.post(path, json={})
-        # The existing routes bind loopback-only and carry no credential
-        # check; the new routes must reject (or accept) a credential-less
+        # The existing routes bind loopback-only by default and carry no
+        # credential check; the new routes must reject (or accept) a credential-less
         # call exactly the same way -- never with an auth status of their own.
         assert reference.status_code not in (401, 403)
         assert resp.status_code not in (401, 403), resp.text
@@ -781,6 +800,7 @@ _MISSING_FIELD_REFUSALS = [
     ("/operations/unwind-rc", {"project": "proj", "key": "v1.2.3", "confirm": False}, "unwind_rc.confirm_required"),
     ("/operations/unwind-rc", {"project": "proj", "key": "v1.2.3", "confirm": "no"}, "unwind_rc.confirm_mismatch"),
     ("/operations/set-version-ceiling", {"show": True}, "set_version_ceiling.project_required"),
+    ("/operations/set-integration-tests", {"show": True}, "set_integration_tests.project_required"),
     ("/operations/switch-provider", {}, "switch_provider.provider_required"),
     ("/operations/create-project", {}, "create_project.project_required"),
     ("/operations/add-project", {}, "add_project.project_required"),
@@ -842,6 +862,11 @@ class TestEveryActionRouteRefusesDualChannel:
             ("/operations/unhalt", "unhalt.sh", {"project": "ghost-project"}),
             ("/operations/undefer", "undefer.sh", {"project": "ghost-project"}),
             ("/operations/set-version-ceiling", "set-version-ceiling.sh", {"project": "ghost-project", "show": True}),
+            (
+                "/operations/set-integration-tests",
+                "set-integration-tests.sh",
+                {"project": "ghost-project", "show": True},
+            ),
         ],
     )
     def test_script_dual_channel_refusal_is_lifted_to_top_level_keys(
@@ -886,7 +911,7 @@ class TestEveryActionRouteRefusesDualChannel:
         assert cli_triple is not None and cli_triple["error"] == "wake_now.unknown_agent", cli.stderr
 
         resp = client.post("/operations/wake-now", json={"agent": "nobody"})
-        assert resp.status_code == 500, resp.json()
+        assert resp.status_code == 409, resp.json()
         payload = resp.json()
         _assert_dual_channel(payload)
         assert payload["error"] == "wake_now.unknown_agent"
@@ -1329,7 +1354,7 @@ class TestUnwindRcSafetyLadder:
         )
 
         body = resp.json()
-        assert resp.status_code == 500, body
+        assert resp.status_code == 409, body
         _assert_dual_channel(body)
         assert body["exit_code"] == cli.returncode
         assert body["stderr"] == cli.stderr, "HTTP stderr must be byte-identical to the CLI's"
@@ -1389,7 +1414,7 @@ class TestUnwindRcSafetyLadder:
         )
 
         body = resp.json()
-        assert resp.status_code == 500, body
+        assert resp.status_code == 409, body
         assert body["exit_code"] == 1, _diagnostic(body)
         assert "ERROR: no HALT file found." in body["stderr"], _diagnostic(body)
         assert _UNWIND_PASSED_THE_PROMPT not in body["stdout"]

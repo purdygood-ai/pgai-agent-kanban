@@ -1,6 +1,11 @@
 """
 bug_filer.py — the DEEP-VERIFY tier's failure-path bug filer.
 
+Two filing paths share this module. The check path (file_or_cite_check)
+files one bug per failed check of a project's deep-verify hook run; the
+cold-build path (file_or_cite_bug), described first below, files the
+cold-build lane's failing pairs or tests.
+
 team/SOP-core.md ("Gates and Refusals" -- "Unusable build blocks; an
 unavailable build environment does not") separates a verification lane's outcome into three cases; only one of
 them — failed-to-build, a real tree defect — warrants a follow-up filing.
@@ -112,6 +117,37 @@ team/scripts/lib/pp_run_ops.sh):
     none), bug_path=... (or bug_path= when none), pairs=<comma-joined
     engine/flavor list, or empty>, tests=<comma-joined pytest node ids, or
     empty>.
+
+Failed hook checks (the check path)
+-----------------------------------
+Each failed check of a deep-verify hook run (a DEEP-VERIFY-FAIL line, or
+the ``hook`` check a non-zero exit or a time-out counts as; see
+pgai_agent_kanban.deep_verify.hook_result) is filed as one medium-severity
+bug naming the check, its reason, the hook's path and source tier, the
+hook arguments, the commit and the log path: the fail line's own log path,
+or the run's log folder when the fail line gave none. Its dedup key is the
+check name, written in backticks in a "## Deep-Verify Check" section: while
+a live bug (open, running or needs-operator) records the same check, the
+filing cites it and writes nothing; once that bug is done, wont-do or
+duplicate, the next failure of the check files a new bug. The slug is
+``deep-verify-<check>-failed``: its fixed first and last words keep the
+shared same-defect rule's slug match (re-file markers at a slug's ends)
+from pairing two different checks, and keep it from pairing a check with a
+cold-build pair or test-set bug, whose ``cold-build-...``/``cold-test-...``
+slugs and "## Deep-Verify Pairs"/"## Deep-Verify Tests" keys a check filing
+never matches or modifies. A check that passes is never handed to this
+path, so it files nothing and closes nothing.
+
+Any command the report prints passes the hook arguments after a bare
+``--`` (``scripts/deep-verify.sh --project P -- ARG...``), the form
+deep-verify.sh hands to the hook unchanged.
+
+    python3 -m pgai_agent_kanban.deep_verify.bug_filer check \\
+        <bugs_dir> <project> <version> <commit> --check=NAME [--reason=TEXT] \\
+        [--log-path=PATH] --log-dir=DIR --hook=PATH --hook-source=SOURCE \\
+        [--hook-arg=ARG ...]
+    Prints four "key=value" lines: outcome=filed|duplicate, bug_id=BUG-NNNN,
+    bug_path=... (empty for duplicate), check=<the check name>.
 """
 
 from __future__ import annotations
@@ -119,6 +155,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from datetime import datetime, UTC
@@ -141,6 +178,7 @@ from pgai_agent_kanban.deep_verify.classify import (  # noqa: E402
     extract_failing_tests,
     shows_build_evidence,
 )
+from pgai_agent_kanban.deep_verify.hook_result import FailedCheck  # noqa: E402
 from pgai_agent_kanban.lib.bug_filing import BugRecord, file_or_cite_record  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -153,6 +191,7 @@ from pgai_agent_kanban.lib.bug_filing import BugRecord, file_or_cite_record  # n
 
 _PAIRS_HEADING = "Deep-Verify Pairs"
 _TESTS_HEADING = "Deep-Verify Tests"
+_CHECK_HEADING = "Deep-Verify Check"
 
 
 # ---------------------------------------------------------------------------
@@ -189,13 +228,13 @@ def _pairs_record(
     )
     reproduction = "\n".join(
         f"{i}. From an operator shell (the container tier is operator-only), run "
-        f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} --image all` (or wait for the "
+        f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} -- --image all` (or wait for the "
         f"weekly `--scheduled` firing) against commit `{commit}` ({version}) and observe "
         f"`{_pair_key(p)}` fail cold at step: {p.step}"
         for i, p in enumerate(pairs, start=1)
     ) or (
         f"1. From an operator shell (the container tier is operator-only), run "
-        f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} --image all` against commit "
+        f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} -- --image all` against commit "
         f"`{commit}` ({version}); the cold-build lane exits non-zero but no structured "
         "engine/flavor/step detail is present in the captured output -- see the "
         "project's deep-verify-ledger.md for the run's raw detail line"
@@ -317,7 +356,7 @@ def _tests_record(
         actual=test_lines,
         reproduction=(
             "1. From an operator shell (the container tier is operator-only), run "
-            f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} --image all` "
+            f"`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project {project} -- --image all` "
             f"against commit `{commit}` ({version}).\n"
             "2. Read pytest's short test summary in the output: it names "
             + ", ".join(f"`{n}`" for n in nodeids)
@@ -451,12 +490,187 @@ def file_or_cite_bug(
 
 
 # ---------------------------------------------------------------------------
+# Failed hook checks: one bug per check, keyed on the check name
+# ---------------------------------------------------------------------------
+
+
+def _one_line(value: str) -> str:
+    """*value* with its line breaks and tabs turned into spaces, stripped."""
+    return " ".join(str(value).replace("\t", " ").splitlines()).strip()
+
+
+def _check_key(name: str) -> str:
+    """The "## Deep-Verify Check" value recording *name*.
+
+    The name is written in backticks so the section reader's bold-value
+    unwrapping (``__init__`` reads as ``init``) never alters it.
+    """
+    return f"`{name}`"
+
+
+def _slug_for_check(name: str) -> str:
+    """``deep-verify-<check>-failed``, the check's words lower-cased and
+    hyphen-joined (``unnamed`` when it has none), cut to 60 characters."""
+    words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60].strip("-") or "unnamed"
+    return f"deep-verify-{words}-failed"
+
+
+def reproduction_command(project: str, hook_args: list | tuple) -> str:
+    """The command that reruns the project's deep-verify hook with *hook_args*.
+
+    The hook arguments always follow a bare ``--``, so an option the hook
+    takes (``--image all``) is never read as an option of deep-verify.sh.
+    """
+    command = ["scripts/deep-verify.sh", "--project", project]
+    if hook_args:
+        command += ["--", *[str(arg) for arg in hook_args]]
+    return shlex.join(command)
+
+
+def _check_record(
+    *,
+    project: str,
+    version: str,
+    commit: str,
+    check: FailedCheck,
+    hook: str,
+    hook_source: str,
+    hook_args: list | tuple,
+    log_path: str,
+    filed_at: str,
+) -> BugRecord:
+    """The bug record for one failed check of a hook run, keyed on the check
+    name in "## Deep-Verify Check"."""
+    name = _one_line(check.name) or "unnamed"
+    reason = _one_line(check.reason) or "(the hook gave no reason)"
+    shown_args = shlex.join(str(arg) for arg in hook_args) if hook_args else "(none)"
+    log_shown = log_path or "(no log path)"
+    details = (
+        f"- Check: `{name}`\n"
+        f"- Reason: {reason}\n"
+        f"- Hook: {hook or '(unknown)'} (source: {hook_source or 'unknown'})\n"
+        f"- Hook arguments: `{shown_args}`\n"
+        f"- Commit: {commit} ({version})\n"
+        f"- Log: {log_shown}"
+    )
+    return BugRecord(
+        slug=_slug_for_check(name),
+        filed_by=(
+            f"deep-verify (autonomous) — the deep-verify check {name} failed for "
+            f"{project} at {version} (commit {commit})."
+        ),
+        filed_at=filed_at,
+        severity="medium",
+        category="deep-verify",
+        symptom=(
+            f"The project's deep-verify hook reported the check `{name}` as failed for "
+            f"{project} at {version} (commit {commit}).\n\n{details}"
+        ),
+        expected=f"The deep-verify hook's check `{name}` passes at the commit under test.",
+        actual=f"The check `{name}` failed: {reason}",
+        reproduction=(
+            f"1. From an operator shell, run `{reproduction_command(project, hook_args)}` "
+            f"against commit `{commit}` ({version}).\n"
+            f"2. Read the hook's output for the line `DEEP-VERIFY-FAIL {name} :: ...`; "
+            f"the log at {log_shown} holds the failing run's detail."
+        ),
+        files_involved=(
+            f"- {hook or '(unknown hook)'} (the deep-verify hook; it decides what `{name}` checks)\n"
+            f"- {log_shown} (the failing run's log)"
+        ),
+        hypothesis=(
+            f"Speculative -- the log named above is the place to start; `{name}` is whatever "
+            "the project's own hook checks, so its failure may be the project's defect or a "
+            "stale check in the hook."
+        ),
+        key_heading=_CHECK_HEADING,
+        key=_check_key(name),
+        extra_sections=(
+            _run_section(project, version, commit),
+            (
+                "Deep-Verify Hook",
+                f"- Hook: {hook or '(unknown)'}\n"
+                f"- Hook Source: {hook_source or 'unknown'}\n"
+                f"- Hook Arguments: `{shown_args}`\n"
+                f"- Log: {log_shown}",
+            ),
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class CheckFilingResult:
+    """Outcome of one file_or_cite_check() call.
+
+    outcome   -- "filed" (a new bug file was written) or "duplicate" (a
+                 live bug -- open, running or needs-operator -- already
+                 records the same check, or the shared same-defect rule
+                 matches the drafted report to it; nothing was written).
+    bug_id    -- "BUG-NNNN": the filed bug, or the live bug cited.
+    bug_path  -- the filed file's path ("filed" only); None for "duplicate".
+    check     -- the check name the filing is keyed on.
+    """
+
+    outcome: str
+    bug_id: str
+    bug_path: str | None
+    check: str
+
+
+def file_or_cite_check(
+    bugs_dir: str,
+    *,
+    project: str,
+    version: str,
+    commit: str,
+    check: FailedCheck,
+    hook: str,
+    hook_source: str,
+    hook_args: list | tuple = (),
+    log_dir: str = "",
+    filed_at: str | None = None,
+) -> CheckFilingResult:
+    """File one medium-severity bug for a failed hook check, or cite the live
+    bug that already records the same check.
+
+    *check* is one failed check of the run (hook_result.FailedCheck); its
+    log path is the one the bug names, else *log_dir*, the run's log
+    folder. *hook* and *hook_source* are the resolved hook's path and source
+    tier (cfg, kanban-side or in-repo) and *hook_args* the arguments it ran
+    with. Before a slot is claimed, a live bug is cited instead when its
+    "## Deep-Verify Check" section records the same check name or, failing
+    that, when the shared same-defect rule matches the drafted report to it
+    (lib.bug_filing.file_or_cite_record). A citation claims no slot and
+    writes nothing.
+
+    Creates *bugs_dir* when it does not exist; writes nothing outside it --
+    no ledger, release-state.md, task, queue or HALT-family file.
+    """
+    name = _one_line(check.name) or "unnamed"
+    record = _check_record(
+        project=project,
+        version=version,
+        commit=commit,
+        check=check,
+        hook=hook,
+        hook_source=hook_source,
+        hook_args=tuple(hook_args),
+        log_path=_one_line(check.log_path) or _one_line(log_dir),
+        filed_at=filed_at or datetime.now(UTC).strftime("%Y-%m-%d"),
+    )
+    filed = file_or_cite_record(bugs_dir, record, claimed_by="deep-verify-check-filer")
+    return CheckFilingResult(outcome=filed.outcome, bug_id=filed.bug_id, bug_path=filed.bug_path, check=name)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 
 _CLI_HELP = """\
 usage: bug_filer.py <bugs_dir> <project> <version> <commit> <captured_output_file>
+       bug_filer.py check <bugs_dir> <project> <version> <commit> --check=NAME ...
+                   (one bug per failed hook check; bug_filer.py check --help)
 
 File a bug for a failed deep-verify run, or cite the open, running or
 needs-operator bug that already records the same failing engine/flavor
@@ -487,8 +701,63 @@ unreadable captured_output_file.
 """
 
 
+def _check_main(argv: list) -> int:
+    """CLI ``check`` mode: file or cite one bug for one failed hook check and
+    print outcome=, bug_id=, bug_path= and check= lines."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="bug_filer.py check",
+        description=(
+            "File one medium-severity bug for a failed deep-verify hook check, or cite the open, "
+            "running or needs-operator bug that already records the same check name (or that the "
+            "shared same-defect rule matches). Prints four key=value lines: outcome (filed or "
+            "duplicate), bug_id, bug_path (empty when cited) and check. Pass every value in the "
+            "--option=VALUE form so a value starting with '-' stays a value."
+        ),
+    )
+    parser.add_argument("bugs_dir", help="the project's bugs/ directory; created when absent")
+    parser.add_argument("project", help="the project name the run verified")
+    parser.add_argument("version", help="the version the run verified, e.g. v1.2.3")
+    parser.add_argument("commit", help="the commit the run verified")
+    parser.add_argument("--check", required=True, help="the failed check's name")
+    parser.add_argument("--reason", default="", help="why the check failed, as the hook gave it")
+    parser.add_argument("--log-path", default="", help="the log path the fail line named; may be empty")
+    parser.add_argument("--log-dir", default="", help="the run's log folder, named when --log-path is empty")
+    parser.add_argument("--hook", required=True, help="the resolved hook's absolute path")
+    parser.add_argument(
+        "--hook-source", required=True, help="the tier the hook resolved from: cfg, kanban-side or in-repo"
+    )
+    parser.add_argument(
+        "--hook-arg",
+        dest="hook_args",
+        action="append",
+        default=[],
+        help="one hook argument, in order; repeat it per argument (use --hook-arg=VALUE)",
+    )
+    args = parser.parse_args(argv)
+
+    result = file_or_cite_check(
+        args.bugs_dir,
+        project=args.project,
+        version=args.version,
+        commit=args.commit,
+        check=FailedCheck(name=args.check, reason=args.reason, log_path=args.log_path),
+        hook=args.hook,
+        hook_source=args.hook_source,
+        hook_args=args.hook_args,
+        log_dir=args.log_dir,
+    )
+    print(f"outcome={result.outcome}")
+    print(f"bug_id={result.bug_id}")
+    print(f"bug_path={result.bug_path or ''}")
+    print(f"check={result.check}")
+    return 0
+
+
 def main(argv: list | None = None) -> int:
     """CLI: bug_filer.py <bugs_dir> <project> <version> <commit> <captured_output_file>
+    or bug_filer.py check ... (_check_main: one bug per failed hook check).
 
     Prints five "key=value" lines to stdout: outcome, bug_id, bug_path,
     pairs (comma-joined "engine/flavor" list, empty when none), tests
@@ -500,6 +769,8 @@ def main(argv: list | None = None) -> int:
     if argv and argv[0] in ("-h", "--help"):
         print(_CLI_HELP, end="")
         return 0
+    if argv and argv[0] == "check":
+        return _check_main(argv[1:])
     if len(argv) != 5:
         print(
             "usage: bug_filer.py <bugs_dir> <project> <version> <commit> " "<captured_output_file>",

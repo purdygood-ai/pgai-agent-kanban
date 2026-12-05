@@ -22,6 +22,9 @@ Fixtures exercised:
   (E) An empty report whose bug deposit fails (intake exits 1): the rename
       is undone, so the file keeps its original name, no ".empty.orphan"
       file remains, and the restore is logged.
+  (F) Neither KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH set: the check
+      refuses naming both and leaves an empty report in a kanban under the
+      scratch $HOME untouched.
 
 All tests run against synthetic fixtures and never touch the live kanban root.
 """
@@ -313,3 +316,40 @@ def test_failed_deposit_restores_the_quarantined_report(tmp_path: pathlib.Path) 
     log = _action_log(proj_dir)
     assert "renamed-to-empty-orphan" in log, log
     assert "restored-after-failed-deposit" in log, log
+
+
+# ---------------------------------------------------------------------------
+# (F) No kanban root set: refuse, never scan a kanban under $HOME.
+# ---------------------------------------------------------------------------
+
+
+def test_no_kanban_root_refuses_and_leaves_a_home_kanban_untouched(tmp_path: pathlib.Path) -> None:
+    """
+    Fixture (F): neither root variable is set, and the scratch HOME holds a
+    kanban at $HOME/pgai_agent_kanban with an empty report in bugs/.
+
+    Expected: the check returns 1 with the root-unset error naming both
+    variables; the decoy report keeps its name and nothing is logged there.
+    """
+    home = tmp_path / "home"
+    decoy_root = home / "pgai_agent_kanban"
+    project_name = "test-project-f"
+    proj_dir = _build_kanban(decoy_root, project_name)
+    report = proj_dir / "bugs" / "BUG-0001-something.md"
+    report.write_text("", encoding="utf-8")
+
+    script = _stub_header(proj_dir) + textwrap.dedent(f"""\
+        unset KANBAN_ROOT PGAI_AGENT_KANBAN_ROOT_PATH
+        export OVERWATCH_PROJECT="{project_name}"
+        source {_CHECK_EMPTY_FILES}
+        rc=0
+        overwatch_check_empty_files || rc=$?
+        echo "rc=$rc root=[${{KANBAN_ROOT:-}}]"
+    """)
+
+    result = run_bash(tmp_path, script, extra_env={"HOME": str(home)})
+    assert result.stdout.strip().endswith("rc=1 root=[]"), f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "error:   projects.kanban_root_unset\n" in result.stderr
+    assert "message: check-empty-files: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset" in result.stderr
+    assert report.exists() and not list((proj_dir / "bugs").glob("*.empty.orphan"))
+    assert _action_log(proj_dir) == ""

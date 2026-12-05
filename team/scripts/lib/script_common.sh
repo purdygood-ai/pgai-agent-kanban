@@ -4,17 +4,19 @@
 # team/scripts/ entry point re-implements on its own: ANSI colour
 # rendering, the colour table and coloured status-line logger, the
 # EXIT-trap cleanup body, and a generic usage-text emitter.
-# Source this file once per script; it only defines functions — it
+# Source this file once per script; it only defines functions (its own
+# and lib/path_builtins.sh's, which it sources from its own directory) — it
 # installs no trap, sets no shell options, and parses no arguments, so
 # sourcing it is always a safe no-op until the caller invokes one of the
 # functions below.
 #
 # SOURCING
 # --------
-# This file does not self-locate — the caller resolves its own directory
-# and sources this file relative to it, matching the existing lib/
-# sourcing convention used throughout team/scripts/ (SCRIPT_DIR-relative,
-# never assuming the caller's cwd):
+# The caller resolves its own directory and sources this file relative to
+# it, matching the existing lib/ sourcing convention used throughout
+# team/scripts/ (SCRIPT_DIR-relative, never assuming the caller's cwd).
+# This file finds lib/path_builtins.sh beside itself from the path it was
+# sourced by:
 #
 #   # From a script directly under team/scripts/ (e.g. kanban-status.sh):
 #   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,12 +77,22 @@
 #   stdout. The primitive under the five above, for a script whose status
 #   line has its own head ("[verify-install-policy] PASS").
 #
-# cleanup_on_exit
+# cleanup_on_exit [signal]
 #   Standard EXIT-trap body shared by scripts that spawn background jobs:
 #   reaps any jobs still running and re-raises the script's own exit
 #   code. Callers install it themselves after sourcing this file —
 #   `trap cleanup_on_exit EXIT` (and, where a script also wants to reap on
-#   an operator-sent signal, `trap cleanup_on_exit SIGTERM SIGINT SIGHUP`).
+#   an operator-sent signal, one trap per signal that names it:
+#   `trap 'cleanup_on_exit TERM' SIGTERM`, likewise INT and HUP).
+#
+#   [signal] (optional): the name of the signal the trap caught (TERM,
+#   SIGTERM, INT, HUP...). Given, the script exits 128 plus that signal's
+#   number (143, 130, 129) -- the status a shell reports for a process a
+#   signal ended -- after the same cleanup; inside a signal trap $? is only
+#   the last completed command's status, usually 0, which would report a
+#   stopped run as a success. Absent (the EXIT trap), or not a signal name,
+#   the script's own exit status stands: a normal exit and a failing
+#   command keep theirs.
 #   A script whose cleanup needs are not the plain "kill jobs, wait, exit"
 #   shape (a rollback sequence, a child-PID-specific wait) defines its own
 #   trap body instead of using this one — this is the shared case, not the
@@ -88,8 +100,8 @@
 #
 #   Order of work, every time it fires: (1) stop the process group named by
 #   CLEANUP_ON_EXIT_PROCESS_GROUP, then the agent run named by
-#   CLEANUP_ON_EXIT_AGENT_RUN_ID, (2) the pre-hook, (3) kill the remaining
-#   jobs and wait, (4) exit. A process group comes first because a pre-hook
+#   CLEANUP_ON_EXIT_AGENT_RUN_ID, (2) the usage hook, (3) the pre-hook,
+#   (4) kill the remaining jobs and wait, (5) exit. A process group comes first because a pre-hook
 #   may release something (a lock) that a still-running group member is
 #   relying on: releasing first lets a second process take it while the
 #   first group's members keep working.
@@ -115,6 +127,14 @@
 #   -- and logs each one, so a run's processes outside the group do not
 #   outlive a wake stopped mid-run.
 #
+#   CLEANUP_ON_EXIT_USAGE_HOOK (optional): the name of a function that
+#   records the usage of provider calls the exit cut short. When set,
+#   cleanup_on_exit clears it and calls it (passing the exit code as $1, as
+#   the pre-hook gets it) once the process group and the agent run are
+#   stopped and before the pre-hook, so the calls' records are complete and
+#   the wake still holds its locks while it writes. A failure is swallowed.
+#   wake_driver_invoke.sh sets it while a provider runs with no watchdog.
+#
 # cleanup_stop_process_group <pgid> [grace_seconds]
 #   Stops every member of process group <pgid>: SIGTERM to the group, poll
 #   the group about once a second until it is empty or <grace_seconds>
@@ -128,9 +148,9 @@
 #
 #   CLEANUP_ON_EXIT_PRE_HOOK (optional): when a caller sets this variable to
 #   the name of a function defined in its own scope, cleanup_on_exit calls
-#   that function (passing the captured exit code as $1) before reaping jobs
-#   — a failure in the hook is swallowed (`|| true`) so it never masks the
-#   script's real exit code. This is how a script guarantees some obligation
+#   that function (passing the exit code it will exit with as $1, 128+N on
+#   a named signal) before reaping jobs — a failure in the hook is swallowed
+#   (`|| true`) so it never masks the script's real exit code. This is how a script guarantees some obligation
 #   (e.g. flushing an accumulated findings file) runs on EVERY exit path —
 #   a normal fall-through, an early `exit N`, or a `set -e` abort — without
 #   duplicating the write call at each exit site. Unset by default, so every
@@ -143,6 +163,15 @@
 #   authored in the calling script; this function only carries the
 #   print-destination-by-exit-code convention and the exit call, so that
 #   convention lives in one place instead of being re-decided per script.
+
+# The path, clock and case helpers (lib/path_builtins.sh), from the
+# directory this file was sourced from: BASH_SOURCE[0] by parameter
+# expansion, since the helpers are not defined yet.
+_sc_self_dir="${BASH_SOURCE[0]%/*}"
+[[ "${_sc_self_dir}" == "${BASH_SOURCE[0]}" ]] && _sc_self_dir="."
+# shellcheck source=path_builtins.sh
+source "${_sc_self_dir}/path_builtins.sh"
+unset _sc_self_dir
 
 ansi_code() {
   local color="$1"
@@ -220,23 +249,25 @@ err()  { _script_log "${C_RED:-}" ERROR "${SCRIPT_LOG_ERR_LABEL:-}" "$@" >&2; }
 die()  { err "$@"; exit 1; }
 
 cleanup_stop_process_group() {
-  local pgid="${1:-}" grace="${2:-30}" deadline
+  local pgid="${1:-}" grace="${2:-30}" deadline now
   [[ "$pgid" =~ ^[1-9][0-9]*$ ]] || return 2
   [[ "$grace" =~ ^[0-9]+$ ]] || grace=30
   kill -0 -- "-${pgid}" 2>/dev/null || return 0
 
   echo "cleanup_on_exit: stopping process group ${pgid} before exit hooks run: SIGTERM, then SIGKILL after ${grace}s if any member remains" >&2
   kill -TERM -- "-${pgid}" 2>/dev/null || true
-  deadline=$(( $(date +%s) + grace ))
-  while kill -0 -- "-${pgid}" 2>/dev/null && (( $(date +%s) < deadline )); do
+  clock_epoch_into now
+  deadline=$(( now + grace ))
+  while kill -0 -- "-${pgid}" 2>/dev/null && clock_epoch_into now && (( now < deadline )); do
     sleep 1
   done
   kill -0 -- "-${pgid}" 2>/dev/null || return 0
 
   echo "cleanup_on_exit: process group ${pgid} still has members ${grace}s after SIGTERM; sending SIGKILL to the group" >&2
   kill -KILL -- "-${pgid}" 2>/dev/null || true
-  deadline=$(( $(date +%s) + grace ))
-  while kill -0 -- "-${pgid}" 2>/dev/null && (( $(date +%s) < deadline )); do
+  clock_epoch_into now
+  deadline=$(( now + grace ))
+  while kill -0 -- "-${pgid}" 2>/dev/null && clock_epoch_into now && (( now < deadline )); do
     sleep 1
   done
   kill -0 -- "-${pgid}" 2>/dev/null || return 0
@@ -245,7 +276,12 @@ cleanup_stop_process_group() {
 }
 
 cleanup_on_exit() {
-  local exit_code=$?
+  local exit_code=$? signal_number
+  # A signal trap names its signal: exit 128+N, as a signal-ended process does.
+  if [[ -n "${1:-}" ]] && signal_number="$(kill -l "${1#SIG}" 2>/dev/null)" \
+      && [[ "$signal_number" =~ ^[0-9]+$ ]]; then
+    exit_code=$((128 + signal_number))
+  fi
   if [[ -n "${CLEANUP_ON_EXIT_PROCESS_GROUP:-}" ]]; then
     cleanup_stop_process_group "$CLEANUP_ON_EXIT_PROCESS_GROUP" \
       "${CLEANUP_ON_EXIT_PROCESS_GROUP_GRACE:-${KILL_GRACE_SECONDS:-30}}" || true
@@ -258,6 +294,12 @@ cleanup_on_exit() {
       "${CLEANUP_ON_EXIT_PROCESS_GROUP_GRACE:-${KILL_GRACE_SECONDS:-30}}" \
       "${CLEANUP_ON_EXIT_AGENT_RUN_LOG:-}" || true
     CLEANUP_ON_EXIT_AGENT_RUN_ID=""
+  fi
+  if [[ -n "${CLEANUP_ON_EXIT_USAGE_HOOK:-}" ]]; then
+    local usage_hook="$CLEANUP_ON_EXIT_USAGE_HOOK"
+    # Cleared first: the EXIT trap re-enters after a signal trap's `exit`.
+    CLEANUP_ON_EXIT_USAGE_HOOK=""
+    "$usage_hook" "$exit_code" || true
   fi
   if [[ -n "${CLEANUP_ON_EXIT_PRE_HOOK:-}" ]]; then
     "$CLEANUP_ON_EXIT_PRE_HOOK" "$exit_code" || true

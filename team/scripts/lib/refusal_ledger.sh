@@ -109,7 +109,14 @@
 [[ -n "${_PGAI_REFUSAL_LEDGER_SH_LOADED:-}" ]] && return 0
 _PGAI_REFUSAL_LEDGER_SH_LOADED=1
 
-_REFUSAL_LEDGER_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_REFUSAL_LEDGER_SH_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_REFUSAL_LEDGER_SH_DIR}" == "${BASH_SOURCE[0]}" ]] && _REFUSAL_LEDGER_SH_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_REFUSAL_LEDGER_SH_DIR}/path_builtins.sh"
+path_abs_dir_into _REFUSAL_LEDGER_SH_DIR "${BASH_SOURCE[0]}"
 
 # Exit status refusal_ledger_record returns when $KANBAN_ROOT/projects.cfg
 # does not register the project -- the Python module's

@@ -5,7 +5,8 @@ status_priority_cap.py — Status-priority-aware row selection for dashboard col
 The multi-project board column pane
 (``pgai_agent_kanban.dashboard.column_render.multi``, driven by
 ``team/scripts/dashboard/column-render.sh``) narrows each project's items
-to its ``max_rows`` through this helper.
+to its ``max_rows`` through this helper, and picks through it again the
+rows a block shows above its "... and N more" row when items are hidden.
 
 Public API
 ----------

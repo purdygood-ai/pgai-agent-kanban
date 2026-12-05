@@ -1,10 +1,13 @@
 # team/config/container-images.txt
 #
-# The supported container image flavors: the one declared list the
-# container-tier harnesses build from. Each entry names a directory under
-# docker/ whose Dockerfile is a supported image. A directory under docker/
-# that is not named here is never built by any harness, so an experiment
-# left in docker/ cannot join a sweep by accident.
+# The supported container image flavors: the declared list the
+# container-tier harnesses build for "--image all", the cold-build sweep,
+# a scheduled deep-verify and the pre-release check. Each entry names a
+# directory under docker/ whose Dockerfile is a supported image. A
+# directory under docker/ that is not named here joins no sweep; a harness
+# builds it only when an operator names it explicitly (--image NAME or
+# kanban.cfg [release] container_images), so an experiment left in docker/
+# cannot join a sweep by accident.
 #
 # Readers: team/tests/fixtures/container_images.py (load_container_images).
 # The cold-build lane (team/tests/cold/test_docker_cold_build.py, run by
@@ -15,3 +18,4 @@
 
 debian
 rocky9
+claude-abliterated

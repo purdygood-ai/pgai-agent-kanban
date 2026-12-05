@@ -401,7 +401,7 @@ def test_fast_path_snapshot_and_direct_gather_render_the_same_column(
     root = build_root(tmp_path, (("alpha", 1), ("bravo", 2)), ALPHA_TASKS + BRAVO_TASKS)
     args = (*AGENTS_ARGS, "--board-widths", "queue=26,agents=30")
     built = _stdout(run_column(root, home, *args, color=color))  # builds the tick, pre-renders
-    prerender = list((root.parent / "scratch").rglob("board-*.agents.w30.txt"))
+    prerender = list((root / "logs" / "dashboard").rglob("board-*.agents.w30.txt"))
     assert prerender, "the build did not pre-render the agents column"
     served = _stdout(run_column(root, home, *args, color=color))  # prints the pre-render
     # Width 31 was not declared: the full path renders it from the snapshot.
@@ -439,9 +439,9 @@ def test_queue_width_alone_does_not_pre_render_the_agents_column(tmp_path: pathl
             "input=29,queue=26",
         )
     )
-    scratch = root.parent / "scratch"
-    assert list(scratch.rglob("board-*.coder.w26.txt"))
-    assert not list(scratch.rglob("board-*.agents.*.txt"))
+    state = root / "logs" / "dashboard"
+    assert list(state.rglob("board-*.coder.w26.txt"))
+    assert not list(state.rglob("board-*.agents.*.txt"))
 
 
 # ---------------------------------------------------------------------------

@@ -176,5 +176,6 @@
   "raw": {
     "recommendation": "SHIP-WITH-SERIOUS-CONCERNS",
     "systemic_risk": "high"
-  }
+  },
+  "integration_tests": null
 }

@@ -10,7 +10,8 @@ What is pinned:
 
 * An operator HALT -- empty from the operator verb, or with a body -- is
   decided ``none`` and its bytes are unchanged; a chain HALT beside an
-  operator HALT is untouched too.
+  operator HALT is untouched too, and so is a chain HALT the operator
+  halted over.
 * A chain HALT whose cause is resolved is cleared through
   ``ops.write.unhalt`` (its sentinel-writes record says ``unhalt``), after a
   byte-identical backup, with a ``## OVERWATCH Decision`` event naming the
@@ -219,6 +220,18 @@ def test_operator_halt_from_the_operator_verb_decides_none_and_is_untouched(root
     assert classify_halt_file(str(_halt(root))) == "operator"
 
 
+def test_an_operator_halt_over_a_resolved_chain_halt_decides_none_and_is_untouched(root):
+    _cm_halt(root, "5", "cm-release.trigger-5.squash-conflict")
+    _rc_cancelled_and_rebundled(root)  # the chain cause reads resolved
+    assert ops_write.halt(OpsContext(kanban_root=root), PROJECT) == ops_write.HALT_RECORDED
+    before = _halt(root).read_bytes()
+
+    outcome = run_resolution_stage(PROJECT, str(root))
+
+    _assert_untouched(root, before, outcome)
+    assert classify_halt_file(str(_halt(root))) == "operator"
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -396,7 +409,8 @@ def test_completed_drain_with_auto_resume_is_cleared_with_the_inbox_entry(root):
     _assert_cleared_through_unhalt(root, before, outcome)
     entries = inbox.list_open(OpsContext(kanban_root=root), PROJECT)
     assert len(entries) == 1
-    assert entries[0].question == f"stopped after rc:{VERSION} as armed; resume with unhalt"
+    assert entries[0].question == f"stopped after rc:{VERSION} as armed; the chain was resumed, nothing to do"
+    assert "unhalt" not in entries[0].question
     assert entries[0].source == f"rc:{VERSION}"
     assert outcome.inbox_entry_id == entries[0].entry_id
 
@@ -411,7 +425,7 @@ def test_empty_promotion_with_auto_resume_names_the_last_released_version(root):
 
     _assert_cleared_through_unhalt(root, b"", outcome)
     entries = inbox.list_open(OpsContext(kanban_root=root), PROJECT)
-    assert [e.question for e in entries] == ["stopped after rc:v1.4.2 as armed; resume with unhalt"]
+    assert [e.question for e in entries] == ["stopped after rc:v1.4.2 as armed; the chain was resumed, nothing to do"]
 
 
 def test_unfinished_promotion_is_left_even_with_auto_resume(root):

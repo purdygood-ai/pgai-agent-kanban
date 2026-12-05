@@ -16,6 +16,19 @@ team/scripts/lib/wake_driver_worktree.sh) passes it from the task's
   source branch, one stderr line names the missing branch, and nothing is
   deleted.
 
+Around the dispatch the dev tree itself (wake_driver_devtree.sh, driven
+through tests/fixtures/dev_tree_sandbox.py):
+
+* on the task's source or feature branch and clean, it is parked on the
+  resting branch -- or detached when that checkout fails -- and restored to
+  the branch it was found on after the teardown, and also when SIGTERM
+  stops the dispatch (the wake's exit pre-hook, the earlier hook still run);
+  a feature branch the task merged and deleted leaves it on the source
+  branch, never a detached HEAD;
+* on a branch the kanban did not create, or with uncommitted changes, it
+  is left alone: not switched, a file created during the dispatch stays,
+  and the log says so.
+
 Every fixture is a throwaway git repository and a sandbox kanban root under
 pytest's tmp_path, with the worktree base pinned under it
 (PGAI_WORKTREE_BASE). A ``git`` wrapper placed first on PATH records every
@@ -39,6 +52,7 @@ import textwrap
 import pytest
 
 from pgai_agent_kanban.overwatch.block_record import update_block_record, write_block_record
+from tests.fixtures import dev_tree_sandbox as dts
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 # This file lives at team/tests/unit/; team/ is three parents up.
@@ -399,3 +413,127 @@ def test_wake_stage_keeps_the_branch_when_the_block_record_cannot_be_read(tmp_pa
     assert "could not read the Block Record resume mode" in result.stderr, result.stderr
     assert _git(sb.worktree, "rev-parse", "HEAD") == tip_before
     _assert_no_branch_delete_or_create(sb)
+
+
+# ---------------------------------------------------------------------------
+# The dev tree around a dispatch: parked only on the task's own clean branch,
+# restored on every exit path, otherwise left alone
+# ---------------------------------------------------------------------------
+
+
+def _commit(repo: pathlib.Path, name: str, text: str, message: str) -> None:
+    (repo / name).write_text(text, encoding="utf-8")
+    dts.git(repo, "add", name)
+    dts.git(repo, "commit", "-q", "-m", message)
+
+
+@pytest.mark.parametrize("found", [dts.RC_BRANCH, dts.FEATURE_BRANCH], ids=["source-branch", "feature-branch"])
+def test_a_dev_tree_on_the_tasks_own_branch_is_parked_and_restored_after_the_dispatch(
+    tmp_path: pathlib.Path, found: str
+) -> None:
+    sb = dts.make(tmp_path)
+    dts.git(sb.repo, "checkout", "-q", found)
+
+    result = dts.dispatch(sb, during=f"git -C '{sb.repo}' branch --show-current > '{sb.root}/during.txt'")
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 0 and "DISPATCH_DONE" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert (sb.root / "during.txt").read_text(encoding="utf-8").strip() == dts.RESTING, log
+    assert f"canonical dev tree parked on {dts.RESTING} (was: {found})" in log, log
+    assert f"canonical dev tree HEAD restored to {found} (post-teardown)" in log, log
+    assert dts.head(sb.repo) == found
+
+
+def test_a_dev_tree_on_the_feature_branch_is_restored_when_a_signal_stops_the_dispatch(tmp_path: pathlib.Path) -> None:
+    sb = dts.make(tmp_path)
+    dts.git(sb.repo, "checkout", "-q", dts.FEATURE_BRANCH)
+
+    result = dts.dispatch(sb, signal=True)
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 143, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert "DISPATCH_DONE" not in result.stdout, "the signal must stop the dispatch before its finalize"
+    # The task worktree still holds the feature branch; the restore runs anyway, before the prior pre-hook.
+    assert "PRIOR_PRE_HOOK_RAN exit=143" in result.stdout, result.stdout
+    assert f"canonical dev tree HEAD restored to {dts.FEATURE_BRANCH} (stopped by a signal or exit)" in log, log
+    assert dts.head(sb.repo) == dts.FEATURE_BRANCH
+
+
+def test_an_operator_branch_with_an_uncommitted_edit_is_left_alone_with_a_new_file_in_place(
+    tmp_path: pathlib.Path,
+) -> None:
+    sb = dts.make(tmp_path)
+    dts.git(sb.repo, "checkout", "-q", "-b", "my-work")
+    (sb.repo / "base.txt").write_text("operator edit\n", encoding="utf-8")
+
+    result = dts.dispatch(sb, during=f"echo 'operator notes' > '{sb.repo}/notes.txt'")
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 0 and "DISPATCH_DONE" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert dts.head(sb.repo) == "my-work"
+    assert (sb.repo / "base.txt").read_text(encoding="utf-8") == "operator edit\n"
+    assert (sb.repo / "notes.txt").read_text(encoding="utf-8") == "operator notes\n"
+    assert f"dev tree {sb.repo} left alone: it is on branch my-work, which the kanban did not create" in log, log
+    assert "SNAPSHOT_OK=[false]" in result.stdout
+    assert not sb.pollution.exists(), "nothing may be quarantined out of a tree the wake left alone"
+    assert "parked on" not in log, log
+
+
+@pytest.mark.parametrize("branch", ["my-work", dts.RC_BRANCH], ids=["operator-branch", "source-branch"])
+def test_a_commit_plus_a_conflicting_uncommitted_change_never_ends_on_a_detached_head(
+    tmp_path: pathlib.Path, branch: str
+) -> None:
+    sb = dts.make(tmp_path)
+    dts.git(sb.repo, "checkout", "-q", "-B", branch)
+    _commit(sb.repo, "base.txt", "committed on the branch\n", "branch work")
+    (sb.repo / "base.txt").write_text("uncommitted change to the same file\n", encoding="utf-8")
+
+    result = dts.dispatch(sb)
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 0 and "DISPATCH_DONE" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert dts.head(sb.repo) == branch, "the dev tree ended on a detached HEAD or another branch"
+    assert (sb.repo / "base.txt").read_text(encoding="utf-8") == "uncommitted change to the same file\n"
+    assert f"dev tree {sb.repo} left alone:" in log, log
+
+
+def test_a_park_that_must_detach_still_ends_on_the_branch_it_found(tmp_path: pathlib.Path) -> None:
+    sb = dts.make(tmp_path)
+    # The resting branch tracks a file the feature branch lacks; an untracked
+    # copy of it in the dev tree makes the checkout of the resting branch fail.
+    dts.git(sb.repo, "checkout", "-q", dts.RESTING)
+    _commit(sb.repo, "blocker.txt", "tracked on the resting branch\n", "resting only")
+    dts.git(sb.repo, "checkout", "-q", dts.FEATURE_BRANCH)
+    (sb.repo / "blocker.txt").write_text("untracked here\n", encoding="utf-8")
+
+    result = dts.dispatch(sb)
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 0 and "DISPATCH_DONE" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert f"canonical dev tree parked on <detached> (was: {dts.FEATURE_BRANCH})" in log, log
+    assert dts.head(sb.repo) == dts.FEATURE_BRANCH
+
+
+def test_a_feature_branch_the_task_merged_and_deleted_leaves_the_tree_on_the_source_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    sb = dts.make(tmp_path)
+    dts.git(sb.repo, "checkout", "-q", dts.FEATURE_BRANCH)
+    # The agent's own PHASE 2 inside its worktree: commit, merge --no-ff into the source branch, delete the branch.
+    during = f"""\
+        wt="$_task_worktree_path"
+        echo work > "$wt/work.txt"
+        git -C "$wt" add work.txt
+        git -C "$wt" -c user.email=a@example.invalid -c user.name=a commit -q -m work
+        git -C "$wt" checkout -q '{dts.RC_BRANCH}'
+        git -C "$wt" -c user.email=a@example.invalid -c user.name=a merge -q --no-ff -m merge '{dts.FEATURE_BRANCH}'
+        git -C "$wt" branch -q -d '{dts.FEATURE_BRANCH}'
+        """
+
+    result = dts.dispatch(sb, during=during)
+
+    log = dts.wake_log(sb)
+    assert result.returncode == 0 and "DISPATCH_DONE" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert dts.head(sb.repo) == dts.RC_BRANCH, log
+    assert (sb.repo / "work.txt").is_file(), "the tree should sit at the merged source-branch tip"
+    assert f"could not return to {dts.FEATURE_BRANCH}: it is no longer a branch" in log, log

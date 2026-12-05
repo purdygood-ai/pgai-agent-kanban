@@ -29,6 +29,12 @@
 #       Echoes one "<pane_seq>\t<script>" line per P record belonging to
 #       the given window, in pane_seq order.
 #
+#   dwc_pane_redraw <tmux_index> <variant> [census_path]
+#       Echoes one "<pane_seq>\t<redraw>" line per C record belonging to
+#       the given window, in census order: "change", "change+slow",
+#       "periodic", or "-" for a pane with no refresh loop. A C record
+#       with no redraw field echoes an empty value after the tab.
+#
 # Usage:
 #   source "${SCRIPT_DIR}/lib/dashboard_window_census.sh"
 #   dwc_window_names
@@ -90,6 +96,22 @@ dwc_pane_scripts() {
     [[ "$kind" == "P" ]] || continue
     if [[ "$idx" == "$target_index" && "$variant" == "$target_variant" ]]; then
       printf '%s\t%s\n' "$seq" "$script"
+    fi
+  done < "$census"
+}
+
+# ---------------------------------------------------------------------------
+# dwc_pane_redraw <tmux_index> <variant> [census_path]
+# ---------------------------------------------------------------------------
+dwc_pane_redraw() {
+  local target_index="$1"
+  local target_variant="$2"
+  local census="${3:-$(dwc_census_path)}"
+  local kind idx variant seq redraw
+  while IFS=$'\t' read -r kind idx variant seq _cadence _when_hidden redraw; do
+    [[ "$kind" == "C" ]] || continue
+    if [[ "$idx" == "$target_index" && "$variant" == "$target_variant" ]]; then
+      printf '%s\t%s\n' "$seq" "${redraw%%$'\t'*}"
     fi
   done < "$census"
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # scripts/coder-stale-literal-check.sh
 #
-# CODER pre-flight: extract literals changed in production code within a git
-# diff range and grep test files for those literals — both as assertion
-# targets in test source, and as bare occurrences in recorded-output fixture
+# CODER pre-flight: extract the literals a git diff range removed or changed
+# in production code and grep test files for those old values — both as
+# assertion targets in test source, and as bare occurrences in recorded-output fixture
 # directories (captured board renders, wake logs, ship summaries, and other
 # goldens, which hold no assertion syntax to anchor on).  Emits a
 # markdown-formatted ## Stale Literal Risks section that a CODER agent can
@@ -32,10 +32,13 @@
 # Exit codes:
 #   0  — whenever the arguments parse: risks found or not, and also when the
 #        check could not run (a missing helper library, a working directory
-#        outside a git repository, or a --diff range git cannot resolve), in
-#        which case the section reads "(not checked — <reason>)" instead of
-#        "(none ...)"; a range that resolves to no production change is
-#        "(none ...)"
+#        outside a git repository, a --diff range git cannot resolve, or a
+#        range holding no committed change in any path -- work still
+#        uncommitted), in which case the section reads
+#        "(not checked — <reason>)" instead of "(none ...)"; the empty-range
+#        reason names the range and says to commit first.  A range whose
+#        committed changes touch only excluded paths (tests, frozen ICD
+#        baselines) is a real check and reads "(none ...)"
 #   1  — missing required argument or unexpected argument
 #
 # Output format:
@@ -61,11 +64,15 @@
 #     carries the quoted ICD version string tests pin.
 #   - False-positive filters: numeric literals < 4 digits, empty strings,
 #     strings < 4 chars, and the tokens: true false null None True False.
-#   - Both added (+) and removed (-) lines in the diff are inspected, as
-#     literal_extract_from_diff in literal-extraction.sh does: removed lines
-#     catch old values a test may still pin, added lines catch tests written
-#     ahead of the production change.  A literal the diff only removes is
-#     still reported.
+#   - Only literals the diff removed or changed are candidates, as
+#     literal_extract_from_diff in literal-extraction.sh does: a literal on a
+#     removed (-) line that no added (+) line carries -- the old value a test
+#     may still pin.  A literal only on added lines is new, so it cannot be
+#     stale and is never reported; a literal on both a removed and an added
+#     line (a reflowed or moved line, value unchanged) is not reported either.
+#   - An empty production diff is told apart from an empty range: when the
+#     range holds no committed change in any path, nothing was checked, and
+#     the section says so with a commit-first remedy rather than "(none ...)".
 #   - The script sources literal-extraction.sh for the parsing helpers,
 #     keeping the helper independently unit-testable.
 #   - Two distinct search surfaces run per literal, side by side, and report
@@ -102,11 +109,11 @@ _USAGE_TEXT="$(cat <<'EOF'
 Usage: coder-stale-literal-check.sh --diff <range> --project <name>
                                     [--findings-file <path>] [--help]
 
-Extract literals changed in production code within a git diff range and grep
-test files for those literals — both as assertion targets in test source and
-as bare occurrences in recorded-output fixture directories (captured board
-renders, wake logs, ship summaries, and other goldens, which hold no
-assertion syntax to anchor on).  Emits a markdown-formatted
+Extract the literals a git diff range removed or changed in production code
+and grep test files for those old values — both as assertion targets in test
+source and as bare occurrences in recorded-output fixture directories
+(captured board renders, wake logs, ship summaries, and other goldens, which
+hold no assertion syntax to anchor on).  Emits a markdown-formatted
 ## Stale Literal Risks section for pasting into status.md.
 
 Options:
@@ -129,8 +136,20 @@ Exit codes:
      the check could not run (missing helper library, not inside a git
      repository, or a --diff range git cannot resolve) -- the section then
      reads "(not checked — <reason>)" with one "check-not-run" finding.
-     A range that resolves to no production change reads "(none ...)".
+     A range holding no committed change in any path (the work is still
+     uncommitted, e.g. --diff HEAD..HEAD) is also "(not checked — ...)":
+     the message names the range and says to commit first, and the remedy
+     commits and re-runs.  A range whose committed changes touch only
+     excluded paths (tests, docs/api/baselines/) reads "(none ...)".
   1  Missing required argument (--diff or --project) or unknown argument.
+
+Candidate literals (only removed or changed values are checked):
+  - A literal on a removed (-) line that no added (+) line in the range
+    carries: the old value of a changed line, or a value deleted outright.
+  - A literal only on added (+) lines is never reported: a new value
+    cannot be stale, so an additive diff reports "(none ...)".
+  - A literal on both a removed and an added line (a reflowed or moved
+    line whose value is unchanged) is not reported.
 
 False-positive filters (automatically excluded):
   - Numeric literals with fewer than 4 digits (0, 1, 99, 100, 999)
@@ -228,11 +247,32 @@ _csl_write_findings() {
 _CSL_SELF_TOPLEVEL="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
 _CSL_RERUN_DIR="${_CSL_SELF_TOPLEVEL:-${PGAI_DEV_TREE_PATH:-${HOME}}}"
 
-# _csl_rerun_command [dir]: this check re-run from a git work tree (default
-# _CSL_RERUN_DIR).
+# _csl_rerun_command [dir] [range]: this check re-run from a git work tree
+# (default _CSL_RERUN_DIR) over a diff range (default the --diff range).
 _csl_rerun_command() {
     printf 'cd %q && bash %q --diff %q --project %q' \
-        "${1:-${_CSL_RERUN_DIR}}" "${_CSL_SELF}" "${DIFF_RANGE}" "${PROJECT_NAME}"
+        "${1:-${_CSL_RERUN_DIR}}" "${_CSL_SELF}" "${2:-${DIFF_RANGE}}" "${PROJECT_NAME}"
+}
+
+# _csl_range_after_commit: the range to re-run over once the work is
+# committed.  A range ending at HEAD picks a new commit up unchanged; a
+# range whose two ends are the same name never will, so it becomes that
+# name..HEAD -- and HEAD..HEAD becomes HEAD~1..HEAD, the commit just made.
+_csl_range_after_commit() {
+    local left right
+    if [[ "${DIFF_RANGE}" == *..* ]]; then
+        left="${DIFF_RANGE%%..*}"
+        right="${DIFF_RANGE##*..}"
+        if [[ -n "$left" && "$left" == "$right" ]]; then
+            if [[ "$left" == "HEAD" || "$left" == "@" ]]; then
+                printf 'HEAD~1..HEAD'
+            else
+                printf '%s..HEAD' "$left"
+            fi
+            return 0
+        fi
+    fi
+    printf '%s' "${DIFF_RANGE}"
 }
 
 # _csl_not_run <reason> <remedy>: print the section saying the check did
@@ -384,13 +424,34 @@ if ! DIFF_OUTPUT="$(git diff "${DIFF_RANGE}" -- "${DIFF_PATHSPEC[@]}" 2>/dev/nul
 fi
 
 if [[ -z "$DIFF_OUTPUT" ]]; then
-    # No diff in production files — nothing to check
+    # An empty production diff is one of two things.  Committed changes
+    # only in excluded paths (tests, frozen baselines) is a real check that
+    # found nothing: "(none ...)" below.  A range with no committed change
+    # in ANY path checked nothing -- typically the work is still
+    # uncommitted -- so it must never read as "(none ...)".  The unfiltered
+    # range tells them apart; exit 0 there means no difference at all.
+    if git diff --quiet "${DIFF_RANGE}" -- 2>/dev/null; then
+        _csl_repo_q="$(printf '%q' "${REPO_ROOT}")"
+        _csl_commit_remedy="git -C ${_csl_repo_q} add -A && git -C ${_csl_repo_q} commit -m 'Commit work before the stale-literal check'"
+        _csl_commit_remedy="${_csl_commit_remedy} && $(_csl_rerun_command "${REPO_ROOT}" "$(_csl_range_after_commit)")"
+        _csl_not_run "diff range ${DIFF_RANGE} contains no committed change; commit the work first, then re-run" \
+            "${_csl_commit_remedy}"
+        # CENSUS-ANCHOR: coder-stale-literal-check-empty-range-01
+        # CONVERT: precondition for this quality-class check -- a range with
+        # no committed change leaves nothing to scan; not a defect in the tree.
+        pgai_emit_error_contract "coder_stale_literal_check.range_empty" \
+            "diff range ${DIFF_RANGE} contains no committed change in any path, so no literal was checked; uncommitted work is not part of a range -- commit it first, then re-run the check." \
+            "${_csl_commit_remedy}"
+        exit 0
+    fi
+    # Committed changes, none in production files — nothing to check
     printf '## Stale Literal Risks\n\n(none — no test assertions match literals changed in this task'"'"'s production diff)\n'
     _csl_write_findings
     exit 0
 fi
 
-# Extract unique literals from the diff
+# Extract the literals the diff removed or changed (added-only values are
+# new and cannot be stale; see literal_extract_from_diff)
 LITERALS=()
 while IFS= read -r lit; do
     [[ -z "$lit" ]] && continue

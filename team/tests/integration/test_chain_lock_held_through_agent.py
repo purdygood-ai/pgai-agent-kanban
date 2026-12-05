@@ -223,6 +223,21 @@ def _lock_path(kanban_root: pathlib.Path, project_name: str) -> pathlib.Path:
     return kanban_root / "locks" / f"repo-wake-{repo_id}.lock"
 
 
+def _liveness_record(kanban_root: pathlib.Path, task_id: str) -> pathlib.Path:
+    """The record a dispatch writes once it knows the agent's pid (task_liveness_record_path)."""
+    return kanban_root / "locks" / "task-liveness" / f"{task_id}.record"
+
+
+def _wait_for_path(path: pathlib.Path, *, timeout: float) -> bool:
+    """True once *path* exists, False when *timeout* seconds pass first."""
+    deadline = time.time() + timeout
+    while not path.exists():
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _lock_field(lock_file: pathlib.Path, key: str) -> str:
     """The *key* field of *lock_file*'s provenance record ('' when absent)."""
     try:
@@ -391,6 +406,11 @@ def test_lock_held_through_agent_sibling_defers_and_losing_chain_abandons(
         # --- 1. Chain L takes the lock and dispatches the lock-holder task (L1) (long stub). ---
         chain_l = _Chain("L", kanban_root, _wake_env(kanban_root, stubs / "L-bin"))
         chain_l.wait_for(f"task {_TASK_L1}: transitioned to WORKING", timeout=60)
+        # L1's agent pid is on record before the loss is seeded, so the next
+        # chain's stale-active sweep reads L1 as held, never as orphaned.
+        assert _wait_for_path(_liveness_record(kanban_root, _TASK_L1), timeout=60), (
+            f"chain L must record L1's agent pid while its subagent runs.\n" f"chain L output:\n{chain_l.output()}"
+        )
         assert lock_file.exists(), (
             f"chain L must hold the lock file while its subagent runs.\n" f"chain L output:\n{chain_l.output()}"
         )

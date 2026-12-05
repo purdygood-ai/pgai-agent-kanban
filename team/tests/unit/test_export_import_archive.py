@@ -35,6 +35,10 @@ second, empty sandbox root:
     without it a taken final name is refused (``import.destination_exists``);
   * a failed extraction -- a truncated archive, or one ``tar`` lists but
     cannot extract -- leaves no staging directory and changes nothing.
+  * ``dev_tree_path`` and ``git_repo_url`` survive an import when the
+    recorded dev tree is a git checkout on the importing host (a same-host
+    round trip leaves ``project.cfg`` identical); otherwise both are blanked
+    and the notice says why and that no wake runs the project until it is set.
 
 Nothing here reads or writes the live install: every script runs with an
 environment built from an explicit set (``build_scrubbed_env``) whose every
@@ -555,3 +559,56 @@ def test_the_ceiling_step_names_the_imported_project_by_flag(tmp_path, args, fin
         "--minor",
         "<N>",
     ], f"step 3 does not print a runnable ceiling command for {final!r}: {command!r}\n{_say(result)}"
+
+
+# ---------------------------------------------------------------------------
+# dev_tree_path and git_repo_url: kept for a checkout on this host, else blanked
+# ---------------------------------------------------------------------------
+
+
+def _alpha_with_dev_tree(tmp_path: pathlib.Path, dev_tree: pathlib.Path) -> ArchiveSandbox:
+    """``alpha`` whose project.cfg names *dev_tree* and a repository address."""
+    box = _alpha_root(tmp_path)
+    (box.project_root / "project.cfg").write_text(
+        "[project]\n"
+        "project_name = alpha\n"
+        f"dev_tree_path = {dev_tree}\n"
+        "git_repo_url = git@example.com:alpha.git\n"
+        "workflow_type = release\n",
+        encoding="utf-8",
+    )
+    return box
+
+
+def test_a_same_host_round_trip_leaves_project_cfg_identical(tmp_path):
+    dev_tree = tmp_path / "checkouts" / "alpha"
+    dev_tree.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(dev_tree)], check=True, capture_output=True, timeout=60)
+    box = _alpha_with_dev_tree(tmp_path, dev_tree)
+    before = (box.project_root / "project.cfg").read_bytes()
+    export = _export(box, tmp_path)
+
+    result = _import(box.root, export, tmp_path, "--force")
+
+    assert result.returncode == 0, _say(result)
+    assert (box.project_root / "project.cfg").read_bytes() == before, _say(result)
+    assert "have been blanked" not in result.stdout, _say(result)
+    assert "were kept" in result.stdout and str(dev_tree) in result.stdout, _say(result)
+
+
+@pytest.mark.parametrize("kind", ["absent", "not-a-repository"])
+def test_a_dev_tree_that_is_no_checkout_here_blanks_both_fields_with_the_notice(tmp_path, kind):
+    dev_tree = tmp_path / "checkouts" / "alpha"
+    if kind == "not-a-repository":
+        dev_tree.mkdir(parents=True)
+    export = _export(_alpha_with_dev_tree(tmp_path, dev_tree), tmp_path)
+    target = _target_root(tmp_path)
+
+    result = _import(target, export, tmp_path)
+
+    assert result.returncode == 0, _say(result)
+    text = (target / "projects" / "alpha" / "project.cfg").read_text(encoding="utf-8")
+    assert "dev_tree_path =\n" in text and "git_repo_url =\n" in text, text
+    assert "have been blanked" in result.stdout, _say(result)
+    assert f"The recorded dev tree {dev_tree} is not a git checkout on this host." in result.stdout, _say(result)
+    assert "No wake runs this project's tasks until dev_tree_path names its checkout." in result.stdout

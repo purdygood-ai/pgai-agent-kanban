@@ -30,6 +30,12 @@ What is proven here:
      intake.sh, run from outside any scripts/ directory, prints a remedy
      whose re-run names <root>/scripts/intake.sh, and that remedy run as
      printed from the same directory deposits the file.
+  7. A requirements file's name carries its target version: one whose
+     ## Target Version names a different version is refused by the real
+     intake.sh (exit 2) with one dual-channel block naming both versions,
+     nothing is deposited, and the rename remedy run as printed deposits
+     it; a copy of the release template (placeholder), an empty section,
+     auto, next-patch or the name's own version is deposited.
 """
 
 from __future__ import annotations
@@ -49,6 +55,7 @@ from pgai_agent_kanban.ops.errors import Refused
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
 _INTAKE_SH = _TEAM_DIR / "scripts" / "intake.sh"
+_RELEASE_TEMPLATE = _TEAM_DIR / "templates" / "project" / "release" / "REQUIREMENTS-TEMPLATE.md"
 _PROJECT = "proj"
 
 
@@ -318,3 +325,74 @@ def test_rename_remedy_reruns_the_installed_intake_sh_on_a_spaced_root(
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     landed = [p for p in _deposited(project) if p.suffix == ".md"]
     assert [p.parent for p in landed] == [project / subdir], landed
+
+
+# ---------------------------------------------------------------------------
+# 7. A requirements file's ## Target Version and its name name one version
+# ---------------------------------------------------------------------------
+
+
+def _stage_requirements(path: pathlib.Path, target: str | None) -> pathlib.Path:
+    """Stage a copy of the release template at *path*, its Target Version value set to *target* (None: as shipped)."""
+    text = _RELEASE_TEMPLATE.read_text(encoding="utf-8")
+    if target is not None:
+        text = text.replace("## Target Version\nvX.Y.Z\n", f"## Target Version\n{target}\n", 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_intake_sh_refuses_a_target_version_other_than_the_file_names(tmp_path: pathlib.Path) -> None:
+    project, ctx = _make_board(tmp_path)
+    installed = _install_intake_sh(ctx.kanban_root)
+    source = _stage_requirements(tmp_path / "staging" / "v0.3.0-big-feature.md", "v0.4.0")
+    env = _intake_env(tmp_path, ctx.kanban_root)
+
+    refused = subprocess.run(
+        [str(installed), "--project", _PROJECT, str(source)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert refused.returncode == 2, (refused.returncode, refused.stdout, refused.stderr)
+    assert refused.stderr.count("error:") == 1, refused.stderr
+    triple = parse_error_contract(refused.stderr)
+    assert triple is not None and triple["error"] == filename_contract.TARGET_VERSION_MISMATCH, refused.stderr
+    assert "v0.4.0" in triple["message"] and "v0.3.0" in triple["message"], triple["message"]
+    assert "<" not in triple["remedy"], triple["remedy"]
+    assert _deposited(project) == []
+
+    # The rename remedy, run as printed, deposits the file under the version its section names.
+    result = subprocess.run(
+        ["bash", "-c", triple["remedy"][triple["remedy"].index("mv ") :]],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert [p.name for p in _deposited(project)] == ["v0.4.0-big-feature.md"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [None, "", "auto", "next-patch", "v0.3.0", "0.3.0"],
+    ids=["template-placeholder", "empty", "auto", "next-patch", "same-version", "same-version-no-v"],
+)
+def test_a_target_version_that_agrees_with_the_file_name_is_deposited(
+    target: str | None, tmp_path: pathlib.Path
+) -> None:
+    project, ctx = _make_board(tmp_path)
+    source = _stage_requirements(tmp_path / "staging" / "v0.3.0-big-feature.md", target)
+
+    landed = ops_write.deposit_intake(ctx, _PROJECT, source)
+
+    assert landed == project / "requirements" / "v0.3.0-big-feature.md"
+    assert landed.read_bytes() == source.read_bytes()

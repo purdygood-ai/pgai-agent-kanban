@@ -86,10 +86,10 @@ _GUARD_SNIPPET = textwrap.dedent("""\
                 fi
             fi
 
-            # --- Pattern (e): requirements v*.md misplaced intake files ---
+            # --- Pattern (e): version-named requirements intake files (vX.Y.Z-<slug>.md) ---
             _basename_gpath_e="$(basename "$_gpath")"
-            if [[ "$_basename_gpath_e" == v*.md ]]; then
-                if [[ "$_gpath" != projects/*/requirements/v*.md ]]; then
+            if [[ "$_basename_gpath_e" == v[0-9]*.md ]]; then
+                if [[ "$_gpath" != projects/*/requirements/v[0-9]*.md ]]; then
                     _flagged+=("$_gpath  [stray: requirements-intake file outside projects/<name>/requirements/]")
                     continue
                 fi
@@ -235,6 +235,41 @@ def test_correctly_placed_priority_file_is_not_flagged(
     paths = ["projects/my-project/priority/PRIORITY-0042-feature-x.md"]
     output = _run_guard(tmp_path, paths)
     assert output == "", "A correctly-placed PRIORITY-*.md should not be flagged; " f"guard produced: {output!r}"
+
+
+# ---------------------------------------------------------------------------
+# Requirements intake files — only version-shaped names are intake files
+# ---------------------------------------------------------------------------
+
+_REQUIREMENTS_STRAY_TAG = "[stray: requirements-intake file outside projects/<name>/requirements/]"
+
+
+@pytest.mark.parametrize(
+    "doc_path",
+    ["docs/vocabulary.md", "docs/video-guide.md", "vendor-notes.md", "team/docs/v-model.md"],
+)
+def test_doc_whose_name_starts_with_v_is_not_flagged(tmp_path: pathlib.Path, doc_path: str) -> None:
+    """A Markdown file named v-then-a-letter is an ordinary doc, not a requirements file."""
+    output = _run_guard(tmp_path, [doc_path])
+    assert output == "", f"{doc_path!r} is not version-shaped and should pass; guard produced: {output!r}"
+
+
+@pytest.mark.parametrize(
+    "stray_path",
+    ["docs/v1.2.0-x.md", "v1.2.0-anything.md", "projects/demo/backlog/v1.2.0-anything.md"],
+)
+def test_version_shaped_file_outside_requirements_is_flagged(tmp_path: pathlib.Path, stray_path: str) -> None:
+    """A vX.Y.Z-<slug>.md outside projects/<name>/requirements/ is flagged as a requirements-intake stray."""
+    output = _run_guard(tmp_path, [stray_path])
+    assert output == f"{stray_path}  {_REQUIREMENTS_STRAY_TAG}", (
+        f"{stray_path!r} should be flagged as a requirements-intake stray; guard produced: {output!r}"
+    )
+
+
+def test_correctly_placed_requirements_file_is_not_flagged(tmp_path: pathlib.Path) -> None:
+    """A vX.Y.Z-<slug>.md in its sanctioned location passes silently."""
+    output = _run_guard(tmp_path, ["projects/demo/requirements/v1.2.0-anything.md"])
+    assert output == "", f"A correctly-placed requirements file should not be flagged; guard produced: {output!r}"
 
 
 # ---------------------------------------------------------------------------

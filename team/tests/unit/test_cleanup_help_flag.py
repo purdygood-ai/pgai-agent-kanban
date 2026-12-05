@@ -23,15 +23,23 @@ redirected to an empty tmp_path sandbox (mirroring the sandboxing
 convention in lint_doc_command_truth.py's _make_help_sandbox_root) so a
 regression that makes --help fall through to real startup work is
 contained to the sandbox, never the live install.
+
+The no-root cases run with neither root variable set, a scratch HOME and no
+shell-env beside the script (the repository's team/ has none), so the root
+bootstrap cannot resolve anything: --help must still print its full usage and
+exit 0, and a real run (--dry-run) must stop with the shared bootstrap error
+having changed nothing.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 
 from tests.unit.shell_harness import run_bash
 
 _CLEANUP_SCRIPT = "scripts/cleanup/cleanup.sh"
+_BOOTSTRAP_REFUSAL = "PGAI_AGENT_KANBAN_ROOT_PATH not set — shell-env missing or broken at"
 
 
 def _snapshot(root: pathlib.Path) -> set[str]:
@@ -47,6 +55,22 @@ def _sandbox_env(root: pathlib.Path) -> dict[str, str]:
         "KANBAN_ROOT": str(root),
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "temp"),
     }
+
+
+def _no_root_env(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
+    """A complete environment with no kanban root resolvable, and its scratch HOME.
+
+    Only PATH is carried over; HOME is a fresh directory and neither
+    PGAI_AGENT_KANBAN_ROOT_PATH nor KANBAN_ROOT is present.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp"),
+    }
+    return env, home
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +139,59 @@ def test_short_help_flag_behaves_the_same_as_long_form(tmp_path: pathlib.Path) -
 
     assert result.returncode == 0, f"expected exit 0; got {result.returncode}\nstderr: {result.stderr!r}"
     assert "--temp-only" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# No resolvable kanban root
+# ---------------------------------------------------------------------------
+
+
+def test_help_prints_full_usage_and_exits_zero_with_no_root_resolvable(tmp_path: pathlib.Path) -> None:
+    """--help needs no kanban root: full usage on stdout, exit 0, nothing created."""
+    env, home = _no_root_env(tmp_path)
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --help", base_env=env)
+
+    assert result.returncode == 0, (
+        f"expected exit 0 with no root resolvable; got {result.returncode}\n"
+        f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    )
+    assert result.stdout.startswith("Usage: cleanup.sh "), result.stdout
+    for expected in ("--project", "--dry-run", "--trivial-only", "--temp-only", "--help", "Without a project:"):
+        assert expected in result.stdout, f"usage text missing {expected!r}:\n{result.stdout}"
+    assert _BOOTSTRAP_REFUSAL not in result.stderr, result.stderr
+    assert _snapshot(home) == set(), f"--help wrote under HOME: {_snapshot(home)}"
+    assert not (tmp_path / "temp").exists(), "--help created the temp directory"
+
+
+def test_dry_run_with_no_root_resolvable_stops_with_the_bootstrap_error(tmp_path: pathlib.Path) -> None:
+    """A real run still needs a root: --dry-run stops with the shared bootstrap error, changing nothing."""
+    env, home = _no_root_env(tmp_path)
+    (home / "keep.txt").write_text("pre-existing content\n")
+    before = _snapshot(home)
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --dry-run", base_env=env)
+
+    assert result.returncode != 0, (
+        "expected --dry-run to stop with no root resolvable; "
+        f"got exit 0\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    )
+    assert _BOOTSTRAP_REFUSAL in result.stderr, result.stderr
+    assert "Usage:" not in result.stdout
+    assert "Step" not in result.stdout
+    assert _snapshot(home) == before, f"--dry-run changed HOME: {_snapshot(home) ^ before}"
+    assert (home / "keep.txt").read_text() == "pre-existing content\n"
+    assert not (tmp_path / "temp").exists(), "--dry-run created the temp directory"
+
+
+def test_help_with_an_unknown_flag_refuses_with_no_root_resolvable(tmp_path: pathlib.Path) -> None:
+    """With no root, --help still does not swallow a bad argument into a usage print."""
+    env, _home = _no_root_env(tmp_path)
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --help --bogus", base_env=env)
+
+    assert result.returncode == 1, f"expected exit 1; got {result.returncode}\nstderr: {result.stderr!r}"
+    assert "unknown argument" in result.stderr
 
 
 # ---------------------------------------------------------------------------

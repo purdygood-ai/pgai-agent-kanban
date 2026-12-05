@@ -4,7 +4,11 @@ scan_human_approvals.py — Scanner for pending HUMAN-APPROVE gate tasks.
 
 Scans all registered projects for tasks whose task ID starts with
 "HUMAN-APPROVE" and whose status is WAITING or BACKLOG (pending approval),
-then prints a formatted listing suitable for dashboard window 14.
+then prints a formatted listing suitable for dashboard window 13. A gate
+that does not count under release.sh's per-cut rule
+(``approval_gate.gate_standing`` with the project's release-state.md: one a
+cancel retired, or one of an earlier cut of the open version) is not
+pending and is not listed.
 
 Each row includes:
   - project name
@@ -16,7 +20,8 @@ Each row includes:
       scripts/show-test-report.sh --project <proj> --key <rc-version>
         (present only when the RC target version is known, i.e. starts with "v")
   - approve command: scripts/close.sh --project <proj> --key <task-id>
-  - reject command:  scripts/wontdo.sh --project <proj> --key <task-id>
+  - reject command:  scripts/wontdo.sh --project <proj> --key <task-id> --note '<reason>'
+      (--note records why the gate was rejected in its status.md ## Close Note)
 
 Empty state: one line — "no approvals pending."
 
@@ -24,7 +29,7 @@ Usage (CLI):
     python3 team/pgai_agent_kanban/dashboard/scan_human_approvals.py \\
         <kanban_root> [--color | --no-color]
 
-Usage (import — window 14 renderer):
+Usage (import — window 13 renderer):
     from pgai_agent_kanban.dashboard.scan_human_approvals import (
         scan_pending_approvals,
     )
@@ -46,6 +51,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import shlex
 import sys
 import time
 
@@ -61,12 +67,44 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.cm.approval_gate import STANDING_COUNTED, gate_standing  # noqa: E402
 from pgai_agent_kanban.task_status import section_lines  # noqa: E402
 from pgai_agent_kanban.task_status import section_value as _read_field  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Field reader helpers (mirrors pattern in scan_attention.py)
 # ---------------------------------------------------------------------------
+
+
+def _script_path(script: str, kanban_root: str | os.PathLike[str] | None) -> str:
+    """``scripts/<script>`` as the panes print it, or the installed path under *kanban_root*, shell-quoted."""
+    if kanban_root is None:
+        return f"scripts/{script}"
+    return shlex.quote(str(pathlib.Path(kanban_root) / "scripts" / script))
+
+
+def approve_command(proj: str, task_id: str, *, kanban_root: str | os.PathLike[str] | None = None) -> str:
+    """Return the copy-paste command that approves an approval gate (closes it DONE).
+
+    The panes print ``scripts/close.sh ...``, run from the kanban root; with
+    *kanban_root* the command names the script installed under it, so it
+    runs from any directory (the ``why`` verdict line prints that form).
+    Every surface that prints an approve command takes it from here.
+    """
+    return f"{_script_path('close.sh', kanban_root)} --project {proj} --key {task_id}"
+
+
+def reject_command(proj: str, task_id: str, *, kanban_root: str | os.PathLike[str] | None = None) -> str:
+    """Return the copy-paste command that rejects an approval gate.
+
+    The command retires the gate as WONT-DO and carries ``--note`` with a
+    ``<reason>`` slot for the operator to replace: wontdo.sh records that
+    text in the gate's status.md under ``## Close Note``.  Every surface that
+    prints a reject command (window 13, the attention pane, GET /approvals,
+    the ``why`` verdict line) takes it from here; *kanban_root* is as for
+    :func:`approve_command`.
+    """
+    return f"{_script_path('wontdo.sh', kanban_root)} --project {proj} --key {task_id} --note '<reason>'"
 
 
 def _format_age(secs: int) -> str:
@@ -132,6 +170,9 @@ def _collect_pending_approvals(kanban_root: pathlib.Path) -> list[dict]:
       age_str      — human-readable age of the task's status.md mtime
       state        — WAITING or BACKLOG
 
+    A gate that does not count for its version's current cut (module
+    docstring) is skipped.
+
     This private helper is used internally by scan_pending_approvals (the window-14
     renderer) and by collect_pending_approvals (the public data API).
     """
@@ -163,6 +204,9 @@ def _collect_pending_approvals(kanban_root: pathlib.Path) -> list[dict]:
 
             state = _read_field(status_text, "State").upper()
             if state not in _PENDING_STATES:
+                continue
+            release_state = str(tasks_dir.parent / "release-state.md")
+            if gate_standing(str(tasks_dir), [task_id], release_state)[task_id] != STANDING_COUNTED:
                 continue
 
             # Age from status.md mtime
@@ -283,8 +327,8 @@ def collect_pending_approvals(
         rc = r["release_ver"]
         review = " | ".join(r["goal_lines"]) if r["goal_lines"] else ""
         review_cmds = _build_review_cmds(proj, task_id, rc)
-        approve_cmd = f"scripts/close.sh --project {proj} --key {task_id}"
-        reject_cmd = f"scripts/wontdo.sh --project {proj} --key {task_id}"
+        approve_cmd = approve_command(proj, task_id)
+        reject_cmd = reject_command(proj, task_id)
 
         records.append(
             {
@@ -313,7 +357,7 @@ def collect_pending_approvals(
 
 
 def scan_pending_approvals(kanban_root: str, use_color: bool = True) -> None:
-    """Print the pending-approvals listing for dashboard window 14.
+    """Print the pending-approvals listing for dashboard window 13.
 
     Empty state: prints exactly one line — "no approvals pending."
 
@@ -371,9 +415,9 @@ def scan_pending_approvals(kanban_root: str, use_color: bool = True) -> None:
             print(f"    {cmd}")
 
         # Approve command
-        print(f"  {C_GRN}Approve:{RESET}  " f"scripts/close.sh --project {proj} --key {task_id}")
+        print(f"  {C_GRN}Approve:{RESET}  {approve_command(proj, task_id)}")
         # Reject command
-        print(f"  {C_RED}Reject: {RESET}  " f"scripts/wontdo.sh --project {proj} --key {task_id}")
+        print(f"  {C_RED}Reject: {RESET}  {reject_command(proj, task_id)}")
         print("")
 
 
@@ -384,7 +428,7 @@ def scan_pending_approvals(kanban_root: str, use_color: bool = True) -> None:
 
 def _main() -> None:
     parser = argparse.ArgumentParser(
-        description="Scan for pending HUMAN-APPROVE gate tasks (dashboard window 14).",
+        description="Scan for pending HUMAN-APPROVE gate tasks (dashboard window 13).",
     )
     parser.add_argument(
         "kanban_root",

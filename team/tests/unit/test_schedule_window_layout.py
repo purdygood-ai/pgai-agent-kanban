@@ -37,11 +37,9 @@ import pathlib
 import pty
 import select
 import shlex
-import shutil
 import signal
 import struct
 import subprocess
-import tempfile
 import termios
 import threading
 import time
@@ -264,18 +262,16 @@ def _stop_private_tmux(tmux: str, socket: str, env: dict | None) -> None:
 
 @contextlib.contextmanager
 def _dashboard_session(
-    tmp_path: pathlib.Path, tests_temp_dir: pathlib.Path, crontab_text: str = _ROSTER_CRONTAB
+    tmp_path: pathlib.Path, tmux_tmpdir: pathlib.Path, crontab_text: str = _ROSTER_CRONTAB
 ) -> Iterator[_Dashboard]:
     """A real create.sh dashboard on a private tmux server, its private stub
-    crontab holding *crontab_text*. create.sh runs with the socket marker
-    in its environment, and leaving the block stops the server and reaps
-    every process carrying the marker (_stop_private_tmux)."""
+    crontab holding *crontab_text*, its TMUX_TMPDIR *tmux_tmpdir* (from the
+    short_tmux_tmpdir fixture, which removes it). create.sh runs with the
+    socket marker in its environment, and leaving the block stops the server
+    and reaps every process carrying the marker (_stop_private_tmux)."""
     guard = try_resolve_binary("tmux")
     socket = f"pgai-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     session = f"sched-layout-{uuid.uuid4().hex[:8]}"
-    # A short private TMUX_TMPDIR: tmp_path can be long enough to push the
-    # server socket's path past the kernel's unix-socket length limit.
-    tmux_tmpdir = tempfile.mkdtemp(prefix="tmx", dir=str(tests_temp_dir))
     env: dict = {}
     try:
         if not guard.resolved:
@@ -304,7 +300,7 @@ def _dashboard_session(
             KANBAN_ROOT=str(root),
             PGAI_AGENT_KANBAN_ROOT_PATH=str(root),
             PGAI_AGENT_KANBAN_TEMP_DIR=str(root / "tmp"),
-            TMUX_TMPDIR=tmux_tmpdir,
+            TMUX_TMPDIR=str(tmux_tmpdir),
             PGAI_CRONTAB_CMD=str(stub_crontab),
         )
         env[_SOCKET_MARKER_ENV] = socket
@@ -331,18 +327,17 @@ def _dashboard_session(
             env=env or None,
             kill=lambda path: _stop_private_tmux(path, socket, env or None),
         )
-        shutil.rmtree(tmux_tmpdir, ignore_errors=True)
 
 
 @pytest.fixture
 def dashboard(
-    request: pytest.FixtureRequest, tmp_path: pathlib.Path, pgai_tests_temp_dir: pathlib.Path
+    request: pytest.FixtureRequest, tmp_path: pathlib.Path, short_tmux_tmpdir: pathlib.Path
 ) -> Iterator[_Dashboard]:
     """A real create.sh dashboard (_dashboard_session), its private stub
     crontab holding _ROSTER_CRONTAB, or the crontab text an indirect
     parametrization passes; no process its create.sh run started outlives
     the fixture's teardown."""
-    with _dashboard_session(tmp_path, pgai_tests_temp_dir, getattr(request, "param", _ROSTER_CRONTAB)) as dash:
+    with _dashboard_session(tmp_path, short_tmux_tmpdir, getattr(request, "param", _ROSTER_CRONTAB)) as dash:
         yield dash
 
 
@@ -465,13 +460,13 @@ def test_zooming_a_schedule_pane_is_not_undone(dashboard: _Dashboard) -> None:
 
 
 def test_teardown_leaves_no_process_create_started_alive(
-    tmp_path: pathlib.Path, pgai_tests_temp_dir: pathlib.Path
+    tmp_path: pathlib.Path, short_tmux_tmpdir: pathlib.Path
 ) -> None:
     """create.sh starts processes inside the private tmux server (its panes)
     and outside it (the status-bottom loop it backgrounds). While the
     dashboard runs, the marker scan sees both kinds; once the fixture's
     teardown completes, no process carrying the marker is alive."""
-    with _dashboard_session(tmp_path, pgai_tests_temp_dir) as dash:
+    with _dashboard_session(tmp_path, short_tmux_tmpdir) as dash:
         running = processes_carrying_env(_SOCKET_MARKER_ENV, dash.socket)
         context = "\n".join(f"{pid} {cmdline}" for pid, cmdline in running)
         assert any(

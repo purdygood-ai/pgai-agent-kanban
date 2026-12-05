@@ -11,21 +11,20 @@ Refusals" -- "Unusable build blocks; an unavailable build environment does not")
 
 This test asserts the absence behaviorally against a fixture kanban with an
 RC open and a WORKING task in the queue -- never by grepping
-team/scripts/deep-verify.sh for the strings it does not contain. The stub
-lane fails (so the run actually reaches deep-verify's bug-filing path),
-and the assertion is: everything outside the project's bugs/
-directory and its deep-verify ledger is byte-identical before and after.
+team/scripts/deep-verify.sh for the strings it does not contain. The
+project's kanban-side deep-verify hook reports a failed check (so the run
+actually reaches deep-verify's bug-filing path), and the assertion is:
+everything outside the project's bugs/
+directory, its deep-verify ledger and its logs/ folder is byte-identical
+before and after.
 
 Uses the two_project_root fixture (team/tests/fixtures/two_project.py,
 re-exported by tests/integration/conftest.py) for its full project tree
 (release-state.md, tasks/queues/, project.cfg) rather than hand-rolling a
 second synthetic tree with the same shape.
 
-No test invokes a real container build -- the cold lane is stubbed via the
-PGAI_DEEP_VERIFY_COLD_LANE_CMD seam, the same idiom test_deep_verify_run.py
-uses. tmp_path is redirected under $PGAI_AGENT_KANBAN_TEMP_DIR by
-team/tests/conftest.py's pytest_configure, so every fixture path this file
-creates already satisfies the framework's temp-file hygiene rule.
+No test builds an image or starts a container engine: the hook is a short
+script that prints one DEEP-VERIFY-FAIL line.
 
 Test names describe behaviour under test, never bug/task IDs (team/roles/TESTER.md,
 Test Authoring Guidelines, anti-pattern 6).
@@ -58,21 +57,21 @@ def _require_git() -> None:
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _DEEP_VERIFY_SCRIPT = _TEAM_DIR / "scripts" / "deep-verify.sh"
 
-_STUB_DOCKERFILE_FAILURE = """\
+_HOOK_FAILING_CHECK = """\
 #!/usr/bin/env bash
-echo "E       Failed: docker build of docker/claude-code/Dockerfile failed (exit 1) at step: RUN npm ci; base-image reachability was confirmed" 1>&2
-echo "Cold-build lane FAILED (exit code: 1)" 1>&2
+echo "DEEP-VERIFY-FAIL smoke :: the smoke run printed the wrong banner ::"
 exit 1
 """
 
 _TASK_ID = "CODER-20260601-042-mid-flight-task"
 
 
-def _write_stub(tmp_path: pathlib.Path) -> pathlib.Path:
-    stub = tmp_path / "stub_fail.sh"
-    stub.write_text(_STUB_DOCKERFILE_FAILURE, encoding="utf-8")
-    stub.chmod(0o755)
-    return stub
+def _write_hook(project_dir: pathlib.Path) -> pathlib.Path:
+    hook = project_dir / "hooks" / "deep-verify.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(_HOOK_FAILING_CHECK, encoding="utf-8")
+    hook.chmod(0o755)
+    return hook
 
 
 def _set_active_rc(project_dir: pathlib.Path, rc_version: str) -> None:
@@ -122,17 +121,16 @@ def _snapshot(project_dir: pathlib.Path) -> dict:
     return snapshot
 
 
-def _run_deep_verify_red(kanban_root: pathlib.Path, project: str, stub: pathlib.Path) -> subprocess.CompletedProcess:
+def _run_deep_verify_red(kanban_root: pathlib.Path, project: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env.pop("PGAI_PROJECT_NAME", None)
-    env["PGAI_DEEP_VERIFY_COLD_LANE_CMD"] = str(stub)
-    # The stubbed lane stands in for the container tier, which runs only
-    # with operator authorization and never inside an agent wake.
+    # The fixture project's dev_tree_path is not a directory, so the commit
+    # under test is the tree this script ships from.
+    env.pop("PGAI_DEV_TREE_PATH", None)
     scrub_agent_scoped_env(env)
-    env["PGAI_CONTAINER_TIER"] = "1"
     return subprocess.run(
-        ["bash", str(_DEEP_VERIFY_SCRIPT), "--project", project, "--image", "all"],
+        ["bash", str(_DEEP_VERIFY_SCRIPT), "--project", project],
         capture_output=True,
         text=True,
         env=env,
@@ -141,20 +139,20 @@ def _run_deep_verify_red(kanban_root: pathlib.Path, project: str, stub: pathlib.
 
 
 def test_red_run_against_open_rc_leaves_release_state_tasks_and_queues_byte_identical(
-    two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    two_project_root: pathlib.Path,
 ) -> None:
     kanban_root = two_project_root
     project_dir = kanban_root / "projects" / PROJECT_A
 
     _set_active_rc(project_dir, "v3.1.4")
     _add_working_task(project_dir)
-    stub = _write_stub(tmp_path)
+    _write_hook(project_dir)
 
     before = _snapshot(project_dir)
     global_halt_before = (kanban_root / "HALT").exists()
     project_halt_before = (project_dir / "HALT").exists()
 
-    result = _run_deep_verify_red(kanban_root, PROJECT_A, stub)
+    result = _run_deep_verify_red(kanban_root, PROJECT_A)
 
     assert result.returncode == 1, result.stderr
     # The run actually reached the failure path this test is guarding --
@@ -213,7 +211,7 @@ def _current_ref_and_commit(repo_dir: pathlib.Path) -> tuple[str, str]:
 
 
 def test_red_run_against_open_rc_creates_no_branch_in_the_dev_tree(
-    two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    two_project_root: pathlib.Path,
 ) -> None:
     """deep-verify.sh's own repo root is always the real dev tree it ships
     from (self-located from its own script path), independent of the fixture
@@ -224,7 +222,7 @@ def test_red_run_against_open_rc_creates_no_branch_in_the_dev_tree(
     kanban_root = two_project_root
     project_dir = kanban_root / "projects" / PROJECT_A
     _set_active_rc(project_dir, "v3.1.4")
-    stub = _write_stub(tmp_path)
+    _write_hook(project_dir)
 
     branches_before = subprocess.run(
         ["git", "branch", "--format=%(refname:short)"],
@@ -235,7 +233,7 @@ def test_red_run_against_open_rc_creates_no_branch_in_the_dev_tree(
     ).stdout
     ref_before, commit_before = _current_ref_and_commit(_TEAM_DIR.parent)
 
-    result = _run_deep_verify_red(kanban_root, PROJECT_A, stub)
+    result = _run_deep_verify_red(kanban_root, PROJECT_A)
     assert result.returncode == 1, result.stderr
 
     branches_after = subprocess.run(

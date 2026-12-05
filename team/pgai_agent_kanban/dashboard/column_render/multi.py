@@ -24,8 +24,7 @@ none fits.
   with marker rows for hidden sides inside the block.
 * Bugs and priorities: newest ID first, already narrowed to the project's
   ``max_rows`` by ``status_priority_cap`` (running and blocked rows are
-  kept first); a project with more items than the block shows
-  ``block - 1`` of them and a "... and N more" row.
+  kept first).
 * Agent queues: newest (date, sequence) first, narrowed by
   ``status_priority_cap``, then chosen by ``cells.middle_position_window``
   within the block.
@@ -38,9 +37,14 @@ none fits.
   spaces so every number starts in the same column, then the number in its
   status colour.  The block may use the column's whole height
   (``rows_in_column`` shared evenly by the projects, never less than the
-  per-project count); a project with more tasks than that keeps its
-  running and blocked rows (``status_priority_cap``), shows ``block - 1``
-  rows and a "... and N more" row, as an intake block does.
+  per-project count).
+
+Whenever a bugs, priorities, agent-queue or AGENTS block shows fewer items
+than the project has in that column -- cut by ``max_rows`` or by the
+block's height -- its last row reads "... and N more", N being the items
+not shown, and the rows above it are one fewer than would otherwise fit.
+Bugs, priorities and AGENTS choose those rows with ``status_priority_cap``
+(running, then blocked rows kept) and keep them in number order.
 
 A pane with no rows at all prints "(empty)".
 
@@ -263,7 +267,8 @@ def gather_project_entries(
     display status), ``id_sort_key`` and ``state`` (the task state, queue
     columns only), plus ``defer_glyph`` on input columns.  Requirements are
     returned uncapped; every other column is narrowed to the project's
-    ``max_rows`` by ``status_priority_cap``.
+    ``max_rows`` by ``status_priority_cap``, each entry recording the
+    project's item count before that cut as ``column_total``.
     """
     if subcommand == "input":
         if source.input_dir == "none" or not pathlib.Path(source.input_dir).is_dir():
@@ -299,13 +304,24 @@ def gather_project_entries(
                 }
             )
         entries.sort(key=lambda e: e["id_sort_key"], reverse=True)
-        return entries if is_req else status_priority_cap(entries, source.max_rows)
+        return entries if is_req else _cap_to_max_rows(entries, source.max_rows)
 
     if subcommand == "queue":
         entries = [_queue_entry(source, item) for item in _source_queue_items(source)]
-        return status_priority_cap(entries, source.max_rows)
+        return _cap_to_max_rows(entries, source.max_rows)
 
     return []
+
+
+def _cap_to_max_rows(entries: list, max_rows: int) -> list:
+    """Narrow *entries* to *max_rows* with ``status_priority_cap``, recording the count before the cut.
+
+    Every entry carries ``column_total``, so the block still counts the
+    items the cap removed in its "... and N more" row.
+    """
+    for entry in entries:
+        entry["column_total"] = len(entries)
+    return status_priority_cap(entries, max_rows)
 
 
 def _source_queue_items(source: ProjectSource) -> list:
@@ -412,12 +428,19 @@ def _tagged_row(entry: dict, width: int, palette: Palette, status_glyph: str) ->
 
 
 def _requirements_block(entries: list, budget: int, width: int, palette: Palette, glyph: str) -> list:
+    """One project's requirements rows, never more than *budget* lines.
+
+    When the entries exceed *budget*, the window is kept around the first
+    active-RC entry by ``active_window``; with none active it is the newest
+    ``budget - 1`` entries.  Each hidden side draws a "... (N more
+    above/below)" marker row, counted within *budget*.
+    """
     n = len(entries)
     if n <= budget:
         start, end = 0, n
     else:
         active_idx = next((i for i, e in enumerate(entries) if e["status"] == "running"), None)
-        start, end = (0, budget) if active_idx is None else active_window(n, budget, active_idx)
+        start, end = (0, max(0, budget - 1)) if active_idx is None else active_window(n, budget, active_idx)
     lines = []
     if start > 0:
         lines.append(truncate_ansi(f"... ({start} more above)", width, palette))
@@ -427,31 +450,50 @@ def _requirements_block(entries: list, budget: int, width: int, palette: Palette
     return lines
 
 
+def _column_total(entries: list) -> int:
+    """The project's item count in the column: ``column_total``, never fewer than the entries held."""
+    return max(len(entries), entries[0].get("column_total", 0)) if entries else 0
+
+
+def _rows_before_more(entries: list, budget: int) -> int | None:
+    """How many item rows a block shows above its "... and N more" row; ``None`` when every item fits."""
+    fit = min(budget, len(entries))
+    if _column_total(entries) <= fit:
+        return None
+    return max(0, fit - 1)
+
+
+def _more_row(n_more: int, width: int, palette: Palette) -> str:
+    return truncate_ansi(f"... and {n_more} more", width, palette)
+
+
 def _intake_block(entries: list, budget: int, width: int, palette: Palette, glyph: str) -> list:
-    if len(entries) > budget:
-        lines = [_tagged_row(e, width, palette, glyph) for e in entries[: budget - 1]]
-        lines.append(truncate_ansi(f"... and {len(entries) - (budget - 1)} more", width, palette))
-        return lines
-    return [_tagged_row(e, width, palette, glyph) for e in entries[:budget]]
+    """One project's bugs, priorities or AGENTS rows: newest first, a "... and N more" row when any are hidden.
+
+    When the project has more items than the block shows -- hidden by its
+    ``max_rows`` cap or by *budget* -- the rows shown are chosen by
+    ``status_priority_cap`` (running, then blocked rows kept), stay in
+    number order, and the last row counts every item not shown.
+    """
+    n_show = _rows_before_more(entries, budget)
+    if n_show is None:
+        return [_tagged_row(e, width, palette, glyph) for e in entries]
+    shown = status_priority_cap(entries, n_show)[:n_show]
+    lines = [_tagged_row(e, width, palette, glyph) for e in shown]
+    lines.append(_more_row(_column_total(entries) - len(shown), width, palette))
+    return lines
 
 
 def _queue_block(entries: list, budget: int, width: int, palette: Palette, glyph: str) -> list:
-    window = middle_position_window(entries, lambda e: e["state"], budget)
-    return [_tagged_row(e, width, palette, glyph) for e in window]
-
-
-def _agents_block(entries: list, budget: int, width: int, palette: Palette, glyph: str) -> list:
-    """One project's AGENTS rows: newest first, over *budget* the intake block's overflow row.
-
-    Over budget, the ``budget - 1`` rows shown are chosen by
-    ``status_priority_cap`` (running, then blocked rows kept) and stay in
-    number order; the hidden rows are counted by the overflow row.
-    """
-    if len(entries) > budget:
-        shown = status_priority_cap(entries, budget - 1)[: max(0, budget - 1)]
-        kept = {id(e) for e in shown}
-        entries = shown + [e for e in entries if id(e) not in kept]
-    return _intake_block(entries, budget, width, palette, glyph)
+    """One project's agent-queue rows (``cells.middle_position_window``), a "... and N more" row when any are hidden."""
+    n_show = _rows_before_more(entries, budget)
+    if n_show is None:
+        window = middle_position_window(entries, lambda e: e["state"], budget)
+        return [_tagged_row(e, width, palette, glyph) for e in window]
+    window = middle_position_window(entries, lambda e: e["state"], n_show)
+    lines = [_tagged_row(e, width, palette, glyph) for e in window]
+    lines.append(_more_row(_column_total(entries) - len(window), width, palette))
+    return lines
 
 
 def render_project_entries(
@@ -476,7 +518,7 @@ def render_project_entries(
     budget, rows_in_column = compute_layout(n_projects, layout) if n_projects else (layout.min_rows_per_project, 0)
     status_glyph = status_glyph or DEFAULT_STATUS_GLYPH
     if column_type == AGENTS_COLUMN and subcommand == "queue":
-        block = _agents_block
+        block = _intake_block
         if n_projects:
             budget = max(budget, rows_in_column // n_projects)
     elif subcommand == "input":

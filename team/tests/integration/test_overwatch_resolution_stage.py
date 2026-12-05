@@ -26,10 +26,9 @@ Design:
   - The dev tree in every test is a local temp git repo (mirrors the
     pattern in test_retry_counter_bundle_family.py).
   - cm/cancel-rc.sh is invoked as a REAL subprocess against the temp kanban
-    root; its KANBAN_ROOT-rooted python helpers are copied into the temp
-    root's pgai_agent_kanban/cm/ (mirrors the live-install layout those
-    scripts assume — same technique test_retry_counter_bundle_family.py
-    already established for cm-open-rc.sh).
+    root; the whole pgai_agent_kanban package it runs under python3 -P is
+    copied into the temp root (mirrors the live-install layout those
+    scripts assume).
   - resolution_stage.run_resolution_stage() itself is called directly via
     Python import (this test process already has team/ on sys.path via
     conftest.py), not via the CLI/subprocess path — the CLI plumbing is
@@ -57,7 +56,6 @@ from pgai_agent_kanban.overwatch.resolution_stage import (
     run_resolution_stage,
 )
 from tests.fixtures.binary_guard import require_binary
-from tests.fixtures.section_reader_modules import copy_section_reader_modules
 
 
 @pytest.fixture(autouse=True)
@@ -73,7 +71,6 @@ def _require_git() -> None:
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _CANCEL_RC_SCRIPT = _TEAM_DIR / "scripts" / "cm" / "cancel-rc.sh"
-_KANBAN_PY_CM_DIR = _TEAM_DIR / "pgai_agent_kanban" / "cm"
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +107,7 @@ def _build_kanban_root(
     repo_path: pathlib.Path,
 ) -> pathlib.Path:
     """Build a minimal kanban root laid out like the live install, including
-    the copied pgai_agent_kanban/cm/*.py helpers cancel-rc.sh shells out to."""
+    the whole pgai_agent_kanban package cancel-rc.sh runs under python3 -P."""
     root = tmp_path / "kanban_root"
     proj = root / "projects" / project_name
     root.mkdir(parents=True, exist_ok=True)
@@ -137,13 +134,14 @@ def _build_kanban_root(
     (proj / "release-state").mkdir(parents=True, exist_ok=True)
     (root / "logs").mkdir(parents=True, exist_ok=True)
 
-    # Live-install-style layout: cancel-rc.sh shells out to
-    # $KANBAN_ROOT/pgai_agent_kanban/cm/*.py (never to team/pgai_agent_kanban).
-    cm_py_dir = root / "pgai_agent_kanban" / "cm"
-    cm_py_dir.mkdir(parents=True, exist_ok=True)
-    for py_file in _KANBAN_PY_CM_DIR.glob("*.py"):
-        (cm_py_dir / py_file.name).write_text(py_file.read_text(encoding="utf-8"), encoding="utf-8")
-    copy_section_reader_modules(cm_py_dir.parent)
+    # Live-install-style layout: cancel-rc.sh runs the whole package at
+    # $KANBAN_ROOT/pgai_agent_kanban under python3 -P (never team/pgai_agent_kanban),
+    # so the sandbox carries all of it, as install.sh lays it down.
+    shutil.copytree(
+        _TEAM_DIR / "pgai_agent_kanban",
+        root / "pgai_agent_kanban",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
 
     # Live-install-style layout: resolution_stage.py resolves cm-cancel-rc.sh
     # at <kanban_root>/scripts/cm/cancel-rc.sh (mirrors install.sh's real

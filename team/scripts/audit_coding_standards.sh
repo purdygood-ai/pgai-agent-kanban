@@ -470,8 +470,8 @@ Reviewer should inspect team/scripts/lib/ and team/pgai_agent_kanban/ to confirm
 #   a. lint_env_bootstrap.py: bash scripts must source env_bootstrap.sh before
 #      first use of PGAI_AGENT_KANBAN_ROOT_PATH.
 #   b. Check that _example companion files exist (kanban.cfg_example etc.).
-#   c. Grep for literal /home/ and /opt/ paths in non-test .sh and .py files
-#      (heuristic for hardcoded paths).
+#   c. Grep for literal /home/<name>/ paths in non-test .sh and .py files
+#      under team/scripts/ (heuristic for hardcoded paths).
 echo "  [D05] checking hardcoded values (lint_env_bootstrap, example files, path grep)..."
 
 D05_ISSUES=()

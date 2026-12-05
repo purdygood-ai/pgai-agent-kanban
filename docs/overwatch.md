@@ -24,7 +24,7 @@ installed version, providers and models, code and tests (see "What stays
 with you").
 
 This page is the operator's view. The role file
-[../team/roles/OVERWATCH.md](../team/roles/OVERWATCH.md) carries the policy
+`team/roles/OVERWATCH.md` carries the policy
 and the full check list. Runbooks for halts, HALT-AFTER and metrics are in
 [OPERATIONS.md](OPERATIONS.md).
 
@@ -32,17 +32,19 @@ and the full check list. Runbooks for halts, HALT-AFTER and metrics are in
 
 | You see | Do |
 |---|---|
-| Open inbox entries (dashboard attention pane, `metrics-report.sh --inbox`) | Read them with `inbox.sh --project <name> list`, act on the answer, then record and close the entry (see "The operator inbox") |
+| Open inbox entries (dashboard attention pane, `metrics-report.sh --inbox`) | Read them with `inbox.sh --project <name> list`, do what the entry asks, then record your answer and close the entry (see "The operator inbox") |
 | A project stopped by the runaway detector | Read its HALT and inbox entry, fix the cause, then `unhalt.sh --project <name>` (see "The runaway detector") |
 | A chain HALT that stays | Its cause check has not passed, or its trigger never clears on its own (see "Clearing a chain HALT") |
 | OVERWATCH did something wrong | `overwatch-revert.sh` with the firing's timestamp (see "Backups and revert") |
-| You want OVERWATCH to stand still | Create `$KANBAN_ROOT/HALT_OVERWATCH` (see "HALT flags") |
+| You want OVERWATCH to stand still | Create `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT_OVERWATCH` (see "HALT flags") |
 
 ## When OVERWATCH runs
 
 OVERWATCH has one scheduled firing and one event-driven one. Both run the
 same script, `overwatch-sweep.sh`, which sweeps every project registered in
-`projects.cfg`.
+`projects.cfg` except one whose entry sets `enabled=false`: that project is
+skipped with one `disabled in projects.cfg (enabled=false) — skipped` line,
+before its firing lock or any check.
 
 - **The hourly sweep.** One cron line at :30 runs `overwatch-sweep.sh`. It
   runs the check modules in `team/scripts/lib/overwatch-checks/`, and its
@@ -52,7 +54,8 @@ same script, `overwatch-sweep.sh`, which sweeps every project registered in
   one `not applicable` line and a `check-not-applicable` row in its
   `overwatch/actions.log` for each, counted neither ok nor error. Every
   other module runs for every project; the **Projects** column of the
-  [check catalog](../team/scripts/lib/overwatch-checks/README.md) gives
+  check catalog
+  (`team/scripts/lib/overwatch-checks/README.md`) gives
   each module's scope.
 - **The on-BLOCK nudge.** When a wake chain blocks a task, it releases the
   project's repo lock and then starts, in the background:
@@ -81,8 +84,8 @@ and dispatches nothing.
 ### One firing per project
 
 Every OVERWATCH entry point works on a project under that project's firing
-lock, `$KANBAN_ROOT/locks/overwatch-<name>.lock`, so two firings never act
-on one project at once. The lock is not waited for. A firing that finds it
+lock, `$PGAI_AGENT_KANBAN_ROOT_PATH/locks/overwatch-<name>.lock`, so two
+firings never act on one project at once. The lock is not waited for. A firing that finds it
 held runs nothing for that project, exits 0, prints the error key
 `overwatch.firing_lock_held` on stderr, and appends a
 `firing-skipped:lock-held` row to the project's `overwatch/actions.log`.
@@ -196,8 +199,8 @@ To see what the decision wake would do for one project without changing
 anything:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.decision_wake \
-    --kanban-root "$KANBAN_ROOT" --project <name> --dry-run
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.decision_wake \
+    --kanban-root "$PGAI_AGENT_KANBAN_ROOT_PATH" --project <name> --dry-run
 ```
 
 It prints one tab-separated line per stop: item, subject, outcome, verb
@@ -265,10 +268,9 @@ it writes, see "When OVERWATCH resolves a halt for you" in
 ## The operator inbox
 
 Each project has one inbox, `projects/<name>/operator-inbox.md`. It holds
-the questions only a human can answer, written by OVERWATCH (and by
-`wake-batch.sh` for a registry fault it refuses, and by any agent through
-the inbox module) while the chain carries on. A missing file is an empty
-inbox.
+the questions only a human can answer, written by OVERWATCH, the release,
+the wake and the other writers the `Source` table below lists, while the
+chain carries on. A missing file is an empty inbox.
 
 The file has two sections, `## Open` and `## Done`. Each entry is a
 `### INBOX-NNNN` heading followed by its fields:
@@ -285,16 +287,43 @@ The file has two sections, `## Open` and `## Done`. Each entry is a
 - **Closed at:** 2026-01-01T11:05:00+00:00
 ```
 
-`Source` is a task ID, `rc:vX.Y.Z`, the project name, `wake-batch`, or a bug or
-priority key (an item at `needs-operator`).
+`Source` names what the entry is about. The kanban writes these values:
+
+| Source | Written by |
+|---|---|
+| a task ID | the decision wake, for a stopped task; the runaway detector, when one task repeats the same block; the release, for its TESTER task when it ships unverified; the wake, for a task whose `requeue_budget` cannot be read; the metrics rollup refresh, when it fails after a task lands; discovery, for a task whose `status.md` has no readable `## State` |
+| `rc:vX.Y.Z` | the release's stops and HALTs, its tag-already-on-the-remote and squash-conflict outcomes, a close that stopped after the tag, and an unrecognized ship posture during an RC; the stale-Active-RC check; the measured-pace refresh on an RC branch; the resolution stage, including a cleared HALT-AFTER drain; the runaway detector's release and RC-cycle counters |
+| `scripts/cm/release.sh` | a release stop with no Active RC |
+| `scripts/cm/open-rc.sh` | the measured-pace refresh outside an RC branch |
+| the project name | the decision wake, for a stop that is not a task's, or a runaway detector it found off |
+| `project:<name>` | the runaway detector's inbox-entry counter |
+| `config:ship_posture` | a project with no valid `[release] ship_posture` |
+| a bug or priority key | an item set to `needs-operator` (see "Answering" below) |
+| `release-state` | discovery, for a `release-state.md` it cannot read |
+| `wake-batch` | `wake-batch.sh`, for a `projects.cfg` fault it refuses |
+| `wake` | the wake, when a project's model preflight fails, its dev tree is missing, or its repo lock cannot be taken |
+| `wake-process-reap` | the wake's process reap, after repeated reaps could not read part of `/proc` |
+| `kanban.cfg` | the config loader, for an `llm_thinking_enabled` value that is neither `true` nor `false` |
+| `python-version` | the Python version guard, when scheduled jobs find a `python3` older than 3.12 |
+| `temp-purge` | the temp purge, after seven skipped install-wide sweeps in a row |
+| `code-graph-health` | a code graph a repair could not fix; the check closes the entry itself once the graph is healthy again (see "The code-graph health check") |
+| `project-readme` | a project README that is missing or still holds a template placeholder; the check closes the entry itself once the README passes (see "The project README check") |
+
+Any agent may also write an entry through the inbox module, with a source of
+its choosing.
 `How to answer` names what to do, with runnable commands where there are
 any. IDs count up per project. Every write is atomic and taken under the lock
-`$KANBAN_ROOT/locks/operator-inbox-<name>.lock`.
+`$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/locks/operator-inbox-<name>.lock`.
 
-**Recording an answer does not act on it.** Nothing reads the `Answer`
-field. Do what the entry's `How to answer` says (return the task, unhalt
-the project, fix the README), then record your answer and close the entry
-so the open count stays true.
+**Answering.** Recording an answer on an entry whose `Source` is a bug or
+priority key appends the answer, the entry ID and the time to that item's
+`## Operator Answers` section, where the planner reads it, and sets an item
+at `needs-operator` back to `open`; the next discovery pass bundles it. An
+answer on any other entry changes nothing else: do what its `How to answer`
+says (return the task, unhalt the project, fix the README), then record your
+answer and close the entry so the open count stays true. A
+`code-graph-health` or `project-readme` entry needs neither: its check
+closes it once the graph is healthy again or the README passes.
 
 ### Commands
 
@@ -306,7 +335,8 @@ inbox.sh --project <name> close --id INBOX-0001
 
 - `list` prints the open entries, then the closed ones.
 - `answer` records an answer on an open entry. The entry stays open, and a
-  second answer replaces the first.
+  second answer replaces the first. Answering a bug or priority item's entry
+  also updates the item, as "Answering" above says.
 - `close` moves an open entry to `## Done`, keeping its answer.
 
 `--project` is required; `$PGAI_PROJECT_NAME` is never read in its place.
@@ -338,17 +368,20 @@ project alone. Every other project keeps running.
 |---|---|---|---|---|
 | `releases_per_hour` | `runaway_releases_per_hour` | a release that shipped | 1 hour | 5 |
 | `rc_cycles_per_day` | `runaway_rc_cycles_per_day` | an RC opened and cancelled | 1 day | 2 |
-| `reason_repeats` | `runaway_reason_repeats` | one block of one task with one reason code that did not follow a triage requeue (counted per task and code) | 7 days | 3 |
+| `reason_repeats` | `runaway_reason_repeats` | one block of one task with one reason code that did not follow a requeue (counted per task and code) | 7 days | 3 |
 | `inbox_entries_per_day` | `runaway_inbox_entries_per_day` | an inbox entry, not counting the detector's own | 1 day | 20 |
 
 With the defaults, 6 releases in an hour, 3 RC cancel cycles in a day, or
 the 4th counted block of one task with one reason code trips a counter.
 
-A block that follows a triage requeue (its Block Record's `requeues` rose
-since the task's previous block) is a retry on a requeue ladder, not a
-repeat, and is not counted. So at the defaults the block that ends a
-3-requeue ladder reaches its row's decision, not a runaway HALT.
-`requeues` stops rising once `[overwatch] requeue_budget` is spent, so
+A block that follows a requeue (its Block Record's `requeues` rose since
+the task's previous block) is a retry on a requeue ladder, not a repeat,
+and is not counted. A triage requeue, a `reset-to-backlog` and a
+transient-error retry (the wake's auto-retry or `check-transient-api-error`)
+each raise `requeues`, so a provider outage ends with the task BLOCKED and
+one inbox question, not a runaway HALT. At the defaults the block that
+ends a 3-requeue ladder reaches its row's decision, not a runaway HALT.
+Triage stops requeueing once `[overwatch] requeue_budget` is spent, so
 every later block counts: a task that keeps blocking with one reason code
 after its ladder is spent trips on its third further block. A task blocked
 again with no requeue between its blocks trips on its 4th block.
@@ -404,8 +437,8 @@ close the entry.
 To inspect the counters without writing anything:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.runaway status --project <name>
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.runaway config --project <name>
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.runaway status --project <name>
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.runaway config --project <name>
 ```
 
 `status` prints each counter's count and threshold. `config` prints the
@@ -440,20 +473,20 @@ A HALT is classified in this order:
 4. A CM header (`# HALT created by CM at ...`) or an OVERWATCH repair marker
    (`# overwatch-repair-halt: ...`) without the block: chain.
 5. Any other non-blank body: operator.
-6. A blank body is looked up in `$KANBAN_ROOT/logs/sentinel-writes.log`.
+6. A blank body is looked up in `$PGAI_AGENT_KANBAN_ROOT_PATH/logs/sentinel-writes.log`.
    The latest record for the path is `op=promote` and still matches the
    file: chain (an empty HALT-AFTER promotion). `op=halt` or `halt_global`:
    operator. **No record, or any other record: operator.** What cannot be
    proven to be the chain's is treated as yours.
 
-The fleet-scoped `$KANBAN_ROOT/HALT` is always operator, whatever it says.
+The fleet-scoped `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` is always operator, whatever it says.
 A chain HALT beside an operator HALT is left alone too.
 
 To see how a HALT reads:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.halt_provenance classify \
-    projects/<name>/HALT --kanban-root "$KANBAN_ROOT"
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.halt_provenance classify \
+    projects/<name>/HALT --kanban-root "$PGAI_AGENT_KANBAN_ROOT_PATH"
 ```
 
 It prints `origin`, `writer`, `reason`, `trigger` and `source`,
@@ -466,7 +499,7 @@ What happens to a chain HALT depends on its writer.
 | Writer | What OVERWATCH does |
 |---|---|
 | `cm-release` | Looks up the trigger's row in `resolution-matrix.yaml`. Clears the HALT as soon as one of the row's cause checks passes. While none passes, `matrix` rows go to the resolution stage's ship-policy path and `wait` rows are left for you |
-| `halt-after-promotion` | A drain that completed. With `halt_after_auto_resume = true`, clears it and writes the inbox entry "stopped after rc:vX.Y.Z as armed; resume with unhalt". With `false` (the default), leaves it for you |
+| `halt-after-promotion` | A drain that completed. With `halt_after_auto_resume = true`, clears it and writes the inbox entry "stopped after rc:vX.Y.Z as armed; the chain was resumed, nothing to do". With `false` (the default), leaves it for you |
 | `zero-progress-cap` | Clears it once the task its reason names is back in `BACKLOG` or `WAITING` |
 | `overwatch-runaway` | Never. You clear it (see "The runaway detector") |
 | `overwatch-repair` | Left to the repair that wrote it, or removed by the next sweep if that repair died (see "HALT flags") |
@@ -523,6 +556,10 @@ one:
 - merging, committing or checking out work for a blocked task (it requeues
   the task to its owner instead);
 - resuming a project the runaway detector stopped.
+
+OVERWATCH never approves a human-approval (`HUMAN-APPROVE-*`) task: none of
+its verbs closes one, and a release whose approval gate is not `DONE` waits
+for you.
 
 It also stays in its lane: it does not decompose requirements, verify
 acceptance criteria, open RCs, tag or push releases (the push-lag check
@@ -596,14 +633,16 @@ The record is created by the first block, updated on each re-block
 only when the task reaches `DONE` or `WONT-DO`.
 
 A wake whose batch or project time budget stops an agent early writes no
-record. The task returns to `BACKLOG` with `Needs Human: no`, and an
+record until repeated stops with no new commit spend `[wake]
+zero_progress_cap` (`docs/OPERATIONS.md`, "When the wake's time budget
+stops a task"). The task returns to `BACKLOG` with `Needs Human: no`, and an
 existing record only gets `resume: branch`. A task with no record gets a
 `## Resume Mode` section with the body `branch` instead.
 
 To list the accepted reason codes:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.block_record codes
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.block_record codes
 ```
 
 | reason_code | Written when |
@@ -648,7 +687,7 @@ value is empty and never overwrites one.
 ### The classifier table
 
 The table is
-[../team/pgai_agent_kanban/overwatch/block-classifier.yaml](../team/pgai_agent_kanban/overwatch/block-classifier.yaml);
+`team/pgai_agent_kanban/overwatch/block-classifier.yaml`;
 its header documents the row shape. The row keyed by a record's
 `reason_code` says what triage may do (the action) and what resolves the
 block once triage has nothing left to do (the decision). Every row has a
@@ -695,7 +734,7 @@ never acted on.
 To see what the classifier says about one task without changing anything:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.block_classifier classify \
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.block_classifier classify \
     projects/<name>/tasks/<TASK-ID>/status.md
 ```
 
@@ -770,7 +809,7 @@ applies the same rule, the section says so.
 
 When an agent exits with its task still `WORKING`, the wake classes the
 last 50 lines of its log against the provider-error signature table,
-[../team/config/provider-error-signatures.txt](../team/config/provider-error-signatures.txt).
+`team/config/provider-error-signatures.txt`.
 This check, `check-transient-api-error` and the block-evidence classifier
 all take their provider-error signatures from that table, whose header
 names each class and the action it takes; adding a signature is one line.
@@ -779,7 +818,15 @@ The usage-limit pause below keeps its own line-start match.
 - **transient** — overload, rate limit, a 5xx, a safeguard or
   safety-filter abort. The task is blocked as `transient_api_error`,
   counted in its `## Transient Retry` record, and retried with
-  `Needs Human: no` up to `[wake] transient_retry_cap`.
+  `Needs Human: no` up to `[wake] transient_retry_cap`. The wake retries
+  only while the task's `## Block Record` still names `transient_api_error`,
+  and clears the count once the task ends `DONE` or `WONT-DO`. At the
+  ceiling the task stays `BLOCKED`: the wake and the sweep's
+  `check-transient-api-error` set `Needs Human: yes`, and the sweep files
+  one bug for it through intake. The decision wake then applies the
+  `transient_api_error` row's decision ("The classifier table"):
+  `reset-to-backlog` once, and at the next ceiling the row's inbox question,
+  which clears `Needs Human`.
 - **refusal** and **billing** — authentication, an unknown model, a usage
   limit; quota or credit exhausted. Never retried as transient, and either
   outranks a transient signature in the same tail.
@@ -827,7 +874,7 @@ A held wake logs "not dispatching new tasks until" the lift time. To print
 the built-in defaults:
 
 ```
-cd "$KANBAN_ROOT" && python3 -m pgai_agent_kanban.overwatch.block_storm defaults
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.overwatch.block_storm defaults
 ```
 
 ### The usage-limit pause
@@ -844,7 +891,7 @@ read one, or `[wake] usage_limit_pause_seconds` (default `3600`;
 `USAGE_LIMIT_PAUSE_SECONDS` env var first). Every role in every project
 stops dispatching to that provider at its next task boundary, refusing with
 the key `wake.dispatch_paused_usage_limit`. The marker is
-`$KANBAN_ROOT/provider-pause/<provider>.pause`; removing it resumes dispatch
+`$PGAI_AGENT_KANBAN_ROOT_PATH/provider-pause/<provider>.pause`; removing it resumes dispatch
 early.
 
 The task returns to `BACKLOG` without spending a retry, up to 3 times since
@@ -858,14 +905,15 @@ so a task cannot cycle through usage limits forever.
 Besides block triage, the sweep runs a closed set of check modules. Most
 auto-fix one narrow anomaly, some with a bug-file fallback; several are
 report-only. The catalog,
-[../team/scripts/lib/overwatch-checks/README.md](../team/scripts/lib/overwatch-checks/README.md),
+`team/scripts/lib/overwatch-checks/README.md`,
 names each module, the projects it runs for, and its fix. Three rules
 bound every auto-fix:
 
 - **Never destructive.** Files are renamed (`.orphan`) or backed up first;
-  branch deletion uses `git branch -D`, only once the shipped tag is
-  proven to hold the branch's work; otherwise the branch is kept and a
-  bug filed.
+  branch deletion removes only the commit the shipped tag was proven to
+  hold (`git update-ref -d` with that commit); otherwise the branch is kept
+  and a bug filed, and a branch whose tip moved after the proof is kept,
+  locally and on the remote.
 - **Backup, then act.** If the backup fails, the fix aborts and OVERWATCH
   files a bug.
 - **Never modify a running task.** A `WORKING` task's `status.md` is not
@@ -878,15 +926,22 @@ running: a process whose working directory is under the framework temp
 root and that holds a listening TCP socket. A listener inside a `WORKING`
 task's worktree or scratch directory is skipped, and so is one younger than
 `[overwatch] leaked_listener_min_age_seconds` (`kanban.cfg` only, default
-`3600`). Each project's check acts only on its own listeners.
+`3600`). Each project's check acts only on its own listeners, and only on
+one whose task has a folder in this install; any other is listed as not this
+install's and left alone.
 
 ### The push-lag check
 
 Two checks touch origin: `check-push-lag` pushes main and tags, and
 `check-orphan-rc-branches` deletes a proven orphan RC branch on the remote.
-Both are gated on the project's push decision. With `push_to_remote = false`
-neither contacts a remote, so neither writes to one: `check-push-lag` measures
-no tag lag against origin and pushes nothing.
+Both are gated on the project's push decision. The remote delete is leased on
+the proven commit (`git push --force-with-lease`), so it happens only while
+the remote branch still points there. A remote branch whose tip moved, say
+to a commit another clone pushed, is kept: the sweep output and the action
+log name it with the proven commit and the remote tip, and one operator-inbox
+entry names the branch. A remote with no such branch needs no delete.
+With `push_to_remote = false` neither contacts a remote, so neither writes to
+one: `check-push-lag` measures no tag lag against origin and pushes nothing.
 
 `check-push-lag` looks for the project's own `<branch_prefix>main` ahead of
 origin, or `<branch_prefix>vX.Y.Z` tags origin does not have. It pushes only
@@ -896,9 +951,137 @@ and only while no agent holds the project's repo lock.
 
 | Resolver answer | What the check does |
 |---|---|
-| `push`, with `push_to_remote = true` | Pushes `<branch_prefix>main` and each missing release tag by explicit ref; logs `pushed-main-to-origin`, `pushed-tag-to-origin`, `push-main-failed` or `push-tag-failed`. When the remote cannot be listed, logs one `remote-unreachable` row naming the remote and the git error, measures no tag lag and pushes nothing |
+| `push`, with `push_to_remote = true` | Pushes `<branch_prefix>main` and each missing release tag by explicit ref; logs `pushed-main-to-origin`, `pushed-tag-to-origin`, `push-main-failed` or `push-tag-failed`. While an Active RC is open and no release tag points at main's tip, whatever commit it is, leaves main unpushed until the release closes and logs `held-untagged-release`. When the remote cannot be listed, logs one `remote-unreachable` row naming the remote and the git error, measures no tag lag and pushes nothing |
 | `no-push`, or `push_to_remote` absent | Contacts no remote and pushes nothing. Compares `<branch_prefix>main` with its local remote-tracking ref and logs `staged-by-design` when main is ahead; tag lag against origin is not measured |
 | `unresolved` | Runs no git command, contacts no remote, prints one `skipped-unresolved-project` line naming the missing piece (`registration`, `project-cfg`, `dev-tree-path` or `resolver`) |
+
+### The code-graph health check
+
+`check-code-graph-health` keeps each project's dev-tree code graph built,
+current and answering. The hourly sweep runs it for every project; you need
+not run it or set anything. Task-worktree graphs are built at dispatch and
+are not checked. The graph itself and its `[codegraph]` keys are in
+[OPERATIONS.md](OPERATIONS.md), "Code graph".
+
+Each run first removes the project's caches whose root no longer exists, then
+runs five probes in order. The first probe that still fails, after its repair
+where it has one, ends the run, and the probes after it read `not run`. The
+one exception: when a project extractor plugin that raises is what keeps the
+graph from being built, `built` gets no further repair and `plugins` fails in
+its place, naming the plugin and its error.
+
+| Probe | Passes when | Repair |
+|---|---|---|
+| `built` | `status` reports the graph built | `refresh`; when still not built, `rebuild` |
+| `current` | the commit `status` reports is the dev tree's `HEAD` | `refresh` |
+| `answers` | `where` finds the first definition `map --budget-lines 2` prints at the same `file:line` | `rebuild`, then ask again |
+| `plugins` | `status` lists no failing extractor plugin | none |
+| `headroom` | the last cold build took under 80% of `[codegraph] dispatch_build_seconds` | none |
+
+**Repairs are bounded.** At most one `refresh` and one `rebuild` per project
+per run, each through the build path a dispatch uses and stopped at the same
+`dispatch_build_seconds` box; a repair stopped there leaves the previous
+graph in place. When a build of the same root is already running (a running
+code-graph build writing its `graph.sqlite.building-<pid>` scratch file), the
+run starts none, reports `build in progress`, leaves the inbox alone, and
+the next sweep decides. A scratch file whose process has exited, or is not a
+code-graph build by its command line, is removed first and holds nothing
+back.
+
+**The verdict** is `healthy` (every probe passed, no repair), `repaired` (a
+repair ran and every probe then passed), `degraded` (a probe still fails) or
+`not applicable` (`[codegraph] enabled = false`, or the graph is unavailable
+by a coverage rule; nothing is probed). The run writes it, with the failing
+probe and reason, the repairs tried, the cold build seconds, the orphan
+caches swept and the UTC check time, to `projects/<name>/codegraph/health.json`.
+Each run prints one sweep line. `repaired` and `degraded` also write one
+action-log row, `code-graph-health-repaired` or `code-graph-health-degraded`.
+
+**The inbox entry.** A `degraded` verdict opens one operator-inbox entry
+with source `code-graph-health`. It names the project, the failing probe and
+its reason, and the repairs tried, and gives two ways out: the command that
+fixes it, runnable as printed, or `enabled = false` under `[codegraph]` in
+that project's `project.cfg`. The same probe failing again while its entry is
+open opens nothing; a different failing probe opens its own entry.
+
+**The self-close.** The first sweep that finds the project `healthy`,
+`repaired` or `not applicable` closes every open `code-graph-health` entry.
+One with no answer is first answered `healthy again at <UTC time>`; one you
+already answered keeps your answer. You need not answer or close it yourself.
+
+**Under a HALT.** With the project's `HALT` present (or `HALT_OVERWATCH`,
+when the check is run outside the sweep), the check runs read-only: it
+probes and records, builds and sweeps nothing, leaves the inbox alone, and
+narrates the repair it held back.
+
+A failure inside the check is one stderr line and one
+`code-graph-health-error` row; the graph is left as it was and the sweep
+goes on. To run the check on demand, or to read the record, see
+[operator-commands.md](operator-commands.md), "code-graph".
+
+### The project README check
+
+`check-project-readme` checks that each project's README,
+`projects/<name>/README.md`, is filled in. The hourly sweep runs it for every
+project while `verify_project` under `[project]` in that project's
+`project.cfg` is `true`. What each README field controls, and what to write,
+is in [OPERATIONS.md](OPERATIONS.md), "The project README".
+
+**The flag.** `false` turns the check off. `true`, a missing key, a missing
+config file, a blank value and any other value read `true`; a value that is neither `true` nor
+`false` adds a warning clause to the sweep line. A new `project.cfg` starts
+with `verify_project = true`.
+
+**What passes.** The README exists and holds none of the placeholders the
+installed `README-TEMPLATE.md` holds, the heading's project name included.
+The placeholders are read from the template on every run. A `<...>` inside a
+longer code span or a fenced code block is not one, and neither is a
+`<...>` the template does not hold.
+
+**A failure** opens one operator-inbox entry with source `project-readme`. It
+names the project and each line that still holds a placeholder, or says
+there is no README, and says that agents read the README as it is and nothing
+waits on it. A later failing sweep keeps that entry open and opens no second
+one. The flag stays `true`, and each failing run writes one
+`project-readme-unverified` action-log row.
+
+**A pass** closes every open `project-readme` entry. One with no answer is
+first answered `verified at <UTC time>`; one you already answered keeps your
+answer. The check then writes `verify_project = false` into `project.cfg`
+(or `verify_project=false` into a legacy `PROJECT.cfg` that is the project's
+only config file), keeping every other line and the file's mode. A project
+with neither file gets none created: the pass writes no flag and ends its line
+`; verify_project not written: no project.cfg or PROJECT.cfg`, and since the
+flag still reads `true` the check runs again on every sweep, logging no error.
+When the inbox write fails, the flag is not written. You need not answer or
+close the entry yourself.
+
+**Once the flag is `false`** the check only prints its `verified` line. It
+starts no Python and does not open the README. To have a README checked
+again, set `verify_project = true` by hand; the next sweep checks it.
+
+**The sweep line.** Each run prints one line, in one of these forms:
+
+```
+check-project-readme: [<name>] <result>[; inbox: <change>][; verify_project <flag>]
+check-project-readme: [<name>] verified (verify_project = false)
+```
+
+`<result>` is `ok`, `no README.md`, or `N placeholder(s) at line L1, L2, ...`.
+`<change>` is `opened INBOX-NNNN`, `INBOX-NNNN still open` or `closed`
+followed by the IDs closed. `<flag>` is `set false`, or
+`not written: no project.cfg or PROJECT.cfg`.
+
+**Under a HALT.** With the project's `HALT` present (or the fleet `HALT` or
+`HALT_OVERWATCH`, when the check is run outside the sweep), the check still
+reads the README and prints its line, with a clause naming the HALT, but
+writes no inbox entry and no flag.
+
+**Reporting only.** Nothing refuses a dispatch, a merge or a release over
+what the check finds, and the check always returns 0. A failure inside it
+(the README module exits non-zero or prints no result line) is one stderr
+line and one `project-readme-error` row; the flag is left as it was and the
+sweep goes on.
 
 ### Backups and revert
 
@@ -916,7 +1099,17 @@ backup of the same source in one firing keeps the first copy.
 `team/scripts/overwatch-revert.sh`, given a timestamp, reads the matching
 action-log rows and copies every backup each row lists back to its source,
 newest row first, so a file two actions touched ends at its pre-firing
-content. The revert logs itself as its own row.
+content. The revert logs itself as its own row. It also:
+
+- **takes the project's repo lock** and refuses, exit 2, restoring nothing,
+  while a wake chain or an OVERWATCH fix holds it;
+- **refuses a target changed since the firing** — modified more than a
+  couple of seconds after the row that backed it up, or an inbox entry the
+  firing added that has since been answered or closed — exit 2, naming every
+  such file and restoring nothing. `--force` restores over them anyway;
+  `--dry-run` narrates the refusal;
+- **never copies the operator inbox back**: it removes only the entries the
+  firing added, and later entries and answers stay.
 
 ## Reading what OVERWATCH did
 
@@ -955,8 +1148,8 @@ read. How to read one is under "Reading an OVERWATCH Decision event" in
 
 | Flag | Effect on OVERWATCH |
 |---|---|
-| `$KANBAN_ROOT/HALT` (fleet) | The sweep does not run at all |
-| `$KANBAN_ROOT/HALT_OVERWATCH` | The sweep does not run; the chain agents ignore this flag |
+| `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` (fleet) | The sweep does not run at all |
+| `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT_OVERWATCH` | The sweep does not run; the chain agents ignore this flag |
 | `projects/<name>/HALT` | That project is still swept: read-only scans and bug filing run, every fix is deferred, and only the decisions whose subject is that HALT act (clearing a chain HALT, the resolution stage). An operator HALT is never touched |
 
 During an OVERWATCH repair, the project's HALT carries a creator marker:
@@ -970,16 +1163,24 @@ the marker, sees the creator is gone, removes the HALT and logs
 `stale-repair-halt-removed`. Only an exact marker naming a dead creator
 makes a HALT removable this way.
 
-| Situation | Touch |
+**An operator HALT survives a repair.** A repair creates its HALT only when
+none is there, so a HALT that appears first, `halt.sh` included, defers the
+fix. When the repair ends it removes its HALT only while that HALT is exactly
+as written: the marker names this repair, no operator mark was added, and the
+modification time and size are the ones recorded at creation. A HALT the
+operator touched, edited or marked with `halt.sh` during the repair is kept,
+and the sweep prints one line saying it is now the operator's.
+
+| Situation | Set |
 |---|---|
 | Hand-editing `priority/` or `bugs/` without OVERWATCH acting on them | `HALT_OVERWATCH` |
-| Stopping one project while OVERWATCH keeps watching it | `projects/<name>/HALT` |
-| Full freeze | `HALT` |
+| Stopping one project while OVERWATCH keeps watching it | `projects/<name>/HALT`, with `scripts/halt.sh --project <name>` |
+| Full freeze | `HALT`, with `scripts/halt-global.sh` |
 
 ## Where to look next
 
-- [../team/roles/OVERWATCH.md](../team/roles/OVERWATCH.md) — the role file.
-- [../team/scripts/lib/overwatch-checks/README.md](../team/scripts/lib/overwatch-checks/README.md)
+- `team/roles/OVERWATCH.md` — the role file.
+- `team/scripts/lib/overwatch-checks/README.md`
   — the check catalog.
 - [OPERATIONS.md](OPERATIONS.md) — halt runbooks, the resolution stage's
   lanes, HALT-AFTER and metrics.

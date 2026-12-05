@@ -290,6 +290,7 @@ def test_test_files_and_the_exempt_reader_are_not_scanned(tmp_path):
             "team/pgai_agent_kanban/test_thing.py": PY_PARSER,
             "team/pgai_agent_kanban/conftest.py": PY_PARSER,
             "team/pgai_agent_kanban/task_status.py": PY_PARSER,
+            "team/pgai_agent_kanban/lib/md_sections.py": PY_PARSER,
             "team/scripts/lib/md_field.sh": AWK_PARSER,
             "team/pgai_agent_kanban/ops/clean.py": READER_CALL,
         },

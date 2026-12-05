@@ -1,10 +1,10 @@
 """
 test_projects_cfg_enabled.py
 ============================
-projects.cfg ``enabled`` has one meaning everywhere: only ``false`` (any
-case, surrounding whitespace ignored) disables a project; an absent key,
-an empty value or ``true`` leaves it enabled; any other value leaves it
-enabled and draws one warning.
+projects.cfg ``enabled`` has one meaning everywhere, read with any inline
+comment after the value stripped: an absent key, an empty value or ``true``
+(any case) leaves a project enabled; ``false`` disables it; any other value
+disables it too and draws one warning.
 
 Covered:
   1. The rule itself, in Python (``pgai_agent_kanban.lib.ini``:
@@ -12,7 +12,7 @@ Covered:
      (``projects_cfg_enabled`` in team/scripts/lib/projects.sh), on the same
      projects.cfg -- the two answer alike, and each warns once per process.
   2. ``why`` (ops/verdict.py) reports IDLE "disabled" exactly when the loops
-     skip, and not for an unrecognised value.
+     skip, an unrecognised value included.
   3. Read-only listings -- ``projects_cfg_list`` (the dashboards), the
      registry ``GET /projects`` reads -- still list a disabled project.
   4. The PM discovery loop (``pm-agent.sh --auto``) and
@@ -100,9 +100,12 @@ _CASES = [
     ("enabled=True", True, False),
     ("enabled=", True, False),
     ("", True, False),
-    ("enabled=no", True, True),
-    ("enabled=0", True, True),
-    ("enabled=yes", True, True),
+    ("enabled = false   # parked until the audit", False, False),
+    ("enabled = true ; running", True, False),
+    ("enabled=no", False, True),
+    ("enabled=0", False, True),
+    ("enabled=yes", False, True),
+    ("enabled = maybe   # unsure", False, True),
 ]
 
 
@@ -140,12 +143,55 @@ def test_unrecognised_value_warns_once_per_process(tmp_path, capsys):
     root = _root(tmp_path, "enabled=no")
 
     for _ in range(3):
-        assert ini.project_enabled(root, "alpha") is True
-    proc = _bash(root, f"source '{_PROJECTS_LIB}'\n" "for i in 1 2 3; do projects_cfg_enabled alpha; done; echo DONE\n")
+        assert ini.project_enabled(root, "alpha") is False
+    proc = _bash(
+        root, f"source '{_PROJECTS_LIB}'\n" "for i in 1 2 3; do projects_cfg_enabled alpha || true; done; echo DONE\n"
+    )
 
-    assert capsys.readouterr().err.count("WARNING: enabled for 'alpha' is 'no'") == 1
+    py_err = capsys.readouterr().err
+    assert py_err.count("WARNING: enabled for 'alpha' is 'no'") == 1
     assert proc.stderr.count("WARNING: enabled for 'alpha' is 'no'") == 1, proc.stderr
-    assert "enabled=false to pause it" in proc.stderr, "the warning names the fix"
+    for err in (py_err, proc.stderr):
+        assert "treating the project as disabled" in err
+        assert "set enabled=true to run it" in err, "the warning names the fix"
+
+
+def test_an_unchanged_registry_is_read_once_and_an_edit_is_seen_at_the_next_check(tmp_path):
+    root = _root(tmp_path, "enabled=true")
+    cfg = root / "projects.cfg"
+    # An awk ahead of the real one on PATH that records the file it is given.
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    awk_log = tmp_path / "awk.log"
+    (shim / "awk").write_text(
+        f'#!/bin/bash\nprintf \'%s\\n\' "${{@: -1}}" >> \'{awk_log}\'\nexec \'{shutil.which("awk")}\' "$@"\n',
+        encoding="utf-8",
+    )
+    (shim / "awk").chmod(0o755)
+    # The operator's edit made between two checks: disable beta.
+    edited = tmp_path / "edited"
+    edited.write_text(cfg.read_text(encoding="utf-8") + "enabled=false\n", encoding="utf-8")
+    body = (
+        f"source '{_PROJECTS_LIB}'\n"
+        "projects_cfg_registry_read\n"
+        "projects_cfg_has alpha && echo HAS=alpha\n"
+        'echo "LIST=$(projects_cfg_list | tr "\\n" ,)"\n'
+        'echo "$(projects_cfg_enabled beta && echo BEFORE=enabled || echo BEFORE=disabled)"\n'
+        "projects_cfg_enabled alpha && echo ALPHA=enabled\n"
+        f"cat '{edited}' > '{cfg}'\n"
+        "projects_cfg_enabled beta && echo AFTER=enabled || echo AFTER=disabled\n"
+        "projects_cfg_enabled beta && echo AGAIN=enabled || echo AGAIN=disabled\n"
+    )
+    env = _env(root)
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    proc = subprocess.run(["bash", "-c", body], cwd=str(_TEAM_DIR), env=env, capture_output=True, text=True, timeout=120)
+
+    assert proc.returncode == 0, proc.stderr
+    expected = ("HAS=alpha", "LIST=alpha,beta,", "BEFORE=enabled", "ALPHA=enabled", "AFTER=disabled", "AGAIN=disabled")
+    for line in expected:
+        assert line in proc.stdout, f"{line} not in:\n{proc.stdout}\n{proc.stderr}"
+    reads = awk_log.read_text(encoding="utf-8").splitlines().count(str(cfg))
+    assert reads == 2, f"expected one awk per version of projects.cfg, got {reads}: {awk_log.read_text()}"
 
 
 def test_skip_line_names_the_project_and_the_setting(tmp_path):
@@ -163,7 +209,8 @@ def test_skip_line_names_the_project_and_the_setting(tmp_path):
     [
         ("enabled=false", True),
         ("enabled= False ", True),
-        ("enabled=no", False),
+        ("enabled=no", True),
+        ("enabled = false  # parked", True),
         ("", False),
     ],
 )

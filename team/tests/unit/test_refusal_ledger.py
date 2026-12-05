@@ -12,6 +12,10 @@ Coverage:
   - A second write_latest() call REPLACES the first: the file holds
     exactly one record, and it is the newer one (overwrite-not-append
     semantics).
+  - A write_latest() call repeating the current record in every field but
+    its timestamp writes nothing: the ledger's bytes and its and its
+    folder's modification times are unchanged. A change to any other field
+    is written as before.
   - read_latest() on a project that has never recorded a refusal returns
     None ("never recorded"), distinguishable from a malformed ledger.
   - read_latest() raises RefusalLedgerError on non-whitespace unparseable
@@ -159,6 +163,53 @@ def test_second_write_replaces_first_record_exactly_one_entry(tmp_path: Path) ->
     assert record["surface"] == "b.sh:fn_b"
     # The first record's error string must not survive anywhere in the file.
     assert "gate.first" not in text
+
+
+# A modification time no write in these tests can produce.
+_OLD_NS = 1_577_836_800 * 1_000_000_000
+
+
+def test_repeat_of_the_current_record_with_a_newer_timestamp_writes_nothing(tmp_path: Path) -> None:
+    project_dir = tmp_path / "demo"
+    project_dir.mkdir()
+    ledger = project_dir / "refusal-ledger.md"
+    write_latest(str(ledger), _make_record())
+    before = ledger.read_bytes()
+    for path in (ledger, project_dir):
+        os.utime(path, ns=(_OLD_NS, _OLD_NS))
+
+    write_latest(str(ledger), _make_record(timestamp="2026-09-12T08:00:00+00:00"))
+
+    assert ledger.read_bytes() == before
+    assert read_latest(str(ledger))["timestamp"] == "2026-09-10T09:15:22+00:00"
+    assert ledger.stat().st_mtime_ns == _OLD_NS
+    assert project_dir.stat().st_mtime_ns == _OLD_NS, "a repeated refusal must not rename into the project folder"
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("project", "other-project"),
+        ("surface", "other.sh:other_fn"),
+        ("error", "gate.other"),
+        ("message", "another message"),
+        ("remedy", "another remedy"),
+        ("context", "test"),
+    ],
+)
+def test_a_record_differing_beyond_its_timestamp_is_written(tmp_path: Path, field: str, value: str) -> None:
+    # Same project folder name, so both files carry the same header.
+    ledger = tmp_path / "rewritten" / "demo" / "refusal-ledger.md"
+    fresh = tmp_path / "fresh" / "demo" / "refusal-ledger.md"
+    write_latest(str(ledger), _make_record())
+    changed = _make_record(timestamp="2026-09-12T08:00:00+00:00", **{field: value})
+    write_latest(str(fresh), changed)
+
+    write_latest(str(ledger), changed)
+
+    assert ledger.read_bytes() == fresh.read_bytes(), "a changed record is written exactly as on a fresh ledger"
+    assert read_latest(str(ledger))[field] == value
+    assert read_latest(str(ledger))["timestamp"] == "2026-09-12T08:00:00+00:00"
 
 
 def test_many_writes_never_grow_the_file_beyond_one_record(tmp_path: Path) -> None:

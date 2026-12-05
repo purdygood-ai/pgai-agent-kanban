@@ -34,8 +34,10 @@ With ``accept_chain_lock`` a busy lock whose recorded holder pid is this
 process or one of its ancestors (``ops.locks.pid_in_own_ancestry``) is
 that chain's own hold: the run narrates the holder's four fields and
 works under it, without taking or releasing anything, and the chain's
-record stays as it was. A lock held by any other process skips exactly
-as above, with or without the flag.
+record stays as it was. Any other recorded holder skips exactly as above,
+with or without the flag -- the caller's own chain included, when the
+caller was started outside that chain's process tree, since nothing in the
+record ties that pid to the caller.
 
 Under the lock, ``apply`` plans again and moves only the items both plans
 select, so an item that changed since the plan was made (reopened, picked
@@ -303,11 +305,14 @@ def _take_repo_lock(
                 f"({busy.describe()}); {run.op} for project '{run.project}' runs under that hold."
             )
             return contextlib.nullcontext()
-        # CONVERT (docs/blocking-site-census.md): a process outside this
-        # run's own wake chain (another chain, an operator run, a second
-        # archive) holds the project's repo lock. Nothing is moved, the
-        # holder is named, and the run is skipped -- the next run after a
-        # release retries. No release, wake or other project is held.
+        # CONVERT (docs/blocking-site-census.md): the project's repo lock is
+        # held by a recorded holder that is not this process or one of its
+        # ancestors (another chain, an operator run, a second archive -- or
+        # this run's own chain when the run was started outside that chain's
+        # process tree, which the ancestry check cannot see). Nothing is
+        # moved, the holder is named as recorded, and the run is skipped --
+        # the next run after a release retries. No release, wake or other
+        # project is held.
         # CENSUS-ANCHOR: archive-run-lock-busy-01
         block = format_error_contract(
             "archive.repo_lock_busy",

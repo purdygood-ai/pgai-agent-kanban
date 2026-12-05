@@ -22,6 +22,11 @@ Fixtures exercised:
       the remote refuses, the check records push-main-failed and
       push-tag-failed, changes nothing on the remote and returns non-zero;
       once the remote accepts, the next run pushes main and the tag.
+      The release states the retry by the same rule
+      (cm_release_push_lag_retry, release_resolve.sh): with
+      push_to_remote = true it promises the push the check then makes; with
+      the key absent the check pushes nothing once the remote accepts, and
+      the release promises no retry and names push-watchdog.sh instead.
   (H) A remote that cannot be read (its URL names a missing repository):
       main ahead and a local release tag. The check writes one
       remote-unreachable row carrying git's error, pushes nothing and
@@ -29,7 +34,27 @@ Fixtures exercised:
   (I) The real overwatch_protocol.sh logger (no stub): a reason holding
       newlines, carriage returns or tabs -- git's multi-line push output
       from a refusing remote among them -- is written as one physical,
-      six-field row, and a one-line reason is written unchanged.
+      six-field row, and a one-line reason has its spacing collapsed the
+      same way.
+  (J) The stale Active RC of fixture (D) with a close marker for v1.0.0, run
+      through the real overwatch_protocol.sh: while the CM release task for
+      v1.0.0 is open the check changes no file; with it DONE, WONT-DO,
+      archived or absent the check writes one operator-inbox entry naming the
+      marker and resets release-state.md exactly as without a marker, and a
+      later pass adds no second entry; --dry-run writes nothing either way.
+  (L) A real close marker for released v1.0.0 whose tag ai_main has moved
+      past: whatever Active RC reads, one operator-inbox entry names the
+      version and the steps not done, once per marker (a later pass, even
+      after the entry is closed, writes nothing); with a closed release task
+      it replaces (J)'s entry and the reset still runs. A tag still at main's
+      head, and --dry-run, write nothing.
+  (K) An Active RC open and main's tip a release commit with no release tag
+      (a release stopped between its squash and its tag): main is not pushed
+      and one held-untagged-release row says why, while a finished release's
+      tag is still pushed. An operator's own commit at the tip is held the
+      same way, and the row claims no release commit, only that the tip has
+      no release tag and main is pushed after the release closes. With no
+      Active RC, or a tagged tip, main is pushed.
 
 All tests run against synthetic environments and never touch the live kanban root.
 """
@@ -43,6 +68,9 @@ import textwrap
 
 import pytest
 
+from pgai_agent_kanban.cm import close_marker
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.overwatch import inbox as operator_inbox
 from tests.unit.shell_harness import run_bash
 from tests.fixtures.binary_guard import require_binary
 
@@ -624,6 +652,50 @@ def test_push_lag_left_by_a_refused_release_push_is_pushed_once_the_remote_accep
     assert "pushed-main-to-origin\tmain" in log and "pushed-tag-to-origin\tv1.0.0" in log, log
 
 
+_RELEASE_RESOLVE = "scripts/lib/cm/release_resolve.sh"
+
+
+@pytest.mark.parametrize("push_to_remote", ["true", None], ids=["true", "absent"])
+def test_release_promises_a_retry_only_when_the_check_makes_it(tmp_path: pathlib.Path, push_to_remote) -> None:
+    dev_tree, origin, hook, origin_main_before = _release_behind_a_refusing_origin(tmp_path)
+    kanban_root = tmp_path / "kanban"
+    project_name = "release-lane"
+    proj_dir = _build_kanban(kanban_root, project_name, dev_tree, push_to_remote=push_to_remote)
+    hook.unlink()  # the remote accepts again
+    script = textwrap.dedent(f"""\
+        set -euo pipefail
+        overwatch_log_action() {{ printf '%s\\t%s\\t%s\\n' "$1" "$3" "$2" >> "{proj_dir}/overwatch/actions.log"; }}
+        overwatch_halt_first_fix() {{ "$1"; }}
+        export KANBAN_ROOT="{kanban_root}"
+        export OVERWATCH_PROJECT="{project_name}"
+        source {_CHECK_PUSH_LAG}
+        overwatch_check_push_lag
+        source {_RELEASE_RESOLVE}
+        pp_push_decision "{project_name}"
+        PROJECT_NAME="{project_name}" MAIN_BRANCH=main
+        echo "RETRY: $(cm_release_push_lag_retry origin)"
+    """)
+
+    result = run_bash(tmp_path, script)
+
+    assert result.returncode == 0, result.stderr
+    retry = [line for line in result.stdout.splitlines() if line.startswith("RETRY: ")]
+    assert len(retry) == 1, result.stdout
+    pushed = _git(origin, "rev-parse", "refs/heads/main") == _git(dev_tree, "rev-parse", "main")
+    if push_to_remote == "true":
+        assert pushed and _origin_tags(origin) == {"v1.0.0"}
+        assert retry[0] == "RETRY: the push-lag check pushes main and the tag once origin accepts"
+    else:
+        assert not pushed and _git(origin, "rev-parse", "refs/heads/main") == origin_main_before
+        assert _origin_tags(origin) == set()
+        assert "staged-by-design" in _action_log(proj_dir)
+        assert retry[0].startswith("RETRY: nothing retries the push automatically "), retry[0]
+        assert "this project's is unset" in retry[0], retry[0]
+        assert retry[0].endswith(
+            f"once origin accepts, run {kanban_root}/scripts/cm/push-watchdog.sh --project {project_name}"
+        ), retry[0]
+
+
 # ---------------------------------------------------------------------------
 # (H) an unreadable remote is one remote-unreachable row, never a push
 # ---------------------------------------------------------------------------
@@ -709,7 +781,7 @@ _MULTI_LINE_REASON = (
     " ! [remote rejected] main -> main (pre-receive hook declined)\n"
     "error:\tfailed to push some refs\n"
 )
-_ONE_LINE_REASON = " already one line,  inner  spacing kept "
+_ONE_LINE_REASON = " already one line,  doubled  spacing "
 
 
 @pytest.mark.parametrize(
@@ -720,9 +792,9 @@ _ONE_LINE_REASON = " already one line,  inner  spacing kept "
             "remote: pushes are frozen To /srv/origin.git ! [remote rejected] main -> main "
             "(pre-receive hook declined) error: failed to push some refs",
         ),
-        (_ONE_LINE_REASON, _ONE_LINE_REASON),
+        (_ONE_LINE_REASON, "already one line, doubled spacing"),
     ],
-    ids=["newline-cr-tab-flattened", "one-line-unchanged"],
+    ids=["newline-cr-tab-flattened", "one-line-spacing-collapsed"],
 )
 def test_overwatch_log_action_writes_one_six_field_row_whatever_the_reason_holds(
     tmp_path: pathlib.Path, reason: str, written: str
@@ -774,3 +846,326 @@ def test_overwatch_log_action_writes_one_six_field_row_whatever_any_field_holds(
     assert len(rows) == 1, rows
     expected = dict(args, **{field: _FLATTENED_FIELD})
     assert rows[0][1:] == [expected[key] for key in _WRITER_ARGS] + ["one line"]
+
+
+# ---------------------------------------------------------------------------
+# (J) check-stale-active-rc and a close marker for the stale Active RC
+# ---------------------------------------------------------------------------
+
+_CLOSING_PROJECT = "closing-rc-project"
+_CLOSING_RELEASE_TASK = "CM-20261116-011-release-1-0-0"
+_CLOSING_RELEASE_STATE = (
+    "# Release State\n\n## Active RC\nv1.0.0\n\n## RC Opened At\n2026-11-16T08:00:00+00:00\n\n"
+    "## RC Opened By Task\nCM-20261116-001-open-rc-1-0-0\n\n## Last Released\nv0.9.0\n"
+)
+
+
+def _closing_rc_fixture(tmp_path: pathlib.Path, task: str | None, *, marker: bool = True) -> pathlib.Path:
+    """A stale Active RC v1.0.0 (tag ai_v1.0.0, no ai_rc/v1.0.0 branch) on a throwaway kanban root.
+
+    *marker* adds ``release-state/v1.0.0.closing``. *task* places the CM release
+    task for v1.0.0: a ``## State`` value puts it in the project's tasks/ folder,
+    ``"archived"`` puts it, DONE, in the project's archive, and ``None`` leaves it out.
+    Returns the project directory.
+    """
+    dev_tree = tmp_path / "dev"
+    _make_git_repo(dev_tree)
+    _make_tag(dev_tree, "ai_v1.0.0")
+    kanban_root = tmp_path / "kanban"
+    proj_dir = _build_kanban(kanban_root, _CLOSING_PROJECT, dev_tree, push_to_remote="false", branch_prefix="ai_")
+    (proj_dir / "release-state.md").write_text(_CLOSING_RELEASE_STATE, encoding="utf-8")
+    if marker:
+        (proj_dir / "release-state").mkdir()
+        (proj_dir / "release-state" / "v1.0.0.closing").write_text('{"finished": []}\n', encoding="utf-8")
+    if task is not None:
+        tasks_dir = kanban_root / "archive" / _CLOSING_PROJECT / "tasks" if task == "archived" else proj_dir / "tasks"
+        task_dir = tasks_dir / _CLOSING_RELEASE_TASK
+        task_dir.mkdir(parents=True)
+        state = "DONE" if task == "archived" else task
+        (task_dir / "status.md").write_text(f"# Status\n\n## State\n{state}\n\n## Summary\nnone\n", encoding="utf-8")
+    return proj_dir
+
+
+def _run_stale_rc_check(tmp_path: pathlib.Path, *args: str):
+    """Run check-stale-active-rc through the real overwatch_protocol.sh against the fixture root."""
+    kanban_root = tmp_path / "kanban"
+    script = textwrap.dedent(f"""\
+        set -euo pipefail
+        unset PGAI_TASKS_DIR PGAI_PROJECT_ROOT
+        export KANBAN_ROOT="{kanban_root}"
+        export PGAI_AGENT_KANBAN_ROOT_PATH="{kanban_root}"
+        export OVERWATCH_PROJECT="{_CLOSING_PROJECT}"
+        source {_CHECK_STALE_RC}
+        overwatch_check_stale_active_rc {" ".join(args)}
+    """)
+    (tmp_path / "scratch").mkdir(exist_ok=True)
+    return run_bash(tmp_path, script, extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "scratch")}, timeout=60)
+
+
+def _tree_snapshot(root: pathlib.Path) -> dict[str, bytes | None]:
+    """Every path under *root*, a file mapped to its bytes and a directory to None."""
+    return {
+        str(path.relative_to(root)): (path.read_bytes() if path.is_file() else None) for path in sorted(root.rglob("*"))
+    }
+
+
+def _open_inbox_entries(proj_dir: pathlib.Path) -> list[str]:
+    """The text of each entry under the inbox's ``## Open`` heading, in file order."""
+    inbox = proj_dir / "operator-inbox.md"
+    if not inbox.exists():
+        return []
+    open_section = inbox.read_text(encoding="utf-8").split("\n## Done", 1)[0]
+    return re.split(r"^(?=### INBOX-\d+)", open_section, flags=re.M)[1:]
+
+
+@pytest.mark.parametrize("state", ["BACKLOG", "WAITING", "WORKING", "BLOCKED"])
+def test_stale_active_rc_leaves_a_closing_rc_alone_while_its_release_task_is_open(
+    tmp_path: pathlib.Path, state: str
+) -> None:
+    proj_dir = _closing_rc_fixture(tmp_path, state)
+    before = _tree_snapshot(tmp_path / "kanban")
+
+    result = _run_stale_rc_check(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert _tree_snapshot(tmp_path / "kanban") == before, "an open release task's closing RC changes no file"
+    assert _open_inbox_entries(proj_dir) == []
+    assert f"release task {_CLOSING_RELEASE_TASK} is {state}" in result.stderr, result.stderr
+    assert "left as is" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("task", ["DONE", "WONT-DO", "archived", None], ids=["done", "wont-do", "archived", "no-task"])
+def test_stale_active_rc_with_a_closed_release_task_writes_one_inbox_entry_and_resets(
+    tmp_path: pathlib.Path, task: str | None
+) -> None:
+    # The previous release's reset, on the same fixture without a marker.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    plain_proj = _closing_rc_fixture(plain, task, marker=False)
+    plain_result = _run_stale_rc_check(plain)
+    assert plain_result.returncode == 0, plain_result.stderr
+    assert _open_inbox_entries(plain_proj) == [], "with no marker the check writes no inbox entry"
+    expected_state = (plain_proj / "release-state.md").read_text(encoding="utf-8")
+    assert "## Active RC\nnone\n" in expected_state
+
+    closing = tmp_path / "closing"
+    closing.mkdir()
+    proj_dir = _closing_rc_fixture(closing, task)
+    marker = proj_dir / "release-state" / "v1.0.0.closing"
+
+    first = _run_stale_rc_check(closing)
+
+    assert first.returncode == 0, first.stderr
+    assert (proj_dir / "release-state.md").read_text(encoding="utf-8") == expected_state
+    assert list((proj_dir / "overwatch" / "backups").rglob("release-state.md")), "the reset backs up first"
+    assert marker.exists(), "the marker is left in place"
+    entries = _open_inbox_entries(proj_dir)
+    assert len(entries) == 1, entries
+    assert str(marker) in entries[0], entries[0]
+    assert "rc:v1.0.0" in entries[0], entries[0]
+    rows = _action_log_rows(proj_dir)
+    assert [row[3] for row in rows] == ["active-rc-reset-to-none"], rows
+    assert str(marker) in rows[0][5], rows[0][5]
+
+    second = _run_stale_rc_check(closing)
+    assert second.returncode == 0, second.stderr
+    assert len(_open_inbox_entries(proj_dir)) == 1, "a second pass adds no second entry"
+
+    # A pass that meets the same marker and stale Active RC again reuses the open entry.
+    (proj_dir / "release-state.md").write_text(_CLOSING_RELEASE_STATE, encoding="utf-8")
+    third = _run_stale_rc_check(closing)
+    assert third.returncode == 0, third.stderr
+    assert _open_inbox_entries(proj_dir) == entries
+    assert (proj_dir / "release-state.md").read_text(encoding="utf-8") == expected_state
+
+
+@pytest.mark.parametrize(
+    ("task", "decision"),
+    [
+        ("WORKING", "the close is in progress, Active RC v1.0.0 left as is"),
+        ("DONE", "[dry-run] would write one operator-inbox entry naming"),
+        ("archived", "[dry-run] would write one operator-inbox entry naming"),
+    ],
+    ids=["open", "done", "archived"],
+)
+def test_stale_active_rc_dry_run_with_a_close_marker_writes_nothing_and_narrates(
+    tmp_path: pathlib.Path, task: str, decision: str
+) -> None:
+    _closing_rc_fixture(tmp_path, task)
+    before = _tree_snapshot(tmp_path / "kanban")
+
+    result = _run_stale_rc_check(tmp_path, "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert _tree_snapshot(tmp_path / "kanban") == before, "--dry-run writes nothing, no inbox entry included"
+    assert decision in result.stderr, result.stderr
+
+
+def _stranded_marker_fixture(tmp_path: pathlib.Path, *, active_rc: str, main_moved: bool) -> pathlib.Path:
+    """A released v1.0.0 (tag ai_v1.0.0 on ai_main, no RC branch) whose close stopped after two steps.
+
+    The close marker is a real one (close_marker write and step-done). With
+    *main_moved* a later commit sits on ai_main, so the tag is no longer at
+    main's head. Returns the project directory.
+    """
+    dev_tree = tmp_path / "dev"
+    _make_git_repo(dev_tree)
+    _git(dev_tree, "branch", "-M", "ai_main")
+    _make_tag(dev_tree, "ai_v1.0.0")
+    if main_moved:
+        _make_commit(dev_tree, "later work on main")
+    proj_dir = _build_kanban(tmp_path / "kanban", _CLOSING_PROJECT, dev_tree, push_to_remote="false", branch_prefix="ai_")
+    (proj_dir / "release-state.md").write_text(
+        f"# Release State\n\n## Active RC\n{active_rc}\n\n## RC Opened At\nnone\n\n"
+        "## RC Opened By Task\nnone\n\n## Last Released\nv1.0.0\n",
+        encoding="utf-8",
+    )
+    marker = close_marker.marker_path(proj_dir, "v1.0.0")
+    close_marker.write_marker(marker, project=_CLOSING_PROJECT, version="v1.0.0", release_tag="ai_v1.0.0")
+    for step in ("tag-narration", "post-tag-hook"):
+        close_marker.mark_step_done(marker, step)
+    return proj_dir
+
+
+def test_stale_active_rc_reports_a_marker_main_moved_past_once_with_active_rc_none(tmp_path: pathlib.Path) -> None:
+    proj_dir = _stranded_marker_fixture(tmp_path, active_rc="none", main_moved=True)
+    marker = proj_dir / "release-state" / "v1.0.0.closing"
+    release_state = (proj_dir / "release-state.md").read_text(encoding="utf-8")
+
+    first = _run_stale_rc_check(tmp_path)
+
+    assert first.returncode == 0, first.stderr
+    entries = _open_inbox_entries(proj_dir)
+    assert len(entries) == 1, entries
+    assert "rc:v1.0.0" in entries[0] and str(marker) in entries[0], entries[0]
+    # The steps not done are named, the finished ones are not among them.
+    assert "post-tag steps ran: finalization-narration rc-branch-remote-delete" in entries[0], entries[0]
+    assert "archive summary." in entries[0], entries[0]
+    assert "Steps finished before the stop: tag-narration post-tag-hook." in entries[0], entries[0]
+    assert "cannot be resumed" in first.stderr, first.stderr
+    assert (proj_dir / "release-state.md").read_text(encoding="utf-8") == release_state
+    assert _action_log(proj_dir) == "", "no action row: nothing was repaired"
+    assert marker.exists(), "the marker is left in place"
+
+    # Once per marker: a later pass adds nothing, even after the operator closed the entry.
+    second = _run_stale_rc_check(tmp_path)
+    assert second.returncode == 0, second.stderr
+    assert _open_inbox_entries(proj_dir) == entries
+    entry_id = re.match(r"### (INBOX-\d+)", entries[0]).group(1)
+    operator_inbox.close_entry(OpsContext(kanban_root=tmp_path / "kanban"), _CLOSING_PROJECT, entry_id)
+    inbox = (proj_dir / "operator-inbox.md").read_text(encoding="utf-8")
+    third = _run_stale_rc_check(tmp_path)
+    assert third.returncode == 0, third.stderr
+    assert (proj_dir / "operator-inbox.md").read_text(encoding="utf-8") == inbox
+
+
+@pytest.mark.parametrize(
+    ("active_rc", "main_moved", "args"),
+    [("none", False, ()), ("none", True, ("--dry-run",))],
+    ids=["tag-at-main-head", "dry-run"],
+)
+def test_stale_active_rc_leaves_a_resumable_marker_and_a_dry_run_unwritten(
+    tmp_path: pathlib.Path, active_rc: str, main_moved: bool, args: tuple[str, ...]
+) -> None:
+    proj_dir = _stranded_marker_fixture(tmp_path, active_rc=active_rc, main_moved=main_moved)
+    before = _tree_snapshot(tmp_path / "kanban")
+
+    result = _run_stale_rc_check(tmp_path, *args)
+
+    assert result.returncode == 0, result.stderr
+    assert _tree_snapshot(tmp_path / "kanban") == before
+    assert _open_inbox_entries(proj_dir) == []
+    assert ("would write its one operator-inbox entry" in result.stderr) is main_moved, result.stderr
+
+
+def test_stale_active_rc_with_a_closed_release_task_and_main_moved_writes_only_the_steps_entry(
+    tmp_path: pathlib.Path,
+) -> None:
+    proj_dir = _stranded_marker_fixture(tmp_path, active_rc="v1.0.0", main_moved=True)
+    marker = proj_dir / "release-state" / "v1.0.0.closing"
+
+    first = _run_stale_rc_check(tmp_path)
+
+    assert first.returncode == 0, first.stderr
+    assert "## Active RC\nnone\n" in (proj_dir / "release-state.md").read_text(encoding="utf-8")
+    entries = _open_inbox_entries(proj_dir)
+    assert len(entries) == 1 and "archive summary." in entries[0], entries
+    rows = _action_log_rows(proj_dir)
+    assert [row[3] for row in rows] == ["active-rc-reset-to-none"], rows
+    assert str(marker) in rows[0][5] and "INBOX-0001" in rows[0][5], rows[0][5]
+
+    # The next pass, Active RC now none, meets the same marker and asks nothing more.
+    second = _run_stale_rc_check(tmp_path)
+    assert second.returncode == 0, second.stderr
+    assert _open_inbox_entries(proj_dir) == entries
+
+
+# ---------------------------------------------------------------------------
+# (K) an untagged release commit on main is held while an Active RC is open
+# ---------------------------------------------------------------------------
+
+
+def _release_stopped_before_its_tag(
+    tmp_path: pathlib.Path, *, tip_tagged: bool, tip_subject: str = "Release v1.1.0"
+) -> tuple:
+    """A dev tree whose main carries the finished release v1.0.0 (tagged, not
+    yet on origin) and then a commit with *tip_subject* (by default the v1.1.0
+    release commit), tagged v1.1.0 only when *tip_tagged*. Returns (dev_tree,
+    origin, origin's main before the check)."""
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "--bare")
+    dev_tree = tmp_path / "dev"
+    _make_git_repo(dev_tree)
+    _git(dev_tree, "branch", "-M", "main")
+    _git(dev_tree, "remote", "add", "origin", str(origin))
+    _git(dev_tree, "push", "origin", "main")
+    _make_commit(dev_tree, "Release v1.0.0")
+    _make_tag(dev_tree, "v1.0.0")
+    _make_commit(dev_tree, tip_subject)
+    if tip_tagged:
+        _make_tag(dev_tree, "v1.1.0")
+    return dev_tree, origin, _git(origin, "rev-parse", "refs/heads/main")
+
+
+@pytest.mark.parametrize(
+    "active_rc, tip_tagged, tip_subject, held",
+    [
+        ("v1.1.0", False, "Release v1.1.0", True),
+        ("v1.1.0", False, "Fix a typo in the operator notes", True),
+        ("none", False, "Release v1.1.0", False),
+        ("v1.1.0", True, "Release v1.1.0", False),
+    ],
+    ids=["open-rc-untagged-tip-held", "open-rc-operator-commit-held", "no-rc-pushed", "open-rc-tagged-tip-pushed"],
+)
+def test_push_lag_holds_an_untagged_release_on_main_while_an_rc_is_open(
+    tmp_path: pathlib.Path, active_rc: str, tip_tagged: bool, tip_subject: str, held: bool
+) -> None:
+    dev_tree, origin, origin_main_before = _release_stopped_before_its_tag(
+        tmp_path, tip_tagged=tip_tagged, tip_subject=tip_subject
+    )
+    kanban_root = tmp_path / "kanban"
+    project_name = "held-release"
+    proj_dir = _build_kanban(kanban_root, project_name, dev_tree, push_to_remote="true")
+    (proj_dir / "release-state.md").write_text(f"# Release State\n\n## Active RC\n{active_rc}\n", encoding="utf-8")
+
+    result = _run_live_push_lag(tmp_path, kanban_root, project_name, proj_dir)
+
+    assert result.returncode == 0, result.stderr
+    log = _action_log(proj_dir)
+    assert "v1.0.0" in _origin_tags(origin), "a finished release's tag is pushed either way"
+    if held:
+        assert _git(origin, "rev-parse", "refs/heads/main") == origin_main_before, result.stderr
+        assert "held-untagged-release\tmain" in log and "pushed-main-to-origin" not in log, log
+        assert "Active RC v1.1.0 is open" in log, log
+        assert "not pushing main: Active RC v1.1.0 is open" in result.stderr, result.stderr
+        # The hold states what it checked, never what the tip commit is.
+        tip = _git(dev_tree, "rev-parse", "--short", "main")
+        assert f"tip {tip} carries no release tag" in log, log
+        assert "it is pushed after the release closes" in log, log
+        assert "main is pushed after the release closes" in result.stderr, result.stderr
+        for text in (log, result.stderr):
+            assert "release commit" not in text and "unfinished release" not in text, text
+    else:
+        assert _git(origin, "rev-parse", "refs/heads/main") == _git(dev_tree, "rev-parse", "main")
+        assert "pushed-main-to-origin\tmain" in log and "held-untagged-release" not in log, log

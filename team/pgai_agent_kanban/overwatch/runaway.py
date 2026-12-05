@@ -21,8 +21,8 @@ counter                     what one event is                   window    defaul
 ``rc_cycles_per_day``       an RC that was opened and cancelled 1 day     2
 ``reason_repeats``          one block of one task with one      7 days    3
                             reason code that did not follow a
-                            triage requeue (counted per task
-                            and reason code)
+                            requeue (counted per task and
+                            reason code)
 ``inbox_entries_per_day``   an operator inbox entry written     1 day     20
 ==========================  ==================================  ========  =======
 
@@ -32,15 +32,23 @@ counter off. After a trip, only events newer than the trip count again for
 that counter (and, for ``reason_repeats``, that task and reason code), so
 clearing the HALT never re-trips on the evidence that caused it.
 
-A block that follows a triage requeue is a retry on a requeue ladder (a
-classifier row's ``max_attempts`` or the pipeline ladder), not a repeat, and
-is not counted: its Block Record's ``requeues`` is higher than at the same
-task's previous block. ``requeues`` stops rising once ``[overwatch]
-requeue_budget`` is spent, so from then on every block counts. At the
-default 3, the block that ends a ladder reaches its row's decision; a task
-that keeps blocking with one reason code after that trips on its third
-further block (four counted: its first block and those three). A task
-blocked again with no requeue between its blocks trips on its fourth block.
+A block that follows a requeue is a retry on a requeue ladder (a
+classifier row's ``max_attempts``, the pipeline ladder, or a transient
+provider error's retries), not a repeat, and is not counted: its Block
+Record's ``requeues`` is higher than at the same task's previous block.
+Every path that returns a blocked task to its owner raises ``requeues``:
+block triage's requeue, the decision executor's ``reset-to-backlog``, the
+wake's requeue after a per-task timeout with commits, and both
+transient-error retries (the wake's auto-retry and OVERWATCH's
+``check-transient-api-error``). Triage's requeue stops once ``[overwatch]
+requeue_budget`` is spent, so from then on every block counts; the
+transient retries are bounded by their own ceiling (``[wake]
+transient_retry_cap``) and the reset by its verb budget, after which the
+task waits in the operator inbox. At the default 3, the block that ends a
+ladder reaches its row's decision; a task that keeps blocking with one
+reason code after that trips on its third further block (four counted: its
+first block and those three). A task blocked again with no requeue between
+its blocks trips on its fourth block.
 
 Where the events come from
 --------------------------
@@ -832,13 +840,13 @@ def _last_trips(state: _State) -> dict[tuple[str, str], datetime.datetime]:
 
 
 def _requeue_retries(events: Iterable[Event]) -> set[str]:
-    """The keys of ``reason_repeats`` events that follow a triage requeue.
+    """The keys of ``reason_repeats`` events that follow a requeue.
 
     A block whose Block Record ``requeues`` is higher than it was at the
     same task's previous block (whatever its reason code) was blocked again
-    after triage returned the task to its owner: it is a retry on a requeue
-    ladder, not a repeat. ``requeues`` stops rising once
-    ``[overwatch] requeue_budget`` is spent, so every block after that
+    after a requeue returned the task to its owner (triage, a
+    ``reset-to-backlog``, or a transient-error retry): it is a retry on a
+    requeue ladder, not a repeat. Once ``requeues`` stops rising every block
     counts. A block with no earlier block of its task to compare with, or
     either side unknown, counts.
     """

@@ -56,12 +56,16 @@ _RUN_UNIT_SH = _TEAM_DIR / "scripts" / "run-unit-tests.sh"
 _RUN_INTEGRATION_SH = _TEAM_DIR / "scripts" / "run-integration-tests.sh"
 _RUNNERS = [_RUN_UNIT_SH, _RUN_INTEGRATION_SH]
 
-# load_config's two [wake] export shapes: the integer resolver call, and the
-# plain `export NAME="${NAME:-$(read_ini "$cfg" wake key ...)}"` form.
-_INTEGER_EXPORT_RE = re.compile(
-    r'^\s*_config_loader_export_wake_integer\s+"\$cfg"\s+\w+\s+([A-Z][A-Z0-9_]*)\b', re.MULTILINE
+# load_config's three [wake] export shapes: a typed resolver call
+# (_config_loader_export_wake_integer or _config_loader_export_wake_boolean),
+# the plain `export NAME="${NAME:-$(read_ini "$cfg" wake key ...)}"` form, and
+# `export NAME="$(config_wake_<key> "$cfg")"`, a [wake] key with a resolver
+# of its own.
+_TYPED_EXPORT_RE = re.compile(
+    r'^\s*_config_loader_export_wake_(?:integer|boolean)\s+"\$cfg"\s+\w+\s+([A-Z][A-Z0-9_]*)\b', re.MULTILINE
 )
-_PLAIN_EXPORT_RE = re.compile(r'^\s*export\s+([A-Z][A-Z0-9_]*)="\$\{\1:-\$\(read_ini\s+"\$cfg"\s+wake\s', re.MULTILINE)
+_PLAIN_EXPORT_RE = re.compile(r'^\s*_config_loader_env_first\s+([A-Z][A-Z0-9_]*)\s+"\$cfg"\s+wake\s', re.MULTILINE)
+_RESOLVER_EXPORT_RE = re.compile(r'^\s*export\s+([A-Z][A-Z0-9_]*)="\$\(config_wake_\w+\s+"\$cfg"\)"', re.MULTILINE)
 
 _SCRUB_RE = re.compile(r'^[ \t]*unset\s+"\$\{CONFIG_LOADER_WAKE_ENV_NAMES\[@\]\}"[ \t]*$', re.MULTILINE)
 _REPLAY_REGISTER_RE = re.compile(
@@ -100,7 +104,11 @@ def _loader_array() -> list[str]:
 
 def _loader_wake_exports_from_source() -> set[str]:
     text = _CONFIG_LOADER.read_text(encoding="utf-8")
-    return set(_INTEGER_EXPORT_RE.findall(text)) | set(_PLAIN_EXPORT_RE.findall(text))
+    return (
+        set(_TYPED_EXPORT_RE.findall(text))
+        | set(_PLAIN_EXPORT_RE.findall(text))
+        | set(_RESOLVER_EXPORT_RE.findall(text))
+    )
 
 
 def _probe_script(tmp_path: pathlib.Path) -> pathlib.Path:

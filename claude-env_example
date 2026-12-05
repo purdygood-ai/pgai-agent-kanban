@@ -11,11 +11,12 @@
 #     from. That is the reason this file exists: a value that tunes the CLI
 #     binary itself has nowhere else to live that a headless wake firing can
 #     reach;
-#   - by other entry points through team/scripts/lib/env_bootstrap.sh ONLY
-#     when PGAI_AGENT_KANBAN_ROOT_PATH is not already set in their
-#     environment. The crontab templates export that variable, so a
-#     cron-launched po-agent, pm-agent, overwatch-sweep or cleanup does not
-#     source this file.
+#   - by every other entry point through team/scripts/lib/env_bootstrap.sh,
+#     whichever way the root was named (--kanban-root, an exported
+#     PGAI_AGENT_KANBAN_ROOT_PATH, or the install the script lives in), so a
+#     cron-launched po-agent, pm-agent, overwatch-sweep or cleanup sources
+#     it too. pseudocron.py does not source it; its jobs get pseudocron.py's
+#     own environment plus pseudocron.env.
 #
 # FOUR-FILE CONCERN SEPARATION
 # -----------------------------

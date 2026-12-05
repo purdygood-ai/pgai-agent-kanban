@@ -59,16 +59,28 @@ Flag marshalling rules:
 HTTP status mapping (``http_status_for``):
 
   exit_code == 0                          → 200 OK
+  a fault: an I/O failure                 → 500 Internal Server Error
+           (an ops ``IoError`` or ``MountPinned``; an error key naming
+           something unreadable, a failed write, move or git step, or an
+           unavailable dependency)
   refusal: something named does not exist → 404 Not Found
            (an ops ``NotFound``; an error key naming a missing thing)
-  refusal: conflicting state              → 409 Conflict
-           (an ops ``Refused`` or ``Ambiguous``; an ``ambiguous`` or
-           ``conflict`` error key)
   refusal: a field value is invalid       → 422 Unprocessable Entity
-           (an error key naming an invalid or non-component value)
+           (an error key naming an invalid, malformed or non-component
+           value, or the wrong kind of target: ``wontdo.not_a_task``)
+  refusal: the state does not allow it    → 409 Conflict
+           (an ops ``Refused`` or ``Ambiguous``; an ``ambiguous``,
+           ``conflict`` or ``not-done`` error key, such as an approval
+           gate that is not DONE; an existing intake target; and every
+           other refusal that carries its own key -- a ``CliRefusal`` or
+           ``ContractError``, or a stderr block whose key is not a route's
+           generic ``<verb>.refused`` fallback)
   shell-out timeout                       → 504 Gateway Timeout
   any other non-zero exit_code            → 500 Internal Server Error
   validation failure                      → 422 (no subprocess spawned)
+
+A non-zero result that carries a refusal key and is not an I/O failure is
+therefore never 500.
 """
 
 from __future__ import annotations
@@ -85,7 +97,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..lib.error_contract import format_error_contract
-from ..ops.errors import Ambiguous, CliRefusal, NotFound, OpsError, Refused, cli_exit_code
+from ..ops.errors import (
+    NO_CLOBBER_MARKER,
+    Ambiguous,
+    CliRefusal,
+    ContractError,
+    IoError,
+    MountPinned,
+    NotFound,
+    OpsError,
+    Refused,
+    cli_exit_code,
+)
 
 __all__ = [
     "ShellResult",
@@ -338,18 +361,28 @@ def _shell_out_timeout_result(argv: list[str], seconds: float, stdout: str, stde
 # on separators: project_resolve.not_found, show_queues.project_directory_missing,
 # show_test_report.no_tester_task, close.project_invalid, x.key-not-component.
 _NOT_FOUND_KEY_RE = re.compile(r"not[_-]?found|missing|no[_-]tester[_-]task|not[_-]?registered")
-_INVALID_KEY_RE = re.compile(r"invalid|not[_-]?component|malformed|required|conflicting[_-]?options?")
-_CONFLICT_KEY_RE = re.compile(r"ambiguous|conflict")
+_INVALID_KEY_RE = re.compile(r"invalid|not[_-]?component|malformed|required|conflicting[_-]?options?|not[_-]a[_-]")
+# A gate that is not yet satisfied (``cm-release.approval-gate-not-done``):
+# the resource is in a state that does not allow the operation.
+_CONFLICT_KEY_RE = re.compile(r"ambiguous|conflict|not[_-]?done")
+# A key naming a fault rather than a refusal: something could not be read,
+# loaded or written, a git step or a move failed, a dependency was
+# unavailable.
+_FAULT_KEY_RE = re.compile(r"unreadable|unloadable|fail|io[_-]?error|unavailable")
+# The reason every route's fallback key carries (``close.refused``): a
+# plain-text failure that printed no key of its own.
+_GENERIC_REASON = "refused"
 
 
 def status_for_error_key(error_key: str) -> int | None:
     """Return the HTTP status a refusal's stable error key names, or None.
 
     422 for a key naming an invalid, malformed, missing-but-required or
-    non-component value (or a conflicting combination of options), 404 for
-    one naming something
-    missing or not found, 409 for an ambiguous or conflicting state; None
-    when the key says neither (the caller keeps 500).
+    non-component value, a conflicting combination of options, or the wrong
+    kind of target (``not_a_task``), 404 for one naming something missing
+    or not found, 409 for an ambiguous or conflicting state or a gate that
+    is not done (``cm-release.approval-gate-not-done``); None when the key
+    says none of these (:func:`http_status_for` decides).
     """
     reason = (error_key or "").rpartition(".")[2].lower()
     if not reason:
@@ -375,15 +408,26 @@ def http_status_for(
     Mapping, first match wins:
         exit_code 0                       → 200 (OK)
         *status* given                    → *status* (the shell-out timeout's 504)
-        *error_key* (or a CliRefusal's    → 422 / 404 / 409, see
-        own key) names the refusal kind     :func:`status_for_error_key`
+        *error* an ops IoError or         → 500 (an I/O failure)
+        MountPinned, or the key names a
+        fault (unreadable, failed, ...)
+        *error_key* (or a CliRefusal's /  → 422 / 404 / 409, see
+        ContractError's own key) names      :func:`status_for_error_key`
+        the refusal kind
         *error* an ops NotFound           → 404
         *error* an ops Refused/Ambiguous  → 409
+        *error* an existing intake target → 409 (deposit_intake's no-clobber)
+        *error* a CliRefusal or           → 409 (a refusal by design that
+        ContractError, or a key other       names no more specific kind)
+        than a generic ``<verb>.refused``
         otherwise                         → 500 (an unexpected failure)
 
-    The key is read first because it is the more specific of the two: a
-    guard that raises ``Refused`` over a malformed value names the value
-    (``defer.until_malformed``) and answers 422, not 409.
+    The key is read before the exception type because it is the more
+    specific of the two: a guard that raises ``Refused`` over a malformed
+    value names the value (``defer.until_malformed``) and answers 422, not
+    409. A route's generic fallback key (``close.refused``) says only that
+    the result was not 0, so with no typed refusal behind it the result is
+    still 500.
 
     Args:
         exit_code: The process exit code from ShellResult.exit_code.
@@ -399,14 +443,21 @@ def http_status_for(
         return HTTP_OK
     if status is not None:
         return status
-    if isinstance(error, CliRefusal):
+    if isinstance(error, (CliRefusal, ContractError)):
         error_key = error_key or error.error
+    reason = (error_key or "").rpartition(".")[2].lower()
+    if isinstance(error, (IoError, MountPinned)) or _FAULT_KEY_RE.search(reason):
+        return HTTP_INTERNAL_SERVER_ERROR
     by_key = status_for_error_key(error_key)
     if by_key is not None:
         return by_key
     if isinstance(error, NotFound):
         return HTTP_NOT_FOUND
     if isinstance(error, (Refused, Ambiguous)):
+        return HTTP_CONFLICT
+    if error is not None and NO_CLOBBER_MARKER in str(error):
+        return HTTP_CONFLICT
+    if isinstance(error, (CliRefusal, ContractError)) or (reason and reason != _GENERIC_REASON):
         return HTTP_CONFLICT
     return HTTP_INTERNAL_SERVER_ERROR
 

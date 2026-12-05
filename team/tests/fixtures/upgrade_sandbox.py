@@ -38,6 +38,11 @@ A test that builds its own minimal dev tree and copies
 ``seed_provider_home_rule(<dev_tree>/team)`` as well, so the tree's
 ``provider_home_dir`` and ``deploy_tree_current`` can run the provider-home
 rule and the deployed-copy comparator they ask of the package.
+
+A test that lays down its own minimal kanban root or dev tree fills its
+``scripts/lib/`` with ``copy_scripts_lib(<dir>)``, which copies the whole
+library directory the way a real install deposits it, rather than naming
+the libraries the scripts under test happen to source today.
 """
 
 from __future__ import annotations
@@ -76,6 +81,28 @@ def seed_provider_home_rule(team_dir: pathlib.Path) -> None:
         dest = team_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(TEAM_DIR / rel, dest)
+
+
+SCRIPTS_LIB_DIR = TEAM_DIR / "scripts" / "lib"
+_SCRIPTS_LIB_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")
+
+
+def copy_scripts_lib(dest: pathlib.Path) -> None:
+    """Copy this tree's whole ``scripts/lib/`` into *dest*, as install.sh and
+    upgrade.sh deposit it.
+
+    A synthetic kanban root (``<root>/scripts/lib``) or dev tree
+    (``<tree>/team/scripts/lib``) built this way carries every library the
+    copied scripts source, so a library newly sourced by one of them needs
+    no fixture edit. *dest* may already exist; files a caller placed there
+    first are overwritten only where this tree ships the same name.
+    """
+    if not SCRIPTS_LIB_DIR.is_dir():
+        raise FileNotFoundError(
+            f"fixture setup: the library directory to copy is missing: {SCRIPTS_LIB_DIR} "
+            f"(run the tests from a full checkout whose team/scripts/lib/ is present)"
+        )
+    shutil.copytree(SCRIPTS_LIB_DIR, dest, ignore=_SCRIPTS_LIB_COPY_IGNORE, dirs_exist_ok=True)
 
 
 UPGRADE_SCRIPT = TEAM_DIR / "scripts" / "upgrade.sh"
@@ -197,8 +224,11 @@ class UpgradeSandbox:
             values.update(extra_env)
         return build_scrubbed_env(home_dir=self.home, extra_path_dirs=[self.shim_dir], extra_env=values)
 
-    def run(self, argv: Iterable[str], *, timeout: int = 300) -> subprocess.CompletedProcess:
-        """Run *argv* in its own session from a cwd outside the repository."""
+    def run(
+        self, argv: Iterable[str], *, timeout: int = 300, extra_env: dict | None = None
+    ) -> subprocess.CompletedProcess:
+        """Run *argv* in its own session from a cwd outside the repository;
+        *extra_env* is layered over ``env()`` (a ``PATH`` there replaces it)."""
         argv = [str(a) for a in argv]
         proc = subprocess.Popen(
             argv,
@@ -206,7 +236,7 @@ class UpgradeSandbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=self.env(),
+            env=self.env(extra_env),
             cwd=str(self.cwd),
             start_new_session=True,
         )

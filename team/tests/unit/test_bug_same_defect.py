@@ -29,6 +29,13 @@ Proven here, on throwaway bugs/ directories under tmp_path:
       in the middle of a slug (intake-exits-1 vs intake-exits-2), still,
       once, another or first anywhere, a slug of re-file markers only.
 
+  The closed-bug redraft rule, find_closed_redraft:
+    - a draft with a closed bug's slug and body -- renumbered or not, with
+      the pipeline-written sections (Status, Fixed In, Close Note, Operator
+      Answers) and blank-line differences ignored -- matches and names it;
+    - a changed body, a different slug, or a live bug with the same slug
+      and body does not match.
+
 Fixture bug IDs are in the fictitious BUG-9xxx range.
 """
 
@@ -44,7 +51,9 @@ from pgai_agent_kanban.lib.bug_filing import (
     REFILE_WORDS,
     bug_slug,
     cited_defect_ids,
+    find_closed_redraft,
     find_same_defect,
+    redraft_body,
     slugs_differ_only_by_count_words,
 )
 
@@ -314,3 +323,84 @@ def test_the_refile_vocabulary_holds_refile_words_and_ordinals_of_two_or_more() 
     assert {"again", "redux", "recurring", "repeat", "repeated", "refile", "refiled"} <= REFILE_WORDS
     assert {"second", "third", "tenth"} <= REFILE_ORDINALS
     assert not {"first", "still", "once", "another", "one", "two", "three"} & (REFILE_WORDS | REFILE_ORDINALS)
+
+
+# ---------------------------------------------------------------------------
+# A copy of a closed bug's file
+# ---------------------------------------------------------------------------
+
+
+def _report(stem: str, status: str, symptom: str = "The lock file is left behind.") -> str:
+    return (
+        f"# {stem}\n\n**Bug ID:** {stem}\n**Severity:** medium\n\n"
+        f"## Status\n{status}\n\n## Symptom\n{symptom}\n"
+    )
+
+
+@pytest.mark.parametrize("status", _CLOSED_STATUSES)
+def test_a_copy_of_a_closed_bug_matches_and_names_it(tmp_path: pathlib.Path, status: str) -> None:
+    bugs = tmp_path / "bugs"
+    bugs.mkdir()
+    closed = bugs / "BUG-9172-stale-lock-file.md"
+    closed.write_text(
+        _report("BUG-9172-stale-lock-file", status)
+        + "\n## Close Note\nfixed\n\n## Fixed In\nv9.1.0\n\n## Operator Answers\n- an answer\n",
+        encoding="utf-8",
+    )
+
+    match = find_closed_redraft(str(bugs), "BUG-9500-stale-lock-file.md", _report("BUG-9500-stale-lock-file", "open"))
+
+    assert match is not None
+    assert match.rule == "redraft"
+    assert match.bug.bug_id == "BUG-9172"
+    assert match.bug.path == str(closed)
+    assert "BUG-9172" in match.why and status in match.why
+
+
+def test_a_dated_draft_matches_a_closed_bug_of_the_same_slug(tmp_path: pathlib.Path) -> None:
+    bugs = tmp_path / "bugs"
+    bugs.mkdir()
+    (bugs / "BUG-9172-stale-lock-file.md").write_text(_report("BUG-9172-stale-lock-file", "done"), encoding="utf-8")
+    stem = "BUG-9172-20261122-stale-lock-file"
+
+    match = find_closed_redraft(str(bugs), f"{stem}.md", _report(stem, "open") + "\n\n")
+
+    assert match is not None and match.bug.bug_id == "BUG-9172"
+
+
+@pytest.mark.parametrize(
+    ("name", "symptom"),
+    [
+        ("BUG-9500-stale-lock-file.md", "The lock file is left behind after a crash."),
+        ("BUG-9500-stale-lock-files.md", "The lock file is left behind."),
+    ],
+    ids=["changed-symptom", "different-slug"],
+)
+def test_a_changed_body_or_a_different_slug_is_not_a_redraft(tmp_path: pathlib.Path, name: str, symptom: str) -> None:
+    bugs = tmp_path / "bugs"
+    bugs.mkdir()
+    (bugs / "BUG-9172-stale-lock-file.md").write_text(_report("BUG-9172-stale-lock-file", "done"), encoding="utf-8")
+
+    assert find_closed_redraft(str(bugs), name, _report(name[:-3], "open", symptom)) is None
+
+
+@pytest.mark.parametrize("status", _LIVE_STATUSES)
+def test_a_live_bug_is_never_a_redraft_match(tmp_path: pathlib.Path, status: str) -> None:
+    bugs = tmp_path / "bugs"
+    bugs.mkdir()
+    (bugs / "BUG-9172-stale-lock-file.md").write_text(_report("BUG-9172-stale-lock-file", status), encoding="utf-8")
+
+    draft = _report("BUG-9500-stale-lock-file", status)
+    assert find_closed_redraft(str(bugs), "BUG-9500-stale-lock-file.md", draft) is None
+
+
+def test_a_missing_bugs_directory_has_no_redraft(tmp_path: pathlib.Path) -> None:
+    assert find_closed_redraft(str(tmp_path / "absent"), "BUG-9500-x.md", _report("BUG-9500-x", "open")) is None
+
+
+def test_redraft_body_drops_the_id_lines_and_the_pipeline_written_sections() -> None:
+    filed = _report("BUG-9172-stale-lock-file", "done") + "\n## Fixed In\nv9.1.0\n"
+    draft = _report("BUG-9500-stale-lock-file", "open").replace("\n\n## Symptom", "\n\n\n## Symptom  ")
+
+    expected = ("**Severity:** medium", "## Symptom", "The lock file is left behind.")
+    assert redraft_body(filed) == redraft_body(draft) == expected

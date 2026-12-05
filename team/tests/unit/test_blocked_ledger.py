@@ -37,6 +37,13 @@ Coverage:
     "human" with every earlier line byte-for-byte unchanged; marking a
     block that is not open, or already human, is a no-op refusal.
   - The new fields and escalation lines never change blocked_minutes().
+  - Across versions: open_blocks_for_source() lists a source's open blocks
+    under every version; close_open_blocks() (and the CLI's ``end
+    --every-version``) closes them all in one write, the named version's
+    first, and is a no-op refusal with nothing open; keep_rc_interval (the
+    CLI's ``start --keep-rc-interval``) refuses a no-rc start for a source
+    still open under an RC, while an RC start for a source open under
+    no-rc still opens.
 
 All tests use tmp_path; no live filesystem paths. Function names describe
 behaviour under test, never bug/task IDs (roles/TESTER.md "Test Authoring
@@ -61,8 +68,10 @@ from pgai_agent_kanban.metrics.blocked_ledger import (
     append_block_start,
     block_intervals,
     blocked_minutes,
+    close_open_blocks,
     ledger_path_for_project,
     mark_block_escalated,
+    open_blocks_for_source,
     parse_records,
     record_cause,
     record_class,
@@ -823,3 +832,142 @@ def test_cli_refuses_an_out_of_vocabulary_class_as_a_usage_error(tmp_path: Path)
     assert result.returncode == 2
     assert "--class" in result.stderr
     assert not ledger.exists()
+
+
+# ---------------------------------------------------------------------------
+# Open blocks across versions
+# ---------------------------------------------------------------------------
+
+
+def _open_under_two_versions(tmp_path: Path) -> str:
+    """A ledger with halt:project open under v1.0.0 then no-rc, a closed
+    v0.9.0 interval and an open task block."""
+    ledger_path = str(tmp_path / "blocked-intervals.jsonl")
+    append_block_start(ledger_path, "v0.9.0", "halt:project", "2026-09-17T09:00:00+00:00")
+    append_block_end(ledger_path, "v0.9.0", "halt:project", "2026-09-17T10:00:00+00:00")
+    append_block_start(ledger_path, "v1.0.0", "halt:project", "2026-09-18T09:00:00+00:00")
+    append_block_start(ledger_path, NO_RC_VERSION, "halt:project", "2026-09-18T10:00:00+00:00")
+    append_block_start(ledger_path, "v1.0.0", "task:example", "2026-09-18T10:05:00+00:00")
+    return ledger_path
+
+
+def test_open_blocks_for_source_lists_every_version_still_open(tmp_path: Path) -> None:
+    ledger_path = _open_under_two_versions(tmp_path)
+
+    assert [b["version"] for b in open_blocks_for_source(ledger_path, "halt:project")] == ["v1.0.0", NO_RC_VERSION]
+    assert [b["version"] for b in open_blocks_for_source(ledger_path, "task:example")] == ["v1.0.0"]
+    assert open_blocks_for_source(str(tmp_path / "absent.jsonl"), "halt:project") == []
+
+
+def test_close_open_blocks_closes_every_version_named_version_first_in_one_write(tmp_path: Path) -> None:
+    ledger_path = _open_under_two_versions(tmp_path)
+    before = Path(ledger_path).read_text(encoding="utf-8")
+
+    closed = close_open_blocks(
+        ledger_path, NO_RC_VERSION, "halt:project", "2026-09-18T11:00:00+00:00", block_class="any", reason_code="done"
+    )
+
+    assert closed == [NO_RC_VERSION, "v1.0.0"]
+    after = Path(ledger_path).read_text(encoding="utf-8")
+    assert after.startswith(before)
+    added = [json.loads(line) for line in after[len(before) :].splitlines()]
+    assert [(r["kind"], r["version"], r["class"], r["reason_code"]) for r in added] == [
+        ("block-end", NO_RC_VERSION, "any", "done"),
+        ("block-end", "v1.0.0", "any", "done"),
+    ]
+    assert open_blocks_for_source(ledger_path, "halt:project") == []
+    # Another source's open block is never closed by this one's end.
+    assert [b["source"] for b in open_blocks_for_source(ledger_path, "task:example")] == ["task:example"]
+
+
+def test_close_open_blocks_with_the_named_version_closed_closes_the_others(tmp_path: Path) -> None:
+    ledger_path = _open_under_two_versions(tmp_path)
+
+    assert close_open_blocks(ledger_path, "v1.1.0", "halt:project", "2026-09-18T11:00:00+00:00") == [
+        "v1.0.0",
+        NO_RC_VERSION,
+    ]
+
+
+def test_close_open_blocks_with_nothing_open_is_a_no_op_and_writes_nothing(tmp_path: Path) -> None:
+    ledger_path = str(tmp_path / "blocked-intervals.jsonl")
+    append_block_start(ledger_path, "v1.0.0", "halt:project", "2026-09-18T09:00:00+00:00")
+    append_block_end(ledger_path, "v1.0.0", "halt:project", "2026-09-18T10:00:00+00:00")
+    before = Path(ledger_path).read_text(encoding="utf-8")
+
+    with pytest.raises(LedgerError) as excinfo:
+        close_open_blocks(ledger_path, "v1.0.0", "halt:project", "2026-09-18T11:00:00+00:00")
+
+    assert excinfo.value.error == ERROR_NO_OP
+    assert Path(ledger_path).read_text(encoding="utf-8") == before
+
+
+def test_keep_rc_interval_refuses_a_no_rc_start_for_a_block_open_under_an_rc(tmp_path: Path) -> None:
+    ledger_path = str(tmp_path / "blocked-intervals.jsonl")
+    append_block_start(ledger_path, "v1.2.0", "halt:project", "2026-09-18T09:00:00+00:00")
+    before = Path(ledger_path).read_text(encoding="utf-8")
+
+    with pytest.raises(LedgerError) as excinfo:
+        append_block_start(
+            ledger_path, NO_RC_VERSION, "halt:project", "2026-09-18T10:00:00+00:00", keep_rc_interval=True
+        )
+
+    assert excinfo.value.error == ERROR_NO_OP
+    assert Path(ledger_path).read_text(encoding="utf-8") == before
+    # Without the flag the per-version rule is unchanged.
+    append_block_start(ledger_path, NO_RC_VERSION, "halt:project", "2026-09-18T10:00:00+00:00")
+    assert len(open_blocks_for_source(ledger_path, "halt:project")) == 2
+
+
+def test_keep_rc_interval_still_opens_an_rc_interval_for_a_block_open_under_no_rc(tmp_path: Path) -> None:
+    ledger_path = str(tmp_path / "blocked-intervals.jsonl")
+    append_block_start(ledger_path, NO_RC_VERSION, "halt:project", "2026-09-18T09:00:00+00:00")
+
+    append_block_start(ledger_path, "v1.3.0", "halt:project", "2026-09-18T10:00:00+00:00", keep_rc_interval=True)
+
+    assert [b["version"] for b in open_blocks_for_source(ledger_path, "halt:project")] == [NO_RC_VERSION, "v1.3.0"]
+
+
+def test_cli_every_version_end_and_keep_rc_interval_start(tmp_path: Path) -> None:
+    root = _two_project_root(tmp_path)
+    ledger = root / "projects" / "beta" / "metrics" / "blocked-intervals.jsonl"
+    common = ["--project", "beta"]
+
+    opened = _run_cli(tmp_path, root, "start", str(ledger), "v1.2.0", "halt:project", "2026-10-18T02:00:00+00:00")
+    assert opened.returncode == 0, opened.stdout + opened.stderr
+    kept = _run_cli(
+        tmp_path,
+        root,
+        "start",
+        str(ledger),
+        NO_RC_VERSION,
+        "halt:project",
+        "2026-10-18T02:10:00+00:00",
+        "--keep-rc-interval",
+        *common,
+    )
+    assert kept.returncode == 1
+    assert parse_error_contract(kept.stderr)["error"] == ERROR_NO_OP
+    assert not _refusal_ledger(root, "beta").exists()
+
+    closed = _run_cli(
+        tmp_path,
+        root,
+        "end",
+        str(ledger),
+        NO_RC_VERSION,
+        "halt:project",
+        "2026-10-18T02:40:00+00:00",
+        "--every-version",
+        "--reason-code",
+        "halt_cleared",
+        *common,
+    )
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    assert json.loads(closed.stdout) == {"written": True}
+    (block,) = block_intervals(str(ledger))
+    assert (block["version"], block["end"], block["resolution_reason_code"]) == (
+        "v1.2.0",
+        "2026-10-18T02:40:00+00:00",
+        "halt_cleared",
+    )

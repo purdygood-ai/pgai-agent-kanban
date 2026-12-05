@@ -121,6 +121,8 @@ def board_root(tmp_path: pathlib.Path) -> pathlib.Path:
         fh.write(f"\n[project:{_SECOND_PROJECT}]\npriority = 2\nenabled = true\ndashboard_color = #D85A30\n")
     _fill_project(root / "projects" / PROJECT_NAME, active_rc="v1.2.0")
     _fill_project(root / "projects" / _SECOND_PROJECT, active_rc="none")
+    # The second project defers its low bugs too: its block shows open low bugs the deferral glyph marks.
+    _write(root / "projects" / _SECOND_PROJECT / "DEFER-LOW-BUGS", "# pane fixture campaign\nuntil=v99.0.0\n")
     _write(root / "kanban.cfg", _KANBAN_CFG)
     return root
 
@@ -381,7 +383,7 @@ def test_board_fixture_windows_rows_and_draws_the_deferral_glyph(
         bugs = client.get("/dashboard/input", params={"column_type": "bugs"}).json()["stdout"]
         pm = client.get("/dashboard/queue", params={"column_type": "pm"}).json()["stdout"]
     assert "... and " in bugs, bugs  # a block holds fewer bugs than the row cap keeps
-    assert " ✋" in bugs, bugs  # an open low bug under the golden project's deferral campaign
+    assert " ✋" in bugs, bugs  # an open low bug shown under the second project's deferral campaign
     assert "◆" in bugs, bugs  # kanban.cfg's dashboard_status_glyph
     # max_rows_per_project = 5: each project's nine PM tasks are windowed to five rows.
     assert len(pm.splitlines()) == 2 * 5, pm

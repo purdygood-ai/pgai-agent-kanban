@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # team/scripts/lib/wake_task_transition.sh
 #
-# Wake task-state stage: the single write path that moves a task's
-# status.md ## State block and its queue marker together, as one operation.
+# Wake task-state stage: the write that moves a task's status.md ## State
+# block and its queue marker together, as one operation, with rollback.
+# Not every state write goes through it: the wake's block exits
+# (block_task_with_record callers, wake_driver_prep.sh) and a few other
+# sites still write ## State and then mark_backlog in sequence.
 # Split out of wake_task_state.sh into its own file so that file stays
 # under the shared per-file line ceiling.
 #
@@ -30,6 +33,11 @@
 #       the record lives from a task's first block until it ends. The
 #       removal is best-effort — a failure is narrated on stderr and never
 #       changes the transition's own outcome.
+#       A transition to BACKLOG, WAITING, DONE or WONT-DO that lands both
+#       writes also closes the task's open blocked-ledger block
+#       (block_record.sh, block_ledger_close) with reason_code
+#       [ledger_reason], default moved_to_<state>, unless status.md still
+#       holds it open; best-effort, the same way.
 #
 # Dependencies (must already be sourced/defined by the caller before this
 # file's function is called)
@@ -58,7 +66,14 @@
 # each file finds its own siblings rather than assuming a caller sourced
 # them first.
 # ---------------------------------------------------------------------------
-_WAKE_TASK_TRANSITION_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_WAKE_TASK_TRANSITION_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WAKE_TASK_TRANSITION_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WAKE_TASK_TRANSITION_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WAKE_TASK_TRANSITION_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WAKE_TASK_TRANSITION_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=error_contract.sh
 source "${_WAKE_TASK_TRANSITION_LIB_DIR}/error_contract.sh"
 if ! declare -F pgai_mktemp >/dev/null 2>&1; then
@@ -195,21 +210,19 @@ _wake_transition_on_signal() {
 }
 
 # ---------------------------------------------------------------------------
-# transition_task_state <task_id> <status_file> <new_state>
+# transition_task_state <task_id> <status_file> <new_state> [ledger_reason]
 #
-# The single write path for moving a task to one of the six canonical
-# states: it rewrites status.md's ## State block AND the task's queue
-# marker together, as one operation, instead of leaving callers to pair
-# set_state and mark_backlog by hand. Before this function existed, every
-# call site chose its own marker for a given state; a caller that named the
-# wrong bracket value — or crashed, timed out, or returned early between the
-# two calls — left status.md and the queue marker disagreeing until the next
-# reconciliation pass happened to notice, which is exactly the drift class
-# "queue markers, status.md, and release-state drifted into three truths"
-# describes. Centralizing the state->marker table here removes both failure
-# modes: there is exactly one place a future state can be given a marker,
-# and there is exactly one write sequence that can leave the pair
-# half-applied.
+# Moves a task to one of the six canonical states: it rewrites status.md's
+# ## State block AND the task's queue marker together, as one operation,
+# instead of leaving the caller to pair set_state and mark_backlog by hand.
+# A caller that pairs them itself can name the wrong bracket value, or
+# crash, time out or return early between the two calls, leaving status.md
+# and the queue marker disagreeing until the next reconciliation pass
+# notices. This function removes both failure modes for its callers: the
+# state->marker table below is the one it derives from, and its write
+# sequence never leaves the pair half-applied. Some sites still pair the
+# writes by hand (the block exits that write through block_task_with_record
+# and then mark_backlog "B", among others).
 #
 # Derivation table (owned here; no caller passes a marker):
 #   BACKLOG          -> " "   (pending, ready to pull)
@@ -219,16 +232,11 @@ _wake_transition_on_signal() {
 #   BLOCKED          -> "B"   (hard blocked, requires human intervention)
 #   DONE | WONT-DO   -> "x"   (terminal)
 #
-# This table is the ONE used when a caller actually MOVES a task to
-# <new_state>. It is deliberately not used for the separate "normalize a
-# marker to match a state that already holds, without changing that state"
-# operation the wake driver's prep stage performs on a task rediscovered
-# mid-run: a task found still in WORKING state at that point is marked "B"
-# (not "A") while its own ## State is left at WORKING, by design — see
-# team/SOP-core.md, "The two WORKING situations" and "Re-check cascade on
-# task selection" step 3. That normalization does not name a target state
-# for the task to reach, so it is out of this function's contract and stays
-# a direct marker write at its own call site.
+# This table is also the one the wake driver's prep stage uses to
+# normalize the marker of a task whose ## State changed between selection
+# and preparation: it calls this function with the state the task already
+# holds, so the state is rewritten unchanged and the marker re-derived from
+# it (a WORKING task renders "A", like any other).
 #
 # Atomicity: status.md is copied to a scratch file under the configured
 # temp root BEFORE either surface is written. Each write is itself a
@@ -261,6 +269,7 @@ transition_task_state() {
   local task_id="$1"
   local status_file="$2"
   local new_state="$3"
+  local ledger_reason="${4:-moved_to_${3,,}}"
 
   local marker
   case "$new_state" in
@@ -353,6 +362,12 @@ transition_task_state() {
       && grep -qiE '^##[[:space:]]+Block[[:space:]]+Record[[:space:]]*$' "$status_file" 2>/dev/null; then
     block_record_remove "$status_file" >/dev/null 2>&1 \
       || echo "transition_task_state: ${task_id}: WARNING: ## Block Record not removed from ${status_file}" >&2
+  fi
+  # A task requeued or finished holds no ledger block; one still open (left
+  # by a move out of BLOCKED) closes here, best-effort, never failing the
+  # transition. WORKING (dispatch) and BLOCKED never close.
+  if [[ "$new_state" =~ ^(BACKLOG|WAITING|DONE|WONT-DO)$ ]] && declare -F block_ledger_close >/dev/null 2>&1; then
+    block_ledger_close "$status_file" "$ledger_reason"
   fi
   return 0
 }

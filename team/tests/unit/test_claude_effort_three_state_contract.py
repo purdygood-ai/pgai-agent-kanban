@@ -42,8 +42,11 @@ import os
 import pathlib
 import stat
 import subprocess
+import uuid
 
 import pytest
+
+from pgai_agent_kanban.lib.dispatch_prompt import handover_text
 
 # ---------------------------------------------------------------------------
 # Paths (relative to this file: team/tests/unit/ -> team/ -> repo root)
@@ -88,11 +91,13 @@ def _write_fake_claude(bin_dir: pathlib.Path) -> pathlib.Path:
     return fake
 
 
-def _write_cfg(tmp_path: pathlib.Path, *, llm_effort: str | None) -> pathlib.Path:
-    """A minimal kanban.cfg, with an optional [providers] llm_effort key."""
+def _write_cfg(tmp_path: pathlib.Path, *, llm_effort: str | None, prompt_files: str | None = None) -> pathlib.Path:
+    """A minimal kanban.cfg, with optional [providers] llm_effort and prompt_files keys."""
     lines = ["[providers]", "active = claude"]
     if llm_effort is not None:
         lines.append(f"llm_effort = {llm_effort}")
+    if prompt_files is not None:
+        lines.append(f"prompt_files = {prompt_files}")
     cfg = tmp_path / "kanban.cfg"
     cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cfg
@@ -110,6 +115,7 @@ def _resolve_and_invoke(
     *,
     llm_effort: str | None,
     env_effort: str | None,
+    prompt_files: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Resolve reasoning-effort via the REAL resolve_role_effort() (fed by a
     real kanban.cfg and an optional real env var), then feed the resolved
@@ -124,7 +130,7 @@ def _resolve_and_invoke(
     bin_dir.mkdir(exist_ok=True)
     _write_fake_claude(bin_dir)
 
-    cfg = _write_cfg(tmp_path, llm_effort=llm_effort)
+    cfg = _write_cfg(tmp_path, llm_effort=llm_effort, prompt_files=prompt_files)
     log_file = tmp_path / "wake.log"
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir(exist_ok=True)
@@ -177,6 +183,7 @@ selected_model=""
 model_source="test model source"
 task_id="TASK-EFFORT-CONTRACT-TEST"
 task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
 SUBAGENT="coder"
 LOG_FILE={str(log_file)!r}
 
@@ -206,23 +213,49 @@ def _read_argv(tmp_path: pathlib.Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _key_on_baseline(tmp_path: pathlib.Path, argv: list[str]) -> list[str]:
+    """The absent-effort command with prompt files on: the prompt arrives as
+    the hand-over under a fresh session id (taken from *argv*)."""
+    logs = tmp_path / "task" / "logs"
+    status = str(tmp_path / "task" / "status.md")
+    session_id = argv[argv.index("--session-id") + 1] if "--session-id" in argv else "<missing>"
+    handover = handover_text("coder", "TASK-EFFORT-CONTRACT-TEST", status, [str(logs / "dispatch-prompt.md")])
+    return [
+        "--dangerously-skip-permissions",
+        "--session-id",
+        session_id,
+        "-p",
+        handover,
+        "--output-format",
+        "json",
+    ]
+
+
+@pytest.mark.parametrize("prompt_files", ["false", None], ids=["argv_delivery", "prompt_files"])
 def test_absent_effort_state_matches_pre_change_baseline_command(
     tmp_path: pathlib.Path,
+    prompt_files: str | None,
 ) -> None:
     """With neither [providers] llm_effort nor PGAI_CODER_EFFORT set,
     resolve_role_effort resolves nothing, no --effort flag is appended, and
-    the assembled command is byte-identical to the pre-effort baseline."""
-    result = _resolve_and_invoke(tmp_path, llm_effort=None, env_effort=None)
+    the assembled command is byte-identical to the pre-effort baseline --
+    with [providers] prompt_files false; with it on (the default), the same
+    command carries the hand-over and a fresh --session-id in place of the
+    prompt text."""
+    result = _resolve_and_invoke(tmp_path, llm_effort=None, env_effort=None, prompt_files=prompt_files)
 
     assert result.returncode == 0, f"harness failed:\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
     assert "RESOLVE_EXIT=0" in result.stdout
     assert "RESOLVED_EFFORT=[]" in result.stdout
 
     argv = _read_argv(tmp_path)
-    assert argv == _BASELINE_ABSENT_EFFORT_ARGV, (
-        f"Absent-effort command diverged from the pre-change baseline.\n"
-        f"Expected: {_BASELINE_ABSENT_EFFORT_ARGV}\nGot: {argv}"
+    expected = _BASELINE_ABSENT_EFFORT_ARGV if prompt_files == "false" else _key_on_baseline(tmp_path, argv)
+    assert argv == expected, (
+        f"Absent-effort command diverged from the pre-change baseline.\n" f"Expected: {expected}\nGot: {argv}"
     )
+    if prompt_files is None:
+        assert uuid.UUID(expected[2]).version == 4
+        assert (tmp_path / "task" / "logs" / "dispatch-prompt.md").read_text(encoding="utf-8") == "test prompt"
 
     tokens_json = tmp_path / "artifacts" / "tokens.json"
     assert tokens_json.exists()

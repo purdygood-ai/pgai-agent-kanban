@@ -76,8 +76,13 @@ BOILERPLATE_LINES = [
     # Idle 'no tasks'/'no BACKLOG' lines.
     "[2026-07-26T23:46:04+00:00] wake(pm): discovery_run_pipeline: no work pending, idle exit",
     "[2026-07-26T23:46:26+00:00] wake(cm): sweep-census: project demo: no running intake items",
-    # Sleeping/stagger lines.
+    # Sleeping/stagger lines: a batch started directly sleeps and logs it; a
+    # wake-batch.sh firing sleeps itself and names it on its firing line.
     "[2026-07-26T23:18:02+00:00] wake(cm): sleeping 24s before work (--sleep stagger)",
+    "[2026-07-26T23:18:02+00:00] wake-batch(cm): slept 24s (--sleep stagger); starting batches",
+    # A firing that starts no batch ends on a zero-completed firing line.
+    '[2026-07-26T23:18:02+00:00] wake-batch(cm): done: completed=0 reason="no registered, enabled project in '
+    '/root/projects.cfg; nothing to wake"',
     # Timing lines.
     "[2026-07-26T23:18:02+00:00] wake(pm): timing: work_begin=1785107882 work_end=1785107882 work_delta=0s",
     # Zero-completed done-lines.

@@ -114,7 +114,7 @@ def _spend_campaign_file(
 ) -> subprocess.CompletedProcess:
     """Ship a release at <shipped_version>, driving the real
     cm_release_spend_campaign_file production entry point -- the same
-    function team/scripts/lib/cm/release_finalize.sh's Step 12 calls at
+    function team/scripts/lib/cm/release_close.sh's Step 12 calls at
     ship time (see test_release_campaign_spend.py for the unit-level
     coverage of this same function against a hand-authored file; here it
     runs against a file armed by the real defer.sh CLI).

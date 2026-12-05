@@ -58,6 +58,7 @@ from tests.fixtures.dashboard_render_fixture import (  # noqa: E402
     run_dashboard_script,
 )
 from pgai_agent_kanban.lib import defer_posture  # noqa: E402
+from tests.fixtures.board_build_lock import held_board_build_lock  # noqa: E402
 from tests.fixtures.golden_board import PROJECT_NAME, build_synthetic_board  # noqa: E402
 
 _PKG_DIR = _TEAM_DIR / "pgai_agent_kanban"
@@ -316,13 +317,17 @@ def board_root(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def _python_spy(tmp_path: pathlib.Path) -> tuple:
-    """A directory holding a python3 that logs each start, then runs the real one."""
+    """A directory holding a python3 that logs each start, then runs the real one.
+
+    Its python3.12 names the same file, as in a 3.12 install, so pp_run_ops's
+    version check passes without starting it."""
     spy_dir = tmp_path / "spy"
     spy_dir.mkdir(exist_ok=True)
     log = tmp_path / "python-starts.log"
     spy = spy_dir / "python3"
     spy.write_text(f"#!/usr/bin/env bash\necho start >> '{log}'\nexec '{sys.executable}' \"$@\"\n", encoding="utf-8")
     spy.chmod(0o755)
+    (spy_dir / "python3.12").symlink_to("python3")
     return spy_dir, log
 
 
@@ -367,13 +372,13 @@ def _render(root: pathlib.Path, env: dict, args: list, label: str, *, widths: bo
     )
 
 
-def _snapshot(scratch: pathlib.Path) -> pathlib.Path:
-    (snap,) = sorted((scratch / "dashboard" / "snapshots").glob("board-*.json"))
+def _snapshot(root: pathlib.Path) -> pathlib.Path:
+    (snap,) = sorted((root / "logs" / "dashboard" / "snapshots").glob("board-*.json"))
     return snap
 
 
-def _gathers(scratch: pathlib.Path) -> int:
-    return int(board_snapshot.read_stats(_snapshot(scratch)).get("gathers", "0"))
+def _gathers(root: pathlib.Path) -> int:
+    return int(board_snapshot.read_stats(_snapshot(root)).get("gathers", "0"))
 
 
 def _direct_outputs(root: pathlib.Path, tmp_path: pathlib.Path, *, color: bool, columns=_COLUMNS) -> dict:
@@ -383,19 +388,15 @@ def _direct_outputs(root: pathlib.Path, tmp_path: pathlib.Path, *, color: bool, 
     env = _env(root, scratch, color=color, ttl=1)
     first = _render(root, env, *_COLUMNS[0])
     assert first.returncode == 0, first.stderr
-    snap = _snapshot(scratch)
+    snap = _snapshot(root)
     snap.unlink()
-    pathlib.Path(f"{snap}.lock").write_text(
-        f"holder=dashboard\npid={os.getpid()}\nop=board-snapshot-build\ntask=none\n"
-        "acquired_at=2026-01-01T00:00:00Z\n",
-        encoding="utf-8",
-    )
     outputs = {}
-    for args, label in columns:
-        result = _render(root, env, args, label)
-        assert result.returncode == 0, result.stderr
-        assert "rendering directly" in result.stderr
-        outputs[label] = result.stdout
+    with held_board_build_lock(snap):
+        for args, label in columns:
+            result = _render(root, env, args, label)
+            assert result.returncode == 0, result.stderr
+            assert "rendering directly" in result.stderr
+            outputs[label] = result.stdout
     assert not snap.exists()
     return outputs
 
@@ -416,7 +417,7 @@ def test_a_declared_tick_gathers_once_starts_python_once_and_matches_direct_rend
         assert "in-process board gather unavailable" not in result.stderr
         outputs[label] = result.stdout
 
-    assert _gathers(scratch) == 1
+    assert _gathers(board_root) == 1
     assert log.read_text(encoding="utf-8").splitlines() == ["start"], "only the builder may start Python"
     assert outputs == _direct_outputs(board_root, tmp_path, color=color)
     assert all(out.startswith(f"=== {label} ===\n") for (_a, label), out in zip(_COLUMNS, outputs.values()))
@@ -433,7 +434,7 @@ def test_a_pre_render_is_never_served_without_its_snapshot(
     args, label = _COLUMNS[4]
     before = _render(board_root, env, args, label)
     assert before.returncode == 0, before.stderr
-    snap = _snapshot(scratch)
+    snap = _snapshot(board_root)
     prerender = board_snapshot.prerender_path(snap, "coder", 26)
     assert prerender.is_file()
     if damage == "stale":
@@ -450,10 +451,10 @@ def test_a_pre_render_is_never_served_without_its_snapshot(
     assert after.returncode == 0, after.stderr
     assert after.stdout == before.stdout
     assert "rendering directly" in after.stderr
-    assert _gathers(scratch) == 2
+    assert _gathers(board_root) == 2
     hit = _render(board_root, env, args, label)
     assert hit.stdout == before.stdout and "rendering directly" not in hit.stderr
-    assert _gathers(scratch) == 2
+    assert _gathers(board_root) == 2
 
 
 def test_an_undeclared_width_renders_from_the_snapshot_without_regathering(
@@ -469,7 +470,7 @@ def test_an_undeclared_width_renders_from_the_snapshot_without_regathering(
     result = _render(board_root, env, *wide)
 
     assert result.returncode == 0, result.stderr
-    assert _gathers(scratch) == 1
+    assert _gathers(board_root) == 1
     assert "rendering directly" not in result.stderr
     assert result.stdout == _direct_outputs(board_root, tmp_path, color=True, columns=[wide])["CODER"]
 
@@ -575,7 +576,7 @@ def test_a_malformed_campaign_serves_a_bugs_pre_render_identical_to_its_direct_r
 
     assert served.returncode == 0, served.stderr
     assert "rendering directly" not in served.stderr
-    assert _gathers(scratch) == 1
-    assert board_snapshot.prerender_path(_snapshot(scratch), "bugs", 29).is_file()
+    assert _gathers(board_root) == 1
+    assert board_snapshot.prerender_path(_snapshot(board_root), "bugs", 29).is_file()
     assert served.stdout == _direct_outputs(board_root, tmp_path, color=color, columns=[_COLUMNS[0]])["BUGS"]
     assert ("⚠️" in served.stdout) is color, "an open bug under a malformed posture carries the warning glyph"

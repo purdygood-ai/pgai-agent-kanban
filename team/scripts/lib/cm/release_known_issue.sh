@@ -62,7 +62,7 @@
 #       rationale that quotes another release's finding text can re-leak
 #       that finding's own task ID. Gives the release pipeline
 #       a driveable, testable, structurally-scrubbed rendering surface for
-#       a block that previously reached shipped notes exactly as an author
+#       the block, so it never reaches shipped notes exactly as an author
 #       typed it.
 #
 #   cm_stamp_release_notes_status <notes_file> <target_status> [<known_issue_block>] [<bugs_skipped_block>]
@@ -242,10 +242,9 @@ build_known_issue_notes_block() {
 # "KNOWN-BUGS BUG LIST" table shape:
 #   | Substance (what was wrong) | Public ID (if disclosed) | Severity | Rationale for Skipping |
 #
-# Structural guard: this block previously passed through no scrub at all —
-# a hand-authored rationale bullet that quoted another release's TESTER
-# finding text could re-leak that finding's own task ID into the shipped
-# notes. Both the bug's own substance (Symptom, same extraction
+# Structural guard: a hand-authored rationale bullet that quotes another
+# release's TESTER finding text could re-leak that finding's own task ID
+# into the shipped notes. Both the bug's own substance (Symptom, same extraction
 # build_known_issue_notes_block uses) and the caller-supplied rationale text
 # are run through the same _strip_internal_ids scrub, since the rationale —
 # free text a human types describing why a bug was skipped — is exactly
@@ -334,8 +333,9 @@ $(build_bugs_skipped_notes_block "${_SKIPPED_BUG_PAIRS[@]}")"
 # search for the word, so a misread can only make Step 4e stricter, never
 # let a surviving placeholder through:
 #   - the reader finds no "## Status" heading outside an HTML comment, yet
-#     the file has a line shaped like one ("cannot tell" — the reader and
-#     the file disagree about where the section is);
+#     the file has a line shaped like one by the same heading rule, in any
+#     letter case ("cannot tell" — the reader and the file disagree about
+#     where the section is);
 #   - the section reader cannot run at all.
 cm_release_notes_status_has_placeholder() {
   local notes_file="$1"
@@ -345,17 +345,79 @@ cm_release_notes_status_has_placeholder() {
     present) return 0 ;;
     absent) return 1 ;;
     no-section)
-      if ! grep -qE '^##[[:blank:]]+Status[[:space:]]*$' "$notes_file" 2>/dev/null; then
+      # Whether a Status-shaped line exists is the reader's heading rule too
+      # (status-heading); only "none" answers absent, anything else fails closed.
+      local _shape=""
+      _shape="$(pp_run_ops pgai_agent_kanban.cm.notes_status_section status-heading "$notes_file")" || true
+      [[ "$_shape" == "none" ]] && return 1
+      if [[ "$_shape" == "hidden" ]]; then
+        echo "WARNING: ${notes_file} has a '## Status' line that the section reader did not read as a heading (for example, one inside an HTML comment); searching the whole file for PENDING-RELEASE instead." >&2
+        grep -q "PENDING-RELEASE" "$notes_file" 2>/dev/null && return 0
         return 1
       fi
-      echo "WARNING: ${notes_file} has a '## Status' line that the section reader did not read as a heading (for example, one inside an HTML comment); searching the whole file for PENDING-RELEASE instead." >&2
-      grep -q "PENDING-RELEASE" "$notes_file" 2>/dev/null && return 0
-      return 1
       ;;
   esac
   echo "WARNING: the '## Status' section reader could not check ${notes_file}; searching the whole file for PENDING-RELEASE instead." >&2
   grep -q "PENDING-RELEASE" "$notes_file" 2>/dev/null && return 0
   return 1
+}
+
+# Helper: whether a release-notes file has a "## Status" heading outside an
+# HTML comment, by the section reader's own heading rule (any letter case,
+# spaces or tabs after "##", an optional ": <value>"; status-heading in
+# pgai_agent_kanban.cm.notes_status_section) -- the check Step 4e makes after
+# the stamp. Fails closed: when the reader cannot run it says so on stderr
+# and answers no, so the caller's guard stops rather than passing unread notes.
+# Usage: cm_release_notes_has_status_heading <notes_file>
+# Returns 0 when the heading is present, 1 otherwise.
+cm_release_notes_has_status_heading() {
+  local notes_file="$1" _shape=""
+  if ! _shape="$(pp_run_ops pgai_agent_kanban.cm.notes_status_section status-heading "$notes_file")"; then
+    echo "WARNING: the '## Status' section reader could not check ${notes_file} for a Status heading; treating it as missing." >&2
+    return 1
+  fi
+  [[ "$_shape" == "heading" ]]
+}
+
+# Helper: whether Step 4e has a "## Status" to stamp with the ship
+# decision <target_status>, and how. Returns 0 to stamp, setting
+# _CM_NOTES_STATUS_FROM (the value being replaced) and _CM_NOTES_STAMP_MODE
+# (the fifth argument cm_stamp_release_notes_status takes):
+#   - the placeholder is present (cm_release_notes_status_has_placeholder,
+#     fallbacks included): FROM=PENDING-RELEASE, MODE="";
+#   - no placeholder, but the first Status value's leading token is not
+#     <target_status>'s (notes stamped by hand with another value, or an
+#     empty section): FROM=<the value>, MODE=replace-concrete, after one
+#     stdout line saying the value will be replaced with the decision's.
+# Returns 1 -- nothing to stamp -- when the value already reads
+# <target_status>, when there is no "## Status" heading outside a comment,
+# or when the section reader cannot compare (one WARNING on stderr; the
+# value is then left as written).
+# Either way it sets _CM_NOTES_STATUS_VERDICT: placeholder, differs,
+# matches, no-section, or unread (the reader could not compare).
+# A one-line "## Status: <value>" heading is read like the two-line form.
+# Usage: cm_release_notes_status_needs_stamp <notes_file> <target_status>
+cm_release_notes_status_needs_stamp() {
+  local notes_file="$1" target_status="$2" _out="" _verdict="" _value=""
+  _CM_NOTES_STATUS_FROM="PENDING-RELEASE"
+  _CM_NOTES_STAMP_MODE=""
+  _CM_NOTES_STATUS_VERDICT="placeholder"
+  if cm_release_notes_status_has_placeholder "$notes_file"; then
+    return 0
+  fi
+  _CM_NOTES_STATUS_VERDICT="unread"
+  if ! _out="$(pp_run_ops pgai_agent_kanban.cm.notes_status_section compare-status "$notes_file" "$target_status")"; then
+    echo "WARNING: the '## Status' section reader could not compare ${notes_file} with the ship decision ${target_status}; its Status value is left as written." >&2
+    return 1
+  fi
+  _verdict="${_out%%$'\n'*}"
+  _CM_NOTES_STATUS_VERDICT="$_verdict"
+  [[ "$_verdict" == "differs" ]] || return 1
+  [[ "$_out" == *$'\n'* ]] && _value="${_out#*$'\n'}"
+  _CM_NOTES_STATUS_FROM="${_value:-(empty)}"
+  _CM_NOTES_STAMP_MODE="replace-concrete"
+  echo "[Step 4e] release-notes/${notes_file##*/} ## Status reads '${_CM_NOTES_STATUS_FROM}', not the ship decision ${target_status}: replacing the value with ${target_status}."
+  return 0
 }
 
 # Helper: stamp a release-notes file's "## Status" placeholder with the
@@ -377,18 +439,47 @@ cm_release_notes_status_has_placeholder() {
 # release-notes template's guidance line, or a multi-line comment block — are
 # passed over and kept unchanged; only the placeholder line is rewritten.
 # A "## Status" heading inside an HTML comment is not a heading.
-# Usage: cm_stamp_release_notes_status <notes_file> <target_status> [<known_issue_block>] [<bugs_skipped_block>]
+# With <mode> replace-concrete (cm_release_notes_status_needs_stamp's
+# _CM_NOTES_STAMP_MODE), a Status holding a concrete value other than
+# <target_status> is replaced instead, in the same write with the same blocks.
+# With <mode> keep-status the Status is left as written and only the blocks
+# are written (cm_release_notes_keep_status).
+# Usage: cm_stamp_release_notes_status <notes_file> <target_status> [<known_issue_block>] [<bugs_skipped_block>] [<mode>]
 # Exit 0 with a confirmation line on stdout on success. Exit 1 with a
 # WARNING on stderr when the PENDING-RELEASE placeholder is not found under
-# "## Status" (or the section reader cannot be located) — the caller HALTs
-# on that (trigger 9).
+# "## Status" (under replace-concrete: nor a differing value), or the
+# section reader cannot be located — the caller HALTs on that (trigger 9).
 cm_stamp_release_notes_status() {
   local notes_file="$1"
   local target_status="$2"
   local known_issue_block="${3:-}"
   local bugs_skipped_block="${4:-}"
+  local mode="${5:-}"
   pp_run_ops pgai_agent_kanban.cm.release_notes_blocks stamp-status \
-    "$notes_file" "$target_status" "$known_issue_block" "$bugs_skipped_block"
+    "$notes_file" "$target_status" "$known_issue_block" "$bugs_skipped_block" ${mode:+"$mode"}
+}
+
+# Helper: Step 4e's path for notes whose "## Status" is left as written --
+# its value already reads <target_status>, or the section reader could not
+# compare it (cm_release_notes_status_needs_stamp's _CM_NOTES_STATUS_VERDICT
+# matches or unread). Says which on stdout, then writes the same
+# "## Known Issues" and "## Bugs Skipped" blocks the stamp writes
+# (release_notes_blocks stamp-status keep-status), never touching the Status
+# value. The blocks replace those sections' bodies, so a re-run leaves the
+# file byte-identical. A write that fails is a WARNING, never an exit: the
+# release has passed every gate by then.
+# Usage: cm_release_notes_keep_status <notes_file> <target_status> [<known_issue_block>] [<bugs_skipped_block>]
+cm_release_notes_keep_status() {
+  local notes_file="$1" target_status="$2" name="release-notes/${1##*/}"
+  if [[ "${_CM_NOTES_STATUS_VERDICT:-}" == "matches" ]]; then
+    echo "[Step 4e] step 4e: already complete, continuing — ${name} ## Status already reads the ship decision's ${target_status}; left as written."
+  else
+    echo "[Step 4e] ${name} ## Status could not be compared with the ship decision ${target_status}; left as written."
+  fi
+  [[ -n "${3:-}${4:-}" ]] || return 0
+  cm_stamp_release_notes_status "$notes_file" "$target_status" "${3:-}" "${4:-}" keep-status \
+    || echo "[Step 4e] WARNING: the ## Known Issues / ## Bugs Skipped blocks could not be written to ${name}; the release continues." >&2
+  return 0
 }
 
 # Helper: stamp "## Known Issue Carry Forward: <active_rc>" onto each given
@@ -400,7 +491,7 @@ cm_stamp_release_notes_status() {
 # Usage: cm_stamp_known_issue_marker <active_rc> <bug_file> [<bug_file> ...]
 # Idempotent: a bug file that already carries a non-empty value under the
 # heading is left untouched (never overwritten) — the same "write once,
-# never clobber" contract release_finalize.sh Step 16b uses for ## Fixed
+# never clobber" contract release_close.sh Step 16b uses for ## Fixed
 # In, including surviving a bug file that is missing the section entirely.
 # Prints one narration line to stdout in the "already complete, continuing"
 # shape when every file was already marked, matching Step 4e's own

@@ -110,7 +110,7 @@ _LSG_REPO_ROOT="$(cd "${_LSG_SCRIPT_DIR}/../.." && pwd)"
 # ---------------------------------------------------------------------------
 _LSG_TESTS_DIR="${_LSG_REPO_ROOT}/team/tests"
 # Bugs dir: prefer PGAI_AGENT_KANBAN_ROOT_PATH if set; default to live install.
-_LSG_KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+_LSG_KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 _LSG_BUGS_DIR="${_LSG_KANBAN_ROOT}/projects/pgai-agent-kanban/bugs"
 _LSG_VERBOSE=false
 _LSG_FINDINGS_FILE=""

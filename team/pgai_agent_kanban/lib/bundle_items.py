@@ -69,6 +69,7 @@ Public API:
     is_orphaned(status, name, listed) -> bool
     is_superseded_name(name) -> bool
     running_items(bundle_path) -> list[str]
+    open_items(bundle_path) -> list[pathlib.Path]
     pending_bundle(requirements_dir, type_slug, tasks_dir=None,
                    release_state=None) -> SlotAnswer
 
@@ -83,8 +84,13 @@ Commands (``python3 -m pgai_agent_kanban.lib.bundle_items <command> ...``):
   running-items BUNDLE
       Print the file name of each item BUNDLE lists whose own ``## Status``
       is ``running``, one per line, in listed order.
+  open-items BUNDLE
+      Print the absolute path of each item BUNDLE lists whose own
+      ``## Status`` is ``open`` or absent, one per line, in listed order:
+      the items a bundling pass wrote into BUNDLE but did not get to mark
+      ``running`` before it was stopped.
 
-Both commands exit 0; a wrong argument count prints the usage on stderr and
+Every command exits 0; a wrong argument count prints the usage on stderr and
 exits 2. ``--help`` prints this text and exits 0.
 """
 
@@ -137,6 +143,7 @@ __all__ = [
     "is_orphaned",
     "is_superseded_name",
     "listing_bundles",
+    "open_items",
     "parse_bundled_item_paths",
     "pending_bundle",
     "running_items",
@@ -155,6 +162,7 @@ CLOSED_BUNDLE_STATUSES = frozenset(CLOSED_STATES)
 SUPERSEDED_ON_CANCEL_MARKER = ".SUPERSEDED-on-cancel-"
 
 _RUNNING = "running"
+_OPEN = "open"
 _WONT_DO = "wont-do"
 _NO_RC = "none"
 _INTAKE_DIRS = ("bugs", "priority")
@@ -339,6 +347,34 @@ def running_items(bundle_path: PathLike) -> list[str]:
     return found
 
 
+def open_items(bundle_path: PathLike) -> list[pathlib.Path]:
+    """The live files of the items *bundle_path* lists whose own ``## Status``
+    is ``open`` or absent, in listed order, repeats dropped.
+
+    Discovery writes a bundle and then marks each item it lists ``running``;
+    a pass stopped between the two leaves these behind. Items are looked up
+    as :func:`running_items` looks them up; an item whose file is gone, and
+    every item of an unreadable bundle, is left out.
+    """
+    bundle = pathlib.Path(bundle_path)
+    try:
+        text = bundle.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    project_root = bundle.parent.parent
+    found: list[pathlib.Path] = []
+    for listed_path in parse_bundled_item_paths(text):
+        item = _item_file(project_root, listed_path)
+        if item is None:
+            continue
+        item = item.resolve()
+        if item in found:
+            continue
+        if _item_status(item) in ("", _OPEN):
+            found.append(item)
+    return found
+
+
 # ---------------------------------------------------------------------------
 # The bundling slot
 # ---------------------------------------------------------------------------
@@ -485,8 +521,9 @@ def pending_bundle(
 _USAGE = {
     "pending": "pending REQUIREMENTS_DIR TYPE_SLUG [TASKS_DIR] [RELEASE_STATE]",
     "running-items": "running-items BUNDLE",
+    "open-items": "open-items BUNDLE",
 }
-_ARITY = {"pending": (2, 4), "running-items": (1, 1)}
+_ARITY = {"pending": (2, 4), "running-items": (1, 1), "open-items": (1, 1)}
 
 
 def main(argv: list | None = None) -> int:
@@ -515,6 +552,9 @@ def main(argv: list | None = None) -> int:
             print("\t".join(("stuck", str(found.path), found.pm_task, found.pm_state, found.version)))
         if answer.pending is not None:
             print(f"pending\t{answer.pending}")
+    elif command == "open-items":
+        for path in open_items(rest[0]):
+            print(path)
     else:
         for name in running_items(rest[0]):
             print(name)

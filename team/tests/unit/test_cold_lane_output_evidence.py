@@ -30,13 +30,20 @@ Coverage:
   - Every line the classifier reads from the engine-unavailable fixtures in
     tests/fixtures/deep_verify_lane_output.py also appears in that real
     output, so the fixtures cannot drift from what pytest prints.
+  - The cold module's own unreachable-base self-test, run under both
+    engines, still proves the skip and names the reachability probe, yet
+    puts no skip line into the lane output: its narration never reaches
+    the classifier as a skipped (engine, flavor) pair.
 
-No container engine is used, and the real cold tests are never imported or
-run: the generated tree's narration helper and its engine-free narration
-test are the source text of _narrate_skip() and
+No container engine is used, and the real cold module is never imported:
+the generated tree's narration helper and its engine-free narration test
+are the source text of _narrate_skip() and
 test_engine_absent_skip_reason_names_the_engine() read out of
 team/tests/cold/test_docker_cold_build.py, so a change to how either prints
-reaches these tests too.
+reaches these tests too. The self-test run likewise copies the real
+test_unreachable_base_image_skips_naming_the_probe() and the build path it
+drives, with the engine check, the registry probe and subprocess replaced
+by stubs that call no engine.
 """
 
 from __future__ import annotations
@@ -59,6 +66,7 @@ from pgai_agent_kanban.deep_verify.classify import (
     _SKIP_REASON_RE,
     _extract_built_pairs,
     classify_cold_build_result,
+    cold_lane_result_lines,
     extract_failing_tests,
 )
 from tests.fixtures.deep_verify_lane_output import (
@@ -93,6 +101,53 @@ _BODY_SKIP_REASON = (
 # The cold-build module's engine-free test that checks _narrate_skip()'s
 # skip reason, copied into every generated tree beside the helper.
 _IN_TEST_NARRATION_TEST = "test_engine_absent_skip_reason_names_the_engine"
+
+# The cold-build module's own test that an unreachable base image skips,
+# and the definitions of the build path it drives, copied verbatim into the
+# self-test tree.
+_SELF_TEST = "test_unreachable_base_image_skips_naming_the_probe"
+_SELF_TEST_DEFINITIONS = (
+    "_ENGINES",
+    "_FROM_LINE",
+    "_FlavorConfig",
+    "_image_tag",
+    "_narrate_skip",
+    "_extract_base_images",
+    "_environmental_build_gap",
+    "_build_flavor_image",
+    "_write_broken_dockerfile",
+    _SELF_TEST,
+)
+
+# Stand-ins for everything in the build path that would reach a container
+# engine: the engine is "available", every registry probe fails, and any
+# engine command raises instead of running.
+_SELF_TEST_STUBS = textwrap.dedent("""\
+    class _NoEngine:
+        @staticmethod
+        def run(argv, **_kwargs):
+            raise AssertionError(f"an engine command was reached: {argv}")
+
+
+    subprocess = _NoEngine()
+
+
+    @pytest.fixture
+    def operator_container_tier():
+        return None
+
+
+    def _engine_available(engine):
+        return True
+
+
+    def _probe_base_image_reachable(engine, image_ref):
+        return False, f"Error: lookup {image_ref.split('/')[0]}: no such host"
+
+
+    def _extract_failing_step(build_output):
+        return "(no build ran)"
+    """)
 
 
 def _diagnostic(result: subprocess.CompletedProcess) -> str:
@@ -154,14 +209,29 @@ def _lane_pytest_args(work_dir: pathlib.Path) -> list:
     return args
 
 
+def _definition_name(node: ast.stmt) -> str | None:
+    """The name a top-level function, class or single-target assignment binds."""
+    if isinstance(node, ast.FunctionDef | ast.ClassDef):
+        return node.name
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    return None
+
+
 def _cold_build_function_source(name: str) -> str:
-    """The source text of function *name* from the real cold-build module,
+    """The source text of top-level definition *name* (a function with its
+    decorators, a class, or an assignment) from the real cold-build module,
     read without importing or running that module."""
     module_text = _COLD_BUILD_MODULE.read_text(encoding="utf-8")
+    module_lines = module_text.splitlines()
     for node in ast.parse(module_text).body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(module_text, node) + "\n"
-    raise AssertionError(f"no {name}() definition found in {_COLD_BUILD_MODULE}")
+        if _definition_name(node) == name:
+            decorators = getattr(node, "decorator_list", [])
+            first = min([node.lineno, *(d.lineno for d in decorators)])
+            return "\n".join(module_lines[first - 1 : node.end_lineno]) + "\n"
+    raise AssertionError(f"no {name} definition found in {_COLD_BUILD_MODULE}")
 
 
 def _narration_source() -> str:
@@ -297,6 +367,34 @@ def _run_lane_pytest(work_dir: pathlib.Path, *, engine_free_test_fails: bool, bu
     return _LaneRun(_run([sys.executable, "-m", "pytest", *lane_args], cwd=root, env=env))
 
 
+def _run_self_test_lane_pytest(work_dir: pathlib.Path) -> _LaneRun:
+    """Run pytest with the lane's arguments on a tree holding only the cold
+    module's unreachable-base self-test and the build path it drives, with
+    the engine-facing calls stubbed (_SELF_TEST_STUBS)."""
+    lane_args = _lane_pytest_args(work_dir)
+    root = work_dir / "lane"
+    cold = root / "tests" / "cold"
+    cold.mkdir(parents=True)
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    module = (
+        "from __future__ import annotations\n\n"
+        "import pathlib\nimport re\nfrom typing import NamedTuple\n\nimport pytest\n\n\n"
+        + _SELF_TEST_STUBS
+        + "\n\n"
+        + "\n\n".join(_cold_build_function_source(name) for name in _SELF_TEST_DEFINITIONS)
+    )
+    (cold / "test_docker_cold_build.py").write_text(module, encoding="utf-8")
+    env = _subprocess_env(
+        work_dir,
+        {
+            "PYTEST_ADDOPTS": f"--basetemp={work_dir / 'lane-basetemp'}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "COLUMNS": "80",
+        },
+    )
+    return _LaneRun(_run([sys.executable, "-m", "pytest", *lane_args], cwd=root, env=env))
+
+
 @pytest.fixture(scope="module")
 def engine_less_failing_run(tmp_path_factory: pytest.TempPathFactory) -> _LaneRun:
     """Every pair narrate-skipped, nothing built, one engine-free test failing."""
@@ -421,3 +519,26 @@ def test_engine_unavailable_fixture_lines_appear_in_real_lane_output(
     assert fixture_lines["failing"] == real_lines["failing"], run.diagnostic
     assert fixture_lines["built"] == real_lines["built"], run.diagnostic
     assert fixture_lines["all_skipped_marker"] == real_lines["all_skipped_marker"]
+
+
+# ---------------------------------------------------------------------------
+# The unreachable-base self-test is not a skipped pair
+# ---------------------------------------------------------------------------
+
+
+def test_unreachable_base_self_test_proves_the_skip_without_a_skip_line_in_lane_output(
+    tmp_path: pathlib.Path,
+) -> None:
+    run = _run_self_test_lane_pytest(tmp_path)
+    # The real self-test passed under docker and podman: each saw the skip
+    # name the reachability probe and captured its narrated line.
+    assert run.exit_code == 0, run.diagnostic
+    assert "2 passed" in run.output, run.diagnostic
+
+    read = _classifier_read_lines(run.output)
+    assert read["skip"] == set(), run.diagnostic
+    assert read["built"] == set() and read["failing"] == set(), run.diagnostic
+    lines = cold_lane_result_lines(run.exit_code, run.output)
+    assert not [line for line in lines if line.startswith(("DEEP-VERIFY-PARTIAL", "DEEP-VERIFY-NOTE skipped:"))], (
+        f"{lines}\n{run.diagnostic}"
+    )

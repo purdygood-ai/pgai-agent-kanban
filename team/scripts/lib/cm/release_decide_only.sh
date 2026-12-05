@@ -8,7 +8,14 @@
 # cm_release_apply_ship_policy) and stops there. It prints the decision a
 # full run would reach and changes nothing: no fetch or push, no checkout,
 # no commit, branch or tag, no HALT file, no release-state.md write, no bug
-# filed, no release-notes stamp and no refusal-ledger record.
+# filed, no release-notes stamp and no refusal-ledger record. The one write
+# is Step 4c's halted-window record on a trigger-8 HALT
+# (cm_record_non_functional_pattern_window, release_ship_policy_report.sh):
+# CM writes that HALT by hand, and the record is what lets the operator's
+# unhalt acknowledge the window. It names the window only, so it counts as
+# acknowledged once a logged removal of the project HALT follows it; a
+# second decide-only run with no HALT placed and cleared in between reports
+# the same trigger-8 HALT again.
 #
 # Sourced by team/scripts/cm/release.sh beside the other lib/cm stages. The
 # stages it hooks into read one global, _CM_DECIDE_ONLY, and call into this
@@ -104,7 +111,7 @@ cm_release_decide_only_begin() {
   _CM_DECIDE_ONLY="true"
   export PYTHONDONTWRITEBYTECODE=1
   exec {_CM_DECIDE_ONLY_FD}>&1 1>&2
-  echo "[cm-release] decide-only: running preflight and the ship-policy matrix; nothing is written. The decision is printed on stdout."
+  echo "[cm-release] decide-only: running preflight and the ship-policy matrix; nothing is written but a trigger-8 HALT's window record. The decision is printed on stdout."
 }
 
 # Helper: point Step 4c at the RC branch's release-notes/ without a checkout.

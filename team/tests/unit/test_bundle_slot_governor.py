@@ -15,6 +15,9 @@ the answer it reads, ``pgai_agent_kanban.lib.bundle_items.pending_bundle``.
     that, run as printed, closes it.
   - A ``running`` bundle still on its way -- PM task live, its version the
     Active RC, or a fact needed to tell unknown -- keeps holding the slot.
+  - The items a pending bundle lists that are still ``open`` (or carry no
+    status) are what ``bundle_items.open_items`` names, and
+    ``_disc_mark_pending_bundle_items`` sets exactly those ``running``.
 
 Every fixture is a throwaway kanban root under pytest's tmp_path; the bash
 runs get an environment built from an explicit set naming that root.
@@ -300,3 +303,78 @@ def test_the_governor_names_the_project_given_by_its_caller(tmp_path) -> None:
 
     assert result.returncode == 1
     assert "--project other-name " in parse_error_contract(result.stderr)["remedy"]
+
+
+# ---------------------------------------------------------------------------
+# The items a pending bundle left open
+# ---------------------------------------------------------------------------
+
+
+def _listing_bundle(project: pathlib.Path, items: dict[str, str | None]) -> pathlib.Path:
+    """A pending bug bundle listing one bug per *items* key; each value is its ## Status (None: no file)."""
+    lines = []
+    for name, status in items.items():
+        path = project / "bugs" / name
+        if status is not None:
+            body = f"# {name}\n\n## Status\n{status}\n" if status else f"# {name}\n"
+            path.write_text(body, encoding="utf-8")
+        lines.append(f"- {name} (`{path}`)")
+    bundle = project / "requirements" / _BUNDLE
+    bundle.write_text(
+        "# Requirements: v1.2.3 -- BUG bundle\n\n## Status\nopen\n\n## Bundled Items\n\n" + "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
+    return bundle
+
+
+def test_open_items_are_the_listed_items_still_open_or_without_a_status(tmp_path) -> None:
+    project = _root(tmp_path)
+    bundle = _listing_bundle(
+        project,
+        {
+            "BUG-0001-a.md": "running",
+            "BUG-0002-b.md": "open",
+            "BUG-0003-c.md": "",
+            "BUG-0004-d.md": "done",
+            "BUG-0005-e.md": "needs-operator",
+            "BUG-0006-f.md": None,
+        },
+    )
+    expected = [project.resolve() / "bugs" / name for name in ("BUG-0002-b.md", "BUG-0003-c.md")]
+
+    assert bundle_items.open_items(bundle) == expected
+    assert bundle_items.open_items(project / "requirements" / "missing.md") == []
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pgai_agent_kanban.lib.bundle_items", "open-items", str(bundle)],
+        capture_output=True,
+        text=True,
+        cwd=str(_TEAM_DIR),
+        env=_env(project),
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines() == [str(path) for path in expected]
+
+
+def test_marking_a_pending_bundle_sets_its_open_items_running_and_leaves_the_rest(tmp_path) -> None:
+    project = _root(tmp_path)
+    bundle = _listing_bundle(
+        project, {"BUG-0001-a.md": "running", "BUG-0002-b.md": "open", "BUG-0003-c.md": "done"}
+    )
+    backlog = project / "tasks" / "queues" / "bug_backlog.md"
+
+    result = run_bash(
+        tmp_path,
+        f"source {_STATE_LIB} && source {_STEPS_LIB} && log() {{ echo \"$*\" >&2; }} && "
+        f"_disc_mark_pending_bundle_items {shlex.quote(str(bundle))} {shlex.quote(str(backlog))} discovery_step_bugs",
+        base_env=_env(project),
+    )
+
+    assert result.returncode == 0, result.stderr
+    statuses = {
+        name: (project / "bugs" / name).read_text(encoding="utf-8").split("## Status\n", 1)[1].split()[0]
+        for name in ("BUG-0001-a.md", "BUG-0002-b.md", "BUG-0003-c.md")
+    }
+    assert statuses == {"BUG-0001-a.md": "running", "BUG-0002-b.md": "running", "BUG-0003-c.md": "done"}
+    assert f"marked 1 item(s) listed by the pending bundle {bundle} running" in result.stderr

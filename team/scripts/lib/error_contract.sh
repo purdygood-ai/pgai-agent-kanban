@@ -85,17 +85,26 @@
 # Best-effort, like the refusal-ledger load below: a copy of this file with
 # no pp_run_ops.sh beside it loads exactly as before, defining no runner.
 
+# This file's directory, as an absolute path resolved once at load: no
+# function depends on the caller's current directory or on whether this
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet, and loaded best-effort like the runner: a copy of this file
+# with no path_builtins.sh beside it (and no caller that loaded one) still
+# loads and emits, with no directory, so it defines no runner and records
+# no refusal.
+_PGAI_ERROR_CONTRACT_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_ERROR_CONTRACT_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_ERROR_CONTRACT_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+[[ -f "${_PGAI_ERROR_CONTRACT_LIB_DIR}/path_builtins.sh" ]] && source "${_PGAI_ERROR_CONTRACT_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_ERROR_CONTRACT_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _PGAI_ERROR_CONTRACT_LIB_DIR=""
+
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
-    _pgai_error_contract_runner="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/pp_run_ops.sh"
+    _pgai_error_contract_runner="${_PGAI_ERROR_CONTRACT_LIB_DIR}/pp_run_ops.sh"
     # shellcheck source=pp_run_ops.sh
     [[ -f "${_pgai_error_contract_runner}" ]] && source "${_pgai_error_contract_runner}"
     unset _pgai_error_contract_runner
 fi
-
-# This file's directory, as an absolute path resolved once at load: no
-# function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_PGAI_ERROR_CONTRACT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _PGAI_ERROR_CONTRACT_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # pgai_format_error_contract <error_key> <message> <remedy>

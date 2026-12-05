@@ -15,7 +15,9 @@ requeue paths honour it:
      window exactly as found (a ``transient-requeue-backoff`` row is logged)
      and requeues it once the window has passed; a task at the ceiling
      still escalates at once, whatever the window.
-  3. The wake's recheck_blocked_tasks auto-retry waits for the window too.
+  3. The wake's recheck_blocked_tasks auto-retry waits for the window too,
+     and retries only a task whose current Block Record is the transient
+     one; transient_retry_reset clears a finished task's record.
 
 Every fixture builds a sandbox kanban root under pytest's tmp_path; nothing
 reads or writes the live install or a real provider.
@@ -267,3 +269,48 @@ def test_wake_auto_retry_waits_for_the_backoff_window(sandbox, blocked_minutes_a
     else:
         assert state == "BLOCKED", result.stdout
         assert "waits for its backoff window, not before" in result.stdout, result.stdout
+
+
+def _recheck_blocked(sandbox: Sandbox) -> subprocess.CompletedProcess:
+    return sandbox.bash(textwrap.dedent(f"""\
+        log() {{ echo "LOG: $*"; }}
+        get_release_state_field() {{ echo none; }}
+        source scripts/lib/pp_run_ops.sh
+        source scripts/lib/overwatch_protocol.sh
+        source scripts/lib/wake_task_state.sh
+        kanban_task_id_pattern() {{ echo '^[A-Z]+-[0-9]{{8}}-[0-9]{{3}}-[a-z0-9-]+$'; }}
+        BACKLOG={shlex.quote(str(sandbox.queue))}
+        TASKS_ROOT={shlex.quote(str(sandbox.task_dir.parent))}
+        recheck_blocked_tasks
+        """))
+
+
+def test_wake_auto_retry_leaves_a_later_block_for_another_reason_alone(sandbox):
+    """A retry record left by an earlier transient error does not make a later, different block a transient retry."""
+    sandbox.seed(1, 60)
+    an_hour_ago = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=60)
+    write_block_record(sandbox.status, "per_task_timeout", "CODER", ["batch_log=none"], now=an_hour_ago)
+
+    result = _recheck_blocked(sandbox)
+
+    assert result.returncode == 0, result.stderr
+    assert _section(sandbox.status.read_text(encoding="utf-8"), "State") == "BLOCKED", result.stdout
+    assert "scheduling auto-retry" not in result.stdout, result.stdout
+    assert f"- [B] {_TASK}" in sandbox.queue.read_text(encoding="utf-8")
+
+
+def test_transient_retry_reset_clears_the_record_and_leaves_other_files_untouched(sandbox):
+    sandbox.seed(2, 60)
+    plain = sandbox.task_dir / "plain-status.md"
+    plain.write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    before = plain.read_bytes()
+
+    result = sandbox.bash(textwrap.dedent(f"""\
+        source scripts/lib/overwatch_protocol.sh
+        transient_retry_reset {shlex.quote(str(sandbox.status))}
+        transient_retry_reset {shlex.quote(str(plain))}
+        """))
+
+    assert result.returncode == 0, result.stderr
+    assert _section(sandbox.status.read_text(encoding="utf-8"), "Transient Retry") == "none"
+    assert plain.read_bytes() == before

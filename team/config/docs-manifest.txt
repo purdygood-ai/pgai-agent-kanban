@@ -90,6 +90,13 @@
 # caught, not excused. Read by check_docs_citations.py alone (install.sh
 # and upgrade.sh never see it; it is inside a comment).
 #
+# A relative markdown link is held to more than this allowance:
+# team/tests/unit/test_installed_governance_docs_citations_resolve.py
+# requires every relative link in a delivered document to resolve under
+# an installed root. A page this file does not deliver — a name on the
+# line below, HOW_TO.md, anything under team/ — is therefore named in
+# plain text from a delivered page, never linked.
+#
 # EXCLUDED-CITATION-TARGETS: docker.md, pseudocron.md, DASHBOARD-PANES.md, quarantine-recovery.md
 
 cm-release-reference.md
@@ -106,3 +113,4 @@ read-order-manifests.md
 inherited-environment-exposure-survey.md
 api/ICD_CHANGELOG.md
 overwatch.md
+disk-hygiene.md

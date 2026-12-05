@@ -140,6 +140,7 @@ _WAKE_HARNESS="${TEAM_DIR}/scripts/wake/harness.sh"
 _OPEN_RC="${TEAM_DIR}/scripts/cm/open-rc.sh"
 _RELEASE_SH="${TEAM_DIR}/scripts/cm/release.sh"
 _CM_PY_DIR="${TEAM_DIR}/pgai_agent_kanban/cm"
+_SECTION_READER_MODULES_PY="${TEAM_DIR}/tests/fixtures/section_reader_modules.py"
 
 GOLDEN_DIR="${TEAM_DIR}/tests/fixtures/engine-baseline"
 
@@ -287,9 +288,13 @@ EOF
 - [x] CODER-20260101-002-sample-done-entry — sample completed fixture entry
 EOF
 
+  # The fixture root is the kanban root for the render, so the dashboard
+  # state column-render.sh keeps under <kanban root>/logs/dashboard (board
+  # snapshots, pre-rendered columns) lands in this run's scratch tree and
+  # never in the checkout or a live install the harness runs from.
   local raw
   raw="$(
-    PGAI_AGENT_KANBAN_ROOT_PATH="${TEAM_DIR}" \
+    PGAI_AGENT_KANBAN_ROOT_PATH="${root}" \
     NO_COLOR=1 \
     TERM=dumb \
     bash "${_COLUMN_RENDER}" queue none 5 38 \
@@ -510,13 +515,16 @@ none
 none
 EOF
 
-  # read_state_field.py reads sections through task_status.py, so that module
-  # and the lib modules it imports sit beside cm/ as on a live install.
+  # read_state_field.py reads sections through task_status.py, and the
+  # release-state write compares versions through lib/semver.py, so those
+  # modules sit beside cm/ as on a live install. The module list is the one
+  # tests/fixtures/section_reader_modules.py keeps for every such sandbox.
   mkdir -p "${root}/pgai_agent_kanban/cm" "${root}/pgai_agent_kanban/lib"
   cp "${_CM_PY_DIR}"/*.py "${root}/pgai_agent_kanban/cm/" 2>/dev/null || true
-  cp "${_CM_PY_DIR}/../task_status.py" "${root}/pgai_agent_kanban/" 2>/dev/null || true
-  cp "${_CM_PY_DIR}/../lib/atomic_write.py" "${_CM_PY_DIR}/../lib/error_contract.py" \
-     "${_CM_PY_DIR}/../lib/markdown_fence.py" "${root}/pgai_agent_kanban/lib/" 2>/dev/null || true
+  if ! python3 "${_SECTION_READER_MODULES_PY}" "${root}/pgai_agent_kanban"; then
+    echo "FAIL: ship-summary capture could not seed the section reader modules into ${root}/pgai_agent_kanban." >&2
+    return 1
+  fi
 
   local open_out release_out rc
 

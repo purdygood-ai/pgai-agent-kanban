@@ -101,7 +101,7 @@ source "${_RS_LIB_DIR}/error_contract.sh"
 # shellcheck source=lib/pp_run_ops.sh
 source "${_RS_LIB_DIR}/pp_run_ops.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 export KANBAN_ROOT
 
 # Declared flag vocabulary; --version is not in the canonical value-flag set.

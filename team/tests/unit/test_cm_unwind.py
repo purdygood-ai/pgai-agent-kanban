@@ -37,6 +37,9 @@ Coverage:
      release-state.md and an unreadable task README each refuse
      dual-channel before anything is changed, the remedy naming the path
      and the dry-run re-check.
+  9. Step c's task branches: an RC task's ``<prefix>feature/<task id>``
+     branch is force-deleted and other tasks' branches are kept; with none
+     to delete the step names the pattern it matched.
 
 git is replaced in process (``unwind._git``), so no repository is needed and
 nothing reaches a remote; the end-to-end runs on a real sandbox repository,
@@ -115,6 +118,12 @@ class FakeGit:
 
     def mutated(self) -> bool:
         return any(call[0] in _MUTATING or call[:2] == ("branch", "-D") for call in self.calls)
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inherited wake role would skip the remote steps; each test that wants one sets it."""
+    monkeypatch.delenv("PGAI_AGENT_ROLE", raising=False)
 
 
 @pytest.fixture
@@ -742,6 +751,29 @@ def test_a_dry_run_for_a_project_that_pushes_checks_origin_once(
     assert git.network_calls() == [("ls-remote", "--exit-code", "--heads", "origin", _RC)]
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "confirmed"])
+def test_a_non_cm_role_contacts_no_remote_and_narrates_the_skip(
+    tmp_path: pathlib.Path, no_inherited_paths: pytest.MonkeyPatch, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    ctx = _seed(tmp_path)
+    monkeypatch.setenv("PGAI_AGENT_ROLE", "coder")
+    git = FakeGit(remote=True)
+    monkeypatch.setattr(unwind, "_git", git)
+    result, out, err = _run(ctx, tmp_path, dry_run=dry_run, confirm=not dry_run)
+    assert isinstance(result, unwind.UnwindOutcome), out + err
+    assert git.network_calls() == []
+    assert out.startswith(
+        "[unwind-rc] PGAI_AGENT_ROLE=coder — skipping git ls-remote and git push --delete on origin "
+        "(only the cm role touches the remote; its answer is treated as unknown).\n"
+    )
+    assert f"     - Delete remote branch: origin/{_RC}  [skipped — PGAI_AGENT_ROLE=coder]\n" in out
+    if not dry_run:
+        assert (
+            f"  [PGAI_AGENT_ROLE=coder] skipping origin push for {_PROJECT}: git push origin --delete {_RC} (Step c)\n"
+        ) in out
+        assert _RC not in git.branches
+
+
 def test_the_skip_line_is_printed_before_a_refusal_that_follows_it(
     tmp_path: pathlib.Path, no_inherited_paths: pytest.MonkeyPatch, fake_git: FakeGit
 ) -> None:
@@ -835,3 +867,57 @@ def test_an_unreadable_task_readme_refuses_instead_of_being_skipped(
     monkeypatch.undo()
     _assert_state_refusal(result, ctx, before, fake_git, "unwind_rc.state_unreadable", readme)
     assert list((tmp_path / "tmp").glob("unwind-rc-*")) == [], "a backup was taken before the refusal"
+
+
+# ---------------------------------------------------------------------------
+# 9. Step c's orphan task branches
+# ---------------------------------------------------------------------------
+
+_TASK_ID = "CODER-20260101-001-task"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "pattern"),
+    [
+        ("", "feature/<task id>"),
+        ("ai_", "ai_feature/<task id> or legacy feature/CLAUDE-<task id>"),
+    ],
+    ids=["no-prefix", "prefix"],
+)
+def test_step_c_names_the_task_branch_pattern_when_no_orphan_exists(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, prefix: str, pattern: str
+) -> None:
+    ctx = _seed(tmp_path)
+    _set_cfg(
+        ctx,
+        f"[project]\nproject_name = {_PROJECT}\ndev_tree_path = {tmp_path / 'repo'}\nbranch_prefix = {prefix}\n",
+    )
+    # A task branch of another task, and the RC task's branch under the other shape.
+    other_shape = f"feature/{_TASK_ID}" if prefix else f"ai_feature/{_TASK_ID}"
+    git = FakeGit(branches=(f"{prefix}main", f"{prefix}{_RC}", f"{prefix}feature/CODER-20260101-099-x", other_shape))
+    monkeypatch.setattr(unwind, "_git", git)
+
+    result, out, err = _run(ctx, tmp_path, confirm=True)
+
+    assert isinstance(result, unwind.UnwindOutcome), out + err
+    assert f"  Checking for orphan task branches ({pattern}) ...\n" in out
+    assert f"  No orphan task branches ({pattern}) found.\n" in out
+    assert [call for call in git.calls if call[:2] == ("branch", "-D")] == [("branch", "-D", f"{prefix}{_RC}")]
+
+
+def test_step_c_deletes_the_rc_tasks_prefixed_branch_and_keeps_the_rest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _seed(tmp_path)
+    _set_cfg(
+        ctx, f"[project]\nproject_name = {_PROJECT}\ndev_tree_path = {tmp_path / 'repo'}\nbranch_prefix = ai_\n"
+    )
+    kept = {"ai_main", "ai_feature/CODER-20260101-099-x", f"feature/{_TASK_ID}"}
+    git = FakeGit(branches=(*kept, f"ai_{_RC}", f"ai_feature/{_TASK_ID}"))
+    monkeypatch.setattr(unwind, "_git", git)
+
+    result, out, err = _run(ctx, tmp_path, confirm=True)
+
+    assert isinstance(result, unwind.UnwindOutcome), out + err
+    assert f"  WARNING: Found 1 orphan feature branch(es) from cancelled tasks:\n    ai_feature/{_TASK_ID}\n" in out
+    assert git.branches == kept

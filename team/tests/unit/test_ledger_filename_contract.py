@@ -267,6 +267,28 @@ class TestLedgerFilenameContractModule:
         assert "auto-rename" not in remedy.lower()
         assert "automatically renam" not in remedy.lower()
 
+    @pytest.mark.parametrize(
+        ("name", "prefix", "expected"),
+        [
+            ("BUG-37-under-padded.md", "BUG", "BUG-0037-under-padded.md"),
+            ("BUG-0010-My.Odd_Slug.md", "BUG", "BUG-0010-my-odd-slug.md"),
+            ("PRIORITY-20260803-001-Bad.md", "PRIORITY", "PRIORITY-0037-bad.md"),
+            ("PRIORITY-036-bad.md", "PRIORITY", "PRIORITY-0037-bad.md"),
+            ("BUG-0010.md", "BUG", "BUG-0010-example.md"),
+        ],
+    )
+    def test_suggest_valid_name_follows_the_naming_rule(
+        self, name: str, prefix: str, expected: str, tmp_path: pathlib.Path
+    ) -> None:
+        mod = _import_ledger_module()
+        d = tmp_path / "ledger"
+        d.mkdir()
+        (d / f"{prefix}-0036-existing.md").write_text("x", encoding="utf-8")
+        suggested = mod.suggest_valid_name(name, prefix, d)
+        assert suggested == expected
+        assert mod.ledger_filename_re(prefix, ignore_case=False).match(suggested)
+        assert suggested != name
+
 
 class TestSingleSourceStructural:
     """discovery's scan-and-select layer imports the shared contract."""

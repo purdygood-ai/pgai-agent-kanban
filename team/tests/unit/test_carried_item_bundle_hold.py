@@ -11,6 +11,9 @@ again:
   - ``purge_shipped_bundles`` (team/scripts/lib/purge-helpers.sh) with
     apply leaves such a bundle in place, and still purges one whose items
     are all terminal;
+  - a ``purge-old-files.sh`` dry run finds a version's release notes in the
+    project's dev tree as well as in the project folder, and still skips a
+    bundle whose notes are in neither;
   - once the bundle has already left requirements/, the discovery item scan
     (``_disc_find_unhandled_items``) re-offers the ``running`` item and logs
     a WARNING naming it, while a ``running`` item a live bundle still lists
@@ -40,6 +43,7 @@ from tests.unit.shell_harness import run_bash
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _PURGE = _TEAM_DIR / "scripts" / "lib" / "purge-helpers.sh"
 _ITEMS_LIB = _TEAM_DIR / "scripts" / "lib" / "discovery_items.sh"
+_PURGE_OLD_FILES = _TEAM_DIR / "scripts" / "cleanup" / "purge-old-files.sh"
 _OLD = time.time() - 100 * 86400
 
 
@@ -130,6 +134,51 @@ def test_purge_with_apply_still_removes_a_shipped_bundle_whose_items_are_termina
 
     assert not bundle.exists(), out
     assert f"[PURGED] {bundle} (shipped per release-notes/v0.9.0.md)" in out.splitlines()
+
+
+def _dry_run_bundle_lines(tmp_path: pathlib.Path, sandbox: ArchiveSandbox) -> list[str]:
+    """Run a purge-old-files.sh dry run for the sandbox project; return its bundle lines."""
+    result = run_bash(
+        tmp_path,
+        f"bash '{_PURGE_OLD_FILES}' --project '{sandbox.project}'\n",
+        base_env=_env(sandbox.root),
+        timeout=60,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+    run_logs = sorted((sandbox.root / "logs").glob("purge-*.log"))
+    assert len(run_logs) == 1, result.stdout
+    return [line for line in run_logs[0].read_text(encoding="utf-8").splitlines() if "-bugfix-bundle-" in line]
+
+
+def test_dry_run_lists_a_bundle_whose_notes_are_only_in_the_dev_tree(tmp_path) -> None:
+    sandbox = ArchiveSandbox(tmp_path, active_rc="none", last_released="v1.1.0")
+    shipped = sandbox.add_requirement("v1.0.0", "done", slug="bugfix-bundle-20260101")
+    unshipped = sandbox.add_requirement("v0.5.0", "done", slug="bugfix-bundle-20251201")
+    dev_tree = tmp_path / "dev-tree"
+    (dev_tree / "release-notes").mkdir(parents=True)
+    (dev_tree / "release-notes" / "v1.0.0.md").write_text("# v1.0.0\n", encoding="utf-8")
+    cfg = sandbox.project_root / "project.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + f"dev_tree_path = {dev_tree}\n", encoding="utf-8")
+    for bundle in (shipped, unshipped):
+        os.utime(bundle, (_OLD, _OLD))
+
+    lines = _dry_run_bundle_lines(tmp_path, sandbox)
+
+    assert f"[WOULD PURGE] {shipped} (shipped per release-notes/v1.0.0.md)" in lines, lines
+    assert f"[SKIP] {unshipped} (no release-notes/v0.5.0.md — not confirmed shipped)" in lines, lines
+    assert shipped.is_file() and unshipped.is_file()
+
+
+def test_dry_run_still_reads_notes_from_the_project_folder_without_a_dev_tree(tmp_path) -> None:
+    sandbox = ArchiveSandbox(tmp_path, active_rc="none", last_released="v1.1.0")
+    shipped = sandbox.add_requirement("v1.0.0", "done", slug="bugfix-bundle-20260101")
+    (sandbox.project_root / "release-notes").mkdir()
+    (sandbox.project_root / "release-notes" / "v1.0.0.md").write_text("# v1.0.0\n", encoding="utf-8")
+    os.utime(shipped, (_OLD, _OLD))
+
+    lines = _dry_run_bundle_lines(tmp_path, sandbox)
+
+    assert lines == [f"[WOULD PURGE] {shipped} (shipped per release-notes/v1.0.0.md)"], lines
 
 
 # ---------------------------------------------------------------------------

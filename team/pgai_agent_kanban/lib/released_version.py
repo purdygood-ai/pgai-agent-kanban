@@ -13,7 +13,8 @@ shows in its header row:
       2. ``<repo_root>/VERSION``;
       3. the highest ``<prefix>vX.Y.Z`` tag (prefix stripped) merged into
          ``<remote>/<prefix>main`` in *repo_root*, when *repo_root* holds a
-         ``.git`` directory -- ``<remote>`` and ``<prefix>`` being the
+         ``.git`` directory (a main checkout) or a ``.git`` file (a linked
+         worktree) -- ``<remote>`` and ``<prefix>`` being the
          framework project's own ``git_remote_name`` and ``branch_prefix``
          (``<kanban_root>/projects/pgai-agent-kanban/project.cfg``), and
          ``origin`` and no prefix when that file does not exist; an invalid
@@ -34,8 +35,10 @@ shows in its header row:
          into ``<remote>/<prefix>main`` -- ``<remote>`` being the project's
          ``git_remote_name``, ``origin`` when absent or blank
          (:mod:`pgai_agent_kanban.lib.git_remote`; an invalid value skips
-         this scan) -- else into the local ``<prefix>main``, else among all
-         local tags; a matching tag always wins;
+         this scan) -- or into the local ``<prefix>main``, whichever is
+         higher, so a release tag on local main that never reached the
+         remote still counts; else the highest among all local tags; a
+         matching tag always wins;
       3. when no tag matched, the ``## Last Released`` field of the project's
          ``release-state.md`` (read through ``cm.read_state_field``), when it
          is a well-formed ``vX.Y.Z``;
@@ -120,11 +123,13 @@ def latest_released_tag(
 ) -> str:
     """The highest ``<prefix>vX.Y.Z`` tag merged into ``<remote>/<prefix>main``, or ``""``.
 
-    The prefix is stripped from the answer. ``""`` as well when *repo_root*
-    holds no ``.git`` directory or git fails. The defaults (``origin``, no
-    prefix) read ``origin/main`` and bare ``vX.Y.Z`` tags.
+    The prefix is stripped from the answer. *repo_root* may be a main
+    checkout (``.git`` directory) or a linked worktree (``.git`` file naming
+    its gitdir); ``git -C`` reads either. ``""`` when *repo_root* holds no
+    ``.git`` at all or git fails. The defaults (``origin``, no prefix) read
+    ``origin/main`` and bare ``vX.Y.Z`` tags.
     """
-    if not (pathlib.Path(repo_root) / ".git").is_dir():
+    if not (pathlib.Path(repo_root) / ".git").exists():
         return ""
     return _highest_release_tag(_git(repo_root, ["tag", "--merged", f"{remote}/{prefix}main"]) or "", prefix)
 
@@ -165,12 +170,13 @@ def dashboard_repo_root() -> pathlib.Path:
 
     Starting from this tree's ``scripts/dashboard/`` directory (the tree
     this package is installed in), the nearest ancestor holding a ``.git``
-    directory; when there is none, the directory above the tree root.
+    directory or a ``.git`` file (a linked worktree); when there is none, the
+    directory above the tree root.
     """
     tree_root = pathlib.Path(__file__).resolve().parents[2]
     candidate = tree_root / "scripts" / "dashboard"
     while candidate != candidate.parent:
-        if (candidate / ".git").is_dir():
+        if (candidate / ".git").exists():
             return candidate
         candidate = candidate.parent
     return tree_root.parent
@@ -238,10 +244,14 @@ def last_released_version(kanban_root: pathlib.Path | str, project: str) -> str:
     except git_remote.InvalidRemoteName:
         refs = [main_branch]
 
-    highest = ""
-    for ref in refs:
-        if not highest and _git(dev_tree, ["rev-parse", "--verify", ref]) is not None:
-            highest = _highest_release_tag(_git(dev_tree, ["tag", "--merged", ref]) or "", prefix)
+    # The higher of the remote and local floors: a release tag on local main
+    # that never reached the remote is still the last release.
+    floors = [
+        _highest_release_tag(_git(dev_tree, ["tag", "--merged", ref]) or "", prefix)
+        for ref in refs
+        if _git(dev_tree, ["rev-parse", "--verify", ref]) is not None
+    ]
+    highest = max((floor for floor in floors if floor), key=version_sort_key, default="")
     if not highest:
         highest = _highest_release_tag(_git(dev_tree, ["tag", "-l"]) or "", prefix)
     # No matching tag anywhere: the version the release step recorded.

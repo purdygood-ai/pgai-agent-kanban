@@ -238,6 +238,7 @@ _EVERY_ACTION_ROUTE = [
     ("intake", {"project": _PROJECT_ESCAPE, "filename": "BUG-0001-x.md", "content": "# x"}, "project"),
     ("unwind-rc", {"project": _PROJECT, "key": "../v1.2.3", "confirm": True}, "key"),
     ("set-version-ceiling", {"project": _PROJECT_ESCAPE, "show": True}, "project"),
+    ("set-integration-tests", {"project": _PROJECT_ESCAPE, "show": True}, "project"),
     ("create-project", {"project": _PROJECT_ESCAPE}, "project"),
     ("add-project", {"project": _PROJECT_ESCAPE}, "project"),
     ("remove-project", {"project": "."}, "project"),

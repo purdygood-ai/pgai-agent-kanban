@@ -27,7 +27,8 @@
 #                      one-line notice on stderr.
 #   --claude-home DIR  The claude skill home (default: $CLAUDE_CONFIG_DIR/skills,
 #                      or ~/.claude/skills when CLAUDE_CONFIG_DIR is unset).
-#   --codex-home DIR   The codex skill home (default: ~/.codex/skills).
+#   --codex-home DIR   The codex skill home (default: $CODEX_HOME/skills,
+#                      or ~/.codex/skills when CODEX_HOME is unset).
 #   --list             Print, per provider, each source skill as new, same,
 #                      changed or invalid against its home; write nothing.
 #                      Lists every requested provider, CLI on PATH or not.
@@ -63,15 +64,28 @@
 #   install-skills.sh --dir ./my-skills --provider codex
 #
 # Exit codes:
-#   0   Everything installed or was already the same, the list or plan was
-#       printed, or --help was shown.
+#   0   Everything installed or was already the same for at least one
+#       provider (a provider skipped for its missing CLI binary aside), the
+#       list or plan was printed, or --help was shown.
 #   1   A skill file could not be written into a provider home (error /
 #       message / remedy on stderr); skills written before it stay written.
 #   2   Usage error: an unknown argument, an option without its value, an
 #       unknown provider, --json without --list, --list with --dry-run or
 #       --force, a missing --dir, or a flat --dir without one --provider.
+#       Also a source layout or path the installer module
+#       (pgai_agent_kanban.lib.skills_install) refuses while listing, for
+#       --list and for an install: a source directory or an entry beneath
+#       it that cannot be checked because a directory above it cannot be
+#       searched (skills_install.source_unsearchable), a shipped-skills
+#       record that cannot be read (skills_install.shipped_manifest_unreadable),
+#       or any other source or home path that cannot be read
+#       (skills_install.path_unreadable). Every cause prints error /
+#       message / remedy on stderr.
 #   3   A changed skill was left as is because --force was not given (the
 #       remedy is this command with --force); --dry-run predicts the same.
+#       Also: every requested provider was skipped because its CLI binary is
+#       not on PATH, so nothing was installed
+#       (skills_install.nothing_installed on stderr).
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -94,7 +108,7 @@ declare -A OPERATOR_FLAG_HELP=(
     [dir]="  --dir DIR          Source directory (default: \$KANBAN_ROOT/skills)"
     [provider]="  --provider P       claude, codex or all (default: all)"
     [claude-home]="  --claude-home DIR  The claude skill home (default: \$CLAUDE_CONFIG_DIR/skills or ~/.claude/skills)"
-    [codex-home]="  --codex-home DIR   The codex skill home (default: ~/.codex/skills)"
+    [codex-home]="  --codex-home DIR   The codex skill home (default: \$CODEX_HOME/skills or ~/.codex/skills)"
     [list]="  --list             Print each skill as new, same, changed or invalid per provider; write nothing"
     [json]="  --json             With --list: print the list as JSON (the GET /skills object)"
     [dry-run]="  --dry-run          Print the install plan; write nothing"
@@ -112,7 +126,8 @@ if argparse_has help; then
         "<skill-name>/SKILL.md directory for that provider. A new skill is copied as a whole" \
         "directory; a changed one is left as is and reported unless --force is given. Nothing is" \
         "removed from a provider home. An install skips a provider whose CLI binary is not on" \
-        "PATH, with a one-line notice; --list lists every requested provider." \
+        "PATH, with a one-line notice, and exits 3 when that leaves nothing installed; --list" \
+        "lists every requested provider." \
         "" \
         "Examples:" \
         "  install-skills.sh --list" \
@@ -120,10 +135,11 @@ if argparse_has help; then
         "  install-skills.sh --dir ./my-skills --provider codex" \
         "" \
         "Exit codes:" \
-        "  0  installed or already the same, list or plan printed, or help shown" \
+        "  0  installed or already the same for at least one provider, list or plan printed, or help shown" \
         "  1  a skill file could not be written (error / message / remedy on stderr)" \
         "  2  usage error (error / message / remedy on stderr)" \
-        "  3  a changed skill was left as is; re-run with --force to overwrite it"
+        "  3  a changed skill was left as is (re-run with --force to overwrite it), or every" \
+        "     requested provider was skipped for its missing CLI binary, so nothing was installed"
     exit 0
 fi
 
@@ -218,9 +234,10 @@ if argparse_has list; then
     exit "${_is_rc}"
 fi
 
-# The command a changed-skill refusal tells the operator to re-run (the
-# module appends --force): this verb with the source, provider and home
-# flags that were given, without --dry-run, so the remedy really overwrites.
+# The command a changed-skill or nothing-installed refusal tells the operator
+# to re-run (for a changed skill the module appends --force): this verb with
+# the source, provider and home flags that were given, without --dry-run, so
+# the remedy really installs.
 _is_rerun="$(printf '%q' "${_IS_SELF}")"
 for _is_flag in dir provider claude-home codex-home; do
     if argparse_has "${_is_flag}"; then

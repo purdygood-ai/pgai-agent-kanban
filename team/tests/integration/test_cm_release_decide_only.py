@@ -4,7 +4,7 @@ test_cm_release_decide_only.py
 End-to-end tests for ``cm/release.sh --decide-only``: the run that resolves
 the project, validates the active RC, applies the ship-policy matrix with the
 project's ship posture and prints the decision a full release would reach,
-without writing anything.
+writing nothing but the window record of a trigger-8 HALT.
 
 Every fixture drives the real cm-open-rc.sh and cm-release.sh against a
 synthetic git repository and kanban root under tmp_path (push_to_remote is
@@ -19,8 +19,9 @@ Coverage:
     (the last three releases NON-FUNCTIONAL), the unrecognized-TESTER-state
     row and the no-row-matched row (both SHIP-KNOWN-BUGS, the full run
     filing one bug) -- under ship_posture=matrix, with the
-    key absent (which resolves to always on these local-only lanes) and
-    under always:
+    key absent (which has no built-in value and resolves to matrix; the
+    decider leaves no operator inbox entry for it, the full run leaves
+    one) and under always:
       * stdout is exactly one 'ship-policy: decision=… posture=… trigger=…
         notes_status=…' line, followed on HALT by the would-be HALT's
         error/message/remedy lines, and the exit status is 0 for a ship,
@@ -29,17 +30,30 @@ Coverage:
         tag ref, the working-tree status, release-state.md, the bugs/
         directory, both HALT files and every other file under the kanban
         root are byte-identical before and after -- including trigger 8
-        under always, where the full run files a bug;
-      * a full release on an identical copy of the sandbox reaches the same
-        decision: the same ship decision and notes status when the decider
+        under always, where the full run files a bug -- except that a
+        trigger-8 HALT adds its window record under release-state/;
+      * a full release on an identical copy of the sandbox, taken before
+        the decider ran, reaches the same decision: the same ship decision and notes status when the decider
         exits 0, and a HALT file carrying the same error key when it
         exits 3.
   - The trigger-8 pattern check reads the RC branch's release-notes/ whether
     or not the dev tree has the RC branch checked out, and agrees with the
     full run either way.
+  - A trigger-8 HALT the decider reports, written by hand and removed with
+    unhalt.sh, is acknowledged: the next decide-only run passes Step 4c over
+    the same three releases, and a fourth NON-FUNCTIONAL release forms a new
+    window that the next run reports as trigger 8 again.
+  - A second decide-only run with no HALT written between it and the first
+    reports trigger 8 again and never narrates a cleared HALT; so does one
+    run while the hand-written HALT is still in place.
+  - A reopened RC whose current TESTER task is BLOCKED, beside an earlier
+    open's DONE task with a report, takes the requeue path, not a ship.
   - The decider runs under an agent wake (PGAI_AGENT_WAKE_ACTIVE=1) without
     the operator-only --force refusal, and refuses --force/--reason with a
     dual-channel message, writing nothing.
+  - With --detailed-exit, in a diagnosis session (PGAI_CM_DIAGNOSIS=1), or
+    both, the decider still runs, writes nothing and keeps its statuses: 0
+    for a ship, 4 for a requeue and 3 (never 7) for a HALT.
   - --help documents --decide-only and the help-presence lint passes.
 
 The no-row-matched row cannot be reached by a report the shipped readers
@@ -105,9 +119,9 @@ _POSTURES = {"matrix": "matrix", "absent": None, "always": "always"}
 
 
 def _resolved_posture(posture: str | None) -> str:
-    """The posture a fixture lane resolves to: every lane here has
-    push_to_remote = false, so an absent key takes the default, always."""
-    return "matrix" if posture == "matrix" else "always"
+    """The posture a fixture lane resolves to: ship_posture has no built-in
+    value, so an absent key resolves to matrix."""
+    return "always" if posture == "always" else "matrix"
 
 
 # ---------------------------------------------------------------------------
@@ -260,9 +274,22 @@ def _snapshot(lane: Lane) -> dict:
     }
 
 
-def _assert_unchanged(before: dict, after: dict, result: subprocess.CompletedProcess) -> None:
-    for key in before:
-        assert after[key] == before[key], f"--decide-only changed {key}\n{_diag(result)}"
+_WINDOW_RECORD = f"projects/{_PROJECT}/release-state/non-functional-pattern-halted-window"
+
+
+def _assert_unchanged(
+    before: dict, after: dict, result: subprocess.CompletedProcess, *, window: str | None = None
+) -> None:
+    """*after* equals *before*; with *window*, the kanban root also gained
+    exactly the trigger-8 window record naming it."""
+    expected = dict(before)
+    if window is not None:
+        expected["kanban_root_files"] = {
+            **before["kanban_root_files"],
+            _WINDOW_RECORD: hashlib.sha256(f"{window}\n".encode()).hexdigest(),
+        }
+    for key in expected:
+        assert after[key] == expected[key], f"--decide-only changed {key}\n{_diag(result)}"
 
 
 def _parse(result: subprocess.CompletedProcess) -> tuple:
@@ -360,12 +387,15 @@ def test_decide_only_writes_nothing_and_agrees_with_the_full_run(tmp_path, scena
     resolved = _resolved_posture(posture)
     expected = scenario.always if resolved == "always" else scenario.matrix
 
+    # The copy is taken first: a trigger-8 HALT the decider reports records
+    # its window, which CM's hand-written HALT and the unhalt then acknowledge.
+    copy = _Copy(lane, tmp_path / "full")
     before = _snapshot(lane)
     decided = _decide(lane, extra_env)
-    _assert_unchanged(before, _snapshot(lane), decided)
+    window = "v0.1.0.md,v0.2.0.md,v0.3.0.md" if expected.trigger == "8" and expected.decision == "HALT" else None
+    _assert_unchanged(before, _snapshot(lane), decided, window=window)
     _assert_decision(decided, expected, resolved)
 
-    copy = _Copy(lane, tmp_path / "full")
     full = copy.release(extra_env)
     _assert_full_run_agrees(decided, full, copy)
     if (scenario_id == "trigger_8_last_three_non_functional" and resolved == "always") or scenario_id in (
@@ -400,13 +430,123 @@ def test_pattern_check_reads_the_rc_branch_notes_without_a_checkout(tmp_path, ch
     if checked_out == "rc":
         _git_local(lane.repo, "checkout", lane.rc_branch)
 
+    copy = _Copy(lane, tmp_path / "full")
     before = _snapshot(lane)
     decided = _decide(lane)
-    _assert_unchanged(before, _snapshot(lane), decided)
+    _assert_unchanged(before, _snapshot(lane), decided, window="v0.1.0.md,v0.2.0.md,v0.3.0.md")
     _assert_decision(decided, Expected("HALT", "8", "none", _KEY_T8), "matrix")
 
-    copy = _Copy(lane, tmp_path / "full")
     _assert_full_run_agrees(decided, copy.release(None), copy)
+
+
+def _unhalt(lane: Lane) -> subprocess.CompletedProcess:
+    """The removal unhalt.sh makes once it has resolved the project: its
+    ops call on the project root. (The shared Lane project name carries an
+    underscore, which unhalt.sh's registry lookup does not accept.)"""
+    return _run_cm_script(
+        _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh",
+        ["pgai_agent_kanban.ops", "unhalt", str(lane.proj)],
+        lane.root,
+        _PROJECT,
+        repo_root=lane.repo,
+    )
+
+
+def _write_halt_by_hand(lane: Lane) -> None:
+    """The HALT file CM writes when --decide-only reports a HALT."""
+    (lane.proj / "HALT").write_text(
+        "# HALT created by CM at 2026-11-14T10:00:00Z\n"
+        "# Reason: Trigger 8: the last three releases were NON-FUNCTIONAL\n"
+        "# Resolution: Operator review required. See CM task status.md for full reason.\n",
+        encoding="utf-8",
+    )
+
+
+def test_a_decide_only_trigger_8_halt_is_acknowledged_by_the_unhalt(tmp_path):
+    lane = _trigger_8_lane(tmp_path, "matrix")
+    first_window = "v0.1.0.md,v0.2.0.md,v0.3.0.md"
+
+    first = _decide(lane)
+    _assert_decision(first, Expected("HALT", "8", "none", _KEY_T8), "matrix")
+    assert (lane.root / _WINDOW_RECORD).read_text(encoding="utf-8") == f"{first_window}\n", _diag(first)
+
+    _write_halt_by_hand(lane)
+    unhalted = _unhalt(lane)
+    assert unhalted.returncode == 0, _diag(unhalted)
+    assert not (lane.proj / "HALT").exists(), _diag(unhalted)
+
+    second = _decide(lane)
+    _assert_decision(second, _SHIP_FUNCTIONAL, "matrix")
+    assert f"Pattern already halted on this window ({first_window})" in second.stderr, _diag(second)
+
+    # A fourth NON-FUNCTIONAL release forms a new window.
+    _git_local(lane.repo, "checkout", lane.rc_branch)
+    (lane.repo / "release-notes" / "v0.3.5.md").write_text(
+        f"# Release Notes: {_PROJECT} v0.3.5\n\n## Status\nNON-FUNCTIONAL\n", encoding="utf-8"
+    )
+    _git_local(lane.repo, "add", "release-notes")
+    _git_local(lane.repo, "commit", "-m", "docs: a fourth NON-FUNCTIONAL release")
+    _git_local(lane.repo, "checkout", "main")
+
+    third = _decide(lane)
+    _assert_decision(third, Expected("HALT", "8", "none", _KEY_T8), "matrix")
+    assert (lane.root / _WINDOW_RECORD).read_text(encoding="utf-8") == "v0.2.0.md,v0.3.0.md,v0.3.5.md\n"
+
+
+def test_a_second_decide_only_run_with_no_halt_between_reports_trigger_8_again(tmp_path):
+    lane = _trigger_8_lane(tmp_path, "matrix")
+    window = "v0.1.0.md,v0.2.0.md,v0.3.0.md"
+    t8 = Expected("HALT", "8", "none", _KEY_T8)
+
+    first = _decide(lane)
+    _assert_decision(first, t8, "matrix")
+    assert not (lane.proj / "HALT").exists(), _diag(first)
+
+    second = _decide(lane)
+    _assert_decision(second, t8, "matrix")
+    assert "the HALT was cleared" not in second.stderr, _diag(second)
+    assert f"Pattern already reported on this window ({window}), but no HALT on it has been cleared" in second.stderr
+    assert (lane.root / _WINDOW_RECORD).read_text(encoding="utf-8") == f"{window}\n", _diag(second)
+
+    # The HALT CM writes by hand, still in place, acknowledges nothing either.
+    _write_halt_by_hand(lane)
+    third = _decide(lane)
+    _assert_decision(third, t8, "matrix")
+    assert "the HALT was cleared" not in third.stderr, _diag(third)
+    assert "its HALT is still in place" in third.stderr, _diag(third)
+
+
+def test_a_reopened_rc_decides_on_its_current_tester_task_not_an_earlier_opens(tmp_path):
+    lane = Lane(tmp_path, "matrix", "v0.7.0")
+    lane.open_rc()
+    lane.rc_work()
+    for task_id, state, report in (
+        ("TESTER-20261110-001-verify-0-7-0", "DONE", True),
+        ("TESTER-20261112-004-verify-0-7-0", "BLOCKED", False),
+    ):
+        task_dir = lane.proj / "tasks" / task_id
+        (task_dir / "artifacts").mkdir(parents=True)
+        (task_dir / "README.md").write_text(
+            f"# Task: {task_id}\n\n## Role\nTESTER\n\n## Release Version\n{lane.version}\n", encoding="utf-8"
+        )
+        (task_dir / "status.md").write_text(f"# Status\n\n## State\n{state}\n", encoding="utf-8")
+        if report:
+            (task_dir / "artifacts" / "report.md").write_text(
+                f"# Verification Report: {lane.version}\n\n## Recommendation\nPASS\n\n## Systemic Risk\nlow\n",
+                encoding="utf-8",
+            )
+    state_file = lane.proj / "release-state.md"
+    state_file.write_text(
+        re.sub(
+            r"(## RC Opened At\s*\n)[^\n]*", r"\g<1>2026-11-12T09:30:00+00:00", state_file.read_text(encoding="utf-8")
+        ),
+        encoding="utf-8",
+    )
+
+    decided = _decide(lane)
+
+    _assert_decision(decided, Expected("REQUEUE-VERIFICATION", "none", "none"), "matrix")
+    assert "TESTER-20261112-004-verify-0-7-0" in decided.stderr, _diag(decided)
 
 
 def test_decide_only_runs_under_an_agent_wake(tmp_path):
@@ -416,6 +556,25 @@ def test_decide_only_runs_under_an_agent_wake(tmp_path):
     _assert_unchanged(before, _snapshot(lane), decided)
     assert "agent-wake-refused" not in decided.stderr, _diag(decided)
     _assert_decision(decided, _SHIP_FUNCTIONAL, _resolved_posture(None))
+
+
+@pytest.mark.parametrize(
+    "flags, env",
+    [(("--detailed-exit",), {}), ((), {"PGAI_CM_DIAGNOSIS": "1"}), (("--detailed-exit",), {"PGAI_CM_DIAGNOSIS": "1"})],
+    ids=["detailed_exit", "diagnosis_session", "both"],
+)
+@pytest.mark.parametrize(
+    "scenario_id", ["clean_ship_functional", "trigger_1_tester_blocked", "trigger_2_systemic_risk_high"]
+)
+def test_decide_only_keeps_its_statuses_with_detailed_exit_and_in_a_diagnosis_session(
+    tmp_path, scenario_id, flags, env
+):
+    scenario = _SCENARIOS[scenario_id]
+    lane, extra_env = scenario.make(tmp_path, "matrix")
+    before = _snapshot(lane)
+    decided = _decide(lane, {**(extra_env or {}), **env}, args=flags)
+    _assert_unchanged(before, _snapshot(lane), decided)
+    _assert_decision(decided, scenario.matrix, "matrix")
 
 
 @pytest.mark.parametrize(

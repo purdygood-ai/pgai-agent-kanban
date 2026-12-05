@@ -8,18 +8,27 @@ Each test feeds real field values and asserts on the exact rendered output —
 no did-not-crash checks. The core behavioral requirement is the house shape:
 exactly three lines, in error/message/remedy order, colon-aligned so the
 value column starts at the same character position on every line, with the
-machine key emitted verbatim so it stays greppable.
+machine key emitted verbatim so it stays greppable. shell_quote and
+module_file_command are pinned to shlex.quote for UTF-8 text, and to
+ANSI-C quoting bash reads back as the original bytes for a name that is not
+valid UTF-8.
 """
 
 from __future__ import annotations
 
 import io
+import os
+import shlex
+import shutil
+import subprocess
 
 import pytest
 
 from pgai_agent_kanban.lib.error_contract import (
     emit_error_contract,
     format_error_contract,
+    module_file_command,
+    shell_quote,
 )
 
 # ---------------------------------------------------------------------------
@@ -276,3 +285,40 @@ def test_dual_channel_from_text_falls_back_to_the_shared_key_and_remedy_for_plai
     # house-shape block -- the CLI half of the shared rendering path.
     block = format_error_contract(triple["error"], triple["message"], triple["remedy"])
     assert block.splitlines()[2] == "remedy:  remove the HALT file, then retry"
+
+
+# ---------------------------------------------------------------------------
+# shell_quote / module_file_command: remedies that run as printed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["/srv/staging", "/srv/a b/x.md", "it's", "", "/srv/caf\u00e9", "$HOME;rm"])
+def test_shell_quote_of_utf8_text_is_shlex_quote(text: str) -> None:
+    assert shell_quote(text) == shlex.quote(text)
+
+
+def test_module_file_command_of_utf8_arguments_is_unchanged() -> None:
+    command = module_file_command("/opt/k/a b.py", "list", "--dir", "/srv/x y")
+    assert command == "python3 '/opt/k/a b.py' list --dir '/srv/x y'"
+
+
+def test_shell_quote_of_a_non_utf8_name_is_ascii_ansi_c_quoting() -> None:
+    quoted = shell_quote(os.fsdecode(b"/srv/it's\\bad\xff\xc3\xa9"))
+    assert quoted == "$'/srv/it\\'s\\\\bad\\xff\\xc3\\xa9'"
+    assert quoted.isascii()
+    assert module_file_command("/m.py", "--dir", os.fsdecode(b"/srv/\xff")) == "python3 /m.py --dir $'/srv/\\xff'"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"/srv/bad\xff dir", b"/a/b'c\\\xff\xc3\xa9", b'\xfe\x01\x7f\n$x`y"', bytes(range(1, 256))],
+    ids=["space", "quote-backslash", "controls", "every-byte"],
+)
+def test_shell_quote_of_a_non_utf8_name_reads_back_as_the_original_bytes_in_bash(raw: bytes) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not on PATH, so the quoting cannot be read back")
+    script = f"printf %s {shell_quote(os.fsdecode(raw))}"
+    printed = subprocess.run([bash, "-c", script], capture_output=True, timeout=30)
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stdout == raw

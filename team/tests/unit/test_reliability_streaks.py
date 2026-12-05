@@ -8,7 +8,10 @@ metrics/rc/*.json rollups, and the metrics/reliability.json refresh.
 Coverage:
   - The class filter: a block that only reached class "any" resets Clean
     but not Hands-off; a human block resets both.
-  - An operator-cause HALT interval is excluded from both streaks.
+  - An operator-cause HALT interval is excluded from both streaks, and so
+    is an OVERWATCH repair HALT's (reason_code overwatch_repair, any case,
+    open or closed); a CM HALT carrying its error key is still a chain
+    block.
   - The block's own RC is not counted in ``rcs``.
   - No qualifying block: status "no block on record", counting from the
     first ledger record; an empty ledger counts nothing.
@@ -22,6 +25,10 @@ Coverage:
   - An append through blocked_ledger's write API rewrites
     metrics/reliability.json; a ledger outside the convention path is
     skipped; a failed refresh never changes the append's result.
+  - A refresh closes every open task block whose task is DONE, WONT-DO,
+    archived or has no folder (Clean then reads resolved), timed at the
+    task status.md's last write; a task still live and not terminal keeps
+    its block, and so does every block of a project with no tasks/ folder.
   - The CLI's refresh and show subcommands.
 
 Every fixture is a tmp_path project root; no live filesystem paths.
@@ -30,6 +37,7 @@ Every fixture is a tmp_path project root; no live filesystem paths.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -142,16 +150,22 @@ def _fixture_human_then_any(root: Path) -> None:
     )
 
 
-def _fixture_operator_halt_last(root: Path) -> None:
-    """The human/any history above, plus a later operator-raised HALT."""
+def _fixture_halt_last(root: Path, start_fields: dict, *, closed: bool = True) -> None:
+    """The human/any history above, plus a later HALT whose block-start
+    carries *start_fields*; still open unless *closed*."""
     _fixture_human_then_any(root)
     ledger = _metrics_dir(root) / "blocked-intervals.jsonl"
+    records = [_start("v1.4.0", "halt:project", "2026-10-14T01:00:00+00:00", **start_fields)]
+    if closed:
+        records.append(_end("v1.4.0", "halt:project", "2026-10-14T03:00:00+00:00"))
     with ledger.open("a", encoding="utf-8") as handle:
-        for record in (
-            _start("v1.4.0", "halt:project", "2026-10-14T01:00:00+00:00", cause="operator"),
-            _end("v1.4.0", "halt:project", "2026-10-14T03:00:00+00:00"),
-        ):
+        for record in records:
             handle.write(json.dumps(record) + "\n")
+
+
+def _fixture_operator_halt_last(root: Path) -> None:
+    """The human/any history above, plus a later operator-raised HALT."""
+    _fixture_halt_last(root, {"cause": "operator"})
 
 
 def _fixture_operator_only(root: Path) -> None:
@@ -279,8 +293,18 @@ def test_human_block_resets_both_streaks(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_operator_cause_halt_interval_is_excluded_from_both_streaks(tmp_path: Path) -> None:
-    _fixture_operator_halt_last(tmp_path)
+@pytest.mark.parametrize(
+    ("start_fields", "closed"),
+    [
+        pytest.param({"cause": "operator"}, True, id="operator-halt"),
+        pytest.param({"cause": "chain", "reason_code": "overwatch_repair"}, True, id="repair-halt"),
+        pytest.param({"cause": "chain", "reason_code": " OverWatch_Repair "}, False, id="open-repair-halt-any-case"),
+    ],
+)
+def test_operator_cause_halt_interval_is_excluded_from_both_streaks(
+    tmp_path: Path, start_fields: dict, closed: bool
+) -> None:
+    _fixture_halt_last(tmp_path, start_fields, closed=closed)
     baseline_root = tmp_path / "baseline"
     _fixture_human_then_any(baseline_root)
 
@@ -290,6 +314,15 @@ def test_operator_cause_halt_interval_is_excluded_from_both_streaks(tmp_path: Pa
     for name in ("hands_off", "clean"):
         assert with_operator[name] == without_operator[name]
         assert with_operator[name]["last_block"]["source"] != "halt:project"
+
+
+def test_cm_halt_with_its_error_key_is_still_a_chain_block(tmp_path: Path) -> None:
+    _fixture_halt_last(tmp_path, {"cause": "chain", "reason_code": "release.example-key"})
+
+    clean = _result(tmp_path)["clean"]
+
+    assert clean["last_block"]["source"] == "halt:project"
+    assert clean["last_block"]["reason_code"] == "release.example-key"
 
 
 def test_operator_only_ledger_reports_no_block_on_record(tmp_path: Path) -> None:
@@ -538,6 +571,93 @@ def test_write_reliability_writes_the_computed_document(tmp_path: Path) -> None:
     assert Path(path) == _metrics_dir(tmp_path) / "reliability.json"
     assert _read_json(Path(path)) == compute_reliability(PROJECT, _metrics_dir(tmp_path), now=NOW)
     assert Path(path).read_text(encoding="utf-8").endswith("}\n")
+
+
+# ---------------------------------------------------------------------------
+# A refresh closes the open blocks of finished tasks
+# ---------------------------------------------------------------------------
+
+_TASK = "CM-20261001-001-example-release"
+_BLOCK_START = "2026-10-01T01:00:00+00:00"
+
+
+def _task_folder(base: Path, state: str) -> Path:
+    """A task folder at *base*/<_TASK> whose status.md reads *state*, last
+    written 2026-10-02T00:00:00Z."""
+    folder = base / _TASK
+    folder.mkdir(parents=True, exist_ok=True)
+    status = folder / "status.md"
+    status.write_text(f"# Status\n\n## State\n{state}\n\n## Needs Human\nno\n", encoding="utf-8")
+    written = 1790899200  # 2026-10-02T00:00:00+00:00
+    os.utime(status, (written, written))
+    return folder
+
+
+def _open_task_block(root: Path) -> Path:
+    (root / "projects" / PROJECT / "tasks").mkdir(parents=True, exist_ok=True)
+    return _write_ledger(root, [_start("v1.0.0", f"task:{_TASK}", _BLOCK_START, reason_code="agent_unclassified")])
+
+
+@pytest.mark.parametrize(
+    ("placement", "reason_code", "ended_at"),
+    [
+        ("live DONE", "done", "2026-10-02T00:00:00+00:00"),
+        ("live WONT-DO", "wont-do", "2026-10-02T00:00:00+00:00"),
+        ("archived", "archived", "2026-10-02T00:00:00+00:00"),
+        ("gone", "task_folder_missing", NOW),
+    ],
+)
+def test_refresh_closes_the_open_block_of_a_finished_task(
+    tmp_path: Path, placement: str, reason_code: str, ended_at: str
+) -> None:
+    ledger = _open_task_block(tmp_path)
+    if placement.startswith("live"):
+        _task_folder(tmp_path / "projects" / PROJECT / "tasks", placement.split()[1])
+    elif placement == "archived":
+        _task_folder(tmp_path / "archive" / PROJECT / "tasks", "DONE")
+    assert _result(tmp_path)["clean"]["status"] == STATUS_OPEN
+
+    write_reliability(PROJECT, kanban_root=tmp_path, now=NOW)
+
+    end = parse_records(str(ledger))[-1]
+    assert (end["kind"], end["source"], end["version"]) == ("block-end", f"task:{_TASK}", "v1.0.0")
+    assert (end["class"], end["reason_code"], end["timestamp"]) == ("any", reason_code, ended_at)
+    stored = _read_json(_metrics_dir(tmp_path) / "reliability.json")
+    assert stored["clean"]["status"] == STATUS_RESOLVED
+    assert stored["clean"]["last_block"]["resolution"]["reason_code"] == reason_code
+    # A second refresh has nothing left to close.
+    write_reliability(PROJECT, kanban_root=tmp_path, now=NOW)
+    assert len(parse_records(str(ledger))) == 2
+
+
+@pytest.mark.parametrize("state", ["BLOCKED", "BACKLOG", "WORKING"])
+def test_refresh_keeps_the_block_of_a_task_that_is_not_finished(tmp_path: Path, state: str) -> None:
+    ledger = _open_task_block(tmp_path)
+    _task_folder(tmp_path / "projects" / PROJECT / "tasks", state)
+    # An archived copy never outranks the live folder.
+    _task_folder(tmp_path / "archive" / PROJECT / "tasks", "DONE")
+
+    write_reliability(PROJECT, kanban_root=tmp_path, now=NOW)
+
+    assert [r["kind"] for r in parse_records(str(ledger))] == ["block-start"]
+    assert _read_json(_metrics_dir(tmp_path) / "reliability.json")["clean"]["status"] == STATUS_OPEN
+
+
+def test_refresh_closes_nothing_for_a_project_without_a_tasks_folder(tmp_path: Path) -> None:
+    ledger = _write_ledger(tmp_path, [_start("v1.0.0", f"task:{_TASK}", _BLOCK_START)])
+
+    write_reliability(PROJECT, kanban_root=tmp_path, now=NOW)
+
+    assert [r["kind"] for r in parse_records(str(ledger))] == ["block-start"]
+
+
+def test_refresh_never_closes_an_open_halt_block(tmp_path: Path) -> None:
+    (tmp_path / "projects" / PROJECT / "tasks").mkdir(parents=True)
+    ledger = _write_ledger(tmp_path, [_start("v1.0.0", "halt:project", _BLOCK_START)])
+
+    write_reliability(PROJECT, kanban_root=tmp_path, now=NOW)
+
+    assert [r["kind"] for r in parse_records(str(ledger))] == ["block-start"]
 
 
 # ---------------------------------------------------------------------------

@@ -32,8 +32,8 @@
 #     again, or DONE with no report: the release ships
 #     SHIP-NON-FUNCTIONAL. Its notes' ## Known Issues opens with the
 #     non-functional warning and the "Verification did not run" line, and
-#     once the release has shipped (release_finalize.sh's Step 12 post-write
-#     block, through cm_release_append_auto_ship_events) one operator inbox
+#     once the release has shipped (release_close.sh's Step 12 post-write
+#     steps, through cm_release_append_auto_ship_events) one operator inbox
 #     entry names the TESTER task and its block cause.
 #   A requeue that cannot be written (the module refused or failed) is
 #     narrated and takes the after-the-requeue path: a release is never
@@ -41,7 +41,8 @@
 #
 # Unrecognised TESTER state (a TESTER task was found, its state is neither
 # BLOCKED nor DONE -- WORKING, WONT-DO, a typo -- and the RC's requeue is
-# not spent), and the no-row-matched catch-all when TESTER values reach it
+# not spent), a TESTER-task lookup that failed (tester_task_found=
+# unreadable), and the no-row-matched catch-all when TESTER values reach it
 # ---------------------------------------------------------------------
 #   The release takes the SHIP-WITH-CONCERNS row (SHIP-KNOWN-BUGS,
 #   release-notes Status KNOWN-BUGS) and files one bug quoting the state (or
@@ -64,7 +65,8 @@
 #       written requeue), narrates a VERIFICATION-PENDING decision (writes
 #       nothing but this release's own CM task state), marks an
 #       after-the-requeue NON-FUNCTIONAL ship
-#       (_VERIFICATION_UNVERIFIED=yes), and files the unrecognised-state bug.
+#       (_VERIFICATION_UNVERIFIED=yes), and files the unrecognised-state or
+#       failed-lookup bug.
 #   cm_verification_floor_unreadable_halt
 #       Step 4d, after cm_ship_posture_apply_decision. A matrix HALT whose
 #       row is not trigger 2 or 3 floors to SHIP-KNOWN-BUGS and files a bug.
@@ -282,6 +284,15 @@ cm_verification_retry_apply_decision() {
         "cat $(printf '%q' "$status_path")"
       _cm_ship_policy_file_input_bug "tester-state" "State" "${_TESTER_STATUS}" "$status_path"
     fi
+  elif [[ "$_SHIP_DECISION" == "SHIP-KNOWN-BUGS" && "$_TESTER_TASK_FOUND" == "unreadable" ]]; then
+    # CONVERT: a TESTER-task lookup that failed floors to the
+    # SHIP-WITH-CONCERNS row and files a bug naming the tasks directory;
+    # never SHIP-FUNCTIONAL, never a HALT.
+    local tasks_dir="${_CM_PROJECT_ROOT}/tasks"
+    _cm_verification_notice "cm-release.ship-policy.tester-lookup-unreadable" \
+      "The TESTER-task lookup for ${ACTIVE_RC} failed (see the TESTER lookup lines above), so whether the RC was verified is unknown; the release takes the SHIP-WITH-CONCERNS row (Status KNOWN-BUGS) and a bug is filed." \
+      "$(printf '%q' "${KANBAN_ROOT}/scripts/lib/pp_run_ops.sh") pgai_agent_kanban.cm.ship_policy_report_inputs lookup -- $(printf '%q' "$tasks_dir") $(printf '%q' "$ACTIVE_RC")"
+    _cm_ship_policy_file_input_bug "tester-state" "TESTER Lookup" "unreadable" "$tasks_dir"
   fi
   return 0
 }

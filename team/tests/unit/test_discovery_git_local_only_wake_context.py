@@ -26,6 +26,12 @@ A second test proves the render-path guard's other half for contrast:
 when the flag IS set, the same call makes zero network attempts.  Together
 the two tests bound the guard's behavior in both directions.
 
+The last two cases run inside the wake's own pass (``PGAI_WAKE_OWN_PASS``,
+the unexported shell variable the wake sets around PM discovery), where the
+ls-remote is bounded by ``REMOTE_TIMEOUT_SECONDS``: a tag held only by a
+local bare remote is still found, and a remote that never answers is given
+up after the bound with one log line and reads as "not found".
+
 HOW NETWORK-CALL DETECTION WORKS
 ---------------------------------
 A PATH-shadowing git stub (tests/fixtures/git_network_stub.py) intercepts
@@ -106,6 +112,7 @@ def _explicit_env(
     *,
     stub_bin: pathlib.Path | None = None,
     local_only_flag: str | None = None,
+    scenario_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the complete environment for one of this module's subprocesses.
 
@@ -125,6 +132,7 @@ def _explicit_env(
         extra["PGAI_AGENT_KANBAN_TEMP_DIR"] = temp_dir
     if local_only_flag is not None:
         extra["PGAI_GIT_LOCAL_ONLY"] = local_only_flag
+    extra.update(scenario_env or {})
     return build_scrubbed_env(
         home_dir=home,
         extra_path_dirs=[stub_bin] if stub_bin is not None else (),
@@ -152,22 +160,29 @@ def _probe_tag_exists(
     tag: str,
     repo: pathlib.Path,
     *,
-    stub_bin: pathlib.Path,
+    stub_bin: pathlib.Path | None,
     local_only_flag: str | None,
+    wake_pass: bool = False,
+    scenario_env: dict[str, str] | None = None,
 ) -> tuple[str, BashResult]:
     """Call ``_disc_git_tag_exists <tag> <repo>`` in a fresh bash process.
 
-    Returns the flag state the child observed (``_FLAG_UNSET_MARKER`` when
-    the name was absent) and the captured result of the lookup itself.
+    *wake_pass* sets ``PGAI_WAKE_OWN_PASS`` the way the wake does -- an
+    unexported shell variable -- and *scenario_env* adds environment names
+    (``REMOTE_TIMEOUT_SECONDS``). Returns the flag state the child observed
+    (``_FLAG_UNSET_MARKER`` when the name was absent) and the captured
+    result of the lookup itself.
     """
+    marker = "PGAI_WAKE_OWN_PASS=1; " if wake_pass else ""
     script = (
         f"printf '%s\\n' \"${{PGAI_GIT_LOCAL_ONLY-{_FLAG_UNSET_MARKER}}}\"; "
-        f"source {_PROJECT_PATHS_LIB} && source {_LIB} && _disc_git_tag_exists {tag} {repo!s}"
+        f"source {_PROJECT_PATHS_LIB} && source {_LIB} && {marker}_disc_git_tag_exists {tag} {repo!s}"
     )
     result = run_bash(
         tmp_path,
         script,
-        base_env=_explicit_env(tmp_path, stub_bin=stub_bin, local_only_flag=local_only_flag),
+        base_env=_explicit_env(tmp_path, stub_bin=stub_bin, local_only_flag=local_only_flag, scenario_env=scenario_env),
+        timeout=60,
     )
     observed_flag = result.stdout.splitlines()[0] if result.stdout else ""
     return observed_flag, result
@@ -327,3 +342,70 @@ def test_locally_present_tag_never_reaches_network(
         f"Expected _disc_git_tag_exists to report 'found locally' (rc=0); " f"got rc={result.returncode}"
     )
     assert not log_file.exists(), "A locally-present tag must short-circuit before any network check " "is attempted."
+
+
+# ---------------------------------------------------------------------------
+# Case 4 — the wake's own pass: the ls-remote is bounded
+# ---------------------------------------------------------------------------
+
+
+def test_wake_pass_still_finds_a_tag_only_a_local_bare_remote_holds(tmp_path: pathlib.Path) -> None:
+    """Inside the wake's own pass, with the bound in force, a tag absent locally but
+    held by the project's remote (a local bare repository) is found, as before."""
+    source = tmp_path / "source"
+    _make_repo_without_tag(source)
+    _git(source, "tag", "-a", "ai_v3.0.1", "-m", "release ai_v3.0.1")
+    remote = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "clone", "--bare", "--quiet", str(source), str(remote)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=_explicit_env(tmp_path),
+    )
+    repo = tmp_path / "dev_tree"
+    _make_repo_without_tag(repo)
+    _git(repo, "remote", "add", "origin", str(remote))
+
+    observed_flag, result = _probe_tag_exists(
+        tmp_path,
+        "ai_v3.0.1",
+        repo,
+        stub_bin=None,
+        local_only_flag=None,
+        wake_pass=True,
+        scenario_env={"REMOTE_TIMEOUT_SECONDS": "30"},
+    )
+    _assert_child_saw_flag(observed_flag, None, result)
+
+    assert result.returncode == 0, f"the remote-only tag must be found; stderr={result.stderr!r}"
+    assert "remote contact gave up" not in result.stderr, result.stderr
+
+
+def test_wake_pass_ls_remote_that_never_answers_is_given_up_after_the_timeout(tmp_path: pathlib.Path) -> None:
+    """Inside the wake's own pass, an ls-remote whose remote never answers is stopped at
+    REMOTE_TIMEOUT_SECONDS, logged once, and reads as "not found" -- a failed contact."""
+    repo = tmp_path / "dev_tree"
+    _make_repo_without_tag(repo)
+
+    stub_bin = tmp_path / "stub-bin"
+    log_file = tmp_path / "network-calls.log"
+    install_git_network_stub(stub_bin, log_file, hang_verbs=("ls-remote",), hang_seconds=90)
+
+    observed_flag, result = _probe_tag_exists(
+        tmp_path,
+        "v9.9.9",
+        repo,
+        stub_bin=stub_bin,
+        local_only_flag=None,
+        wake_pass=True,
+        scenario_env={"REMOTE_TIMEOUT_SECONDS": "1"},
+    )
+    _assert_child_saw_flag(observed_flag, None, result)
+
+    assert result.returncode == 1, f"a given-up contact reads as not found; stderr={result.stderr!r}"
+    logged = log_file.read_text(encoding="utf-8")
+    assert logged.count("ls-remote --tags origin refs/tags/v9.9.9") == 1, logged
+    assert "answered after" not in logged, f"the ls-remote must be stopped, not waited out:\n{logged}"
+    gave_up = [line for line in result.stderr.splitlines() if "remote contact gave up after 1s" in line]
+    assert len(gave_up) == 1 and "ls-remote" in gave_up[0], result.stderr

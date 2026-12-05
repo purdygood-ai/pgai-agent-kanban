@@ -10,14 +10,14 @@ and HALT sentinel files.  The module reads ``<scope_root>/HALT-AFTER``,
 evaluates the drain condition, and either promotes (HALT-AFTER → HALT) or
 exits with a code that tells the bash wake script what happened.
 
-*release_state_root* is an optional second positional argument.  When
-provided, ``release-state.md`` is read from this directory instead of
-*scope_root*.  Use this when the HALT-AFTER sentinel lives at a different
-scope than the project (for example, a root-scope HALT-AFTER at
-``$KANBAN_ROOT`` while ``release-state.md`` is at
-``$KANBAN_ROOT/projects/<name>/release-state.md``).  When omitted,
-*scope_root* is used for both the sentinel files and ``release-state.md``
-(backward-compatible default).
+*release_state_root* is an optional second positional argument: the project
+directory holding ``release-state.md``.  When it is *scope_root* itself (or
+omitted), the sentinel is project-scoped and judged on that one project.
+When it is another directory -- a root-scope HALT-AFTER at ``$KANBAN_ROOT``
+evaluated for ``$KANBAN_ROOT/projects/<name>`` -- the sentinel stops every
+project, so it is judged on every project ``$KANBAN_ROOT/projects.cfg``
+leaves enabled, each on its own tasks and release-state.md (see
+rc_gate.scope_project_roots).
 
 Exit codes:
     0  — HALT-AFTER promoted to HALT (drain satisfied AND Active RC is
@@ -28,9 +28,13 @@ Exit codes:
     3  — no HALT-AFTER file present (nothing to do; chain continues; any
          rc-gate latch left beside it is removed)
     5  — drain condition satisfied but promotion deferred because the
-         project's Active RC is not "none" (chain continues normally; the
+         project's Active RC (for a root-scope sentinel, any enabled
+         project's) is not "none" (chain continues normally; the
          satisfied drain is latched to HALT-AFTER.rc-gate and will promote
          at the next evaluation after RC close — see rc_gate.py)
+    6  — drain condition satisfied and RC closed, but a HALT this call did
+         not write is already in place; HALT-AFTER (and any latch) is kept
+         and promotes at the first evaluation after that HALT is cleared
 
 The wake script should handle each exit code:
     0 → skip this project on this wake (HALT is now in place)
@@ -38,6 +42,7 @@ The wake script should handle each exit code:
     2 → log warning from stderr, continue normal wake processing
     3 → continue normal wake processing (no sentinel)
     5 → continue normal wake processing (RC still open; deferred)
+    6 → continue normal wake processing (already halted; HALT-AFTER kept)
 
 Logging goes to stderr so the bash caller can capture it separately from the
 exit code if needed.
@@ -63,6 +68,7 @@ _EXIT_DRAIN_IN_PROGRESS = 1
 _EXIT_INVALID_TOKEN = 2
 _EXIT_NO_HALT_AFTER = 3
 _EXIT_DEFERRED_RC_OPEN = 5
+_EXIT_HALT_PRESENT = 6
 
 _HALT_AFTER_FILENAME = "HALT-AFTER"
 
@@ -140,6 +146,15 @@ def main() -> int:
             result.event,
         )
         return _EXIT_DEFERRED_RC_OPEN
+
+    if result.outcome is RcGateOutcome.HALT_PRESENT:
+        logger.info(
+            "drain satisfied for event=%r but a HALT is already in place at %s — HALT-AFTER kept "
+            "to promote once that HALT is cleared — chain continues",
+            result.event,
+            project_root,
+        )
+        return _EXIT_HALT_PRESENT
 
     logger.info(
         "drain satisfied for event=%r and RC is closed — promoted HALT-AFTER → HALT",

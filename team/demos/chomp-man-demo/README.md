@@ -15,6 +15,30 @@ tags, but nothing is ever pushed to a remote.
 
 ## Setup (once)
 
+**Prerequisite: pytest.** The project README you write in step 4 makes
+`python3 -m pytest` the game's test command, so CODER and TESTER run it.
+Install it for the `python3` the wakes run (the one `shell-env` puts first on
+`PATH`), then check that it answers:
+
+<!-- doc-lint: skip — installs a package into the operator's Python; the harness must not change the host -->
+```bash
+python3 -m pip install 'pytest>=7' --break-system-packages   # drop the flag inside a venv
+python3 -m pytest --version
+```
+
+Run every command below from the kanban root. Nothing needs exporting first:
+`install.sh` wrote a `shell-env` in the root, and each script under `scripts/`
+reads the root from it. Open a shell and change into the root:
+
+<!-- doc-lint: skip — changes into the live kanban root, which the harness tempdir does not provide -->
+```bash
+cd "${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+```
+
+That is `install.sh`'s default root, `~/pgai_agent_kanban`, unless you exported
+another one. The deposits below span several sessions; in each new shell, run
+it again before you continue.
+
 ### 1. Make a local scratch repo for the game
 
 The release workflow ships real software, so it needs a git repo to build into.
@@ -38,8 +62,13 @@ if git -C ~/pgai-chomp-man-src rev-parse --git-dir >/dev/null 2>&1; then
 else
   git -C ~/pgai-chomp-man-src init
   git -C ~/pgai-chomp-man-src commit --allow-empty -m "initial empty commit"
+  git -C ~/pgai-chomp-man-src branch ai_main
 fi
 ```
+
+The last line creates `ai_main`, the branch the first release is cut from
+(step 3 sets `branch_prefix = ai_`). A project that does not push has nothing
+else that creates it.
 
 If it refuses, no repo was created — choose another path, change every
 `~/pgai-chomp-man-src` in the block to match, and run it again.
@@ -66,6 +95,48 @@ $EDITOR projects/pgai-chomp-man/project.cfg
 `ai_rc/...`, `ai_`-prefixed tags) in their own lane, so they're easy to see and
 never collide with a human `main`. Each RC branches from `ai_main` and
 squashes back into it — one hop, no `develop` in the middle.
+
+### 4. Fill in the project README
+
+`create-project.sh` wrote `projects/pgai-chomp-man/README.md` with `<...>`
+placeholders. Every agent reads that file on every task, and OVERWATCH writes
+an operator-inbox entry while a placeholder is left in it. Replace it with
+this project's facts:
+
+<!-- doc-lint: skip — multi-line heredoc; the harness executes fenced commands one line at a time, and the target is a live project directory -->
+```bash
+cat > projects/pgai-chomp-man/README.md <<'EOF'
+# Project: pgai-chomp-man
+
+The Chomp-Man demo project: a small pygame arcade game. Agents read this after their role file and before the task README.
+
+## Identity
+
+| Setting | Value |
+|---|---|
+| Dev tree | `~/pgai-chomp-man-src` (tasks run in isolated worktrees of it) |
+| Branch prefix | `ai_` — `ai_main`, `ai_rc/vX.Y.Z`, tags `ai_vX.Y.Z` |
+| Remote | none — `push_to_remote = false`; every release stays local |
+| Workflow | `release` |
+| Orientation | the repository's own `README.md`, once the first release has written it |
+
+## Tests
+
+- **Targeted run (CODER/WRITER):** `python3 -m pytest` on the test files the change touches; with no test files yet, `python3 -m py_compile` on the changed `.py` files.
+- **Certification (TESTER):** `python3 -m pytest -v` once the repository has test files, else `python3 -m py_compile` on every `.py` file.
+- **Never:** install packages beyond `requirements.txt`, reach the network, or write outside the repository.
+
+## Coding standard and checks
+
+- **Coding standard:** Python 3.12; pygame is the only dependency, declared in `requirements.txt`; match the existing code.
+- **Pre-merge checks:** `python3 -m py_compile` on every changed `.py` file; a failure blocks the merge.
+- **Contracts:** none.
+
+## Release notes
+
+CM writes `release-notes/vX.Y.Z.md` in the repository at release time; feature tickets do not edit it.
+EOF
+```
 
 ---
 

@@ -21,16 +21,19 @@ Two layers, kept together because each catches what the other cannot:
     released project is archived (a second project, equally eligible, is
     byte-for-byte unchanged), that a held repo lock and a failing archive are
     each logged while the release exits 0 with release-state.md and the tag
-    untouched by the step, and that the step archives nothing when the RC
-    is not closed.
+    untouched by the step, that the step archives nothing when the RC
+    is not closed, and that a recorded Last Released above the released
+    version (which Step 12 keeps) still counts as closed.
   - **The wake chain's own lock** (``TestArchiveStepUnderWakeChainLock``):
     the production topology. CM ships from inside its own wake chain, which
     holds ``locks/repo-wake-<project>.lock`` for its whole run. A parent
     bash takes that lock exactly as ``wake_driver.sh`` does
     (``pgai_lock_acquire``, recording its own pid) and runs Step 16c in a
     child: the archive works under the chain's hold. The same lock held by
-    an unrelated process (a sibling, not an ancestor of the release) still
-    skips the archive dual-channel and moves nothing.
+    an unrelated process (a sibling, not an ancestor of the release, its
+    record shaped as this project's chain or another project's) still
+    skips the archive dual-channel and moves nothing, and the warning names
+    the holder as recorded without claiming where it is.
   - **The entry points** (``TestArchiveThroughReleaseEntryPoints``):
     ``cm/open-rc.sh`` then ``cm/release.sh`` archive the released project's
     finished items and leave a sibling project alone; ``cm/open-rc.sh`` then
@@ -77,6 +80,9 @@ _CANCEL_RC_SCRIPT = _SCRIPTS_DIR / "cm" / "cancel-rc.sh"
 
 _VERSION = "v1.2.0"
 _PREVIOUS = "v1.1.0"
+# A recorded Last Released above the version being released (v1.10.0 sorts
+# below v1.2.0 as text, above it as semver).
+_HIGHER = "v1.10.0"
 _RC_BRANCH = f"rc/{_VERSION}"
 _MAIN = "main"
 _PROJECT = "demo"
@@ -258,20 +264,21 @@ def fixture(tmp_path: pathlib.Path) -> _Fixture:
 
 
 @contextmanager
-def _lock_held_by_unrelated_process(lock_file: pathlib.Path) -> Iterator[int]:
+def _lock_held_by_unrelated_process(lock_file: pathlib.Path, chain_project: str = _PROJECT) -> Iterator[int]:
     """Hold *lock_file* from a separate bash process for the duration of the block.
 
     The holder takes the lock as a wake chain does (``pgai_lock_acquire``,
-    holder ``wake-chain``, its own pid) and keeps it until its stdin
-    closes. It is started by this test process, as the release under test
-    is, so the two are siblings: the holder is never an ancestor of the
-    archive. Yields the holder's pid.
+    holder ``wake-chain``, its own pid, op ``wake-chain:<chain_project>``)
+    and keeps it until its stdin closes. It is started by this test
+    process, as the release under test is, so the two are siblings: the
+    holder is never an ancestor of the archive -- the shape of a release
+    started outside its own chain's process tree. Yields the holder's pid.
     """
     script = f"""
 set -euo pipefail
 source {_LOCK_PROVENANCE_SH}
 holder_fd=""
-pgai_lock_acquire {lock_file} wake-chain "$$" "wake-chain:{_PROJECT}" none holder_fd
+pgai_lock_acquire {lock_file} wake-chain "$$" "wake-chain:{chain_project}" none holder_fd
 echo "held $$"
 read -r _ignored || true
 pgai_lock_release {lock_file} "$holder_fd"
@@ -369,7 +376,7 @@ class TestArchiveStepInFinalize:
 
         assert "archive.repo_lock_busy" in output, output
         assert (
-            "[Step 16c] WARNING: archive skipped for demo: the project's repo lock is held by a process outside"
+            "[Step 16c] WARNING: archive skipped for demo: the project's repo lock is held by holder=wake-chain pid="
             in result.stderr
         ), output
         # The step left release-state.md as it found it, and moved nothing.
@@ -390,6 +397,26 @@ class TestArchiveStepInFinalize:
         assert "[Step 16c] WARNING: archive exited 2 for demo" in result.stderr, output
         assert fixture.release_state.read_bytes() == fixture.probe_state.read_bytes()
         assert sorted(p.name for p in (fixture.demo.project_root / "bugs").iterdir()) == bugs_before
+
+    def test_release_below_recorded_last_released_archives_and_keeps_the_higher_value(
+        self, fixture: _Fixture
+    ) -> None:
+        # Step 12 never lowers Last Released: a release below the recorded
+        # version keeps it, and the RC still counts as closed at Step 16c.
+        fixture.demo.set_release_state(_VERSION, _HIGHER)
+
+        result = fixture.finalize()
+        output = result.stdout + result.stderr
+
+        assert result.returncode == 0, output
+        state = fixture.release_state.read_text(encoding="utf-8")
+        assert _section(state, "Active RC") == "none", state
+        assert _section(state, "Last Released") == _HIGHER, state
+        assert "RC is not closed" not in output, output
+        assert "[Step 16c] Archive finished for demo." in result.stdout, output
+        ledger = _ledger_ids(fixture.root, _PROJECT)
+        assert sorted(i for i in ledger if i.startswith("BUG-")) == _EXPECTED_BUG_IDS, ledger
+        assert fixture.rc_task in ledger, ledger
 
     def test_step_archives_nothing_while_rc_branch_exists(self, fixture: _Fixture) -> None:
         # Release-state already reads closed, but the RC branch is still here.
@@ -414,6 +441,24 @@ class TestArchiveStepInFinalize:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "outcome=skipped-rc-open" in result.stdout, result.stdout + result.stderr
         assert f"Active RC '{_VERSION}'" in result.stderr, result.stderr
+        assert not fixture.probe.exists(), "the archive must not be called while the RC is open"
+        assert fixture.demo.snapshot() == before
+
+    @pytest.mark.parametrize("last_released", [_PREVIOUS, "none", ""], ids=["lower-version", "none", "empty"])
+    def test_step_archives_nothing_while_last_released_is_below_the_release(
+        self, fixture: _Fixture, last_released: str
+    ) -> None:
+        # Branch gone and Active RC none, but Last Released does not reach
+        # the released version (or is not a version at all).
+        _git(fixture.repo, "branch", "-D", _RC_BRANCH)
+        fixture.demo.set_release_state("none", last_released)
+        before = fixture.demo.snapshot()
+
+        result = fixture.archive_step_only()
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "outcome=skipped-rc-open" in result.stdout, result.stdout + result.stderr
+        assert f"expected 'none' and '{_VERSION}' or higher" in result.stderr, result.stderr
         assert not fixture.probe.exists(), "the archive must not be called while the RC is open"
         assert fixture.demo.snapshot() == before
 
@@ -498,11 +543,14 @@ class TestArchiveStepUnderWakeChainLock:
         # the chain's own record is still the one on disk afterwards.
         assert "chain_lock=still-held" in result.stdout, output
 
-    def test_lock_held_by_unrelated_process_still_skips_and_moves_nothing(self, fixture: _Fixture) -> None:
+    @pytest.mark.parametrize("chain_project", [_PROJECT, _SIBLING], ids=["own-project-chain", "other-project-chain"])
+    def test_lock_held_by_unrelated_process_still_skips_and_moves_nothing(
+        self, fixture: _Fixture, chain_project: str
+    ) -> None:
         _close_rc(fixture)
         lock_file = repo_lock_path(fixture.root, _PROJECT)
 
-        with _lock_held_by_unrelated_process(lock_file) as holder_pid:
+        with _lock_held_by_unrelated_process(lock_file, chain_project) as holder_pid:
             before = fixture.demo.snapshot()
             result = fixture.archive_step_only()
             after = fixture.demo.snapshot()
@@ -518,7 +566,14 @@ class TestArchiveStepUnderWakeChainLock:
         assert "[Step 16c] [archive] message:" in result.stdout, output
         assert f"pid={holder_pid}" in result.stdout, output
         assert "[Step 16c] [archive] remedy:" in result.stdout, output
-        assert "process outside this release's own wake chain" in result.stderr, output
+        # The warning names the holder as the lock records it and claims
+        # nothing about where it is: a chain-shaped record of this project
+        # may be the release's own chain, started outside its process tree.
+        warning = next(line for line in result.stderr.splitlines() if line.startswith("[Step 16c] WARNING:"))
+        recorded = f"holder=wake-chain pid={holder_pid} op=wake-chain:{chain_project} task=none"
+        assert f"the project's repo lock is held by {recorded} (as the lock records it)" in warning, warning
+        assert "not the archive's own process or one of its ancestors" in warning, warning
+        assert "outside" not in warning, warning
         # Nothing moved, no ledger, and the holder's record was not touched.
         assert after == before
         assert not (fixture.root / "archive").exists(), output

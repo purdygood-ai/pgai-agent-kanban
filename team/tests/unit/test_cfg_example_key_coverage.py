@@ -14,7 +14,9 @@ Unit tests for the config templates' coverage of the loader-accepted keys:
     [versioning] max_priorities_per_run) with a value that resolves to
     exactly what team/scripts/lib/project_paths.sh's Key Registry declares
     as that key's default, so copying the template unedited changes no
-    effective behaviour.
+    effective behaviour. training_agents is the one exception: it ships
+    pm,coder,writer,tester,cm (registry default N/A), which does nothing
+    while reasoning_trace stays false.
 
 These tests read the real templates through the production INI reader
 (team/scripts/lib/ini_parser.sh::read_ini), not a reimplementation of it,
@@ -146,9 +148,11 @@ def test_project_cfg_example_documents_requeue_budget_override_commented_out() -
 
 
 # ---------------------------------------------------------------------------
-# project.cfg_example: the ten previously-undocumented project.cfg keys,
-# each now an active line whose value equals its own registry default (so
-# a fresh install that copies the template unedited changes no behaviour).
+# project.cfg_example: ten project.cfg keys the template documents. Eight
+# resolve to their registry default; temp_dir is commented out and
+# resolves empty; training_agents ships the five roles and does nothing
+# while reasoning_trace stays false (so a fresh install that copies the
+# template unedited changes no behaviour).
 # ---------------------------------------------------------------------------
 
 
@@ -163,13 +167,12 @@ def test_project_cfg_example_documents_requeue_budget_override_commented_out() -
         pytest.param("hooks", "cm_release_post_tag_hook_required", "false", id="hooks_post_tag_required"),
         pytest.param("project", "temp_dir", "", id="project_temp_dir"),
         pytest.param("training", "reasoning_trace", "false", id="training_reasoning_trace"),
-        pytest.param("training", "training_agents", "", id="training_training_agents"),
+        pytest.param("training", "training_agents", "pm,coder,writer,tester,cm", id="training_training_agents"),
         pytest.param("versioning", "max_priorities_per_run", "1", id="versioning_max_priorities_per_run"),
     ],
 )
 def test_project_cfg_example_documents_previously_undocumented_key(section: str, key: str, expected: str) -> None:
     value = _read_ini(_PROJECT_CFG_EXAMPLE, section, key)
     assert value == expected, (
-        f"project.cfg_example [{section}] {key} resolved to {value!r}; expected {expected!r} "
-        "to match project_paths.sh's Key Registry default"
+        f"project.cfg_example [{section}] {key} resolved to {value!r}; expected {expected!r}"
     )

@@ -29,10 +29,19 @@ stub is gone -- which is exactly what no group signal reaches.
      the run from its exit trap before the wake exits.
   5. A process that does not carry the run id -- standing in for the
      operator's own shell or another agent's process -- is never signalled.
+  6. A detached job: the stub starts a 300-second job through
+     run-detached.sh start, whose supervisor and command sit in a session
+     of their own and keep the inherited PGAI_AGENT_RUN_ID. Whether the
+     watchdog kills the stub at the task deadline or the stub returns with
+     the job still running, after agent_run_end no process whose
+     environment (/proc/<pid>/environ) carries that run's PGAI_AGENT_RUN_ID
+     is left, and the task log names the supervisor and the command.
 
-Every sleeper carries a marker unique to the test in its argv; teardown
-kills whatever still matches it, pass or fail, and each harness runs in a
-session of its own that teardown kills as well
+Every sleeper carries a marker unique to the test in its argv, and every
+process a harness starts carries it in RUN_REAP_TEST_MARK in its
+environment (the detached job's supervisor has no marked argv); teardown
+kills whatever still matches either, pass or fail, and each harness runs
+in a session of its own that teardown kills as well
 (docs/test-authoring-guidelines.md "Own every process your subprocess
 starts").
 """
@@ -49,11 +58,24 @@ import uuid
 
 import pytest
 
+from tests.fixtures.process_progress import (
+    proc_start_time,
+    processes_carrying_env,
+    reap_processes_carrying_env,
+    require_procfs,
+)
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _LIB_DIR = _TEAM_DIR / "scripts" / "lib"
 _INVOKE = _LIB_DIR / "wake_driver_invoke.sh"
+_RUN_DETACHED = _TEAM_DIR / "scripts" / "run-detached.sh"
+
+# Carried in the environment of every process a harness starts; teardown
+# kills whatever still carries the scenario's value.
+_MARK_ENV = "RUN_REAP_TEST_MARK"
+_DETACHED_TASK = "TASK-RUN-REAP-DETACHED"
+_DETACHED_JOB = "long-job"
 
 _SPAN_BEGIN = "  # --- Mark the agent run"
 _SPAN_END_CALL = "agent_run_end "
@@ -76,6 +98,25 @@ def _stub_provider(marker: str, *, block: bool) -> str:
 # started from the task's scratch directory, then {'blocks' if block else 'returns'}.
 cd "$TASK_SCRATCH"
 setsid bash -c 'exec -a {marker}-sleeper sleep 600' </dev/null >/dev/null 2>&1 &
+{tail}
+"""
+
+
+def _stub_provider_detached(box: _Scenario, *, block: bool) -> str:
+    """A provider stand-in that starts a 300-second job through run-detached.sh, then blocks or returns.
+
+    It records the PGAI_AGENT_RUN_ID it inherited and the start output, so
+    the test can look for that run's processes after the reap.
+    """
+    tail = f"exec -a {box.marker}-foreground sleep 600" if block else "exit 0"
+    return f"""#!/usr/bin/env bash
+# Test-only provider stand-in: starts a detached job from the task's scratch
+# directory, then {'blocks' if block else 'returns'} with the job still running.
+cd "$TASK_SCRATCH"
+printf '%s\\n' "${{PGAI_AGENT_RUN_ID:-}}" > {str(box.run_id_file)!r}
+bash {str(_RUN_DETACHED)!r} start --name {_DETACHED_JOB} -- bash -c 'exec -a {box.marker}-job sleep 300' \\
+    > {str(box.start_output)!r} 2>&1
+echo "start exit=$?" >> {str(box.start_output)!r}
 {tail}
 """
 
@@ -105,10 +146,17 @@ class _Scenario:
         self.log_file = self.dir / "wake.log"
         self.log_file.write_text("", encoding="utf-8")
         self.stub = self.dir / "stub-provider.sh"
+        self.run_id_file = self.dir / "agent-run-id"
+        self.start_output = self.dir / "detached-start.out"
 
     @property
     def reap_log(self) -> pathlib.Path:
         return self.task_log_dir / "process-reap.log"
+
+    @property
+    def job_dir(self) -> pathlib.Path:
+        """run-detached.sh's job directory: <temp root>/detached/<task>/<name> outside a project."""
+        return self.temp_root / "detached" / _DETACHED_TASK / _DETACHED_JOB
 
     def env(self, extra: dict | None = None) -> dict:
         return build_scrubbed_env(
@@ -119,6 +167,7 @@ class _Scenario:
                 "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
                 "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp_root),
                 "TASK_SCRATCH": str(self.scratch),
+                _MARK_ENV: self.marker,
                 **(extra or {}),
             },
         )
@@ -163,6 +212,9 @@ set -uo pipefail
 source {str(_LIB_DIR / 'temp.sh')!r}
 source {str(_LIB_DIR / 'wake_task_budget.sh')!r}
 source {str(_LIB_DIR / 'agent_run_reap.sh')!r}
+# The session ids file reset, the first call's session id reservation and the
+# call ids list the span calls around the provider.
+source {str(_LIB_DIR / 'wake_driver_prompt_files.sh')!r}
 LOG_FILE={str(box.log_file)!r}
 AGENT=coder
 log() {{ echo "[$(date -Iseconds)] wake(${{AGENT}}): $*" >> "$LOG_FILE"; }}
@@ -214,6 +266,7 @@ def scenario(tmp_path: pathlib.Path, request: pytest.FixtureRequest):
     yield make
     for box in boxes:
         _kill_marker(box.marker)
+        reap_processes_carrying_env(_MARK_ENV, box.marker)
 
 
 def test_a_background_process_left_by_a_finished_run_is_reaped_and_logged(scenario) -> None:
@@ -299,3 +352,61 @@ def test_a_process_without_the_run_id_is_never_signalled(scenario) -> None:
     finally:
         bystander.kill()
         bystander.wait(timeout=10)
+
+
+def _recorded_process(path: pathlib.Path) -> tuple[int, str]:
+    """``(pid, /proc start time)`` from one of the job directory's ``pid start-time`` files."""
+    pid, start = path.read_text(encoding="utf-8").split()
+    return int(pid), start
+
+
+@pytest.mark.parametrize(
+    ("block", "max_task_seconds", "provider_exit"),
+    [
+        pytest.param(True, 5, 124, id="killed-at-the-task-deadline"),
+        pytest.param(False, 60, 0, id="dispatch-ends-normally"),
+    ],
+)
+def test_a_detached_job_started_by_the_run_leaves_no_process_with_its_run_id(
+    scenario, block: bool, max_task_seconds: int, provider_exit: int
+) -> None:
+    require_procfs("detached job orphan check")
+    box = scenario("detached-deadline" if block else "detached-normal")
+    box.stub.write_text(_stub_provider_detached(box, block=block), encoding="utf-8")
+
+    result = box.run(
+        _agent_step_harness(box, max_task_seconds=max_task_seconds, grace=2),
+        {"PGAI_TASK_ID": _DETACHED_TASK},
+    )
+
+    run_id = box.run_id_file.read_text(encoding="utf-8").strip() if box.run_id_file.exists() else ""
+    start_out = box.start_output.read_text(encoding="utf-8") if box.start_output.exists() else "(absent)"
+    left = processes_carrying_env("PGAI_AGENT_RUN_ID", run_id) if run_id else []
+    detail = (
+        f"{box.describe(result)}\n--- run id ---\n{run_id!r}\n--- run-detached.sh start ---\n{start_out}\n"
+        f"--- carrying the run id after agent_run_end ---\n{left}"
+    )
+    assert result.returncode == 0, detail
+    assert f"PROVIDER_EXIT={provider_exit}" in result.stdout, detail
+    if block:
+        assert "timeout fired after" in box.log_file.read_text(encoding="utf-8"), detail
+    assert "RUN_ID_LEFT=|" in result.stdout, detail
+    # The job was running, detached, when the stub carried on.
+    assert run_id.startswith("TASK-RUN-REAP-"), detail
+    assert f"run {_DETACHED_JOB}: running " in start_out and "start exit=0" in start_out, detail
+
+    # Nothing carrying the run's id outlived agent_run_end, found by environment.
+    assert left == [], detail
+
+    # The reap stopped both of the job's processes and named them in the task log.
+    reap_lines = box.reap_log.read_text(encoding="utf-8").splitlines() if box.reap_log.exists() else []
+    for record in ("supervisor", "pgid"):
+        pid, start = _recorded_process(box.job_dir / record)
+        assert proc_start_time(pid) != start, f"{record} pid {pid} is still running\n{detail}"
+        reaped = [line for line in reap_lines if re.search(rf"reaped pid={pid} outcome=(terminated|killed) ", line)]
+        assert len(reaped) == 1, f"{record} pid {pid} not reaped once\n{detail}"
+        if record == "pgid":
+            assert f"command={box.marker}-job 300" in reaped[0], detail
+            assert f"cwd={box.scratch}" in reaped[0], detail
+        else:
+            assert "pgai_agent_kanban.lib.detached_run" in reaped[0], detail

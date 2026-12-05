@@ -88,7 +88,8 @@ report), and prints ``key=value`` lines::
 - Only a folder holding both ``README.md`` and ``status.md`` is read. Each
   field is read through ``pgai_agent_kanban.cm.read_state_field`` (whose
   section comes from ``pgai_agent_kanban.task_status.read_section``); a
-  missing heading or empty value reads as absent.
+  missing heading or empty value reads as absent. A byte that is not valid
+  UTF-8 reads as U+FFFD, so one such file never hides the other tasks.
 - A candidate is a task whose ``## Role`` reads TESTER (its first word,
   bold markers, backticks and case ignored) and whose ``## Release
   Version``, reduced by ``pgai_agent_kanban.cm.release_version.version_token``,
@@ -101,6 +102,24 @@ report), and prints ``key=value`` lines::
   is not exactly the active RC as written (surrounding whitespace ignored),
   is still a candidate, and one ``Role`` / ``Release Version`` mismatch is
   reported for each such field.
+- Only the RC's current open counts. Given the project's release-state.md
+  (``--release-state``), a candidate whose task ID embeds a creation date
+  and sequence (``<AGENT>-YYYYMMDD-NNN``) before the current open is left
+  out. When ``## RC Opened By Task`` is a task ID dated on or before
+  ``## RC Opened At``'s date, the current open starts at that task: a
+  candidate dated earlier, or dated the same day with a lower sequence, is
+  left out (the open task and its TESTER task are planned together, the
+  TESTER task one sequence after the open task, sometimes a day or more
+  before the open runs; sequences rise through a day across every role, so
+  an earlier open on the same day has lower ones). Otherwise a candidate
+  dated before ``## RC Opened At``'s date is left out. A cancel leaves the
+  earlier open's tasks in place, so this keeps a DONE task from a cancelled
+  open, even one cancelled and reopened the same day, from deciding for the
+  reopened RC. A candidate whose ID carries no date is kept. When no candidate dates from the
+  current open, every candidate is kept -- a TESTER task is never reported
+  missing because of its date. Without a release-state.md, or with an RC
+  Opened At that is ``none``, missing or not a timestamp, every candidate
+  is kept. Each exclusion and each fallback is narrated on stderr.
 - Folders are visited in ascending name order, which is creation order for
   task IDs. The last DONE candidate (``## State`` compared case-insensitively)
   wins, else the last candidate of any state; a missing State reads
@@ -113,7 +132,7 @@ report), and prints ``key=value`` lines::
 Usage (CLI):
     python3 -m pgai_agent_kanban.cm.ship_policy_report_inputs dims <report>
     python3 -m pgai_agent_kanban.cm.ship_policy_report_inputs values <report>
-    python3 -m pgai_agent_kanban.cm.ship_policy_report_inputs lookup <tasks_dir> <active_rc>
+    python3 -m pgai_agent_kanban.cm.ship_policy_report_inputs lookup [--release-state <path>] <tasks_dir> <active_rc>
     Every mode exits 0 whatever it reads (a missing or unreadable report or
     tasks directory included); 2 is a usage error.
 
@@ -123,7 +142,7 @@ Usage (import):
     regression, integrity = finding_dimensions(parse_report(path))
 
     from pgai_agent_kanban.cm.ship_policy_report_inputs import tester_task_lookup
-    found = tester_task_lookup("/path/to/tasks", "v1.2.3")
+    found = tester_task_lookup("/path/to/tasks", "v1.2.3", "/path/to/release-state.md")
     found.task_dir, found.state, found.mismatches
 """
 
@@ -131,6 +150,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import os
 import pathlib
 import re
@@ -250,8 +270,8 @@ class TesterTaskLookup:
 
     ``task_dir`` and ``state`` are None when no candidate matched.
     ``mismatches`` holds ``(field, raw, readme_path)`` triples in the order
-    found, and ``notes`` the stderr narration lines, one per mismatch, in
-    the same order.
+    found, and ``notes`` the stderr narration lines: one per mismatch, in
+    the same order, then at most one on the current-open scoping.
     """
 
     task_dir: str | None = None
@@ -274,15 +294,64 @@ def _first_word(value: str) -> str:
 
 def _read_task_field(path: str, heading: str) -> str | None:
     """*heading*'s value in the task file at *path*, or None when the file
-    is missing or the heading has no value (read_state_field's "none")."""
-    value = read_state_field(path, heading)
+    is missing or the heading has no value (read_state_field's "none").
+    Undecodable bytes read as U+FFFD rather than raising."""
+    value = read_state_field(path, heading, errors="replace")
     return None if value == "none" else value
 
 
-def tester_task_lookup(tasks_dir: str, active_rc: str) -> TesterTaskLookup:
+# A task ID's creation date and sequence: ``<AGENT>-YYYYMMDD-NNN[-slug]``.
+_TASK_ID_DATE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-(\d{8})-(\d+)(?:-|$)")
+
+
+def _task_id_created(task_id: str) -> tuple[datetime.date, int] | None:
+    """The ``(creation date, sequence)`` a task ID embeds, or None when
+    *task_id* carries no readable ``YYYYMMDD-NNN``. Sequences rise through a
+    day across every role, so the pair orders tasks by creation."""
+    m = _TASK_ID_DATE_RE.match(task_id.strip())
+    if not m:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y%m%d").date(), int(m.group(2))
+    except ValueError:
+        return None
+
+
+def current_open_cutoff(release_state: str | None) -> tuple[tuple[datetime.date, int] | None, str]:
+    """The earliest ``(creation date, sequence)`` a TESTER task of the RC's
+    current open can carry, read from *release_state* (a release-state.md
+    path), and a phrase naming where it came from.
+
+    The cutoff is the ``## RC Opened By Task`` ID's own date and sequence
+    when that ID is dated on or before ``## RC Opened At``'s date: the open
+    task is planned together with its TESTER task, which takes the next
+    sequence and can be created a day or more before the open runs, while
+    an earlier open of the same version -- one cancelled the same day
+    included -- has lower sequences. Otherwise it is RC Opened At's date as
+    written, sequence 0 (any task created that day). None when
+    *release_state* is None or its RC Opened At is ``none``, missing or not
+    an ISO-8601 timestamp -- the lookup then keeps every candidate.
+    """
+    if not release_state:
+        return None, ""
+    opened_at = read_state_field(release_state, "RC Opened At", errors="replace").strip()
+    try:
+        since = datetime.datetime.fromisoformat(opened_at).date()
+    except ValueError:
+        return None, ""
+    opened_by = read_state_field(release_state, "RC Opened By Task", errors="replace").strip()
+    planned = _task_id_created(opened_by)
+    if planned is not None and planned[0] <= since:
+        return planned, f"RC Opened By Task {opened_by}"
+    return (since, 0), f"RC Opened At {opened_at}"
+
+
+def tester_task_lookup(tasks_dir: str, active_rc: str, release_state: str | None = None) -> TesterTaskLookup:
     """Locate the TESTER task for *active_rc* under *tasks_dir*; see the
-    module docstring, "TESTER-task lookup", for the selection and mismatch
-    rules. Reads only; never raises for a missing *tasks_dir*."""
+    module docstring, "TESTER-task lookup", for the selection, current-open
+    and mismatch rules. *release_state* is the project's release-state.md,
+    which scopes the candidates to the RC's current open; None keeps every
+    candidate. Reads only; never raises for a missing *tasks_dir*."""
     active_rc_token = active_rc.strip().lower()
     result = TesterTaskLookup()
     candidates = []  # (task_dir, state)
@@ -326,6 +395,27 @@ def tester_task_lookup(tasks_dir: str, active_rc: str) -> TesterTaskLookup:
             state = _read_task_field(status, "State")
             candidates.append((task_dir, state if state is not None else "none"))
 
+    cutoff, origin = current_open_cutoff(release_state)
+    if cutoff is not None and candidates:
+        current, earlier = [], []
+        for task_dir, state in candidates:
+            created = _task_id_created(os.path.basename(task_dir))
+            if created is None or created >= cutoff:
+                current.append((task_dir, state))
+            else:
+                earlier.append(os.path.basename(task_dir))
+        if current and earlier:
+            result.notes.append(
+                f"TESTER task(s) {', '.join(earlier)} for {active_rc} predate its current open "
+                f"({origin}) and are not candidates"
+            )
+            candidates = current
+        elif earlier:
+            result.notes.append(
+                f"no TESTER task for {active_rc} dates from its current open ({origin}); "
+                f"choosing among the earlier one(s): {', '.join(earlier)}"
+            )
+
     selected = None
     for task_dir, state in candidates:
         if state.strip().lower() == "done":
@@ -364,8 +454,8 @@ def lookup_lines(result: TesterTaskLookup) -> list:
     return lines
 
 
-def _run_lookup(tasks_dir: str, active_rc: str) -> None:
-    result = tester_task_lookup(tasks_dir, active_rc)
+def _run_lookup(tasks_dir: str, active_rc: str, release_state: str | None) -> None:
+    result = tester_task_lookup(tasks_dir, active_rc, release_state)
     for note in result.notes:
         print(note, file=sys.stderr)
     sys.stderr.flush()
@@ -446,13 +536,18 @@ def main(argv: list | None = None) -> int:
     lookup_parser = modes.add_parser("lookup", help="Print the TESTER task for an RC.")
     lookup_parser.add_argument("tasks_dir", help="The project's tasks directory.")
     lookup_parser.add_argument("active_rc", help="The RC being decided (vX.Y.Z).")
+    lookup_parser.add_argument(
+        "--release-state",
+        default=None,
+        help="The project's release-state.md; its RC Opened At limits the candidates to the RC's current open.",
+    )
     args = parser.parse_args(argv)
     if args.mode == "dims":
         _run_dims(os.fspath(args.report))
     elif args.mode == "values":
         _run_values(os.fspath(args.report))
     else:
-        _run_lookup(args.tasks_dir, args.active_rc)
+        _run_lookup(args.tasks_dir, args.active_rc, args.release_state)
     return 0
 
 

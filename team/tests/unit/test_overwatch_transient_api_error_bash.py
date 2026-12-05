@@ -66,6 +66,12 @@ Fixtures exercised:
       its span → still requeued to BACKLOG with a ## Transient Retry record.
   (Z) A block with any other reason code and the same prose span → classed
       on the whole span, as before: requeued.
+  (AA) A requeued task whose block is open on the project's blocked ledger
+      → exactly one block-end, class any, reason_code transient_api_requeue.
+  (AB) A requeued task with a Block Record → one requeue counted on it
+      (requeues 1, requeue_reasons transient_api_error), so the runaway
+      detector reads its next block as a retry; a task with no Block Record
+      is given none.
 
 All tests run against synthetic environments and never touch the live kanban root.
 """
@@ -401,6 +407,42 @@ def test_transient_529_requeues_to_backlog(tmp_path: pathlib.Path) -> None:
 
     log = _action_log(proj_dir)
     assert "transient-auto-requeued" in log, f"Action log should contain 'transient-auto-requeued'\nlog:\n{log}"
+
+
+# ---------------------------------------------------------------------------
+# (AA) The requeue closes the task's open blocked-ledger block
+# ---------------------------------------------------------------------------
+
+
+def test_transient_requeue_closes_the_open_ledger_block(tmp_path: pathlib.Path) -> None:
+    from pgai_agent_kanban.metrics.blocked_ledger import append_block_start, parse_records
+
+    kanban_root = tmp_path / "kanban"
+    project_name = "test-project-aa"
+    task_id = "CODER-20260101-027-fixture-aa"
+    proj_dir = _build_kanban(kanban_root, project_name)
+    tasks_root = proj_dir / "tasks"
+    task_dir = _build_blocked_task(tasks_root, task_id, requeue_count=0)
+    _build_queue_with_blocked(tasks_root / "queues", task_id)
+    _write_batch_log_with_error(kanban_root, task_dir, "529 Service Unavailable from upstream API")
+    ledger = proj_dir / "metrics" / "blocked-intervals.jsonl"
+    append_block_start(str(ledger), "no-rc", f"task:{task_id}", "2026-01-01T00:00:00+00:00")
+
+    script = _stub_header(proj_dir) + textwrap.dedent(f"""\
+        set -euo pipefail
+        export KANBAN_ROOT="{kanban_root}"
+        export OVERWATCH_PROJECT="{project_name}"
+        source {_CHECK_TRANSIENT}
+        overwatch_check_transient_api_error
+    """)
+
+    result = run_bash(tmp_path, script, timeout=120)
+
+    assert result.returncode == 0, result.stderr
+    assert "## State\nBACKLOG" in _read_status(task_dir), result.stderr
+    records = parse_records(str(ledger))
+    assert [r["kind"] for r in records] == ["block-start", "block-end"], f"{records}\nstderr={result.stderr}"
+    assert (records[1]["class"], records[1]["reason_code"]) == ("any", "transient_api_requeue")
 
 
 # ---------------------------------------------------------------------------
@@ -1803,6 +1845,35 @@ def test_agent_block_with_a_provider_error_line_is_still_requeued(tmp_path: path
     assert "## Transient Retry" in status, status
     assert "retry_count: 1" in status, status
     assert "transient-auto-requeued" in _action_log(proj_dir), _action_log(proj_dir)
+
+
+def test_a_transient_requeue_counts_one_requeue_on_the_block_record(tmp_path: pathlib.Path) -> None:
+    """(AB) The requeue raises the Block Record's requeues; a task without a record gets none."""
+    span = "Agent started.\nAPI Error: 529 Overloaded\n"
+    result, _proj_dir, task_dir, _before = _run_check_on_agent_block(tmp_path / "with", span, "zero_progress")
+
+    assert result.returncode == 0, result.stderr
+    record = _section_body(_read_status(task_dir), "Block Record")
+    assert "requeues: 1" in record.splitlines(), f"{record}\nstderr={result.stderr}"
+    assert "requeue_reasons: transient_api_error" in record.splitlines(), record
+
+    kanban_root = tmp_path / "without" / "kanban"
+    proj_dir = _build_kanban(kanban_root, "test-project-ab")
+    plain_dir = _build_blocked_task(proj_dir / "tasks", "CODER-20260101-041-fixture-ab", requeue_count=0)
+    _build_queue_with_blocked(proj_dir / "tasks" / "queues", "CODER-20260101-041-fixture-ab")
+    _write_batch_log_with_error(kanban_root, plain_dir, "529 Service Unavailable from upstream API")
+    script = _stub_header(proj_dir) + textwrap.dedent(f"""\
+        set -euo pipefail
+        export KANBAN_ROOT="{kanban_root}"
+        export OVERWATCH_PROJECT="test-project-ab"
+        source {_CHECK_TRANSIENT}
+        overwatch_check_transient_api_error
+    """)
+    plain = run_bash(tmp_path / "without", script)
+    assert plain.returncode == 0, plain.stderr
+    status = _read_status(plain_dir)
+    assert _section_body(status, "State") == "BACKLOG", status
+    assert "## Block Record" not in status, status
 
 
 def test_block_with_another_reason_code_is_classed_on_the_whole_span(tmp_path: pathlib.Path) -> None:

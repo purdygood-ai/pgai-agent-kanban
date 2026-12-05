@@ -38,10 +38,22 @@ What a cancel touches
   ``already_cancelled``; a slot that is empty (the record already archived)
   stays empty.
 
-Task folders, queue files, requirements, priority and bug files, tags and
-the main branch on the remote are never changed. Tasks whose README names the
-version and whose ``## State`` is not DONE or WONT-DO are listed as pending
-so the operator can close them.
+- Approval gates: every ``HUMAN-APPROVE-<version>-NNN`` task of the
+  cancelled version is retired (:func:`pgai_agent_kanban.cm.approval_gate.retire_gates`):
+  its README gains a ``## Retired`` section naming the moment and the RC
+  branch, so neither ``release.sh`` nor the wake's prerequisite check,
+  why.sh's verdict or the human-review window counts it for a later cut of
+  the version. Its status.md and State are left as they are, a gate already
+  retired is left alone, and each gate retired is narrated with its State.
+  It runs once the RC is no longer active (after the release-state.md
+  reset, or after the branch deletes when that reset is skipped), so a
+  cancel that stops earlier leaves the active cut's gate in force. A README
+  that cannot be written is a warning, never a failed cancel.
+
+Every other task folder, every status.md, queue files, requirements,
+priority and bug files, tags and the main branch on the remote are never
+changed. Tasks whose README names the version and whose ``## State`` is not
+DONE or WONT-DO are listed as pending so the operator can close them.
 
 Gates, in order
 ---------------
@@ -88,7 +100,11 @@ inherited ``PGAI_DEV_TREE_PATH`` never make a project pushable.
 
 - ``push``: a resolved project whose ``push_to_remote`` is absent, blank,
   ``true`` or anything but ``false`` -- the default is unchanged. Narrated
-  ``[cm-cancel-rc] Push policy: push_to_remote=true ...``.
+  ``[cm-cancel-rc] Push policy: push_to_remote=true — <remote> branch delete
+  will proceed.`` under the cm role or with no role set; under any other
+  ``PGAI_AGENT_ROLE`` it reads ``... push_to_remote=true — <remote> branch
+  delete skipped under PGAI_AGENT_ROLE=<role> (only the cm role touches the
+  remote).``, since that role never contacts the remote (below).
 - ``no-push``: a resolved project with ``push_to_remote = false``. Narrated
   ``[cm-cancel-rc] Push policy: push_to_remote=false ...``.
 - ``unresolved``: one line, ``[cm-cancel-rc] skipped-unresolved-project:
@@ -100,8 +116,10 @@ inherited ``PGAI_DEV_TREE_PATH`` never make a project pushable.
 A project that does not push (``no-push`` or ``unresolved``) contacts no
 remote at all: no fetch, no ``ls-remote`` remote branch check, no remote
 branch delete and no fast-forward from the remote. For a project that pushes,
-the fetch is still skipped, with a narrated line, when ``PGAI_AGENT_ROLE``
-names a role other than ``cm``; only the cm role touches the remote.
+the fetch and the ``ls-remote`` remote branch check are still skipped, each
+with a narrated line, when ``PGAI_AGENT_ROLE`` names a role other than
+``cm``; only the cm role touches the remote. The remote branch is then
+unknown: it is not deleted, and the run says so.
 
 Output
 ------
@@ -136,6 +154,7 @@ from collections.abc import Callable
 
 from pgai_agent_kanban.api.validation import ComponentRefused, require_component
 from pgai_agent_kanban.cm import write_rc_state
+from pgai_agent_kanban.cm.approval_gate import retire_gates
 from pgai_agent_kanban.cm.read_state_field import read_state_field
 from pgai_agent_kanban.lib.dev_tree import project_dev_tree
 from pgai_agent_kanban.lib import branch_prefix as _branch_prefix
@@ -190,12 +209,15 @@ class CancelOutcome:
         pending:         ``"<task id> (<state>)"`` for every task naming the
                          version that is not DONE or WONT-DO.
         release_state_reset: True when release-state.md's RC fields were reset.
+        retired_gates: ``"<gate id> (<state>)"`` for every approval gate
+                         this cancel retired.
     """
 
     rc_branch: str
     outcome: str
     pending: tuple[str, ...] = ()
     release_state_reset: bool = False
+    retired_gates: tuple[str, ...] = ()
 
 
 class CancelRcError(CliRefusal):
@@ -331,6 +353,22 @@ def _agent_role_is_non_cm() -> bool:
     """True when ``PGAI_AGENT_ROLE`` names a role other than cm (``pp_agent_role_is_non_cm``)."""
     role = os.environ.get("PGAI_AGENT_ROLE", "").lower()
     return bool(role) and role != "cm"
+
+
+def role_remote_skip_line(command: str) -> str:
+    """``""`` when this process may ask the remote, else the line narrating why *command* is skipped.
+
+    The twin of ``pp_agent_role_may_contact_remote`` (project_paths.sh):
+    under a ``PGAI_AGENT_ROLE`` other than cm the remote is not asked, and
+    the caller treats its answer as unknown. Under cm, or with no role set,
+    the answer is ``""`` and the remote is asked as before.
+    """
+    if not _agent_role_is_non_cm():
+        return ""
+    return (
+        f"PGAI_AGENT_ROLE={os.environ.get('PGAI_AGENT_ROLE', '')} — skipping {command} "
+        "(only the cm role touches the remote; its answer is treated as unknown)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -526,7 +564,12 @@ def cancel_rc(
     prefix = branch_prefix(ctx, project)
     main_branch = f"{prefix}main"
     remote = git_remote_name(ctx, project)
-    if push:
+    if push and _agent_role_is_non_cm():
+        say(
+            f"{_SITE_TAG} Push policy: push_to_remote=true — {remote} branch delete skipped under "
+            f"PGAI_AGENT_ROLE={os.environ.get('PGAI_AGENT_ROLE', '')} (only the cm role touches the remote)."
+        )
+    elif push:
         say(f"{_SITE_TAG} Push policy: push_to_remote=true — {remote} branch delete will proceed.")
     elif decision.decision == _push_decision.NO_PUSH:
         say(f"{_SITE_TAG} Push policy: push_to_remote=false — skipping {remote} operations. Local cleanup only.")
@@ -583,12 +626,24 @@ def cancel_rc(
 
     local_exists = git.quiet("rev-parse", "--verify", f"refs/heads/{rc_branch}").returncode == 0
     # Only a project that pushes asks its remote; one that does not contacts none.
-    remote_exists = push and (git.quiet("ls-remote", "--exit-code", "--heads", remote, rc_branch).returncode == 0)
+    # Under a role other than cm the remote is not asked either: its answer
+    # is unknown, read as absent here, and the remote delete below is skipped.
+    role_skip = role_remote_skip_line(f"git ls-remote --heads {remote} {rc_branch}") if push else ""
+    if role_skip:
+        say(role_skip)
+    remote_exists = (
+        push
+        and not role_skip
+        and (git.quiet("ls-remote", "--exit-code", "--heads", remote, rc_branch).returncode == 0)
+    )
 
     if active == "none" and not local_exists and not remote_exists:
         warn_raw("INFO: RC cancellation already complete (idempotent run).\n")
         say("  Active RC on main: none")
-        say(f"  {rc_branch}: not found locally or on {remote}")
+        if role_skip:
+            say(f"  {rc_branch}: not found locally; {remote} not asked")
+        else:
+            say(f"  {rc_branch}: not found locally or on {remote}")
         # An earlier run that stopped after the release-state reset (a
         # failed fast-forward of main, say) never reached the per-RC record:
         # close it now so it reads cancelled and the attempt count holds. A
@@ -649,6 +704,7 @@ def cancel_rc(
             say(f"  - Delete local branch {rc_branch}")
         if reset_release_state:
             say("  - Reset release-state.md: Active RC -> none")
+        say(f"  - Retire the approval gates of {version}, so no later cut of it counts them")
         say()
         say("This does NOT touch main, does NOT delete any tags.")
         say()
@@ -660,7 +716,9 @@ def cancel_rc(
             raise CancelRcError("cancel_rc.declined", "")
         say()
 
-    if push:
+    if push and role_skip:
+        say(f"  {rc_branch} on {remote} is unknown (not asked) — skipping remote delete; only the cm role touches it.")
+    elif push:
         if remote_exists:
             say(f"Deleting {rc_branch} from {remote}...")
             git.step("push", remote, "--delete", rc_branch)
@@ -695,6 +753,7 @@ def cancel_rc(
         _reset_release_state(release_state, last_released)
         say("  release-state.md reset.")
         say(f"  Path: {release_state}")
+        retired = _retire_approval_gates(ctx, project, version, rc_branch, say, warn_raw)
         say(f"Switching to {main_branch}...")
         git.step("checkout", main_branch)
         if push:
@@ -708,8 +767,10 @@ def cancel_rc(
             say(f"  {main_branch} checked out locally; no pull (push_to_remote=false).")
     elif active == "none":
         say("  Active RC already none — skipping release-state.md reset (idempotent).")
+        retired = _retire_approval_gates(ctx, project, version, rc_branch, say, warn_raw)
     else:
         say(f"  Active RC is {active}, not {version} — release-state.md left unchanged (--force).")
+        retired = _retire_approval_gates(ctx, project, version, rc_branch, say, warn_raw)
 
     _archive_rc_record(ctx, project, version, say, warn_raw)
 
@@ -729,7 +790,24 @@ def cancel_rc(
     say("  Leaving the bundle live re-arms the discovery re-selection path.")
     say()
     say("You may now open a new RC with scripts/cm/open-rc.sh <version>.")
-    return CancelOutcome(rc_branch, "cancelled", tuple(pending), reset_release_state)
+    return CancelOutcome(rc_branch, "cancelled", tuple(pending), reset_release_state, retired)
+
+
+def _retire_approval_gates(
+    ctx: OpsContext, project: str, version: str, rc_branch: str, say: Callable[[str], None], warn: Writer
+) -> tuple[str, ...]:
+    """Retire *version*'s approval gates, narrating each; ``"<gate id> (<state>)"`` per gate retired.
+
+    Never fails the cancel: a README that cannot be written is one warning line.
+    """
+    retired, failures = retire_gates(str(ctx.tasks_dir(project)), version, rc_branch)
+    for gate_id, state in retired:
+        say(f"  Retired approval gate {gate_id} (State {state}): no later cut of {version} counts it.")
+    for failure in failures:
+        warn(f"  WARNING: {failure}; a later cut still counts it only if it is that cut's own gate.\n")
+    if not retired and not failures:
+        say(f"  No approval gate of {version} to retire.")
+    return tuple(f"{gate_id} ({state})" for gate_id, state in retired)
 
 
 def _last_released(release_state: pathlib.Path) -> str | None:

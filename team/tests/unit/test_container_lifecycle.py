@@ -17,7 +17,10 @@ one place the lifecycle scripts read the kanban container's state from:
     whose command line names the record's task or provider;
   * wake drivers -- wake-batch.sh, wake.sh and wake-now.sh processes in the
     container's table, which keep the container busy with no liveness
-    record at all.
+    record at all;
+  * the temp root -- mounted when a container mount sits at it or above
+    it, not mounted when none does, unknown when there is no container;
+    reported in the status block and JSON without changing the exit code.
 
 The contract is asserted at the module's functions; the command-line verbs
 the bash scripts call are asserted for their exit codes and output shape.
@@ -33,6 +36,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -45,6 +49,8 @@ from pgai_agent_kanban.container.lifecycle import (
     STATE_RUNNING,
     STATE_STOPPED,
     ContainerQueryError,
+    ContainerState,
+    Mount,
     Process,
     build_status_report,
     classify_query_failure,
@@ -57,11 +63,13 @@ from pgai_agent_kanban.container.lifecycle import (
     render_status_text,
     overwatch_sweep_processes,
     scheduler_processes,
+    temp_root_mount,
     wake_driver_processes,
 )
 from tests.fixtures.fake_container_engine import (
     FakeEngine,
     agent_process,
+    bind_mount,
     container,
     install_fake_crontab,
     scheduler_process,
@@ -237,6 +245,25 @@ def test_engine_failure_other_than_no_such_container_is_refused():
         parse_container_state("permission denied")
 
 
+def test_mounts_from_fake_engine_inspect_are_read_and_entries_without_a_destination_skipped(tmp_path, kanban_root):
+    scenario = {
+        "images": [_IMAGE],
+        "containers": {_NAME: container(mounts=[bind_mount("/srv/kanban"), bind_mount("/srv/tmp", "/data/tmp")])},
+    }
+    result = _inspect_via_fake(tmp_path, kanban_root, scenario)
+    assert result.returncode == 0, _diagnostic(result)
+    state = parse_container_state(result.stdout, name=_NAME, now=_NOW)
+    assert state.mounts == (
+        Mount(destination="/srv/kanban", source="/srv/kanban", type="bind"),
+        Mount(destination="/srv/tmp", source="/data/tmp", type="bind"),
+    )
+    assert "mounts" not in state.to_dict()
+
+    text = json.dumps([{"State": {"Status": "running"}, "Mounts": [{"Source": "/x"}, "junk", {"Destination": "/y"}]}])
+    assert parse_container_state(text, now=_NOW).mounts == (Mount(destination="/y"),)
+    assert parse_container_state(json.dumps([{"State": {"Status": "running"}}]), now=_NOW).mounts == ()
+
+
 def test_container_state_verb_exit_codes_follow_the_state(tmp_path, kanban_root):
     running = json.dumps(
         [{"State": {"Status": "running", "StartedAt": "2026-10-11T07:00:00Z"}, "Config": {"Image": _IMAGE}}]
@@ -268,13 +295,22 @@ def test_container_state_verb_exit_codes_follow_the_state(tmp_path, kanban_root)
 # ---------------------------------------------------------------------------
 
 
-def test_one_scheduler_counts_once_despite_its_tmux_and_shell_wrappers():
-    table = parse_process_table(
-        "      1 bash -l\n"
+_TEE_SESSION = 'python3 /k/scripts/pseudocron.py 2>&1 | { trap "" HUP; exec tee -a /k/logs/pseudocron.log; }; exit "${PIPESTATUS[0]}"'
+
+
+@pytest.mark.parametrize(
+    "wrappers",
+    [
         "     20 tmux new -d -s pseudocron python3 /k/scripts/pseudocron.py >> /k/logs/pseudocron.log 2>&1\n"
-        "     21 sh -c python3 /k/scripts/pseudocron.py >> /k/logs/pseudocron.log 2>&1\n"
-        "     22 python3 /k/scripts/pseudocron.py\n"
-    )
+        "     21 sh -c python3 /k/scripts/pseudocron.py >> /k/logs/pseudocron.log 2>&1\n",
+        f"     20 tmux new -d -s pseudocron bash -c {_TEE_SESSION}\n"
+        f"     21 bash -c {_TEE_SESSION}\n"
+        "     23 tee -a /k/logs/pseudocron.log\n",
+    ],
+    ids=["log-redirect", "tee-to-pane-and-log"],
+)
+def test_one_scheduler_counts_once_despite_its_tmux_and_shell_wrappers(wrappers):
+    table = parse_process_table("      1 bash -l\n" + wrappers + "     22 python3 /k/scripts/pseudocron.py\n")
     assert [p.pid for p in scheduler_processes(table)] == [22]
 
 
@@ -282,6 +318,37 @@ def test_two_schedulers_are_both_counted_and_no_scheduler_is_none():
     table = [Process(30, "/usr/bin/python3.12 -u /k/scripts/pseudocron.py"), Process(31, "/k/scripts/pseudocron.py")]
     assert [p.pid for p in scheduler_processes(table)] == [30, 31]
     assert scheduler_processes([Process(1, "bash -l"), Process(9, "tail -f /k/logs/pseudocron.log")]) == []
+
+
+_SPACE_ROOT = "/x/my kanban/root two"
+
+
+def test_scheduler_under_a_root_with_a_space_is_found_and_another_roots_is_not():
+    table = parse_process_table(
+        "      1 bash -l\n"
+        f"     20 tmux new -d -s pseudocron python3 {_SPACE_ROOT}/scripts/pseudocron.py\n"
+        f"     21 sh -c python3 {_SPACE_ROOT}/scripts/pseudocron.py >> {_SPACE_ROOT}/logs/pseudocron.log 2>&1\n"
+        f"     44 python3 {_SPACE_ROOT}/scripts/pseudocron.py\n"
+        f"     45 {_SPACE_ROOT}/scripts/pseudocron.py\n"
+        "     46 python3 /x/other/scripts/pseudocron.py\n"
+        "     47 python3 /x/my kanban/root three/scripts/pseudocron.py\n"
+        f"     48 tail -f {_SPACE_ROOT}/scripts/pseudocron.py\n"
+    )
+    assert [p.pid for p in scheduler_processes(table, _SPACE_ROOT)] == [44, 45]
+    assert [p.pid for p in scheduler_processes(table, _SPACE_ROOT + "/")] == [44, 45]
+    # Another root's scheduler is not this root's.
+    assert [p.pid for p in scheduler_processes(table, "/x/other")] == [46]
+    # A relative path is the root's own: pseudocron runs from the root.
+    assert [p.pid for p in scheduler_processes([Process(9, "python3 scripts/pseudocron.py")], "/k")] == [9]
+
+
+def test_scheduler_verb_reads_a_root_with_a_space(tmp_path):
+    root = tmp_path / "my kanban" / "root two"
+    root.mkdir(parents=True)
+    table = f"  1 bash -l\n 44 python3 {root}/scripts/pseudocron.py\n 46 python3 /x/other/scripts/pseudocron.py\n"
+    result = _lifecycle_cli(tmp_path, root, "scheduler", "--kanban-root", str(root), input_text=table)
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout.splitlines() == ["scheduler=yes", "pids=44"], _diagnostic(result)
 
 
 def test_process_table_skips_header_and_noise_lines():
@@ -380,9 +447,9 @@ def test_heartbeat_verb_defaults_to_the_environment_kanban_root(tmp_path, kanban
 @pytest.mark.parametrize("unset_value", [None, ""])
 def test_root_needing_verbs_without_a_kanban_root_are_usage_errors(tmp_path, kanban_root, unset_value):
     env = _env(tmp_path, kanban_root)
-    del env["PGAI_AGENT_KANBAN_ROOT_PATH"]
+    del env["PGAI_AGENT_KANBAN_ROOT_PATH"], env["KANBAN_ROOT"]
     if unset_value is not None:
-        env["PGAI_AGENT_KANBAN_ROOT_PATH"] = unset_value
+        env["PGAI_AGENT_KANBAN_ROOT_PATH"] = env["KANBAN_ROOT"] = unset_value
     for verb, message in (
         ("heartbeat", "heartbeat needs --log or --kanban-root (or PGAI_AGENT_KANBAN_ROOT_PATH set)"),
         ("sessions", "sessions needs --kanban-root (or PGAI_AGENT_KANBAN_ROOT_PATH set)"),
@@ -411,7 +478,7 @@ def test_shipped_template_wake_lines_are_detected(template):
     expected = [
         line.strip()
         for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#") and "/scripts/wake-batch.sh " in line
+        if line.strip() and not line.lstrip().startswith("#") and re.search(r"/scripts/wake-batch\.sh[\"' ]", line)
     ]
     assert expected, f"{template} carries no wake-batch.sh job line to detect"
     assert crontab_wake_lines(text) == expected
@@ -451,7 +518,7 @@ def test_crontab_verb_prints_wake_lines_and_exits_zero_only_when_present(tmp_pat
         tmp_path, kanban_root, "crontab-wake-lines", input_text=_template_crontab("crontab-small.example")
     )
     assert result.returncode == 0, _diagnostic(result)
-    assert all("/scripts/wake-batch.sh " in line for line in result.stdout.splitlines()), _diagnostic(result)
+    assert all('/scripts/wake-batch.sh"' in line for line in result.stdout.splitlines()), _diagnostic(result)
 
     result = _lifecycle_cli(tmp_path, kanban_root, "crontab-wake-lines", input_text="# nothing here\n")
     assert result.returncode == 3, _diagnostic(result)
@@ -570,6 +637,24 @@ def test_wake_script_processes_are_drivers(args, script):
 )
 def test_processes_that_only_mention_a_wake_script_are_not_drivers(args):
     assert wake_driver_processes([Process(60, args)]) == []
+
+
+def test_wake_drivers_and_sweeps_under_a_root_with_a_space_are_found_by_absolute_path():
+    table = [
+        Process(50, f"bash {_SPACE_ROOT}/scripts/wake-batch.sh --agent=coder --sleep=0"),
+        Process(51, f"{_SPACE_ROOT}/scripts/wake-now.sh --all"),
+        Process(52, "bash scripts/wake.sh --agent=pm"),
+        Process(53, "bash /x/other/scripts/wake.sh --agent=pm"),
+        Process(54, f"vim {_SPACE_ROOT}/scripts/wake-batch.sh"),
+        Process(60, f"bash {_SPACE_ROOT}/scripts/overwatch-sweep.sh --only block-triage"),
+    ]
+    assert [(d.pid, d.script) for d in wake_driver_processes(table, _SPACE_ROOT)] == [
+        (50, "wake-batch.sh"),
+        (51, "wake-now.sh"),
+        (52, "wake.sh"),
+    ]
+    sweeps = overwatch_sweep_processes(table, _SPACE_ROOT)
+    assert sweeps == [lifecycle.OverwatchSweep(pid=60, script="overwatch-sweep.sh")]
 
 
 def test_a_batch_and_the_wake_it_started_count_as_two_drivers_in_pid_order():
@@ -780,6 +865,48 @@ def test_fake_engine_forced_failure_answers_before_doing_anything(tmp_path, kanb
         classify_query_failure(result.stderr, result.returncode)
 
 
+_LISTING = "{{.Repository}}|{{.Tag}}|{{.ID}}"
+
+
+def test_fake_engine_build_adds_its_tags_as_one_image_and_tag_points_another_at_it(tmp_path, kanban_root):
+    engine = FakeEngine(tmp_path / "engine", scenario={"images": [_IMAGE]})
+    tags = ["-t", "pgai-kanban:rocky9", "-t", "pgai-kanban:dev"]
+    build = _engine_call(engine, tmp_path, kanban_root, "build", "-f", "/r/docker/rocky9/Dockerfile", *tags, "/r")
+    assert build.returncode == 0, _diagnostic(build)
+    tag = _engine_call(engine, tmp_path, kanban_root, "tag", "pgai-kanban:rocky9", "pgai-kanban:latest")
+    assert tag.returncode == 0, _diagnostic(tag)
+
+    listing = _engine_call(engine, tmp_path, kanban_root, "images", "--format", _LISTING)
+    rows = dict(line.rsplit("|", 1) for line in listing.stdout.splitlines())
+    assert rows["pgai-kanban|rocky9"] == rows["pgai-kanban|dev"] == rows["pgai-kanban|latest"], listing.stdout
+    plain = _engine_call(engine, tmp_path, kanban_root, "images")
+    assert plain.stdout.splitlines() == [_IMAGE, "pgai-kanban:rocky9", "pgai-kanban:dev"], plain.stdout
+
+    missing = _engine_call(engine, tmp_path, kanban_root, "tag", "pgai-kanban:nosuch", "pgai-kanban:latest")
+    assert missing.returncode == 1 and "No such image" in missing.stderr, _diagnostic(missing)
+
+
+def test_fake_engine_fails_only_the_builds_of_the_flavors_its_scenario_names(tmp_path, kanban_root):
+    engine = FakeEngine(tmp_path / "engine", scenario={"build_failures": ["rocky9"]})
+    failed = _engine_call(engine, tmp_path, kanban_root, "build", "-f", "/r/docker/rocky9/Dockerfile", "-t", "x:r", ".")
+    built = _engine_call(engine, tmp_path, kanban_root, "build", "-f", "/r/docker/debian/Dockerfile", "-t", "x:d", ".")
+
+    assert failed.returncode == 1 and "rocky9" in failed.stderr, _diagnostic(failed)
+    assert built.returncode == 0, _diagnostic(built)
+    assert engine.scenario()["images"] == ["x:d"]
+
+
+def test_fake_engine_image_rm_and_reference_filter(tmp_path, kanban_root):
+    engine = FakeEngine(tmp_path / "engine", scenario={"images": ["matrix-a:1", "matrix-b:1", "other:1"]})
+    filter_argv = ["images", "--filter", "reference=matrix-*", "--format", _LISTING]
+    filtered = _engine_call(engine, tmp_path, kanban_root, *filter_argv)
+    assert [line.split("|")[0] for line in filtered.stdout.splitlines()] == ["matrix-a", "matrix-b"], filtered.stdout
+
+    assert _engine_call(engine, tmp_path, kanban_root, "image", "rm", "--force", "matrix-a:1", "gone:1").returncode == 0
+    assert _engine_call(engine, tmp_path, kanban_root, "rmi", "gone:1").returncode == 1
+    assert engine.scenario()["images"] == ["matrix-b:1", "other:1"]
+
+
 # ---------------------------------------------------------------------------
 # Status report
 # ---------------------------------------------------------------------------
@@ -871,4 +998,103 @@ def test_status_verb_exit_code_per_state_from_fake_engine(
     data = json.loads(result.stdout)
     assert data["container"]["state"] == expected_state, _diagnostic(result)
     assert data["exit_code"] == expected_exit
-    assert set(data) >= {"container", "scheduler", "heartbeat", "agent_sessions", "host_crontab", "errors"}
+    assert set(data) >= {"container", "scheduler", "heartbeat", "agent_sessions", "host_crontab", "temp_root", "errors"}
+    assert data["temp_root"]["path"] == str(tmp_path / "tmp")
+    assert data["temp_root"]["mounted"] is (None if expected_state == "absent" else False), data["temp_root"]
+
+
+# ---------------------------------------------------------------------------
+# Temp root
+# ---------------------------------------------------------------------------
+
+_TEMP = "/srv/pgai_kanban_tmp"
+
+
+def _with_mounts(*mounts: Mount, state: str = STATE_RUNNING) -> ContainerState:
+    return ContainerState(name=_NAME, state=state, mounts=tuple(mounts))
+
+
+@pytest.mark.parametrize(
+    "mounts, mounted, destination, text",
+    [
+        ((Mount(_TEMP, _TEMP, "bind"),), True, _TEMP, f"{_TEMP} (mounted)"),
+        ((Mount(_TEMP, "/data/tmp", "bind"),), True, _TEMP, f"{_TEMP} (mounted from /data/tmp)"),
+        ((Mount("/srv", "/srv", "bind"),), True, "/srv", f"{_TEMP} (mounted, under the mount at /srv)"),
+        ((Mount("/srv", "/srv"), Mount(_TEMP + "/", _TEMP)), True, _TEMP + "/", f"{_TEMP} (mounted)"),
+        ((), False, None, f"{_TEMP} (not mounted: on the container's own layer)"),
+        ((Mount("/srv/pgai"), Mount("/home/op")), False, None, f"{_TEMP} (not mounted: on the container's own layer)"),
+        ((Mount("/", "/"),), False, None, f"{_TEMP} (not mounted: on the container's own layer)"),
+    ],
+    ids=["same-path", "other-source", "under-parent", "exact-beats-parent", "none", "unrelated", "slash"],
+)
+def test_temp_root_mount_reads_the_container_mounts(mounts, mounted, destination, text):
+    found = temp_root_mount(_TEMP, _with_mounts(*mounts))
+    assert found.path == _TEMP and found.mounted is mounted
+    assert found.mount_destination == destination
+    assert found.describe() == text
+
+
+def test_temp_root_through_a_symlink_matches_the_mount_of_its_target(tmp_path):
+    target = tmp_path / "real_tmp"
+    target.mkdir()
+    link = tmp_path / "link_tmp"
+    link.symlink_to(target)
+    found = temp_root_mount(str(link), _with_mounts(Mount(str(target.resolve()), str(target.resolve()), "bind")))
+    assert found.mounted is True and found.describe() == f"{link} (mounted)"
+
+
+def test_temp_root_of_a_stopped_container_is_read_and_of_an_absent_one_is_unknown():
+    stopped = temp_root_mount(_TEMP, _with_mounts(Mount(_TEMP, _TEMP), state=STATE_STOPPED))
+    assert stopped.mounted is True
+    absent = temp_root_mount(_TEMP, ContainerState(name=_NAME, state=STATE_ABSENT))
+    assert absent.mounted is None and absent.describe() == f"{_TEMP} (mount unknown: no container)"
+    assert absent.to_dict() == {
+        "path": _TEMP,
+        "mounted": None,
+        "mount_type": None,
+        "mount_source": None,
+        "mount_destination": None,
+    }
+
+
+@pytest.mark.parametrize("mounted", [True, False], ids=["mounted", "not-mounted"])
+def test_status_report_carries_the_temp_root_without_an_error_or_a_new_exit_code(kanban_root, mounted):
+    mounts = (Mount(_TEMP, _TEMP, "bind"),) if mounted else ()
+    table = [Process(1, "bash -l"), Process(40, "python3 /k/scripts/pseudocron.py")]
+    report = build_status_report(
+        _with_mounts(*mounts), processes=table, kanban_root=kanban_root, now=_NOW, temp_root=_TEMP
+    )
+    assert report.exit_code == 0 and report.errors == ()
+    assert report.to_dict()["temp_root"] == {
+        "path": _TEMP,
+        "mounted": mounted,
+        "mount_type": "bind" if mounted else None,
+        "mount_source": _TEMP if mounted else None,
+        "mount_destination": _TEMP if mounted else None,
+    }
+    lines = render_status_text(report).splitlines()
+    expected = "(mounted)" if mounted else "(not mounted: on the container's own layer)"
+    assert f"temp root:       {_TEMP} {expected}" in lines, lines
+    assert not any(line.startswith("ERROR:") for line in lines), lines
+
+
+def test_status_report_resolves_the_temp_root_from_the_kanban_root(kanban_root, monkeypatch):
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_TEMP_DIR", raising=False)
+    monkeypatch.delenv("PGAI_TEST_TEMP_PARENT", raising=False)
+    (kanban_root / "kanban.cfg").write_text("[paths]\ntmp_root = /srv/scratch\n", encoding="utf-8")
+    report = build_status_report(ContainerState(name=_NAME, state=STATE_ABSENT), kanban_root=kanban_root, now=_NOW)
+    assert report.temp_root.path == "/srv/scratch/pgai_kanban_tmp" and report.temp_root.mounted is None
+    assert report.exit_code == 3
+
+
+def test_status_verb_reports_the_environment_temp_root_and_its_mount(tmp_path, kanban_root):
+    temp = tmp_path / "tmp"
+    inspect_file = tmp_path / "inspect.json"
+    inspect_file.write_text(
+        json.dumps([{"State": {"Status": "exited"}, "Mounts": [bind_mount(temp)]}]), encoding="utf-8"
+    )
+    result = _lifecycle_cli(
+        tmp_path, kanban_root, "status", "--name", _NAME, "--kanban-root", str(kanban_root), "--input", str(inspect_file)
+    )
+    assert result.returncode == 3, _diagnostic(result)
+    assert f"temp root:       {temp} (mounted)" in result.stdout.splitlines(), _diagnostic(result)

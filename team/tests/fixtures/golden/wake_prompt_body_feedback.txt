@@ -1,0 +1,37 @@
+Use the coder subagent to process the kanban task at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body.
+
+The task ID is CODER-20260101-001-prompt-body. The kanban root is <TMP>/kanban.
+
+Before starting, read the governance stack: <TMP>/kanban/DIRECTIVES.md, <TMP>/kanban/OVERVIEW.md, <TMP>/kanban/SOP-core.md, <TMP>/kanban/README.md, and your role file at <TMP>/kanban/roles/CODER.md, then your project README at <TMP>/kanban/projects/sample/README.md. The role file is your procedure.
+
+Read the task README at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/README.md for the assignment. Read the status at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md to see what earlier sessions left: its ## Summary keeps the last session's notes, with any [wake] requeue notes below them. The wake set it to WORKING before starting you, so the state alone does not mean resume: treat this as a resume only if <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log, <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts or the feature branch shows earlier work, otherwise as a fresh start, and replace any placeholder status fields before beginning. Do the work: source changes go in your working directory (the worktree named below, when there is one), and reports, notes and other task deliverables go in <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts. Update <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md with the final state when done.
+
+IMPORTANT: The working directory for this task is the isolated git worktree at <TMP>/worktree (not the path listed in the task README's ## Working Directory field, and whatever its ## Git Repo field says — 'none' there means no remote, not no git). All source-tree edits must happen inside <TMP>/worktree. The feature branch ai_feature/CODER-20260101-001-prompt-body is already checked out there; merge it --no-ff into the source branch and delete it with -d before you set DONE.
+Code graph: (fixed test paragraph)
+Scratch/diagnostic output goes under <TMP>/kanban/scratch/sample — never bare /tmp (SOP: Temporary File Convention).
+
+You are running autonomously. No human is reviewing your output in real time. Your terminal states are exactly: DONE (work shipped), BLOCKED (specific named obstacle), or WONT-DO (cancelled). There is no third state for "I want a human to look at this." If you find yourself reaching for one, either name a concrete obstacle and BLOCK, or finish the work and document any concerns in the status Summary while marking DONE.
+
+Role reminder: you are CODER.
+
+## Documentation Feedback (documentation-feedback mode)
+
+In addition to your normal work, write <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts/task-notes.md as you work: short feedback on the documents for this task. The operator reads it to improve the role files and task READMEs. Write plain facts about the documents, in these four sections; an empty section is a valid answer.
+
+### 1. The task
+
+What the task README and role file asked for, in one or two lines, and any place the written scope was ambiguous.
+
+### 2. Documents used
+
+Each file you read for the task, and whether it held what you needed.
+
+### 3. Gaps
+
+Each place the documents did not say what to do, and what was assumed in its place, stated as a fact about the documents: "The README does not say which branch the fix lands on; assumed the RC branch."
+
+### 4. Unclear or wrong text
+
+Text that was unclear, contradictory or wrong, by file and section; and text that was clear and should be kept.
+
+This file does not affect task state or your task outcome. Do not suggest turning the role files' principles into step-by-step procedures.

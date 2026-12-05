@@ -20,6 +20,9 @@ within a project, while different projects run concurrently:
      registry gets one line and no batch.
   5. The script's usage comment and --help say firings of one agent never
      overlap within a project while different projects run concurrently.
+  6. A TERM sent to the firing while its loop is still starting batches
+     reaches the batch already started, which ends; the firing starts no
+     further batch and exits with that batch's status.
 
 Every run copies wake-batch.sh, scripts/lib/ and config/default_palette.txt
 into a throwaway install whose wake/claude.sh is a stub, under a sandbox
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import datetime
 import pathlib
+import re
 import shutil
 import subprocess
 import time
@@ -335,5 +339,65 @@ def test_an_empty_registry_starts_no_batch(install) -> None:
     result = _fire(install, "--agent=coder")
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "wake-batch(coder): no registered, enabled project in " in result.stdout
+    assert re.search(
+        r'^\[[^]]+\] wake-batch\(coder\): done: completed=0 reason="no registered, enabled project in [^"]*; '
+        r'nothing to wake"$',
+        result.stdout,
+        re.MULTILINE,
+    ), result.stdout
     assert not (install["root"] / "stub-ran").exists()
+
+
+# A provider wake stub that runs until TERM (bounded), recording the signal.
+_SIGNAL_STUB_WAKE = """#!/usr/bin/env bash
+trap 'echo "TERM ${PGAI_WAKE_BATCH_PROJECT:-}" >> "$PGAI_AGENT_KANBAN_ROOT_PATH/stub-signalled"; exit 143' TERM
+echo "$$ ${PGAI_WAKE_BATCH_PROJECT:-}" >> "$PGAI_AGENT_KANBAN_ROOT_PATH/stub-projects"
+for _ in $(seq 1 400); do sleep 0.05; done
+echo "ended unsignalled" >> "$PGAI_AGENT_KANBAN_ROOT_PATH/stub-signalled"
+exit 0
+"""
+
+# Appended to the installed lib/projects.sh: the enabled check for project
+# beta holds the firing's loop (bounded) until the test lets it go, so the
+# TERM lands while alpha's batch runs and beta's is not yet started.
+_SLOW_ENABLED_CHECK = """
+projects_cfg_enabled() {
+    if [[ "$1" == beta ]]; then
+        touch "$PGAI_AGENT_KANBAN_ROOT_PATH/loop-at-beta"
+        for _ in $(seq 1 200); do [[ -e "$PGAI_AGENT_KANBAN_ROOT_PATH/loop-go" ]] && break; sleep 0.05; done
+    fi
+    return 0
+}
+"""
+
+
+def test_a_term_while_batches_are_starting_reaches_the_batch_already_started(install) -> None:
+    root = install["root"]
+    _register(root, "alpha", "beta")
+    stub = install["script"].parent / "wake" / "claude.sh"
+    stub.write_text(_SIGNAL_STUB_WAKE, encoding="utf-8")
+    with (install["script"].parent / "lib" / "projects.sh").open("a", encoding="utf-8") as lib:
+        lib.write(_SLOW_ENABLED_CHECK)
+
+    firing = subprocess.Popen(
+        ["bash", str(install["script"]), "--agent=coder"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_env(install),
+        cwd=str(install["tmp"]),
+    )
+    signalled = root / "stub-signalled"
+    try:
+        _wait_for(lambda: [p for _, p in _ran_projects(install)] == ["alpha"], "alpha's batch to start")
+        _wait_for((root / "loop-at-beta").exists, "the loop to reach beta")
+        firing.terminate()
+        _wait_for(signalled.exists, "alpha's batch to record a signal")
+    finally:
+        (root / "loop-go").touch()
+        out, err = firing.communicate(timeout=30)
+
+    assert signalled.read_text(encoding="utf-8").splitlines() == ["TERM alpha"], out + err
+    assert [p for _, p in _ran_projects(install)] == ["alpha"], out + err
+    assert "wake-batch(coder): signalled while starting batches; starting no batch for project beta" in out, out + err
+    assert firing.returncode == 143, out + err

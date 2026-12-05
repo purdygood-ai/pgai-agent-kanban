@@ -41,10 +41,21 @@ Coverage:
      when absent, never overwrite an existing one (a second create or add,
      and refresh_seeded_templates, leave an edited README byte-unchanged),
      a dry run writes none, a missing template only warns, and the create
-     output tells the operator to fill it in. Whenever create_project seeds
+     output tells the operator to fill it in. Whenever either verb seeds the
+     README it prints one line pointing at docs/OPERATIONS.md "The project
+     README" (a heading the test checks exists), and never otherwise; every
+     project.cfg either verb writes starts with [project] verify_project =
+     true, and an existing one is left as it is. Whenever create_project seeds
      the README it also writes projects/<name>/.readme-template.md, a byte
      copy of the same template (for every workflow type); its dry run lists
      that copy, and a README it does not seed gets no snapshot.
+  8. The deep-verify hook example: templates/project/hooks/deep-verify.sh.example
+     is the same text as the worked hook in docs/OPERATIONS.md "Writing one",
+     passes bash -n, and run against a scratch tree of the imaginary project
+     prints no fail line when clean and exactly one per seeded failure.
+     create_project seeds it, byte-identical and not executable, as
+     projects/<name>/hooks/deep-verify.sh.example for every workflow type;
+     its dry run lists the copy, and a missing template only warns.
 
 Every board is a throwaway directory under tmp_path; every CLI run gets an
 explicit, minimal environment (build_scrubbed_env).
@@ -72,7 +83,9 @@ from pgai_agent_kanban.lib.palette import load_default_palette  # noqa: E402
 from pgai_agent_kanban.ops import projects as ops_projects  # noqa: E402
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.ops.errors import IoError, OpsError  # noqa: E402
+from pgai_agent_kanban.overwatch import inbox  # noqa: E402
 from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command  # noqa: E402
+from tests.fixtures.binary_guard import require_binary  # noqa: E402
 from tests.fixtures.golden_board import build_synthetic_board  # noqa: E402
 from tests.fixtures.route_cli_parity import assert_route_cli_parity, build_api_client  # noqa: E402
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env  # noqa: E402
@@ -652,9 +665,10 @@ def test_an_active_rc_field_that_does_not_validate_is_refused(tmp_path, force):
     assert (root / "projects" / "old").is_dir()
 
 
-def test_an_active_rc_of_none_lets_force_delete_the_project(tmp_path, capsys):
+def test_an_active_rc_of_none_lets_force_delete_the_project(tmp_path, capsys, monkeypatch):
     root = tmp_path / "root"
     _seed(root, {"projects/old/release-state.md": _RS_NONE, "projects.cfg": _INI_CFG})
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(root / "tmp"))
 
     outcome = ops_projects.remove_project(_ctx(root), "old", force=True)
 
@@ -674,6 +688,176 @@ def test_unregister_only_needs_no_force_and_keeps_the_directory(tmp_path, capsys
     assert (root / "projects" / "old" / "x.md").is_file()
     assert (root / "projects.cfg").read_text(encoding="utf-8") == "# registry\n[project:two]\npriority = 4\n"
     assert "  - directory will be left in place:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected"),
+    [
+        (
+            "[project:alpha]\npriority=1\n\n# about alpha-two\n[project:alpha-two]\npriority=2\n",
+            "# about alpha-two\n[project:alpha-two]\npriority=2\n",
+        ),
+        (
+            "[project:alpha]\npriority=1\n# inside alpha\ndashboard_color=#378ADD\n\n# about beta\n\n[project:beta]\n",
+            "# about beta\n\n[project:beta]\n",
+        ),
+        (
+            "[project:beta]\npriority=2\n[project:alpha]\npriority=1\n# left at the end\n",
+            "[project:beta]\npriority=2\n# left at the end\n",
+        ),
+    ],
+    ids=["comment-above-next", "comment-inside-goes", "comment-at-end"],
+)
+def test_removal_ends_the_block_at_the_project_s_last_key_line(tmp_path, capsys, cfg, expected):
+    root = tmp_path / "root"
+    _seed(root, {"projects/alpha/x.md": "x\n", "projects.cfg": cfg})
+
+    ops_projects.remove_project(_ctx(root), "alpha")
+
+    assert (root / "projects.cfg").read_text(encoding="utf-8") == expected
+
+
+_OWN_TASK, _SHARED_TASK, _OTHER_TASK = (
+    "CODER-20260101-001-own",
+    "CODER-20260101-002-shared",
+    "CODER-20260101-003-other",
+)
+
+#: What the kanban keeps for project "old" outside projects/old/, relative to the root.
+_OLD_LEFTOVERS = (
+    "locks/lock-starvation/old",
+    f"locks/task-liveness/{_OWN_TASK}.record",
+    "locks/wake-batch-coder-old.record",
+    "locks/wake-batch-coder-x-old.record",
+    "locks/wake-batch-pm-old.lock",
+    "tmp/projects/old",
+)
+
+#: Pieces of other projects, and the locks remove-project never touches.
+_KEPT = (
+    "locks/lock-starvation/two/coder.state",
+    f"locks/task-liveness/{_SHARED_TASK}.record",
+    f"locks/task-liveness/{_OTHER_TASK}.record",
+    "locks/wake-batch-coder-two.record",
+    "locks/wake-batch-pm-two.lock",
+    "locks/wake-batch-tester-x-old.record",
+    "locks/repo-wake-old.lock",
+    "projects/two/locks/operator-inbox-two.lock",
+    "tmp/projects/two/keep.txt",
+)
+
+
+def _seed_leftovers(root: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Project "old" with its temp subtree and locks/ records beside project "two"'s."""
+
+    def batch(agent: str, project: str, family: str = "wake-batch") -> str:
+        return f"holder=wake-batch\npid=1\nop={family}:{agent}:{project}\ntask=none\n"
+
+    _seed(
+        root,
+        {
+            "projects.cfg": _INI_CFG,
+            f"projects/old/tasks/{_OWN_TASK}/status.md": "x\n",
+            f"projects/old/tasks/{_SHARED_TASK}/status.md": "x\n",
+            f"projects/two/tasks/{_SHARED_TASK}/status.md": "x\n",
+            "tmp/projects/old/worktrees/w/file.txt": "x\n",
+            "tmp/projects/two/keep.txt": "x\n",
+            "locks/wake-batch-coder-old.record": batch("coder", "old"),
+            "locks/wake-batch-coder-x-old.record": batch("coder-x", "old"),
+            "locks/wake-batch-tester-x-old.record": batch("tester", "x-old"),
+            "locks/wake-batch-coder-two.record": batch("coder", "two"),
+            # A guard step lock its batch never released (it died holding it).
+            "locks/wake-batch-pm-old.lock": batch("pm", "old", "wake-batch-guard"),
+            "locks/wake-batch-pm-two.lock": batch("pm", "two", "wake-batch-guard"),
+            "locks/repo-wake-old.lock": "holder=wake\n",
+            # Each project's operator inbox lock, left by a writer that died holding it.
+            "projects/old/locks/operator-inbox-old.lock": "holder=operator-inbox\n",
+            "projects/two/locks/operator-inbox-two.lock": "holder=operator-inbox\n",
+            "locks/lock-starvation/old/coder.state": "deferrals=1\n",
+            "locks/lock-starvation/two/coder.state": "deferrals=1\n",
+            **{f"locks/task-liveness/{t}.record": f"task={t}\n" for t in (_OWN_TASK, _SHARED_TASK, _OTHER_TASK)},
+        },
+    )
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(root / "tmp"))
+
+
+def test_force_also_deletes_the_projects_temp_subtree_and_locks_records(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "root"
+    _seed_leftovers(root, monkeypatch)
+
+    inbox_lock = inbox.inbox_lock_path(_ctx(root), "old")
+    assert inbox_lock.is_file()
+
+    outcome = ops_projects.remove_project(_ctx(root), "old", force=True)
+
+    assert outcome.deleted
+    # The inbox lock lives inside the project directory, so it goes with it.
+    assert inbox_lock.is_relative_to(root / "projects" / "old") and not inbox_lock.exists()
+    out = capsys.readouterr().out
+    for rel in _OLD_LEFTOVERS:
+        assert not (root / rel).exists(), rel
+        assert f"  + deleted: {root}/{rel}\n" in out, out
+    for rel in _KEPT:
+        assert (root / rel).exists(), rel
+
+
+def test_a_forced_removal_with_no_temp_override_deletes_only_the_sessions_pytest_temp_subtree(tmp_path):
+    # The conftest points the temp root at pytest's own temp directory, not
+    # the live one the runner exported: a forced removal of a test's fixture
+    # project never reaches the live temp root.
+    test_temp = pathlib.Path(os.environ["PGAI_AGENT_KANBAN_TEMP_DIR"])
+    assert test_temp == tmp_path.parent, test_temp
+    root = tmp_path / "root"
+    _seed(root, {"projects/old/release-state.md": _RS_NONE, "projects.cfg": _INI_CFG})
+    (test_temp / "projects" / "old").mkdir(parents=True)
+    (test_temp / "projects" / "old" / "marker").write_text("x\n", encoding="utf-8")
+
+    outcome = ops_projects.remove_project(_ctx(root), "old", force=True)
+
+    assert outcome.deleted
+    assert not (test_temp / "projects" / "old").exists()
+
+
+def test_dry_run_with_force_lists_the_leftovers_and_deletes_nothing(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "root"
+    _seed_leftovers(root, monkeypatch)
+
+    ops_projects.remove_project(_ctx(root), "old", force=True, dry_run=True)
+
+    out = capsys.readouterr().out
+    for rel in _OLD_LEFTOVERS:
+        assert f"  - will DELETE: {root}/{rel}\n" in out, out
+        assert (root / rel).exists(), rel
+    assert "repo-wake-old.lock" not in out
+
+
+def test_without_force_no_leftover_is_listed_or_deleted(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "root"
+    _seed_leftovers(root, monkeypatch)
+
+    ops_projects.remove_project(_ctx(root), "old")
+
+    assert "locks/" not in capsys.readouterr().out
+    for rel in _OLD_LEFTOVERS + _KEPT:
+        assert (root / rel).exists(), rel
+
+
+def test_a_leftover_that_cannot_be_deleted_is_a_warning_and_the_rest_go(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "root"
+    _seed_leftovers(root, monkeypatch)
+    locked_parent = root / "tmp" / "projects"
+    locked_parent.chmod(0o500)
+    try:
+        outcome = ops_projects.remove_project(_ctx(root), "old", force=True)
+    finally:
+        locked_parent.chmod(0o700)
+
+    assert outcome.deleted and not (root / "projects" / "old").exists()
+    assert f"WARNING: cannot delete {root}/tmp/projects/old" in capsys.readouterr().err
+    assert (root / "tmp" / "projects" / "old").exists()
+    for rel in _OLD_LEFTOVERS:
+        if not rel.startswith("tmp/"):
+            assert not (root / rel).exists(), rel
 
 
 # ---------------------------------------------------------------------------
@@ -957,6 +1141,90 @@ def test_the_create_output_tells_the_operator_to_fill_in_the_project_readme(tmp_
     assert f"     $EDITOR {root}/projects/alpha/README.md" in steps
 
 
+_GUIDE_HEADING = "The project README"
+
+
+def _guide_pointer(root: pathlib.Path) -> str:
+    return f'     What each field controls and what to write: {root}/docs/OPERATIONS.md, "{_GUIDE_HEADING}"'
+
+
+def test_the_readme_guide_the_setup_verbs_point_at_is_a_heading_in_operations_md():
+    operations = _TEAM_DIR.parent / "docs" / "OPERATIONS.md"
+    headings = [line.rstrip() for line in operations.read_text(encoding="utf-8").splitlines()]
+    assert f"## {_GUIDE_HEADING}" in headings
+
+
+@pytest.mark.parametrize(
+    ("files", "script", "pointers"),
+    [
+        ({}, "create-project.sh", 1),
+        ({"projects/zed/": _DIR}, "add-project.sh", 1),
+        ({"projects/zed/README.md": "# Project: zed\n\nOur own rules.\n"}, "add-project.sh", 0),
+    ],
+    ids=["create", "add-seeds-readme", "add-keeps-readme"],
+)
+def test_the_setup_verbs_point_at_the_readme_guide_only_when_they_seed_a_readme(tmp_path, files, script, pointers):
+    root = tmp_path / "root"
+    _seed(root, files)
+
+    run = _run(tmp_path, root, script, ["--project", "zed"])
+
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines().count(_guide_pointer(root)) == pointers, run.stdout
+    assert run.stdout.count("docs/OPERATIONS.md") == pointers
+
+
+def test_the_create_output_points_at_the_guide_right_after_the_readme_step(tmp_path, capsys):
+    root = tmp_path / "root"
+    _seed(root, {})
+
+    ops_projects.create_project(_ctx(root), "alpha", scripts_dir=_SCRIPTS)
+
+    lines = capsys.readouterr().out.splitlines()
+    editor = lines.index(f"     $EDITOR {root}/projects/alpha/README.md")
+    assert lines[editor + 1] == _guide_pointer(root)
+    assert lines[editor + 2].startswith("  3. ")
+
+
+def _project_section_values(cfg: pathlib.Path) -> dict[str, str]:
+    """Active ``key = value`` lines under [project] in *cfg*."""
+    values: dict[str, str] = {}
+    section = ""
+    for line in cfg.read_text(encoding="utf-8").splitlines():
+        header = re.match(r"^\s*\[\s*([^\]]+?)\s*\]\s*$", line)
+        if header:
+            section = header.group(1)
+        elif section == "project" and not line.lstrip().startswith(("#", ";")) and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+@pytest.mark.parametrize(
+    ("files", "script"),
+    [({}, "create-project.sh"), ({"projects/zed/": _DIR}, "add-project.sh")],
+    ids=["create", "add-without-project-cfg"],
+)
+def test_a_new_project_cfg_starts_with_verify_project_true(tmp_path, files, script):
+    root = tmp_path / "root"
+    _seed(root, files)
+
+    run = _run(tmp_path, root, script, ["--project", "zed"])
+
+    assert run.returncode == 0, run.stderr
+    assert _project_section_values(root / "projects" / "zed" / "project.cfg")["verify_project"] == "true"
+    assert ("project", "verify_project") in ops_projects.PROJECT_CFG_KEYS
+
+
+def test_add_project_leaves_an_existing_project_cfg_without_verify_project_unchanged(tmp_path):
+    root = tmp_path / "root"
+    _seed(root, {"projects/two/": _DIR, "projects/two/project.cfg": _TWO_CFG})
+
+    ops_projects.add_project(_ctx(root), "two", scripts_dir=_SCRIPTS)
+
+    assert (root / "projects" / "two" / "project.cfg").read_text(encoding="utf-8") == _TWO_CFG
+
+
 @pytest.mark.parametrize(
     ("git_remote", "named"),
     [("upstream", "upstream"), (None, "origin"), ("", "origin")],
@@ -974,6 +1242,99 @@ def test_the_create_output_names_the_remote_the_base_branches_go_to(tmp_path, ca
     step3 = next(line for line in steps if line.strip().startswith("3. "))
     assert step3 == f"  3. Push the chain's base branches to {named} (run once, before first release):"
     assert steps[steps.index(step3) + 1] == "     init-project-git-repo.sh --project alpha"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "edit_step"),
+    [
+        ({}, "  1. Edit project.cfg to set dev_tree_path and git_repo_url:"),
+        ({"dev_tree": "/srv/alpha"}, "  1. Edit project.cfg to set git_repo_url:"),
+        ({"git_repo": "git@example.com:org/alpha.git"}, "  1. Edit project.cfg to set dev_tree_path:"),
+        ({"dev_tree": "/srv/alpha", "git_repo": "git@example.com:org/alpha.git"}, None),
+    ],
+    ids=["neither", "dev-tree-only", "git-repo-only", "both"],
+)
+def test_the_create_output_asks_only_for_the_location_values_not_given(tmp_path, capsys, kwargs, edit_step):
+    root = tmp_path / "root"
+    _seed(root, {})
+
+    ops_projects.create_project(_ctx(root), "alpha", scripts_dir=_SCRIPTS, **kwargs)
+
+    lines = capsys.readouterr().out.splitlines()
+    steps = lines[lines.index("Next steps:") :]
+    numbered = [line for line in steps if re.match(r"  \d+\. ", line)]
+    assert [line.split(".", 1)[0].strip() for line in numbered] == [str(n) for n in range(1, len(numbered) + 1)]
+    if edit_step is None:
+        assert not any("Edit project.cfg" in line for line in steps), steps
+        assert numbered[0].startswith("  1. Fill in the project README"), steps
+    else:
+        assert steps[1] == edit_step, steps
+        assert steps[2] == f"     $EDITOR {root}/projects/alpha/project.cfg", steps
+
+
+def _next_steps_from_template(tmp_path, capsys, monkeypatch, edits: dict[str, str], **kwargs) -> list[str]:
+    """Create ``alpha`` from a copy of the project.cfg template with *edits* applied; its Next steps lines.
+
+    Each key of *edits* is an active template line, replaced by its value.
+    """
+    text = ops_projects.PROJECT_CFG_TEMPLATE.read_text(encoding="utf-8")
+    for line, replacement in edits.items():
+        assert f"\n{line}\n" in text, line
+        text = text.replace(f"\n{line}\n", f"\n{replacement}\n")
+    template = tmp_path / "project.cfg_example"
+    template.write_text(text, encoding="utf-8")
+    render = ops_projects.render_project_cfg
+    monkeypatch.setattr(ops_projects, "render_project_cfg", lambda **kw: render(**kw, template=template))
+    root = tmp_path / "root"
+    _seed(root, {})
+
+    ops_projects.create_project(_ctx(root), "alpha", scripts_dir=_SCRIPTS, **kwargs)
+
+    lines = capsys.readouterr().out.splitlines()
+    return lines[lines.index("Next steps:") :]
+
+
+@pytest.mark.parametrize(
+    ("dev_tree", "command"),
+    [
+        ("/srv/checkouts/alpha", "     git -C /srv/checkouts/alpha branch ai_main"),
+        (None, "     cd into the dev_tree_path set in step 1, then: git branch ai_main"),
+    ],
+    ids=["dev-tree-given", "dev-tree-empty"],
+)
+@pytest.mark.parametrize("value", ["false", '"false"'], ids=["bare", "quoted"])
+def test_a_local_only_project_is_told_to_create_its_base_branch_locally_not_to_push(
+    tmp_path, capsys, monkeypatch, value, dev_tree, command
+):
+    kwargs = {} if dev_tree is None else {"dev_tree": dev_tree}
+    edits = {"push_to_remote = true": f"push_to_remote = {value}"}
+
+    steps = _next_steps_from_template(tmp_path, capsys, monkeypatch, edits, **kwargs)
+
+    assert not any("init-project-git-repo.sh" in line or "Push the chain" in line for line in steps), steps
+    step3 = steps.index("  3. Create the chain's base branch ai_main in the dev tree (run once, before first")
+    assert steps[step3 + 1 : step3 + 3] == ["     release; push_to_remote = false, so nothing is pushed):", command]
+    assert steps[step3 + 3].startswith("  4. ")
+
+
+def test_a_local_only_project_names_the_base_branch_its_own_prefix_forms(tmp_path, capsys, monkeypatch):
+    edits = {"push_to_remote = true": "push_to_remote = false", "branch_prefix = ai_": "branch_prefix ="}
+
+    steps = _next_steps_from_template(tmp_path, capsys, monkeypatch, edits, dev_tree="/srv/alpha")
+
+    assert "  3. Create the chain's base branch main in the dev tree (run once, before first" in steps
+    assert "     git -C /srv/alpha branch main" in steps
+
+
+@pytest.mark.parametrize("value", ["true", "", "yes"], ids=["true", "blank", "other"])
+def test_a_project_that_pushes_still_gets_the_init_script_push_step(tmp_path, capsys, monkeypatch, value):
+    edits = {"push_to_remote = true": f"push_to_remote = {value}".rstrip()}
+
+    steps = _next_steps_from_template(tmp_path, capsys, monkeypatch, edits)
+
+    step3 = steps.index("  3. Push the chain's base branches to origin (run once, before first release):")
+    assert steps[step3 + 1] == "     init-project-git-repo.sh --project alpha"
+    assert not any("git branch" in line for line in steps), steps
 
 
 def test_create_project_dry_run_lists_the_readme_copy_and_writes_none(tmp_path, capsys):
@@ -1216,3 +1577,165 @@ def test_an_integer_priority_is_still_accepted(tmp_path, capsys):
     outcome = ops_projects.add_project(_ctx(root), "exists", priority=-3)
 
     assert outcome.priority == "-3"
+
+
+# ---------------------------------------------------------------------------
+# 8. The deep-verify hook example: the chapter's worked hook, seeded as an example
+# ---------------------------------------------------------------------------
+
+_HOOK_EXAMPLE_TEMPLATE = _TEAM_DIR / "templates" / "project" / "hooks" / "deep-verify.sh.example"
+_OPERATIONS_MD = _TEAM_DIR.parent / "docs" / "OPERATIONS.md"
+
+# The imaginary project the worked hook checks: `make install` copies the
+# acme tool under PREFIX; `acme convert FILE` upper-cases FILE.
+_ACME_MAKEFILE = "install:\n\tmkdir -p $(PREFIX)/bin\n\tcp acme $(PREFIX)/bin/acme\n\tchmod +x $(PREFIX)/bin/acme\n"
+_ACME_TOOL = (
+    '#!/bin/sh\ncase "$1" in\n--version) echo "acme 1.0" ;;\nconvert) tr a-z A-Z <"$2" ;;\n*) exit 2 ;;\nesac\n'
+)
+_ACME_FILES = {
+    "Makefile": _ACME_MAKEFILE,
+    "acme": _ACME_TOOL,
+    "samples/input.txt": "hello\n",
+    "samples/expected.txt": "HELLO\n",
+}
+# One seeded failure per check the worked hook runs: the file it overrides.
+_ACME_SEEDED_FAILURES = {
+    "clean-install": {"Makefile": "install:\n\tfalse\n"},
+    "version": {"acme": _ACME_TOOL.replace('echo "acme 1.0"', "exit 3")},
+    "sample-run": {"samples/expected.txt": "GOODBYE\n"},
+}
+
+
+def _worked_hook_from_the_chapter() -> str:
+    """The first ```bash block under "### Writing one" in docs/OPERATIONS.md, with its final newline."""
+    text = _OPERATIONS_MD.read_text(encoding="utf-8")
+    section = re.search(r"^###\s+Writing one\s*$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    assert section, f'{_OPERATIONS_MD} has no "### Writing one" section'
+    block = re.search(r"^```bash[ \t]*\n(.*?)^```[ \t]*$", section.group(1), re.M | re.S)
+    assert block, f'{_OPERATIONS_MD} "### Writing one" holds no ```bash block'
+    return block.group(1)
+
+
+def _acme_tree(tmp_path: pathlib.Path, overrides: dict[str, str]) -> pathlib.Path:
+    """A one-commit git tree of the imaginary acme project, with *overrides* applied."""
+    for binary in ("git", "make", "tar"):
+        require_binary(binary, label="deep-verify-hook-example")
+    tree = tmp_path / "acme"
+    for rel, content in {**_ACME_FILES, **overrides}.items():
+        path = tree / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    (tree / "acme").chmod(0o755)
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_env={
+            "GIT_AUTHOR_NAME": "Test Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Test Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        },
+    )
+    for argv in (["git", "init", "--quiet"], ["git", "add", "-A"], ["git", "commit", "--quiet", "-m", "seed"]):
+        subprocess.run(argv, cwd=str(tree), env=env, check=True)
+    return tree
+
+
+def _run_hook_example(tmp_path: pathlib.Path, tree: pathlib.Path) -> subprocess.CompletedProcess:
+    logs = tmp_path / "run-logs"
+    logs.mkdir()
+    return subprocess.run(
+        ["bash", str(_HOOK_EXAMPLE_TEMPLATE)],
+        cwd=str(tree),
+        capture_output=True,
+        text=True,
+        env=build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_DEEP_VERIFY_LOG_DIR": str(logs)}),
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+
+def _fail_lines(stdout: str) -> list[str]:
+    return [line for line in stdout.splitlines() if line.startswith("DEEP-VERIFY-FAIL")]
+
+
+def test_the_hook_example_template_is_the_worked_hook_in_the_operations_chapter():
+    assert _HOOK_EXAMPLE_TEMPLATE.read_text(encoding="utf-8") == _worked_hook_from_the_chapter(), (
+        f"{_HOOK_EXAMPLE_TEMPLATE} and the worked hook in {_OPERATIONS_MD} \"Writing one\" must be the same "
+        "text; change both together"
+    )
+
+
+def test_the_hook_example_template_passes_bash_syntax_check():
+    run = subprocess.run(["bash", "-n", str(_HOOK_EXAMPLE_TEMPLATE)], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+
+
+def test_the_hook_example_on_a_clean_tree_prints_no_fail_line_and_exits_zero(tmp_path):
+    run = _run_hook_example(tmp_path, _acme_tree(tmp_path, {}))
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _fail_lines(run.stdout) == []
+
+
+@pytest.mark.parametrize("check", sorted(_ACME_SEEDED_FAILURES))
+def test_the_hook_example_prints_exactly_one_fail_line_for_one_seeded_failure(tmp_path, check):
+    run = _run_hook_example(tmp_path, _acme_tree(tmp_path, _ACME_SEEDED_FAILURES[check]))
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    lines = _fail_lines(run.stdout)
+    assert len(lines) == 1, run.stdout
+    name, reason, log = (part.strip() for part in lines[0].removeprefix("DEEP-VERIFY-FAIL ").split("::"))
+    assert name == check
+    assert reason
+    assert pathlib.Path(log).is_file(), log
+
+
+@pytest.mark.parametrize("workflow_type", [None, "document"], ids=["default", "document"])
+def test_create_project_seeds_the_hook_example_as_a_copy_that_is_not_executable(tmp_path, capsys, workflow_type):
+    root = tmp_path / "root"
+    _seed(root, {})
+
+    ops_projects.create_project(_ctx(root), "alpha", workflow_type=workflow_type, scripts_dir=_SCRIPTS)
+
+    hooks = root / "projects" / "alpha" / "hooks"
+    seeded = hooks / "deep-verify.sh.example"
+    assert ops_projects.DEEP_VERIFY_HOOK_EXAMPLE == "hooks/deep-verify.sh.example"
+    assert seeded.read_bytes() == _HOOK_EXAMPLE_TEMPLATE.read_bytes()
+    assert not seeded.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    assert sorted(p.name for p in hooks.iterdir()) == ["deep-verify.sh.example"], "no runnable hook is seeded"
+    assert "  + seeded hooks/deep-verify.sh.example (an example; it never runs)" in capsys.readouterr().out
+
+
+def test_create_project_dry_run_lists_the_hook_example_copy_and_writes_none(tmp_path, capsys):
+    root = tmp_path / "root"
+    _seed(root, {})
+
+    ops_projects.create_project(_ctx(root), "alpha", dry_run=True, scripts_dir=_SCRIPTS)
+
+    assert not (root / "projects").exists()
+    assert (
+        f"  cp {_SCRIPTS}/../templates/project/hooks/deep-verify.sh.example -> "
+        f"{root}/projects/alpha/hooks/deep-verify.sh.example"
+    ) in capsys.readouterr().out
+
+
+def test_a_missing_hook_example_template_warns_and_the_project_is_still_created(tmp_path, capsys):
+    root = tmp_path / "root"
+    _seed(root, _PLUGINS)
+    install = tmp_path / "no-hook-template-install"
+    bare_scripts = install / "scripts"
+    bare_scripts.mkdir(parents=True)
+    shutil.copytree(_TEAM_DIR / "templates" / "project" / "release", install / "templates" / "project" / "release")
+
+    outcome = ops_projects.create_project(_ctx(root), "alpha", scripts_dir=bare_scripts)
+
+    project = root / "projects" / "alpha"
+    assert outcome.changed
+    assert (project / "INTENT.md").is_file()
+    assert not (project / "hooks").exists()
+    assert "[project:alpha]" in (root / "projects.cfg").read_text(encoding="utf-8")
+    err = capsys.readouterr().err
+    assert (
+        f"WARNING: deep-verify hook example template not found: "
+        f"{bare_scripts}/../templates/project/hooks/deep-verify.sh.example"
+    ) in err

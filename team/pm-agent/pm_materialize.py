@@ -55,7 +55,9 @@ Top-level plan fields:
                                   the materializer never resolves one: "auto" and
                                   "next-patch" are refused (exit 1, nothing written), and
                                   so is an empty/absent value on a release-shaped workflow.
-    human_approval_required str — "required" or "auto" (default)
+    human_approval_required str — "required" or "auto" (default); combined with the
+                                  requirements document's ## Human Approval Required,
+                                  and "required" on either side injects the gate
     requirements_path       str — absolute path of the requirements doc (optional)
     sections                list[str] — for workflow_type=document: explicit section names used to
                                         generate one section-draft ticket per section.
@@ -151,26 +153,30 @@ concept, not a description of what tasks contain.
     (the release-lifecycle shape), CM-open-rc is prepended at position 1 and
     CM-release is appended at the final position.  When target_version is 'none'
     or absent, the version label 'unversioned' is used for the bookend task IDs
-    and a WARNING is emitted.  A HUMAN-APPROVE gate is injected only when the
-    plan's human_approval_required field is 'required'.  For workflow types whose
-    manifest declares git_mode != rw or finalize not in {tag, publish} (e.g.
-    testing-only with finalize=report), no CM bookends are injected.
+    and a WARNING is emitted.  A HUMAN-APPROVE gate is injected when either the
+    requirements document's ## Human Approval Required or the plan's
+    human_approval_required field reads 'required'; with no readable
+    requirements document the plan's field alone decides, and when the two
+    disagree one stderr line names both values and the one applied.  For
+    workflow types whose manifest declares git_mode != rw or finalize not in
+    {tag, publish} (e.g. testing-only with finalize=report), no CM bookends are
+    injected.
 
-        human_approval_required = 'required':
+        human approval 'required' (document or plan):
             CM-open       — first task, role CM, no prereqs
             (work tasks, each depends_on CM-open)
             TESTER        — verify task, role TESTER, prereqs = all work task IDs
             HUMAN-APPROVE — gate task, role HUMAN, prereqs = all work task IDs + TESTER ID
             CM-release    — last task, role CM, prereqs = all work IDs + TESTER + HUMAN-APPROVE
 
-        human_approval_required = 'auto' (default / missing):
+        human approval 'auto' on both sides (default / missing):
             CM-open       — first task, role CM, no prereqs
             (work tasks, each depends_on CM-open)
             TESTER        — verify task, role TESTER, prereqs = all work task IDs
             CM-release    — last task, role CM, prereqs = all work task IDs + TESTER ID
 
-    Invalid values for human_approval_required log a WARNING to stderr and default
-    to 'auto'.
+    An invalid human-approval value in the document or the plan logs a WARNING
+    to stderr and reads as 'auto'.
 
   workflow_type = 'feature' [shared-branch decomposition mode]:
     NOTE: "feature" here is a DECOMPOSITION MODE name, not a description of task content.
@@ -192,15 +198,29 @@ concept, not a description of what tasks contain.
 
     If source_branch is not set and no Active RC is found in release-state.md,
     the materializer exits with an error (exit code 1).
+
+Run by a python3 older than 3.12, it stops before its other imports with the
+dual-channel refusal ``python_version_guard.too_old`` (exit 1), whose remedy
+runs the same command under a 3.12+ interpreter.
 """
+
+import sys
+from pathlib import Path
+
+# The Python version check comes before every other import: an older
+# interpreter lacks names imported below (datetime.UTC, for one). The
+# pgai_agent_kanban package lives one level up from pm-agent/'s real location
+# (under team/); resolving the path finds it when pm-agent/ is a symlink too.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from pgai_agent_kanban.lib.python_floor import require_python
+
+require_python("pm_materialize.py")
 
 import argparse
 import hashlib
 import json
 import os
 import re
-import sys
-from pathlib import Path
 from datetime import datetime, UTC
 
 # lib.config provides get_config() for config-driven directory defaults.
@@ -215,6 +235,7 @@ from lib.workflow_loader import load_workflow, WorkflowError
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from lib.acceptance_policy import RunnerConfig, apply_acceptance_policy, format_policy_notes
 from lib.ride_along_lint import error_key as _lint_error_key, lint_ride_along
+from pgai_agent_kanban.env import resolve_kanban_root_or_default as _resolve_kanban_root
 from pgai_agent_kanban.lib import dev_tree as _dev_tree
 from pgai_agent_kanban.lib import ini as _ini
 from pgai_agent_kanban.lib import project_cfg as _project_cfg
@@ -231,6 +252,12 @@ from pgai_agent_kanban.cm.read_state_field import (
     read_release_state_field as _read_release_state_field,
 )
 from pgai_agent_kanban.archive.lookup import classify_item_id as _classify_item_id
+from pgai_agent_kanban.cm.approval_gate import (
+    CREATED_AT_SECTION as _GATE_CREATED_AT_SECTION,
+    GATE_ID_RE as _GATE_ID_RE,
+    OPEN_TASK_SECTION as _GATE_OPEN_TASK_SECTION,
+    gate_retired as _gate_retired,
+)
 from pgai_agent_kanban.lib.bundle_items import parse_bundled_item_paths as _parse_bundled_item_paths
 from pgai_agent_kanban.lib.terminal_states import is_terminal as _bundle_is_terminal
 from pgai_agent_kanban.lib.error_contract import emit_error_contract as _emit_error_contract
@@ -516,7 +543,7 @@ def _resolve_source_documents(source_slugs: list, artifacts_dir: "Path | None", 
 _TESTER_PATH_C_REQUIRED_OUTPUT = (
     "artifacts/report.md with verification findings. "
     "Task DONE on clean pass. If gaps or bugs are found, file them via "
-    "Path C (BUG or PRIORITY under projects/<project>/bugs/ or priority/) and "
+    "Path C as bugs (BUG-NNNN drafts deposited with scripts/intake.sh) and "
     "recommend SHIP-WITH-CONCERNS or SHIP-WITH-SERIOUS-CONCERNS in "
     "artifacts/report.md. BLOCKED is for infrastructure failure only "
     "(e.g. test runner unavailable, dev tree unreachable)."
@@ -529,7 +556,7 @@ _TESTER_PATH_C_ACCEPTANCE_CRITERIA = [
 ]
 
 _TESTER_PATH_C_NOTES_SUFFIX = (
-    "Path C model: gaps/bugs found → file via Path C (BUG/PRIORITY) and "
+    "Path C model: gaps/bugs found → file via Path C (bugs only) and "
     "recommend SHIP-WITH-CONCERNS or SHIP-WITH-SERIOUS-CONCERNS. "
     "BLOCKED is for infrastructure failure only, never for found gaps."
 )
@@ -671,16 +698,15 @@ This is a human gate. No automated agent will process this task.
 none
 
 ## Required Output
-A decision: approve (set status.md State to DONE) or reject (set status.md State to BLOCKED or leave as BACKLOG).
+A decision: approve (close.sh, which sets State to DONE) or reject (wontdo.sh, which sets State to WONT-DO).
 
 ## Constraints
 - Only a human should update this task.
 - Automated agents must not mark this task DONE.
-- If you reject, set State to BLOCKED and add a note in ## Blockers explaining why.
 
 ## Acceptance Criteria
 - [ ] All feature tasks listed under ## Inputs have been reviewed.
-- [ ] Human has set status.md ## State to DONE to approve, or BLOCKED to reject.
+- [ ] Human has approved with close.sh (State DONE) or rejected with wontdo.sh (State WONT-DO).
 
 ## Prerequisites
 {prerequisites}
@@ -688,27 +714,30 @@ A decision: approve (set status.md State to DONE) or reject (set status.md State
 ## Release Version
 {version}
 
+## RC Open Task
+{open_task_id}
+
+## Created At
+{created_at}
+
 ## Notes
 ### How to approve
-Edit this file's companion status.md and change:
-    ## State
-    BACKLOG
-to:
-    ## State
-    DONE
+Run, from the kanban root:
+    scripts/close.sh --project {project} --key {task_id}
 
-This will unblock the CM-release task ({cm_release_id}) which is waiting on this gate.
+This sets State to DONE and releases the CM-release task ({cm_release_id}), which is waiting on this gate.
 
 ### How to reject
-Edit status.md and set:
-    ## State
-    BLOCKED
+Run, from the kanban root, with the reason in place of <reason>:
+    scripts/wontdo.sh --project {project} --key {task_id} --note '<reason>'
 
-Add a note in ## Blockers explaining the reason. The CM-release task will not proceed.
+This sets State to WONT-DO and records the reason in this gate's status.md under ## Close Note. A rejected gate is never a met prerequisite, so the CM-release task stays WAITING and the release does not proceed.
 
 ### What this gate controls
 The CM-release task ({cm_release_id}) has this task as a prerequisite.
-The wake script will not dispatch CM-release until this task reaches DONE state.
+The wake script will not dispatch CM-release until this task reaches DONE state; any other state, WONT-DO and BLOCKED included, holds it.
+
+This gate belongs to the cut opened by {open_task_id}: a later cut of {version} gets a gate of its own, and this one never releases or holds it.
 """
 
 
@@ -1433,6 +1462,74 @@ def _propagate_plan_source_branch(tasks: list, plan_source_branch: str) -> int:
     return updated
 
 
+_HUMAN_APPROVAL_VALUES = frozenset({"required", "auto"})
+
+
+def _normalize_human_approval(raw: str, origin: str) -> str | None:
+    """Return ``"required"``, ``"auto"``, or ``None`` when *raw* states nothing.
+
+    The first whitespace-delimited token is read, case-insensitively, with any
+    surrounding backticks or asterisks dropped, so ``required``, ``**Required**``
+    and ``required — a person signs off`` all read as ``"required"``.  Any
+    other value (``yes``, ``true``, ``required.``, ``- required``) asks for
+    something other than ``auto``, so it reads as ``"required"`` -- a release
+    is never let through without a person on a value nobody recognised -- and
+    one WARNING on stderr names the value, *origin* and the reading.
+    """
+    tokens = (raw or "").split()
+    if not tokens:
+        return None
+    value = tokens[0].strip("`*").lower()
+    if value in _HUMAN_APPROVAL_VALUES:
+        return value
+    print(
+        f"[pm-materialize] WARNING: unrecognised human approval value '{raw.strip()}' in {origin}; "
+        "read as 'required' (valid values: required, auto)",
+        file=sys.stderr,
+    )
+    return "required"
+
+
+def resolve_human_approval(plan_value, requirements_text: str | None) -> str:
+    """Return the human-approval setting the materializer applies: ``"required"`` or ``"auto"``.
+
+    Combines the plan's ``human_approval_required`` field with the requirements
+    document's ``## Human Approval Required`` section: ``required`` on either
+    side wins, so a document asking for a person's sign-off gets the
+    HUMAN-APPROVE gate whatever the plan says, and a plan asking for it still
+    gets it when the document says ``auto`` or nothing.  An absent or blank
+    value on a side reads as ``auto``; an unrecognised one is warned and read
+    as ``required``.
+
+    When the two sides disagree, one stderr line names both values and the one
+    applied.  With no readable requirements document (*requirements_text* is
+    ``None``) the plan's value alone decides and no comparison is logged.
+
+    Parameters
+    ----------
+    plan_value:
+        The plan JSON's ``human_approval_required`` value (``None`` when absent).
+    requirements_text:
+        Full text of the requirements document, or ``None`` when there is no
+        readable document.
+    """
+    plan_setting = _normalize_human_approval(str(plan_value or ""), "the plan's human_approval_required")
+    if requirements_text is None:
+        return plan_setting or "auto"
+    doc_raw = _section_value(requirements_text, "Human Approval Required")
+    doc_setting = _normalize_human_approval(doc_raw, "the requirements document's ## Human Approval Required")
+    applied = "required" if "required" in (plan_setting, doc_setting) else "auto"
+    if (plan_setting or "auto") != (doc_setting or "auto"):
+        plan_shown = plan_setting or "absent"
+        doc_shown = doc_setting or "absent"
+        print(
+            f"[pm-materialize] human approval: requirements document says '{doc_shown}', "
+            f"plan says '{plan_shown}'; applying '{applied}'",
+            file=sys.stderr,
+        )
+    return applied
+
+
 def _validate_source_ref_for_worktree_roles(tasks: list, wf_caps: dict, workflow_type: str) -> None:
     """Fail-closed guard: refuse to continue when a worktree-requiring task lacks a source ref.
 
@@ -1589,6 +1686,112 @@ def write_marker_file(plan_dir: Path, plan_hash: str, task_ids: list) -> Path:
         lines.append(f"  {tid}")
     marker_path.write_text("\n".join(lines) + "\n")
     return marker_path
+
+
+def journal_path(plan_dir: Path, plan_hash: str) -> Path:
+    """Return the path of the in-progress journal for the plan with *plan_hash*.
+
+    ``<plan_dir>/.materializing.<sha256-hash>`` lists, one per line, every task
+    ID a materialization of this plan writes. It is written before the first
+    task folder and removed once the ``.materialized`` marker is written, so
+    it exists only while a run of this plan is unfinished -- interrupted, or
+    stopped by a collision. Its IDs are the tasks that belong to this plan.
+    """
+    return plan_dir / f".materializing.{plan_hash}"
+
+
+def read_materialization_journal(plan_dir: Path, plan_hash: str) -> list:
+    """Return the task IDs an unfinished run of this plan recorded, or ``[]``.
+
+    Blank lines and ``#`` comments are ignored; surrounding whitespace is
+    stripped. An absent or unreadable journal reads as empty.
+    """
+    try:
+        text = journal_path(plan_dir, plan_hash).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    ids = []
+    for line in text.splitlines():
+        value = line.strip()
+        if value and not value.startswith("#"):
+            ids.append(value)
+    return ids
+
+
+def write_materialization_journal(plan_dir: Path, plan_hash: str, task_ids: list) -> Path:
+    """Record *task_ids* as the tasks of this plan's materialization; return the journal path.
+
+    Written whole through a temporary file and a rename, so a run killed
+    mid-write leaves either the previous journal or the new one, never half.
+    """
+    path = journal_path(plan_dir, plan_hash)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text("".join(f"{tid}\n" for tid in task_ids), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+_DATED_TASK_ID_RE = re.compile(r"^(?P<role>[A-Za-z]+)-(?P<date>\d{8})-(?P<seq>\d{1,6})-(?P<slug>.+)$")
+
+
+def task_identity(task_id: str) -> tuple:
+    """Return what names *task_id*'s task apart from its date and sequence.
+
+    ``ROLE-YYYYMMDD-NNN-slug`` -> ``(ROLE, slug)``; a HUMAN-APPROVE gate
+    ``HUMAN-APPROVE-vX.Y.Z-NNN`` -> ``("HUMAN-APPROVE", "vX.Y.Z")``; any other
+    shape is its own identity, ``(task_id,)``. Two runs of one plan give the
+    same task the same identity whatever sequence numbers they assign.
+    """
+    gate = _GATE_ID_RE.match(task_id)
+    if gate is not None:
+        return ("HUMAN-APPROVE", task_id[: gate.start("seq")].rstrip("-")[len("HUMAN-APPROVE-") :])
+    dated = _DATED_TASK_ID_RE.match(task_id)
+    if dated is not None:
+        return (dated.group("role").upper(), dated.group("slug"))
+    return (task_id,)
+
+
+def _replace_task_ids(value, pattern, renames):
+    """Return *value* with every whole task ID *pattern* matches replaced through *renames*."""
+    if isinstance(value, str):
+        return pattern.sub(lambda m: renames[m.group(0)], value)
+    if isinstance(value, list):
+        return [_replace_task_ids(item, pattern, renames) for item in value]
+    if isinstance(value, dict):
+        return {key: _replace_task_ids(item, pattern, renames) for key, item in value.items()}
+    return value
+
+
+def adopt_journal_task_ids(tasks: list, journal_ids: list) -> dict:
+    """Give each task in *tasks* the ID an unfinished run of the same plan recorded for it.
+
+    A task whose :func:`task_identity` matches a journal entry takes that
+    entry's ID, and every reference to its fresh ID in any task (prerequisite
+    lists, inputs, feature branch, the gate's open and release task) is
+    rewritten to match. The re-run then writes the same folders and queue
+    lines as the interrupted run: a folder that run already wrote is adopted,
+    a missing one is created under the recorded name. Tasks the journal does
+    not list keep their fresh IDs. Returns ``{fresh id: journal id}``.
+    """
+    recorded = {}
+    for jid in journal_ids:
+        recorded.setdefault(task_identity(jid), jid)
+    renames = {}
+    claimed = set()
+    for task in tasks:
+        fresh = task.get("task_id") or ""
+        jid = recorded.get(task_identity(fresh)) if fresh else None
+        if jid and jid != fresh and jid not in claimed:
+            renames[fresh] = jid
+        if jid:
+            claimed.add(jid)
+    if not renames:
+        return renames
+    alternatives = "|".join(re.escape(fresh) for fresh in sorted(renames, key=len, reverse=True))
+    pattern = re.compile(rf"(?<![A-Za-z0-9._-])({alternatives})(?![A-Za-z0-9._-])")
+    for index, task in enumerate(tasks):
+        tasks[index].update(_replace_task_ids(dict(task), pattern, renames))
+    return renames
 
 
 def collect_existing_role_slugs(tasks_root: Path) -> set:
@@ -2031,9 +2234,11 @@ def apply_targeted_test_policy(task, task_id, role, acceptance_criteria, constra
     Returns ``(acceptance_criteria, constraints, notes)`` to render.
     *runner_config* is the project's ``RunnerConfig``
     (``resolve_test_runner_config``); ``None`` means none configured. CODER
-    and WRITER tickets have every full invocation of a configured runner
-    rewritten to the project's targeted run, carry the targeted-test
-    constraint, and end their acceptance criteria with the project's
+    and WRITER tickets have every criterion or constraint that asks for a
+    full run of a configured runner rewritten to the project's targeted run
+    (a constraint to the targeted-test constraint; a prohibition or a
+    sentence about the runner's file is left as written), carry the
+    targeted-test constraint, and end their acceptance criteria with the project's
     pre-merge criterion — each only when the project configures the command
     it comes from (see lib/acceptance_policy.py). Each rewrite is narrated
     on stderr and recorded in the returned notes; placing the pre-merge
@@ -2070,6 +2275,23 @@ def apply_targeted_test_policy(task, task_id, role, acceptance_criteria, constra
             notes = policy_notes
 
     return result.acceptance_criteria, result.constraints, notes
+
+
+def _complete_task_folder(task_dir: Path, readme_content: str, status_content: str) -> list:
+    """Write whatever of a task folder's layout is missing; return the file names written.
+
+    An existing README.md or status.md is never touched: the task may have
+    been worked since the folder was written.
+    """
+    for sub in ("artifacts", "logs"):
+        (task_dir / sub).mkdir(exist_ok=True)
+    written = []
+    for name, content in (("README.md", readme_content), ("status.md", status_content)):
+        path = task_dir / name
+        if not path.is_file():
+            path.write_text(content)
+            written.append(name)
+    return written
 
 
 def create_task_folder(
@@ -2347,9 +2569,15 @@ def create_task_folder(
                 print(f"[dry-run]   logs/")
         return task_id
 
-    # Idempotency guard: skip if the task folder already exists.
+    # Idempotency guard: a folder already named for this task ID is adopted,
+    # not rewritten.  Only a re-run of the same plan reaches here (the ID
+    # carries this plan's date and sequence, or the one its journal recorded),
+    # so a README or status.md an interrupted run never wrote is filled in and
+    # nothing that exists is touched.
     if task_dir.is_dir():
-        print(f"[pm-materialize] Skipping existing task: {task_id}", file=sys.stderr)
+        _completed = _complete_task_folder(task_dir, readme_content, status_content)
+        _note = f" (wrote missing {', '.join(_completed)})" if _completed else ""
+        print(f"[pm-materialize] Skipping existing task: {task_id}{_note}", file=sys.stderr)
         return task_id
 
     # Role+slug duplicate detection.
@@ -2779,6 +3007,16 @@ def validate_task_graph(tasks, unresolved_depends_on=()):
     return problems
 
 
+def version_slug(version):
+    """Return *version* as it appears in a task slug and folder name: ``v0.4.0`` -> ``0-4-0``.
+
+    The synthetic open-rc, verify and release tasks carry this form in both
+    their ``slug`` and their task ID, so the (role, slug) read back from a
+    task folder name matches the slug the materializer built.
+    """
+    return version.lstrip("v").replace(".", "-")
+
+
 def build_cm_task_ids(version, start_seq, date_str):
     """Build CM/HUMAN/TESTER task IDs for a given version and starting sequence.
 
@@ -2790,9 +3028,8 @@ def build_cm_task_ids(version, start_seq, date_str):
         HUMAN-APPROVE: HUMAN-APPROVE-<version>-<seq+2>   (HUMAN is not an agent)
         CM-release:    CM-<date>-<seq+3>-release-<version>
     """
-    # Strip leading 'v' and replace dots with hyphens for kebab-case slugs.
-    # e.g. v0.4.0 -> 0-4-0 so IDs match ^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$
-    ver_clean = version.lstrip("v").replace(".", "-")
+    # Kebab-case version (v0.4.0 -> 0-4-0) so IDs match ^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$
+    ver_clean = version_slug(version)
     cm_open_id = f"CM-{date_str}-{start_seq:03d}-open-rc-{ver_clean}"
     tester_id = f"TESTER-{date_str}-{start_seq + 1:03d}-verify-{ver_clean}"
     human_approve_id = f"HUMAN-APPROVE-{version}-{start_seq + 2:03d}"
@@ -2958,7 +3195,9 @@ def inject_cm_bookends(
     base_seq should be start_seq + len(work_tasks) so CM seq numbers do not
     collide with the work task seq numbers assigned by assign_task_ids().
 
-    human_approval_required controls whether a HUMAN-APPROVE gate is injected:
+    human_approval_required controls whether a HUMAN-APPROVE gate is injected.
+    main() passes the value resolve_human_approval() combined from the
+    requirements document and the plan:
         'required' — inject HUMAN-APPROVE between TESTER and CM-release.
         'auto'     — skip HUMAN-APPROVE; CM-release depends only on TESTER.
         missing    — treated as 'auto'.
@@ -2990,7 +3229,7 @@ def inject_cm_bookends(
           -> work tasks (depend on CM-open)
           -> TESTER (depends on all work tasks)
           -> HUMAN-APPROVE (depends on TESTER + all work tasks)
-          -> CM-release (depends on TESTER + HUMAN-APPROVE)
+          -> CM-release (depends on TESTER + HUMAN-APPROVE + all work tasks)
 
     Dependency graph (auto, test_required=True):
         CM-open (no prereqs)
@@ -3039,11 +3278,11 @@ def inject_cm_bookends(
     # These are available because inject_cm_bookends is called AFTER assign_task_ids().
     feature_task_ids = [t["task_id"] for t in tasks]
 
-    # Strip leading 'v' for use in the TESTER task goal/notes
-    ver_clean = target_version.lstrip("v")
-
     # Slug values for synthetic tasks — must be distinct so role+slug dedup
-    # (Approach B) does not collapse CM-open and CM-release into one task.
+    # (Approach B) does not collapse CM-open and CM-release into one task, and
+    # must carry the version the way the task ID does (build_cm_task_ids), so
+    # the (role, slug) read back from the folder name matches the task's slug.
+    ver_clean = version_slug(target_version)
     cm_open_slug = f"open-rc-{ver_clean}"
     tester_slug = f"verify-{ver_clean}"
     cm_release_slug = f"release-{ver_clean}"
@@ -3095,7 +3334,7 @@ def inject_cm_bookends(
             "required_output": (
                 f"artifacts/report.md with verification findings for {target_version}. "
                 "Task DONE on clean pass. If gaps or bugs are found, file them via "
-                "Path C (BUG or PRIORITY under projects/<project>/bugs/ or priority/) and "
+                "Path C as bugs (BUG-NNNN drafts deposited with scripts/intake.sh) and "
                 "recommend SHIP-WITH-CONCERNS or SHIP-WITH-SERIOUS-CONCERNS in "
                 "artifacts/report.md. BLOCKED is for infrastructure failure only "
                 "(e.g. test runner unavailable, dev tree unreachable)."
@@ -3133,18 +3372,22 @@ def inject_cm_bookends(
         "goal": f"Review all feature tasks and TESTER verification for release {target_version} and approve or reject proceeding to the CM-release step.",
         "inputs": feature_task_ids,
         "context_paths": [],
-        "required_output": "Human sets status.md State to DONE to approve.",
+        "required_output": "Human approves with close.sh (State DONE) or rejects with wontdo.sh (State WONT-DO).",
         "constraints": ["Only a human should update this task."],
         "acceptance_criteria": [
             "Human has reviewed all feature tasks and the TESTER verification report.",
-            "Human has set status.md State to DONE to approve release.",
+            "Human has approved with close.sh (State DONE) or rejected with wontdo.sh (State WONT-DO).",
         ],
         "depends_on": [],
         "prerequisite_ids": list(feature_task_ids) + ([tester_id] if inject_tester else []),
-        "notes": f"Human gate for release {target_version}. Set State=DONE to approve, BLOCKED to reject.",
+        "notes": (
+            f"Human gate for release {target_version}. Approve with scripts/close.sh (State DONE); "
+            "reject with scripts/wontdo.sh (State WONT-DO). Only DONE releases the CM-release task."
+        ),
         "target_version": target_version,
         "_synthetic": True,
         "_human_approve": True,
+        "_cm_open_id": cm_open_id,
         "_cm_release_id": cm_release_id,
     }
 
@@ -3544,8 +3787,11 @@ def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
     workflow_type:
         The workflow type string, e.g. ``'release'``, ``'testing-only'``.
     kanban_root:
-        Override for the kanban root directory.  Defaults to
-        ``PGAI_AGENT_KANBAN_ROOT_PATH`` env var or ``~/pgai_agent_kanban``.
+        Override for the kanban root directory.  Defaults to the
+        ``PGAI_AGENT_KANBAN_ROOT_PATH`` env var; there is no fixed fallback
+        root.  With neither, no manifest can be located: one line naming the
+        unset variable goes to stderr and the empty dict is returned, the
+        same answer as a root holding no such plugin.
 
     Returns
     -------
@@ -3554,7 +3800,14 @@ def load_workflow_capabilities(workflow_type: str, kanban_root=None) -> dict:
         Empty dict when the manifest cannot be read.
     """
     if kanban_root is None:
-        kanban_root = os.environ.get("PGAI_AGENT_KANBAN_ROOT_PATH") or str(Path.home() / "pgai_agent_kanban")
+        try:
+            kanban_root = _resolve_kanban_root()
+        except RuntimeError as exc:
+            print(
+                f"[pm-materialize] WARNING: workflow capabilities for '{workflow_type}' not read: {exc}",
+                file=sys.stderr,
+            )
+            return {}
     root = Path(kanban_root)
     # Search order mirrors workflow_loader._find_workflow_file:
     #   1. flat install layout:  $KANBAN_ROOT/workflows/<type>/workflow.cfg
@@ -4416,8 +4669,97 @@ def inject_document_workflow_tasks(
     return all_synthetic
 
 
+def _gate_folder_is_for_plan(task_dir, task):
+    """Whether the existing gate folder *task_dir* was written for *task*'s cut.
+
+    A gate names the open task of its plan under ``## RC Open Task``; it is
+    *task*'s when that is *task*'s ``_cm_open_id``. A gate written before
+    gates named their open task (or a *task* with no open id) is *task*'s
+    when its ``## Prerequisites`` list one of *task*'s prerequisite ids --
+    those ids carry the plan's date and sequences, which no other cut shares.
+    A gate retired by a cancel is no cut's: its RC is gone.
+    """
+    if _gate_retired(task_dir):
+        return False
+    try:
+        text = (Path(task_dir) / "README.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    recorded = _first_value_line(_read_section(text, _GATE_OPEN_TASK_SECTION) or "").strip()
+    open_id = (task.get("_cm_open_id") or "").strip()
+    if recorded and recorded.lower() != "none" and open_id:
+        return recorded == open_id
+    listed = set(re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*", _read_section(text, "Prerequisites") or ""))
+    return any(prereq in listed for prereq in task.get("prerequisite_ids") or [])
+
+
+def claim_human_approve_id(task, tasks_root):
+    """Return ``(gate id, folder exists)`` for *task*'s HUMAN-APPROVE gate under *tasks_root*.
+
+    The natural id is the version and the open task's sequence plus two
+    (``build_cm_task_ids``). A folder of that name written for another cut
+    of the version -- one a cancel left behind -- is never reused: the next
+    free sequence above it is taken instead, keeping the
+    ``HUMAN-APPROVE-vX.Y.Z-NNN`` shape every reader matches. A folder
+    written for *task*'s own cut is returned with ``True``, so a re-run
+    reuses it. An id without the gate shape is returned unchanged.
+    """
+    task_id = task["task_id"]
+    match = _GATE_ID_RE.match(task_id)
+    if match is None:
+        return task_id, (Path(tasks_root) / task_id).is_dir()
+    stem = task_id[: match.start("seq")]
+    seq = int(match.group("seq"))
+    while True:
+        candidate = f"{stem}{seq:03d}"
+        folder = Path(tasks_root) / candidate
+        if not folder.exists():
+            return candidate, False
+        if folder.is_dir() and _gate_folder_is_for_plan(folder, task):
+            return candidate, True
+        print(
+            f"[pm-materialize] HUMAN-APPROVE task {candidate} belongs to another cut of "
+            f"{task.get('target_version', 'this version')}; it is left as it is and not reused",
+            file=sys.stderr,
+        )
+        seq += 1
+
+
+def claim_human_approve_ids(tasks, tasks_root):
+    """Give every HUMAN-APPROVE task in *tasks* the id :func:`claim_human_approve_id` claims.
+
+    A gate whose natural id belongs to another cut takes a new id, and every
+    task in *tasks* that lists the old id as a prerequisite (the CM-release
+    task) is rewritten to name the new one. Runs before any folder is
+    written; reads *tasks_root* only. Returns ``{old id: new id}``.
+    """
+    renames = {}
+    for task in tasks:
+        if not task.get("_human_approve"):
+            continue
+        old_id = task["task_id"]
+        new_id, _exists = claim_human_approve_id(task, tasks_root)
+        if new_id != old_id:
+            task["task_id"] = new_id
+            renames[old_id] = new_id
+            print(f"[pm-materialize] HUMAN-APPROVE task for this cut: {new_id} (in place of {old_id})", file=sys.stderr)
+    if renames:
+        for task in tasks:
+            prereqs = task.get("prerequisite_ids")
+            if prereqs:
+                task["prerequisite_ids"] = [renames.get(prereq, prereq) for prereq in prereqs]
+    return renames
+
+
 def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None):
     """Create the task folder for the HUMAN-APPROVE gate task with a custom README.
+
+    The gate's id is the one :func:`claim_human_approve_id` claims (written
+    back to ``task["task_id"]`` and returned): a folder another cut left
+    under the natural id is never reused, and a folder this cut already
+    wrote is skipped. The README names the cut's open task and the moment it
+    was written, which ``pgai_agent_kanban.cm.approval_gate`` reads to count
+    only the current cut's gate.
 
     tasks_root: explicit Path (or str) for the tasks directory. Task folders are
     created at tasks_root/task_id. Must be provided — passing None raises ValueError.
@@ -4428,7 +4770,8 @@ def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None)
         raise ValueError(
             "tasks_root must be explicitly provided (no env var fallback). " "Pass tasks_root=<path> explicitly."
         )
-    task_id = task["task_id"]
+    task_id, this_cut_exists = claim_human_approve_id(task, tasks_root)
+    task["task_id"] = task_id
     target_version = task.get("target_version", "unknown")
     cm_release_id = task.get("_cm_release_id", "unknown")
     feature_task_ids = task.get("inputs", [])
@@ -4437,12 +4780,17 @@ def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None)
     feature_task_list = format_list(feature_task_ids)
     prerequisites = format_list(prereq_ids) if prereq_ids else "none"
 
+    # The project is the directory tasks_root sits in (<root>/projects/<name>/tasks),
+    # so the approve and reject commands the README prints name it as given.
     readme_content = HUMAN_APPROVE_README_TEMPLATE.format(
         task_id=task_id,
+        project=Path(tasks_root).parent.name,
         version=target_version,
         feature_task_list=feature_task_list,
         prerequisites=prerequisites,
         cm_release_id=cm_release_id,
+        open_task_id=task.get("_cm_open_id") or "none",
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
     )
 
     # HUMAN-APPROVE tasks have prerequisites (work tasks + TESTER); use WAITING.
@@ -4461,7 +4809,7 @@ def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None)
     logs_dir = task_dir / "logs"
 
     if dry_run:
-        if task_dir.is_dir():
+        if this_cut_exists:
             print(f"[dry-run] Skipping existing task folder: {task_dir}/")
         else:
             print(f"[dry-run] Would create: {task_dir}/")
@@ -4471,9 +4819,14 @@ def create_human_approve_folder(task, team_root, dry_run=False, tasks_root=None)
             print(f"[dry-run]   logs/")
         return task_id
 
-    # Idempotency guard: skip if task folder already exists.
-    if task_dir.is_dir():
-        print(f"[pm-materialize] Skipping existing HUMAN-APPROVE task: {task_id}", file=sys.stderr)
+    # Idempotency guard: a re-run of this cut skips the gate it already wrote,
+    # filling in only a file an interrupted run never wrote.
+    if this_cut_exists:
+        _completed = _complete_task_folder(task_dir, readme_content, status_content)
+        _note = f" (wrote missing {', '.join(_completed)})" if _completed else ""
+        print(
+            f"[pm-materialize] Skipping existing HUMAN-APPROVE task of this cut: {task_id}{_note}", file=sys.stderr
+        )
         return task_id
 
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -5160,6 +5513,11 @@ def main():
     source branch, ...), named on stderr; 2 the plan was already materialized
     (an idempotent no-op the wake logs as INFO) or argparse rejected the
     arguments.
+
+    A run of the same plan after an interrupted or collision-stopped one
+    resumes it: the tasks take the IDs that run recorded in
+    ``<plan-dir>/.materializing.<hash>``, folders it wrote are adopted, and only
+    what is missing (folders, files, queue lines, the marker) is written.
     """
     parser = argparse.ArgumentParser(description="Materialize a task plan into kanban folders")
     parser.add_argument("plan_file", help="Path to plan JSON from pm subagent")
@@ -5359,6 +5717,9 @@ def main():
     # explicit close decision and re-arm the bug this guard protects against.
     #
     # Fail-loud: emit the skip line and exit non-zero.  Never silently proceed.
+    # The document text stays None when there is no readable document, which
+    # the human-approval resolution below reads as "the plan alone decides".
+    _req_text = None
     if requirements_path and requirements_path.lower() != "none":
         _req_path = Path(requirements_path)
         if _req_path.is_file():
@@ -5374,12 +5735,12 @@ def main():
                     )
                     sys.exit(0)
 
-    # Read human_approval_required from the plan.
-    # Valid values: 'required' (inject HUMAN-APPROVE gate) or 'auto' (skip it).
-    # Missing field defaults to 'auto'.
-    # Invalid values are warned and default to 'auto' (handled inside inject_cm_bookends).
-    _raw_har = (plan.get("human_approval_required") or "").strip() or "auto"
-    human_approval_required = _raw_har
+    # Human approval: the requirements document's ## Human Approval Required
+    # and the plan's human_approval_required field combine, and 'required' on
+    # either side injects the HUMAN-APPROVE gate.  Absent values read as 'auto';
+    # unrecognised ones are warned and read as 'required'.  With no readable
+    # document the plan's value alone decides.
+    human_approval_required = resolve_human_approval(plan.get("human_approval_required"), _req_text)
     print(f"[pm-materialize] human_approval_required: {human_approval_required}", file=sys.stderr)
 
     # Read workflow_type from the plan. Controls which workflow pipeline is executed.
@@ -6111,6 +6472,33 @@ def main():
             # CENSUS-ANCHOR: pm-materialize-04
             sys.exit(1)
 
+    # Step 4d: resume an unfinished run of this same plan.  Its journal lists
+    # the task IDs that run wrote (or was about to write); each task takes the
+    # recorded ID of the same role and slug, so its folder -- whatever state it
+    # has reached since -- is adopted rather than duplicated or collided with,
+    # and a folder the run never reached is created under the recorded name.
+    # A task of the same role and slug from any other plan is not in the
+    # journal and goes through the collision rules below as before.
+    _journal_ids = read_materialization_journal(plan_dir, plan_hash)
+    if _journal_ids:
+        _adopted = adopt_journal_task_ids(ordered_tasks, _journal_ids)
+        print(
+            f"[pm-materialize] Resuming an unfinished materialization of this plan "
+            f"({journal_path(plan_dir, plan_hash).name}, {len(_journal_ids)} task ID(s)): "
+            f"{len(_adopted)} task(s) take their recorded ID.",
+            file=sys.stderr,
+        )
+
+    # A HUMAN-APPROVE gate belongs to one cut: claim this cut's gate id (a
+    # fresh one when an earlier cut's gate holds the natural name) and point
+    # the CM-release task at it before any folder is written.
+    claim_human_approve_ids(ordered_tasks, tasks_root)
+
+    # Record this plan's task IDs before the first folder is written, so a run
+    # killed anywhere between here and the marker resumes under the same IDs.
+    if not args.dry_run:
+        write_materialization_journal(plan_dir, plan_hash, [t["task_id"] for t in ordered_tasks])
+
     created_tasks = []
     for task in ordered_tasks:
         # HUMAN-APPROVE tasks get a specialized README explaining the gate mechanism
@@ -6162,7 +6550,8 @@ def main():
 
     if option_b_blocked:
         # FATAL: one or more tasks blocked by active (non-terminal) collisions.
-        # The marker is NOT written — it is a success receipt; a run with blocked
+        # The journal stays, so the re-run after the collision is resolved
+        # adopts every folder this run wrote.  The marker is NOT written — it is a success receipt; a run with blocked
         # tasks is not a successful materialization.  Leaving the marker absent
         # ensures the operator can fix the collision and re-materialize without
         # first manually removing a stale marker.
@@ -6185,6 +6574,8 @@ def main():
         materialized_ids = [t["task_id"] for t in created_tasks]
         marker = write_marker_file(plan_dir, plan_hash, materialized_ids)
         print(f"[pm-materialize] Marker file written: {marker}", file=sys.stderr)
+        # The journal is only needed while the run is unfinished.
+        journal_path(plan_dir, plan_hash).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

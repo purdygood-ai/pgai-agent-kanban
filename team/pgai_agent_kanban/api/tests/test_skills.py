@@ -15,6 +15,16 @@ Coverage:
   - An invalid skill is listed with the rule it broke.
   - A staging directory the module refuses (skills directly under skills/)
     answers 422 with the module's dual-channel triple.
+  - A kanban root that cannot be searched (mode 0600), or a provider
+    directory under skills/ that cannot be searched: 422 with the module's
+    own triple plus warnings, never 500.
+  - A provider skill home beneath a directory of mode 000, an installed
+    skill directory of mode 000, or a staging directory of mode 0300
+    (searchable, not readable): 422 skills_install.path_unreadable with the
+    module's own triple naming the path, never 500, and nothing written.
+  - Any OSError inside the listing, injected into the per-skill
+    comparison: 422 skills_install.path_unreadable naming the reported
+    path, never 500.
   - An unknown query parameter is a warning, not a failure.
 
 Each test builds its kanban root under tmp_path and points HOME and
@@ -24,8 +34,11 @@ resolves are never the real ~/.claude or ~/.codex.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -228,6 +241,135 @@ def test_skills_directly_under_staging_are_refused_with_the_module_triple(root, 
     assert body["error"] == "skills_install.flat_needs_one_provider"
     assert _OPERATOR_SKILL in body["message"]
     assert body["remedy"].strip()
+    assert body["warnings"] == []
+
+
+@pytest.fixture
+def locked_dirs():
+    """Directories a test locks with chmod; each is made searchable again at
+    teardown so tmp_path can be removed."""
+    locked: list[pathlib.Path] = []
+    yield locked
+    for path in locked:
+        path.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "shape,key",
+    [
+        ("unsearchable-root", "skills_install.shipped_manifest_unreadable"),
+        ("unsearchable-provider-dir", "skills_install.source_unsearchable"),
+    ],
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-0600 directory")
+def test_staging_path_that_cannot_be_probed_is_refused_with_the_module_triple_never_500(
+    root, homes, locked_dirs, shape, key
+):
+    staging = root / si.STAGING_DIR
+    mine = staging / "claude" / _OPERATOR_SKILL
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text(_skill_md(_OPERATOR_SKILL), encoding="utf-8")
+    # Readable but not searchable: entries are listed, none can be stat'ed.
+    locked = root if shape == "unsearchable-root" else staging / "claude"
+    locked_dirs.append(locked)
+    locked.chmod(0o600)
+
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    app = create_app(ApiConfig(host="127.0.0.1", port=0, kanban_root=root))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/skills")
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert set(body) == {"error", "message", "remedy", "warnings"}
+    with pytest.raises(si.SkillsUsageError) as raised:
+        si.read_shipped_manifest(root / si.SHIPPED_MANIFEST, missing_ok=True)
+        si.list_skills(staging, missing_ok=True)
+    assert (body["error"], body["message"], body["remedy"]) == (
+        raised.value.error,
+        raised.value.message,
+        raised.value.remedy,
+    )
+    assert body["error"] == key
+    assert body["remedy"] == f"ls -ld {locked}"
+    assert body["warnings"] == []
+
+
+@pytest.mark.parametrize("shape", ["home-beneath-locked", "installed-skill-locked", "staging-not-readable"])
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a locked path")
+def test_listing_a_path_that_cannot_be_read_is_refused_with_the_module_triple_never_500(
+    root, homes, tmp_path, locked_dirs, monkeypatch, shape
+):
+    staging = root / si.STAGING_DIR
+    mine = staging / "claude" / _OPERATOR_SKILL
+    mine.mkdir(parents=True)
+    (mine / "SKILL.md").write_text(_skill_md(_OPERATOR_SKILL), encoding="utf-8")
+    if shape == "home-beneath-locked":
+        lock = tmp_path / "locked"
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(lock / "claude-config"))
+        home = lock / "claude-config" / "skills"
+        home.mkdir(parents=True)
+        named = home
+    elif shape == "installed-skill-locked":
+        shutil.copytree(mine, homes["claude"] / _OPERATOR_SKILL)
+        lock = named = homes["claude"] / _OPERATOR_SKILL
+    else:
+        # Searchable but not readable: probes succeed, listing it fails.
+        lock = named = staging
+    before = _snapshot(tmp_path)
+    locked_dirs.append(lock)
+    lock.chmod(0o300 if shape == "staging-not-readable" else 0)
+
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    app = create_app(ApiConfig(host="127.0.0.1", port=0, kanban_root=root))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/skills")
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert set(body) == {"error", "message", "remedy", "warnings"}
+    with pytest.raises(si.SkillsUsageError) as raised:
+        si.read_shipped_manifest(root / si.SHIPPED_MANIFEST, missing_ok=True)
+        si.list_skills(staging, missing_ok=True)
+    assert (body["error"], body["message"], body["remedy"]) == (
+        raised.value.error,
+        raised.value.message,
+        raised.value.remedy,
+    )
+    assert body["error"] == "skills_install.path_unreadable"
+    assert str(named) in body["message"]
+    assert body["remedy"].startswith(f"ls -ld {shlex.quote(str(named))}")
+    assert body["warnings"] == []
+    lock.chmod(0o700)
+    assert _snapshot(tmp_path) == before, "GET /skills wrote something"
+
+
+def test_any_oserror_inside_the_listing_answers_422_path_unreadable_never_500(root, homes, monkeypatch):
+    _stage(root)
+    failing = homes["claude"] / _SHIPPED
+
+    def compare_raising(source, installed):
+        raise OSError(errno.EIO, "Input/output error", str(failing))
+
+    monkeypatch.setattr(si, "compare_skill_dir", compare_raising)
+
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    app = create_app(ApiConfig(host="127.0.0.1", port=0, kanban_root=root))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/skills")
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert set(body) == {"error", "message", "remedy", "warnings"}
+    assert body["error"] == "skills_install.path_unreadable"
+    assert str(failing) in body["message"] and "Input/output error" in body["message"]
+    assert body["remedy"] == f"ls -ld {shlex.quote(str(failing))}"
     assert body["warnings"] == []
 
 

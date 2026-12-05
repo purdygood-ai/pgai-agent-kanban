@@ -13,8 +13,10 @@ verbs:
   (C) parse_scan_rule: markers, the "[]" alias token, "*" for any state, an
       empty item for no state, refusals for malformed rules.
   (D) scan_queue: rule selection by marker and ## State, a missing
-      status.md read as no state, the id gate, the limit, dashless lines,
-      an unreadable queue reported as IoError.
+      status.md read as no state, the template's comment line above the
+      value dropped, a State that is none of the six task states served by
+      a rule naming no state, the id gate, the limit, dashless lines, an
+      unreadable queue reported as IoError.
   (E) Verbs: render_marker prints and writes nothing (exit 3 with the wake's
       own message for a missing line), get_markers prints "[M]" lines (exit
       3, silent, for none), scan_queue prints keys (exit 1 for a bad rule).
@@ -180,6 +182,39 @@ def test_scan_queue_pending_rule(tmp_path: pathlib.Path) -> None:
     rules = [parse_scan_rule(" B=,BACKLOG")]
     assert scan_queue(queue, tasks, rules, id_pattern=_ID_PATTERN) == [_id(2), _id(4)]
     assert scan_queue(queue, tasks, rules, id_pattern=_ID_PATTERN, limit=1) == [_id(2)]
+
+
+_TEMPLATE = _TEAM_DIR / "templates" / "task" / "task-status" / "status.md"
+
+
+@pytest.mark.parametrize(
+    ("state_block", "served"),
+    [
+        ("## State\nBACKLOG\n", True),
+        ("## State\n<!-- One of: BACKLOG WAITING WORKING BLOCKED DONE WONT-DO -->\nBACKLOG\n", True),
+        ("## State\nBACKLOG (requeued)\n", True),
+        ("## State\nWORKING\n", False),
+        ("## State\nWAITING\n", False),
+        ("## State\nBLOCKED\n", False),
+        ("## State\nDONE\n", False),
+        ("## State\nWONT-DO\n", False),
+    ],
+    ids=["backlog", "template-comment", "none-of-the-six", "working", "waiting", "blocked", "done", "wont-do"],
+)
+@pytest.mark.parametrize("marker", ["- [ ]", "- [B]"])
+def test_scan_queue_pending_rule_by_state(tmp_path: pathlib.Path, marker: str, state_block: str, served: bool) -> None:
+    queue, tasks = _scan_tree(tmp_path, [(marker, state_block)])
+    assert scan_queue(queue, tasks, [parse_scan_rule(" B=,BACKLOG")], id_pattern=_ID_PATTERN) == (
+        [_id(1)] if served else []
+    )
+
+
+def test_scan_queue_pending_rule_serves_a_status_copied_from_the_template(tmp_path: pathlib.Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks / _id(1) / "status.md", _TEMPLATE.read_text(encoding="utf-8").replace("<TASK-ID>", _id(1)))
+    queue = _write(tmp_path / "q.md", f"- [ ] {_id(1)}\n")
+    assert scan_queue(queue, tasks, [parse_scan_rule(" B=,BACKLOG")], id_pattern=_ID_PATTERN) == [_id(1)]
+    assert scan_queue(queue, tasks, [parse_scan_rule("B=BLOCKED"), parse_scan_rule(" []=WAITING")]) == []
 
 
 def test_scan_queue_waiting_rules(tmp_path: pathlib.Path) -> None:

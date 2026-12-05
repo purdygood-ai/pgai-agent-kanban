@@ -31,7 +31,11 @@ Configuration
     is the one the criterion spells out, and each further runner is named
     after it by its script name with the extension and any ``run-`` prefix
     and ``-tests`` suffix removed. A value whose ``&&`` parts do not all
-    carry ``{files}`` is one command.
+    carry ``{files}`` is one command. ``{tests_for_changes}`` may stand
+    beside ``{files}`` (``--opt {tests_for_changes} {files}``): it is kept
+    literally in the criterion, since the wake resolves it at dispatch, and
+    it is skipped when finding the flag and the runner, so a template reads
+    the same with or without it.
 ``pre_merge_command``
     The command a ticket runs once, whole-tree, before it merges.
 
@@ -39,12 +43,16 @@ Public API
 ----------
 apply_acceptance_policy(role, acceptance_criteria, constraints, runner_config=None) -> PolicyResult
     For a CODER or WRITER role with a targeted command configured: every
-    acceptance criterion or constraint that names a full run of a
-    configured runner is replaced by ``runner_config.targeted_criterion()``,
-    and ``runner_config.targeted_constraint()`` is appended to the
-    constraints unless an identical constraint is already present. A
-    runner with a targeted flag runs in full when the text names it
-    without that flag. A runner whose template has no flag before
+    acceptance criterion that asks for a full run of a configured runner
+    is replaced by ``runner_config.targeted_criterion()``, every such
+    constraint by ``runner_config.targeted_constraint()``, and that
+    constraint is appended to the constraints unless an identical one is
+    already present. Only a mention that asks for a run counts: text that
+    forbids a run ("do not run x.sh", "never run x.sh", "x.sh must not be
+    run") or speaks of the runner's file ("do not modify x.sh", "edit
+    x.sh", "x.sh stays untouched") is left as written. A runner with a
+    targeted flag runs in full when the text asks for it without that
+    flag. A runner whose template has no flag before
     ``{files}`` takes files as plain arguments, so it runs in full when
     the text names its script with no file list after it: the next word
     that is not an option is not a path, a file name, a glob or a
@@ -70,8 +78,8 @@ RunnerConfig(targeted_command="", pre_merge_command="")
     criterion and constraint texts they produce.
 
 invokes_full_runner(text, runner_config=None) -> bool
-    True when *text* names a full run of a configured runner: without its
-    targeted flag, or, for a runner with no flag, with no file list.
+    True when *text* asks for a full run of a configured runner: without
+    its targeted flag, or, for a runner with no flag, with no file list.
 """
 
 from __future__ import annotations
@@ -86,6 +94,11 @@ POLICY_ROLES = frozenset({"CODER", "WRITER"})
 
 #: Where a targeted command template takes its test files.
 FILES_PLACEHOLDER = "{files}"
+
+#: The covering-tests placeholder a targeted command template may hold. The
+#: wake resolves it at dispatch (pgai_agent_kanban.codegraph.targeted); this
+#: module keeps it as written and never resolves it.
+TESTS_FOR_CHANGES_PLACEHOLDER = "{tests_for_changes}"
 
 #: What stands in for the file list in the rendered criterion.
 FILES_DESCRIPTION = "<the test files this ticket adds or changes>"
@@ -151,11 +164,18 @@ class TargetedRunner:
 
     @classmethod
     def parse(cls, template: str) -> TargetedRunner:
-        """Read one command template into its runner and targeted flag."""
+        """Read one command template into its runner and targeted flag.
+
+        ``{tests_for_changes}`` before ``{files}`` is dropped from the words
+        read, alone or glued to an option (``--opt={tests_for_changes}``),
+        so it is never taken for the runner and never hides the flag. The
+        template itself keeps it.
+        """
         text = _normalize(template)
         if FILES_PLACEHOLDER not in text:
             text = f"{text} {FILES_PLACEHOLDER}"
-        tokens = text.split(FILES_PLACEHOLDER, 1)[0].split()
+        head = text.split(FILES_PLACEHOLDER, 1)[0]
+        tokens = head.replace(TESTS_FOR_CHANGES_PLACEHOLDER, " ").split()
         flag = ""
         if tokens and tokens[-1].startswith("-"):
             flag = tokens.pop().rstrip("=")
@@ -173,20 +193,25 @@ class TargetedRunner:
         return _LABEL_SUFFIX_RE.sub("", name) or self.script
 
     def names_full_run(self, text: str) -> bool:
-        """True when *text* names this runner as a full, untargeted run.
+        """True when *text* asks for this runner as a full, untargeted run.
 
-        A runner with a targeted flag runs in full when *text* names it
-        without that flag anywhere. A runner with no flag runs in full when
-        *text* names it and no mention of it is followed by a file list.
+        Only a mention that asks for a run counts: one inside a prohibition
+        ("do not run ...", "never run ...", "... must not be run") or one
+        that speaks of the runner's file ("do not modify ...", "edit ...")
+        is not a request (see ``_asks_for_run``). A runner with a targeted
+        flag runs in full when *text* asks for it and carries that flag
+        nowhere. A runner with no flag runs in full when a mention that asks
+        for it is not followed by a file list.
         """
         if not self.script:
             return False
         script_re = _token_re(self.script, separators_interchangeable=True)
-        if not script_re.search(text):
+        requests = [m for m in script_re.finditer(text) if _asks_for_run(text, m.start(), m.end())]
+        if not requests:
             return False
         if self.flag:
             return not _token_re(self.flag, separators_interchangeable=False).search(text)
-        return not any(_lists_files(text[m.end() :]) for m in script_re.finditer(text))
+        return not any(_lists_files(text[m.end() :]) for m in requests)
 
 
 def _lists_files(tail: str) -> bool:
@@ -210,6 +235,119 @@ def _lists_files(tail: str) -> bool:
             continue
         return bool(word) and bool(_FILE_ARG_RE.search(word))
     return False
+
+
+# Where a clause ends: a sentence end, semicolon, colon, question or
+# exclamation mark followed by whitespace, a line break, a spaced dash, or
+# "but". A dot inside a file name ("run-unit-tests.sh") is not followed by
+# whitespace and does not end a clause.
+_CLAUSE_BREAK_RE = re.compile(r"[.;:!?](?=\s|$)|\n|\s[\u2014\u2013]\s|\bbut\b", re.IGNORECASE)
+
+# Two-word negations, read as one word ("instead of" -> "instead-of").
+_NEGATION_PHRASE_RE = re.compile(r"\b(instead|rather|refrain(?:s|ed|ing)?)\s+(of|than|from)\b", re.IGNORECASE)
+
+# A word that denies what follows it.
+_NEGATION_WORD_RE = re.compile(
+    r"not|never|nor|cannot|[a-z]+n't|avoid(?:s|ed|ing)?|without|skip(?:s|ped|ping)?|instead-of|rather-than"
+    r"|refrain(?:s|ed|ing)?-from|forbid(?:s|den)?|prohibit(?:s|ed)?",
+    re.IGNORECASE,
+)
+
+# A verb that asks for a runner to be run.
+_RUN_VERB_RE = re.compile(
+    r"(?:re-?)?(?:run|runs|running|ran|execut(?:e|es|ed|ing)|invok(?:e|es|ed|ing)|call(?:s|ed|ing)?"
+    r"|us(?:e|es|ed|ing)|trigger(?:s|ed|ing)?|launch(?:es|ed|ing)?)",
+    re.IGNORECASE,
+)
+
+# A verb that acts on the runner's file rather than running it.
+_FILE_VERB_RE = re.compile(
+    r"modif(?:y|ies|ied|ying)|chang(?:e|es|ed|ing)|edit(?:s|ed|ing)?|touch(?:es|ed|ing)?"
+    r"|updat(?:e|es|ed|ing)|renam(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)"
+    r"|patch(?:es|ed|ing)?|rewrit(?:e|es|ing)|rewritten|refactor(?:s|ed|ing)?|alter(?:s|ed|ing)?"
+    r"|replac(?:e|es|ed|ing)|copy|copies|copied|mov(?:e|es|ed|ing)",
+    re.IGNORECASE,
+)
+
+# Words that, standing between a negation (or a file verb) and what it
+# would govern, show it governs something else: a joined clause ("do not
+# merge until x.sh passes") or a reversed sense ("do not forget to run").
+_CHAIN_BREAKERS = frozenset(
+    "after and because before by fail forget hesitate if neglect omit once since so that then unless until when "
+    "whenever while".split()
+)
+
+# Words after a mention that put the runner's file out of bounds.
+_FILE_STATE_RE = re.compile(
+    r"\b(?:untouched|unchanged|unmodified|off[-\s]limits|out\s+of\s+scope|read[-\s]only)\b", re.IGNORECASE
+)
+
+# Stands for the runner's own mention in a clause's word list.
+_MENTION = "\0runner"
+
+# How many words a negation reaches past ("do not, under any circumstances,
+# run x.sh"), and how many a file verb reaches past ("modify the runner
+# script team/scripts/x.sh").
+_NEGATION_REACH = 5
+_FILE_VERB_REACH = 3
+
+
+def _clause_bounds(text: str, start: int, end: int) -> tuple:
+    """The (start, end) offsets of the clause holding *text[start:end]*."""
+    lo = 0
+    for m in _CLAUSE_BREAK_RE.finditer(text, 0, start):
+        lo = m.end()
+    nxt = _CLAUSE_BREAK_RE.search(text, end)
+    return lo, nxt.start() if nxt else len(text)
+
+
+def _words(text: str) -> list:
+    """*text*'s words, lower-cased, without code-span ticks or punctuation."""
+    text = _NEGATION_PHRASE_RE.sub(r"\1-\2", text)
+    text = text.replace("\u2019", "'")
+    return [w for w in (raw.strip("`'\"()[],").lower() for raw in text.split()) if w]
+
+
+def _negation_governs(words: list) -> bool:
+    """True when a negation in *words* reaches a run verb, a file verb or the mention."""
+    for i, word in enumerate(words):
+        if not _NEGATION_WORD_RE.fullmatch(word):
+            continue
+        for nxt in words[i + 1 : i + 1 + _NEGATION_REACH]:
+            if nxt in _CHAIN_BREAKERS:
+                break
+            if nxt == _MENTION or _RUN_VERB_RE.fullmatch(nxt) or _FILE_VERB_RE.fullmatch(nxt):
+                return True
+    return False
+
+
+def _acts_on_file(words: list) -> bool:
+    """True when *words*, which end at the mention, apply a file verb to it."""
+    for word in reversed(words[-(_FILE_VERB_REACH + 2) : -1]):
+        if word in _CHAIN_BREAKERS or _RUN_VERB_RE.fullmatch(word):
+            return False
+        if _FILE_VERB_RE.fullmatch(word):
+            return True
+    return False
+
+
+def _asks_for_run(text: str, start: int, end: int) -> bool:
+    """True when the runner mention at *text[start:end]* asks for a run.
+
+    The mention's own clause is read. It is not a request when a negation
+    before it reaches a run verb, a file verb or the mention itself ("do
+    not run x.sh", "never x.sh", "do not modify x.sh"), when a file verb
+    acts on it ("edit x.sh"), or when the words after it deny a run or a
+    change ("x.sh must not be run", "x.sh stays untouched"). Any other
+    mention, a bare command included, is a request.
+    """
+    lo, hi = _clause_bounds(text, start, end)
+    # A path glued to the front of the mention ("`team/scripts/") is part of it.
+    before = _words(re.sub(r"\S*$", "", text[lo:start])) + [_MENTION]
+    if _negation_governs(before) or _acts_on_file(before):
+        return False
+    after = text[end:hi]
+    return not (_negation_governs(_words(after)) or _FILE_STATE_RE.search(after))
 
 
 @dataclass(frozen=True)
@@ -302,6 +440,11 @@ class PolicyResult:
     rewrites:          every replacement made, in input order (acceptance
                        criteria first, then constraints).
     constraint_added:  True when the targeted-run constraint was appended.
+                       A policy role's ticket gets it whenever a targeted
+                       command is configured and the constraints do not
+                       already carry it — including when the plan's only
+                       runner-related constraints are prohibitions or file
+                       references. Appending it is not a rewrite.
     """
 
     acceptance_criteria: list = field(default_factory=list)
@@ -311,7 +454,7 @@ class PolicyResult:
 
 
 def invokes_full_runner(text, runner_config=None) -> bool:
-    """Return True when *text* names a full run of a configured runner."""
+    """Return True when *text* asks for a full run of a configured runner."""
     if not isinstance(text, str) or runner_config is None:
         return False
     return any(r.names_full_run(text) for r in runner_config.runners())
@@ -322,23 +465,25 @@ def _is_same_text(item, canonical: str) -> bool:
     return bool(canonical) and isinstance(item, str) and _normalize(item) == _normalize(canonical)
 
 
-def _rewrite_items(items, field_name, runner_config, targeted):
+def _rewrite_items(items, field_name, runner_config, replacement):
     """Rewrite full-runner items in *items*; return (new_items, rewrites).
 
-    An item naming the pre-merge command is passed through as written: it
-    may name a runner without its targeted flag, but asks for the
-    pre-merge run, not a full suite.
+    Each item that asks for a full run is replaced by *replacement* — the
+    targeted criterion for acceptance criteria, the targeted-run constraint
+    for constraints. An item naming the pre-merge command is passed through
+    as written: it may name a runner without its targeted flag, but asks
+    for the pre-merge run, not a full suite.
     """
     out = []
     seen = set()
     rewrites = []
     for item in items:
         if invokes_full_runner(item, runner_config) and not runner_config.names_pre_merge(item):
-            merged = _normalize(targeted) in seen
+            merged = _normalize(replacement) in seen
             rewrites.append(PolicyRewrite(field=field_name, original=item, merged=merged))
             if merged:
                 continue
-            item = targeted
+            item = replacement
         out.append(item)
         if isinstance(item, str):
             seen.add(_normalize(item))
@@ -360,6 +505,13 @@ def apply_acceptance_policy(role, acceptance_criteria, constraints, runner_confi
     command. Placing it is not a rewrite: it is not listed in
     ``rewrites`` and adds nothing to the notes.
 
+    With a targeted command configured, a policy role's constraints always
+    carry the targeted-run constraint: it is appended at the end unless they
+    already carry it (``constraint_added``). It is appended whatever the plan's constraints
+    say — also when the only ones naming a runner forbid running it or
+    speak of its file, which come back unchanged and in order. Like the
+    pre-merge criterion, appending it is not a rewrite.
+
     The input lists are never mutated. ``None`` is treated as an empty list.
     """
     acceptance = list(acceptance_criteria or [])
@@ -370,6 +522,7 @@ def apply_acceptance_policy(role, acceptance_criteria, constraints, runner_confi
         return PolicyResult(acceptance_criteria=acceptance, constraints=constraint_list)
 
     targeted = config.targeted_criterion()
+    fixed = config.targeted_constraint()
     pre_merge = config.pre_merge_criterion()
 
     acc_rewrites = con_rewrites = []
@@ -380,11 +533,13 @@ def apply_acceptance_policy(role, acceptance_criteria, constraints, runner_confi
             config,
             targeted,
         )
+        # A constraint stays a constraint: one asking for a full run becomes
+        # the targeted-run constraint, never the acceptance criterion.
         constraint_list, con_rewrites = _rewrite_items(
             constraint_list,
             FIELD_CONSTRAINT,
             config,
-            targeted,
+            fixed,
         )
 
     if pre_merge:
@@ -393,8 +548,10 @@ def apply_acceptance_policy(role, acceptance_criteria, constraints, runner_confi
         acceptance = [c for c in acceptance if not config.names_pre_merge(c)]
         acceptance.append(pre_merge)
 
+    # Every policy ticket carries the targeted-run constraint, whatever the
+    # plan wrote: prohibitions and file references stay as written and
+    # this line follows them. It is not a rewrite and is not in the notes.
     constraint_added = False
-    fixed = config.targeted_constraint()
     if fixed and not any(_is_same_text(c, fixed) for c in constraint_list):
         constraint_list.append(fixed)
         constraint_added = True

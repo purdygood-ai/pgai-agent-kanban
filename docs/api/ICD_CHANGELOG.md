@@ -48,6 +48,745 @@ objects of two adjacent baselines.
 
 ---
 
+## 1.43.1
+
+Description-only patch bump over 1.43.0. **`POST /operations/deep-verify`**
+and its `DeepVerifyBody` now state that an `args` entry holding a NUL
+character, which no process argument can carry, is refused `422`
+(`deep_verify.nul_in_args`) before anything is spawned, on a real call and a
+`dry_run` alike. No route was added or removed, no request or response field
+was added, removed, renamed or made required, and no response schema changed.
+A client pinned on 1.43.0 has no new surface to extend.
+
+## 1.43.0
+
+Minor bump over 1.42.1: one additive request field, one request field no
+longer declared, and descriptions. No route was added or removed, no response
+field was removed, and no request field was made required.
+
+### Existing routes extended (additive)
+
+- **`POST /operations/deep-verify`** (`DeepVerifyBody`,
+  `DualChannelShellEnvelope`) — gains the optional request field `args`, a
+  list of strings: the hook arguments, placed after a bare `--` on
+  `deep-verify.sh`'s argv unchanged and in order, which `deep-verify.sh`
+  hands to the project's deep-verify hook. The kanban's own hook reads
+  `--image NAME` and `--image all` there, so `{"args": ["--image", "all"]}`
+  is the REST form of `deep-verify.sh --project <name> -- --image all`. An
+  `args` entry `--operator-approved` is refused `422`
+  (`deep_verify.operator_approved_in_args`) before anything is spawned. A
+  `dry_run` describes the call shell-quoted.
+
+### Existing routes changed
+
+- **`POST /operations/deep-verify`** — the optional request field `image` is
+  no longer declared. `deep-verify.sh` runs the project's hook and takes no
+  container option of its own; a body that still carries `image` is
+  accepted, a warning names the unknown field, and no `--image` argument is
+  produced. Move the selection into `args` (`["--image", "all"]`). The
+  compatibility gate passes against every supported baseline.
+
+### Statuses and descriptions
+
+- **`POST /operations/cold-build-now`** — keeps `image`; each entry now
+  reaches `cold-build-now.sh` as `--image <entry>` after a bare `--`, and
+  `cold-build-now.sh` passes it on to `deep-verify.sh` after its own `--`.
+- **`GET /deep-verify-status`** — the description lists every record key:
+  `hook`, `hook_source`, `hook_args`, `failed_checks`, `partial_reasons` and
+  `notes` beside `timestamp`, `project`, `version`, `commit`, `verdict`,
+  `detail` and `images`, and a hook run's verdicts `passed`, `failed`,
+  `partial` and `timed-out` beside an older record's verdict as written.
+
+## 1.42.1
+
+Description-only patch bump over 1.42.0. **`POST /operations/reset`** now
+states that `reset_item` refuses (or, with `force`, removes) any worktree for
+the task before it resets anything, for every role, and that neither
+`reset.sh` nor the route runs any further teardown after the reset. No route
+was added or removed, no request or response field was added, removed,
+renamed or made required, and no response schema changed. A client pinned on
+1.42.0 has no new surface to extend.
+
+## 1.42.0
+
+Minor bump over 1.41.0: one documented response status. No route was added
+or removed, and no request or response field was added, removed, renamed or
+made required.
+
+### Existing routes extended (additive)
+
+- **`POST /operations/ship-rc`** (`ShipRcBody`, `DualChannelShellEnvelope`)
+  — its documented responses now list `409`: a refusal by design whose body
+  carries `exit_code` 1 and `error`, `message` and `remedy`. An RC whose
+  `HUMAN-APPROVE` gate is pending or `WONT-DO` answers `409` with
+  `cm-release.approval-gate-not-done`, whatever produced the refusal; a
+  `DONE` gate answers `200`, and a `dry_run` with a pending gate reports
+  the gate and answers `200`.
+
+## 1.41.0
+
+Minor bump over 1.40.0: one additive response field. No route was added or
+removed, and no request field was added, removed, renamed or made required.
+
+### Existing routes extended (additive)
+
+- **`GET /providers`** (`ProvidersResponse`) — each provider gains
+  `scheduler_path`: `{found, source, remedy}`. `found` says whether the
+  provider's CLI is on the `PATH` the scheduled wakes run with (the crontab
+  job line's `PATH=` with the root's `shell-env` sourced over it, or the
+  bundled scheduler's environment), `null` when that `PATH` cannot be read;
+  `source` is `crontab` or `bundled scheduler`; `remedy` is the `shell-env`
+  line `export PATH="<folder>:$PATH"` when the CLI is installed but not
+  found there. Such a provider is no longer `ready`, so `ok` can now be
+  `false` for an active provider that is installed and logged in.
+
+## 1.40.0
+
+Minor bump over 1.39.3: refusal statuses and one additive refusal body. No
+route was added or removed, and no request field was added, removed,
+renamed or made required.
+
+### Existing routes extended (additive)
+
+- **`GET /test-report`**, **`GET /costs`** (text form) and **`GET /rejected`**
+  — a `project` naming no project directory now answers `404`, and the
+  envelope gains `error` (`test_report.project_not_found`,
+  `costs.project_not_found`, `rejected.project_not_found`), `message` and
+  `remedy` beside its `exit_code`, `stdout`, `stderr` and `warnings`.
+  `GET /test-report` with a `vX.Y.Z` key now matches the version exactly
+  (`v0.93.1` no longer reads `v0.93.10`'s report).
+
+### Statuses and descriptions
+
+- Every action route: a refusal that carries its own key and is not an I/O
+  failure answers `404`, `409` or `422`, never `500`
+  (`docs/operator-api.md`, "The envelope"). `POST /operations/wontdo` for an
+  intake item answers `422` `wontdo.not_a_task`; `POST /operations/intake` of
+  a file name already filed, the `unwind-rc` and `cancel-rc` precondition
+  refusals, the `archive` restore refusals and `archive.repo_lock_busy`, and
+  the `ship-rc` approval-gate refusal and `wake-now`'s foreground
+  `unknown_agent` and `agent_all_mutually_exclusive` answer `409`;
+  `GET /verify-rc-state` answers `409` for an unset dev tree path. An I/O
+  failure (`unwind_rc.state_unreadable`, `archive.run_failed`) stays `500`.
+- **`POST /operations/ship-rc`** — a `key` that is not the project's Active
+  RC while another version is open is refused `409`
+  `ship_rc.active_rc_mismatch` before anything changes.
+- **`POST /operations/close`** — `state` `wont-do` on an agent task writes
+  `WONT-DO` (as `POST /operations/wontdo` does), the `note` is stored on a
+  task too, the `stdout` line names the state written, and an intake file
+  with no `## Status` section gets one. The descriptions of `close`,
+  `remove-project`, `wake-now`, `test-report`, `costs`, `rejected` and
+  `verify-rc-state` say so.
+
+## 1.39.3
+
+Description-only patch bump over 1.39.2. **`GET /agents`** now also names
+`agents_install.path_unreadable` (any other path the listing reads, such as a
+staged or installed agent file, cannot be read; the message names the path
+the operating system reported) in both the route description and the 422
+response description. **`GET /skills`** now also names
+`skills_install.path_unreadable` (any other path the listing reads, such as
+the staging directory, an installed skill or a provider skill home, cannot be
+read; the message names that path) in the same two places. Both routes
+answer that refusal through the 422 body they already had,
+`{error, message, remedy, warnings}`. No route was added or removed, no
+request or response field was added, removed, renamed or made required, and
+no response schema changed. A client pinned on 1.39.2 has no new surface to
+extend.
+
+## 1.39.2
+
+Description-only patch bump over 1.39.1. **`GET /agents`** now also names
+`agents_install.home_unsearchable` (a staged agent's copy in a provider home
+cannot be checked because a directory above it cannot be searched), and its
+422 response description lists every key the route can return.
+**`GET /skills`** now names every key its 422 refusal can carry:
+`skills_install.flat_needs_one_provider` (skills sit directly under
+`skills/`), `skills_install.source_missing` (`skills` is not a directory),
+`skills_install.source_unsearchable` (the staging directory or an entry
+beneath it cannot be checked because a directory above it cannot be
+searched) and `skills_install.shipped_manifest_unreadable` (`.installed-skills`
+cannot be read, or cannot be checked because a directory above it cannot be
+searched), in both the route description and the 422 response description.
+No route was added or removed, no request or response field was added,
+removed, renamed or made required, and no response schema changed. A client
+pinned on 1.39.1 has no new surface to extend.
+
+## 1.39.1
+
+Description-only patch bump over 1.39.0. **`GET /agents`** now names every
+key its 422 refusal can carry: `agents_install.source_not_directory` (the
+staging path is not a directory), `agents_install.source_beneath_file` (it
+lies beneath a path that is not a directory),
+`agents_install.source_unsearchable` (a directory above it cannot be
+searched) and `agents_install.manifest_unreadable` (`MANIFEST.txt` cannot be
+read), in both the route description and the 422 response description. No
+route was added or removed, no request or response field was added, removed,
+renamed or made required, and no response schema changed. A client pinned on
+1.39.0 has no new surface to extend.
+
+## 1.39.0
+
+The agent staging refusal. Additive minor bump over 1.38.0: one response was
+declared on an existing route; no route was added or removed, no request or
+response field was removed, renamed or made required, and no schema type
+changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`GET /agents`** (census verb `install-agents`; response
+  `AgentsResponse`, refusal `AgentsRefusal`) — a staging path the agents
+  module refuses answers 422 `{error, message, remedy, warnings}` with the
+  module's own triple (`agents_install.source_not_directory` when
+  `<kanban_root>/subagents` exists but is not a directory). No staging
+  directory or manifest still answers 200 with every provider's `agents`
+  empty.
+
+## 1.38.0
+
+The provider agent files. Additive minor bump over 1.37.0: one route was
+added; no route was removed, no request or response field was removed,
+renamed or made required, and no schema type changed.
+
+### Routes added
+
+- **`GET /agents`** (census verb `install-agents`; response
+  `AgentsResponse`) — the installed version's provider agent files, staged
+  in `<kanban_root>/subagents/`, per provider: `{source, providers,
+  warnings}`, each provider `{provider, home, agents}` and each agent
+  `{name, state}` with `state` one of `new`, `same` or `changed` against
+  that provider's agent home. Listed through
+  `pgai_agent_kanban.lib.agents_install.list_agents`, the function
+  `install-agents.sh --list --json` prints; read-only. A root with no staged
+  agent files lists every provider with `agents: []`.
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.37.0
+
+The provider report. Additive minor bump over 1.36.0: one route was added;
+no route was removed, no request or response field was removed, renamed or
+made required, and no schema type changed.
+
+### Routes added
+
+- **`GET /providers`** (census verb `provider-status`; response
+  `ProvidersResponse`) — each agent provider in `kanban.cfg [providers]
+  available` as a wake on the server's root sees it, `{active, available,
+  ok, providers, warnings}`, each provider `{name, active, installed, path,
+  version, ready, login, model, effort, sessions}`: `login` is `{state,
+  method}` with `state` one of `logged-in`, `logged-out`, `unknown` or
+  `not-installed`; `model` and `effort` are `{value, source, roles}`;
+  `sessions` is `{count, running}`, each running session `{role, task_id,
+  pid}`. Reported through
+  `pgai_agent_kanban.ops.provider_status.provider_status`, the function
+  `provider-status.sh --json` prints; read-only, no model call, and no
+  account or credential in any field. Answers 200 whether or not the active
+  provider is ready (`ok`).
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.36.0
+
+Container flavors named explicitly, and the images a deep-verify run
+covered. Additive minor bump over 1.35.0: one response field was added to
+an existing route and two existing request fields accept more values; no
+route was added or removed, no request or response field was removed,
+renamed or made required, and no schema type changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`GET /deep-verify-status`** (census verb `deep-verify-status`; response
+  `DeepVerifyStatusResponse`) — each `entries` item, and `latest`, gains
+  `images`: the comma-separated list of image flavors the run covered, or
+  `null` for a record that does not name them.
+- **`POST /operations/deep-verify`** (census verb `deep-verify`; request
+  body `DeepVerifyBody`, response `DualChannelShellEnvelope`) and
+  **`POST /operations/cold-build-now`** (census verb `cold-build-now`;
+  request body `ColdBuildNowBody`, response `DualChannelShellEnvelope`) —
+  the `image` field also accepts a flavor
+  `team/config/container-images.txt` does not declare when the tree has a
+  `docker/<flavor>/Dockerfile` for it; `"all"` still selects the declared
+  flavors only. A name of neither kind is refused 422
+  (`container_tier.unknown_image`) as before, and the message now names the
+  declared and the other buildable flavors. A body that worked under
+  1.35.0 dispatches exactly what it did then.
+
+## 1.35.0
+
+The patch ceiling on the set-version-ceiling action. Additive minor bump over
+1.34.1: two optional request fields were added to an existing route, no route
+was added or removed, no request or response field was removed, renamed or
+made required, and no response schema changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`POST /operations/set-version-ceiling`** (census verb
+  `set-version-ceiling`; request body `SetVersionCeilingBody`, response
+  `DualChannelShellEnvelope`) — new optional body fields `patch` (a
+  non-negative integer, the twin of `set-version-ceiling.sh --patch N`: sets
+  `max_patch` in the project's `[versioning]` section) and `no_patch` (bool,
+  the twin of `--no-patch`: writes `max_patch = none`). A `show` response's
+  `stdout` now carries a `max_patch=...` line ahead of the `max_minor=...`
+  and `max_major=...` lines. Omitting both fields changes nothing a
+  `max_minor` or `max_major` call wrote under 1.34.1.
+
+## 1.34.1
+
+Description-only patch bump over 1.34.0. The API description
+(`info.description`) now says the service binds a loopback address and
+answers only a loopback `Host` header by default, that `[api] localhost_only
+= false` in kanban.cfg binds it beyond loopback, and that it has no
+authentication or TLS; it no longer calls the API localhost-only. No route
+was added or removed, no request or response field was added, removed,
+renamed or made required, and no response schema changed. A client pinned on
+1.34.0 has no new surface to extend.
+
+## 1.34.0
+
+A reason on the WONT-DO action. Additive minor bump over 1.33.1: one optional
+request field was added to an existing route, no route was added or removed,
+no request or response field was removed, renamed or made required, and no
+response schema changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`POST /operations/wontdo`** (census verb `wontdo`; request body
+  `WontdoBody`, response `DualChannelShellEnvelope`) — new optional body
+  field `note`, the twin of `wontdo.sh --note`: the reason the task is
+  retired, written to the task's status.md under `## Close Note` (created
+  directly after `## State` when absent) in the same write as the state.
+  Omitted or empty, the call writes exactly what it wrote under 1.33.1.
+
+## 1.33.1
+
+Description-only patch bump over 1.33.0. The description of
+**`GET /projects/{name}`** now says the card's `workflow_type` is the
+workflow plugin name under `workflows/` read from `project.cfg` — one of
+`release`, `document` or `testing-only`, the plugins that ship — and no
+longer lists `feature`, which no project-level workflow provides. No route
+was added or removed, no request or response field was added, removed,
+renamed or made required, and no response schema changed. A client pinned
+on 1.33.0 has no new surface to extend.
+
+## 1.33.0
+
+Setting a project's integration test level over HTTP: one action route.
+Additive minor bump over 1.32.1: one route and its request body model were
+added, no route was removed, no request or response field was added to,
+removed from or renamed on an existing route, and no response schema
+changed.
+
+### Routes added
+
+- **`POST /operations/set-integration-tests`** (census verb
+  `set-integration-tests`; request body `SetIntegrationTestsBody`, response
+  `DualChannelShellEnvelope`) — reads or sets `[testing]
+  integration_tests` in a project's project.cfg through
+  `pgai_agent_kanban.ops.write.set_integration_tests`, the function
+  `set-integration-tests.sh` reaches. Body fields `project` (required:
+  name or unambiguous prefix), `show`, `level` (`off`, `standard` or
+  `full`) and `dry_run`. `stdout` carries the lines the script prints:
+  for `show`, `off`, `standard`, `full`, `standard (default)` or
+  `standard (invalid value '<v>')`. Refusals carry the script's exit code:
+  1 for an unknown or ambiguous project, no action or a level outside the
+  three (422 `set_integration_tests.invalid_level`), 2 for a project with
+  no project.cfg (404).
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.32.1
+
+Description-only patch bump over 1.32.0. The description of
+**`POST /operations/switch-provider`** and of its request body model
+`SwitchProviderBody` now name `claude` and `codex` as the providers, the two
+with a wake script, and no longer list `gemini`, which is refused
+`switch_provider.unknown_provider`. The description of
+**`POST /operations/wake-now`** now says the `bg`/`all` path refuses an
+`agent` outside wake-now.sh's agent list at 422 `wake_now.unknown_agent`
+before anything is spawned, and gives each foreground refusal's status by
+its error key. The API description (`info.description`) now says which
+routes start an operator script and that an in-process route can still run
+git. No route was added or removed, no request
+or response field was added, removed, renamed or made required, and no
+response schema changed. A client pinned on 1.32.0 has no new surface to
+extend.
+
+## 1.32.0
+
+Finding a definition by part of its name over HTTP: one read route.
+Additive minor bump over 1.31.0: one route was added, no route was
+removed, no request or response field was added to, removed from or
+renamed on an existing route, and no response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/search`** (`code-graph`'s further
+  route, an entry in the census exempt list) — the definitions whose name
+  or qualified name contains every whitespace-separated word of a text,
+  ASCII letter case ignored, best first, through
+  `pgai_agent_kanban.codegraph.search.search`. Query parameters `q` (the
+  text; required in practice, though optional in the schema so a missing
+  one is refused with the route's own body), `kind` (repeatable: one of
+  `function`, `method`, `class`, `test`, `module`, `script`; omitted, all
+  of them), `limit` (a whole number from 1 to 200, default 20) and `root`.
+  The body is the document `code-graph.sh --project NAME search TEXT
+  --json` prints, plus `warnings`: the question fields' common part with
+  `matches`, `hits` (each with `signature`), `complete`, `gap`,
+  `suggestions`, `kinds`, `limit` and `not_shown`.
+
+Every outcome answers 200, and the route builds, refreshes and rebuilds
+nothing: a root with no graph answers `outcome: not_built`, and a text no
+definition of the kinds asked matches answers `outcome: not_indexed` as
+`GET /projects/{name}/codegraph/where` does for the same text. `root`
+follows the other code-graph routes' rule (403
+`codegraph_api.root_not_allowed`). A missing or blank `q`, a `kind` not
+listed above and a `limit` that is not a whole number from 1 to 200 are
+refused 422 `codegraph_api.argument_invalid`, as `{project, error,
+message, remedy, warnings}`.
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.31.0
+
+The doc figures and per-role query totals in each `/agent-metrics`
+code-graph row, and the doc mentions in each context-pack entry, each now
+named in its route's description. Additive minor bump over 1.30.0: two
+existing routes' bodies gained fields, no route was added or removed, no
+request or response field was removed or renamed, and no response schema
+changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`GET /agent-metrics`** (`agent-metrics`, read; response
+  `AgentMetricsResponse`) — each `code_graph` row gains `docs`, the docs
+  object `code-graph.sh --project NAME status --json` reports (`state`
+  `indexed`, `off` or `not indexed`, with `reason`, `files`, `skipped`,
+  `mentions` and `unresolved`), and `queries_by_role`, the span's
+  code-graph query totals by role (`pm`, `coder`, `writer` and `tester`,
+  each 0 when no rollup counts one). The route's description now names
+  both; no parameter changed.
+- **`GET /projects/{name}/codegraph/pack`** (`code-graph`'s further route,
+  an entry in the census exempt list) — each `entries` item gains `docs`
+  when the graph's docs are indexed and at least one doc mentions the
+  definition: every mention, by doc path and line, as `doc`, `line` and
+  `token`. An entry no doc mentions carries no `docs` key. The route's
+  description now names it; no parameter changed.
+
+## 1.30.0
+
+Which docs mention a definition, a file or a change, over HTTP: one read
+route, and the docs object in the code-graph status body, now named in that
+route's description. Additive minor bump over 1.29.0: one route was added,
+the status body gained `docs`, no route was removed, no request or response
+field was removed or renamed, and no response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/docs-for`** (`code-graph`'s further
+  route, an entry in the census exempt list) — the doc mentions the graph's
+  doc pass recorded, in exactly one of four forms, through
+  `pgai_agent_kanban.codegraph.docs_for.docs_for`: `symbol` (the docs that
+  mention the definition), `file` (the docs that mention the file or any
+  definition in it), `for_changes` (the docs that mention any changed
+  symbol or file, with optional repeatable `changed` and `base` read as
+  `GET /projects/{name}/codegraph/impact` reads them, plus every unresolved
+  mention of a path the change deleted) or `unresolved` (every path a doc
+  names that no file in the root has). `for_changes` and `unresolved` are
+  flags: `true`, `1`, `yes`, `on` or a blank value ask the form; `false`,
+  `0`, `no` or `off` do not. Optional query parameter `root`. The body is the
+  document `code-graph.sh --project NAME docs-for ... --json` prints, plus
+  `warnings`: the question fields' common part with `form`, `matches`,
+  `mentions`, `unresolved`, `changed_files`, `base`, `suggestions` and
+  `docs`.
+
+Every outcome answers 200, and the route builds, refreshes and rebuilds
+nothing: a root with no graph answers `outcome: not_built`, and docs that
+are off or not indexed answer `outcome: unavailable`. `root` follows the
+other code-graph routes' rule (403 `codegraph_api.root_not_allowed`). No
+form, two forms, `changed` or `base` without `for_changes`, a blank name and
+a flag value that is none of the words above are refused 422
+`codegraph_api.argument_invalid`, and a change git cannot give 422 with the
+`codegraph_changes.*` key, each as `{project, error, message, remedy,
+warnings}`.
+
+### Existing routes extended (additive)
+
+- **`GET /projects/{name}/codegraph/status`** (`code-graph`, read; response
+  `CodeGraphResponse`) — the body gains `docs`, what the graph's last doc
+  pass recorded: `state` (`indexed`, `off` or `not indexed`), `reason`,
+  `files`, `skipped`, `mentions` and `unresolved`. The route's description
+  now names it; no parameter changed.
+
+## 1.29.0
+
+A project's code-graph health over HTTP: one read route, the same health
+object in the code-graph status body, and the health field in each
+`/agent-metrics` code-graph row. Additive minor bump over 1.28.0: one route
+was added, two existing routes' bodies gained a field each, no route was
+removed, no request or response field was removed or renamed, and no
+response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/health`** (`code-graph`'s further
+  route, an entry in the census exempt list) — the project's last health
+  record, `projects/<name>/codegraph/health.json` as stored, read through
+  `pgai_agent_kanban.codegraph.health.recorded_health`. No query
+  parameters. The body is the object `code-graph.sh --project NAME health
+  --json` printed when it wrote the record, plus `warnings`: `project`,
+  `root`, `verdict`, `failing_probe`, `reason`, `probes`, `repairs`,
+  `repair_allowed`, `cold_build_seconds`, `box_seconds`, `orphans_swept`
+  and `checked_at`. A registered project with no record answers
+  `{"verdict": "not checked", "warnings": []}`.
+
+The route runs no probe and no repair and builds nothing. A malformed name
+(422) and a project with no directory (404) are refused as
+`GET /projects/{name}/codegraph/status` refuses them, as `{project, error,
+message, remedy, warnings}` with the builder's `codegraph_build.*` key.
+
+### Existing routes extended (additive)
+
+- **`GET /projects/{name}/codegraph/status`** (`code-graph`, read; response
+  `CodeGraphResponse`) — the body gains `health`, the same object
+  `GET /projects/{name}/codegraph/health` returns (the check of the
+  project's dev-tree root, whatever `root` asks about), and
+  `cold_build_seconds`, the seconds the graph's last cold build took
+  (absent when the graph records none). The route's description now names
+  both; no parameter changed.
+- **`GET /agent-metrics`** (`agent-metrics`, read; response
+  `AgentMetricsResponse`) — each `code_graph` row gains `health`, the
+  project's last code-graph health check as the panes print it: `healthy
+  <age> ago`, `repaired <age> ago`, `degraded (<reason>)`, `n/a` or `not
+  checked`. The route's description now names it; no parameter changed.
+
+## 1.28.0
+
+The code graph's two prepared answers over HTTP: the repo map and the
+context pack, two read routes. Additive minor bump over 1.27.0: two routes
+were added, no route was removed, no request or response field was added
+to, removed from or renamed on an existing route, and no response schema
+changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/map`** (`code-graph`'s further route,
+  an entry in the census exempt list) — the repo map: the root's
+  most-referenced definitions by the rank stored at build time, grouped by
+  file, cut at a line budget, through
+  `pgai_agent_kanban.codegraph.repomap.repo_map`. Optional query parameters
+  `budget_lines` (a whole number of at least 1; omitted, the project's
+  `[codegraph] map_budget_lines` when positive, else 200) and `root`. The
+  body is the document `code-graph.sh --project NAME map --json` prints,
+  plus `warnings`: the question fields' common part with `budget`,
+  `entries`, `definitions`, `truncated`, `complete` and `gap`.
+- **`GET /projects/{name}/codegraph/pack`** (`code-graph`'s further route,
+  an entry in the census exempt list) — the context pack: for each named
+  symbol and each definition in each named file, its signature, doc line,
+  direct callers, callees and tests, cut at a line budget, through
+  `pgai_agent_kanban.codegraph.pack.pack`. Query parameters `symbol` and
+  `file` (each repeatable; at least one of them is required), optional
+  `budget_lines` (omitted, the project's `[codegraph] pack_budget_lines`
+  when positive, else 150) and `root`. The body is the document
+  `code-graph.sh --project NAME pack ... --json` prints, plus `warnings`:
+  the question fields' common part with `budget`, `names`, `entries`,
+  `not_indexed`, `symbols`, `truncated`, `complete` and `gap`.
+
+Every outcome answers 200, and neither route builds, refreshes or rebuilds:
+a root with no graph answers `outcome: not_built`. `root` follows the other
+code-graph routes' rule (403 `codegraph_api.root_not_allowed`). A
+`budget_lines` that is not a whole number of at least 1, a blank pack name,
+and a pack with no `symbol` and no `file` are refused 422
+`codegraph_api.argument_invalid`, each as `{project, error, message,
+remedy, warnings}`.
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.27.0
+
+Which extractors read a project's checkout, over HTTP: one read route, and
+two fields in the code-graph status body, now named in that route's
+description. Additive minor bump over 1.26.0: one route was added, the
+status body gained a per-language `reason` and `plugin_failures`, no route
+was removed, no request or response field was removed or renamed, and no
+response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/extractors`** (`code-graph`'s further
+  route, an entry in the census exempt list) — the extractors registered for
+  the root (shipped or the project's own plugins, with the extensions and
+  interpreters each holds), the root's languages no extractor reads with the
+  reason, and the plugin modules that failed to load or register, through
+  `pgai_agent_kanban.codegraph.extractor_listing.list_extractors`. Optional
+  query parameter `root`. The body is the document `code-graph.sh --project
+  NAME extractors --json` prints, plus `warnings`: `project`, `root`,
+  `extractors`, `uncovered` and `plugin_failures`.
+
+The route answers 200 whatever the graph's state, a root with no graph
+included, and builds, refreshes and rebuilds nothing; a project's plugins are
+loaded for that request alone. `root` follows the other code-graph routes'
+rule (403 `codegraph_api.root_not_allowed`); other refusals are `{project,
+error, message, remedy, warnings}` with the builder's `codegraph_build.*` key.
+
+### Existing routes extended (additive)
+
+- **`GET /projects/{name}/codegraph/status`** (`code-graph`, read; response
+  `CodeGraphResponse`) — the body gains each `coverage.languages` entry's
+  `reason` (why that language's files that are not indexed have no
+  extractor, such as `language pack not installed`, else empty) and
+  `plugin_failures` (one `{plugin, path, stage, error}` entry per project
+  extractor plugin module that failed in the last build, or for a root with
+  no graph that fails to load now; empty when none did). The route's
+  description now names both; no parameter changed.
+
+## 1.26.0
+
+A change's blast radius from a project's code graph over HTTP: one read
+route. Additive minor bump over 1.25.0: one route was added, no route was
+removed, no request or response field was added to, removed from or renamed
+on an existing route, and no response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/impact`** (`code-graph`'s further route,
+  an entry in the census exempt list) — what a change touches: the changed
+  symbols, their callers to `depth` and the tests that cover them, through
+  `pgai_agent_kanban.codegraph.impact.impact`. Optional query parameters
+  `changed` (repeatable, one changed file each), `base`, `depth` (default 2,
+  at least 0) and `root`; with no `changed` the changed files are read from
+  git in the root against `base` or the default base. The body is the
+  document `code-graph.sh --project NAME impact ... --json` prints, plus
+  `warnings`: the question fields' common part with `changed`, `callers`,
+  `tests`, `changed_files`, `base`, `complete` and `gap`.
+
+Every outcome answers 200, and the route builds, refreshes and rebuilds
+nothing. `root` follows the other code-graph routes' rule (403
+`codegraph_api.root_not_allowed`). A negative or non-integer `depth` is
+refused 422 `codegraph_api.argument_invalid`, and a changed-file list git
+cannot give (not a checkout, a base that names no commit) 422 with the
+`codegraph_changes.*` key, each as `{project, error, message, remedy,
+warnings}`.
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.25.0
+
+`GET /costs?format=json` rows gain the code-graph query count, and
+`GET /agent-metrics` gains per-project code-graph rows. Additive minor bump
+over 1.24.0: no route was added or removed, a response field was added to each
+of two existing routes, no field was removed, renamed or made required, and no
+response schema changed.
+
+### Routes added
+
+None.
+
+### Existing routes extended (additive)
+
+- **`GET /costs`** (an entry in the census exempt list) — with
+  `?format=json`, a row gains the optional integer `codegraph_queries`: the
+  code-graph verb runs the RC's tasks counted, the `codegraph_queries.total`
+  of its `usage/rc/<version>-tokens.json`. It is present only for an RC whose
+  roll-up carries that block; a row for any other RC is unchanged. The text
+  envelope's `stdout` shows the same total on a `codegraph_queries:` line
+  under `Total invocations:` for such a scope, and is byte-identical for any
+  other.
+- **`GET /agent-metrics`** (`agent-metrics`, read; response
+  `AgentMetricsResponse`) — the body gains `code_graph`, one row per project
+  `projects.cfg` registers: `{project, root, state, reason, rule,
+  files:{indexed,seen}, nodes, edges, coverage, sizes, updated_at, commit,
+  census_source, codegraph_queries}` for the project's dev-tree root, read
+  from its code-graph cache. `state` is `available`, `partial`, `unavailable`
+  or `not built`; `coverage` and `sizes` are `null` when no census is known;
+  `codegraph_queries` sums that project's shipped rollups in the requested
+  span. Every other key is unchanged.
+
+## 1.24.0
+
+A project's code graph over HTTP: six read routes. Additive minor bump over
+1.23.1: six routes were added, no route was removed, no request or response
+field was added to, removed from or renamed on an existing route, and no
+response schema changed.
+
+### Routes added
+
+- **`GET /projects/{name}/codegraph/status`** (`code-graph`, read; response
+  `CodeGraphResponse`) — the graph's state (`available`, `partial` or
+  `unavailable`) and reason, root, commit, files indexed and seen, node and
+  edge counts, the per-language coverage census, the size census and the
+  last build and refresh times; the document `code-graph.sh --project NAME
+  status --json` prints, read through
+  `pgai_agent_kanban.codegraph.query.status`, plus `warnings`. Optional
+  query parameter `root`.
+- **`GET /projects/{name}/codegraph/where`**, **`/callers`**, **`/callees`**,
+  **`/file`** and **`/tests-for`** (`code-graph`'s further routes, entries in
+  the census exempt list) — the answer to the verb's question of the same
+  name, through the query function of that name: `symbol` (or `path` for
+  `/file`) required, `root` optional, `depth` optional on `/callers`,
+  `/callees` and `/tests-for`. The body is the document the verb's `--json`
+  prints, plus `warnings`.
+
+Every outcome (`answered`, `not_indexed`, `unavailable`, `not_built`) answers
+200; a root with no graph answers `not_built` with the command that builds
+it, and no route builds, refreshes or rebuilds. `root` is accepted only for
+the project's `dev_tree_path` or a root in its `codegraph/roots/index.tsv`;
+any other answers 403 `codegraph_api.root_not_allowed`. Other refusals are
+`{project, error, message, remedy, warnings}` with the builder's
+`codegraph_build.*` key (422, 404 or 409), `codegraph_api.argument_invalid`
+(422) or `codegraph_api.read_failed` (500).
+
+### Existing routes extended (additive)
+
+None.
+
+## 1.23.1
+
+Description-only patch bump over 1.23.0. The description of
+**`GET /status`** now says the `ship_posture` field comes from the one
+`[release] ship_posture` key (`project.cfg` over `kanban.cfg`) and takes
+effect as set whether or not the project pushes to origin; that an absent or
+unrecognized value reads `"matrix"`, with the resolver's warning line in
+`stderr` and one operator inbox entry for the project; and that a cfg file
+still carrying the retired confirmation key draws one `NOTE` line in
+`stderr`. It no longer describes a remote-pushing project with `always` set
+reading `"matrix"` until a second key confirms it. No route was added or
+removed, no request or response field was added, removed, renamed or made
+required, and no response schema changed. A client pinned on 1.23.0 has no
+new surface to extend.
+
 ## 1.23.0
 
 `POST /operations/reset` gains an optional request field that deletes an

@@ -17,7 +17,9 @@ recommendation section) followed by their own Summary, Evidence and Findings
 sections. Each test here runs one harness for real, finds the report it
 planted, and parses it with ``parse_report``: the recommendation reads as the
 ``SHIP`` the harness writes, the harness's own summary follows the head
-intact, and the report carries no findings.
+intact, and the report carries no findings. Run with
+PGAI_AGENT_KANBAN_ROOT_PATH unset, wake/harness.sh refuses naming the
+variable and plants nothing under a HOME kanban.
 
 ``SHIP`` is the value as written (``TesterReport.raw["recommendation"]``).
 It is not one of the parser's normalised recommendation tokens, so the
@@ -40,6 +42,7 @@ import sys
 
 import pytest
 
+from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from pgai_agent_kanban.reports.tester_report import parse_report
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
@@ -193,6 +196,35 @@ def test_wake_harness_plants_a_report_the_parser_reads_as_ship(tmp_path: pathlib
         "Integration test harness stub:"
     ), f"Expected the harness's own summary after the report head; got {report.summary!r}"
     assert report.findings == [], f"Expected no findings; got {report.findings!r}"
+
+
+def test_wake_harness_with_no_kanban_root_refuses_naming_the_variable(tmp_path: pathlib.Path) -> None:
+    """With PGAI_AGENT_KANBAN_ROOT_PATH unset, wake/harness.sh refuses
+    dual-channel and touches nothing under HOME/pgai_agent_kanban."""
+    home = tmp_path / "home"
+    decoy = home / "pgai_agent_kanban"
+    decoy.mkdir(parents=True)
+    env = build_scrubbed_env(
+        home_dir=home,
+        extra_path_dirs=(_interpreter_dir(),),
+        extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "pgai_kanban_tmp")},
+    )
+
+    result = subprocess.run(
+        ["bash", str(_WAKE_HARNESS), "--agent=tester"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=60,
+    )
+    log = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 1, log
+    contract = parse_error_contract(result.stderr[result.stderr.index("error:   ") :])
+    assert contract and contract["error"] == "wake_harness.kanban_root_unset", log
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH is unset" in contract["message"], log
+    assert contract["remedy"] == f"PGAI_AGENT_KANBAN_ROOT_PATH={_TEAM_DIR} bash {_WAKE_HARNESS} --agent=tester", log
+    assert list(decoy.iterdir()) == [], log
 
 
 # ---------------------------------------------------------------------------

@@ -8,9 +8,12 @@ verbatim, must be named under ## Stale Literal Risks -- something the
 assertion-context-only search could never see, because a recorded golden's
 lines carry no assertion syntax to anchor on.
 
-It also covers the generated-artifact exclusion: a frozen ICD baseline
-snapshot added under docs/api/baselines/ contributes no literal to the
-search, even when a test pins one of its strings.
+It also covers which literals are candidates -- only those the diff
+removed or changed, so an additive diff reports "(none ...)" -- how a range
+holding no committed change is told apart from an empty production diff,
+and the generated-artifact exclusion: a frozen ICD baseline snapshot under
+docs/api/baselines/ contributes no literal to the search, even when a test
+pins one of its strings.
 
 Each test drives the real script against a real, disposable git repository
 under tmp_path (no seam mocked) and asserts on stdout and exit code, the
@@ -334,6 +337,61 @@ def test_range_with_no_production_change_prints_none_and_empty_findings(
     assert json.loads(findings_file.read_text(encoding="utf-8")) == []
 
 
+def test_additive_only_diff_prints_none_and_empty_findings(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A committed production diff that only adds lines -- a JSON fixture
+    gaining twenty keys, which a test already asserts on -- reports none of
+    them: an added literal is new, so no test holding it is stale."""
+    repo = tmp_path / "repo"
+    _make_repo_with_recorded_output_fixture(repo, narration="a narration sentence")
+    keys = {f"scene-key-{i:04d}": f"scene-value-{i:04d}" for i in range(20)}
+    (repo / "team" / "tests" / "test_scenes.py").write_text(
+        "def test_scenes(scenes):\n" + "".join(f'    assert scenes["{k}"] == "{v}"\n' for k, v in keys.items()),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "pin the scene keys in a test")
+    (repo / "team" / "scripts" / "scenes.json").write_text(json.dumps(keys, indent=2) + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add a scene fixture with twenty keys")
+    findings_file = tmp_path / "findings.json"
+
+    result = _run_check(repo, "HEAD~1..HEAD", "--findings-file", str(findings_file))
+
+    assert result.returncode == 0, result.stderr
+    assert "(none — no test assertions match literals" in result.stdout
+    assert "scene-key-" not in result.stdout
+    assert json.loads(findings_file.read_text(encoding="utf-8")) == []
+
+
+def test_empty_range_with_uncommitted_work_says_commit_first_and_exits_zero(
+    tmp_path: pathlib.Path,
+) -> None:
+    """--diff HEAD..HEAD while the change is still uncommitted holds no
+    committed change in any path: the section names the range and says to
+    commit first (never "(none ...)"), the remedy commits and re-runs over
+    the new commit, one check-not-run finding is recorded, and the exit is 0."""
+    repo = tmp_path / "repo"
+    old_narration = "no fresh snapshot (missing, unreadable, or older than 5s) -- rendering directly"
+    _make_repo_with_recorded_output_fixture(repo, narration=old_narration)
+    prod_file = repo / "team" / "scripts" / "dashboard" / "lib" / "snapshot.sh"
+    prod_file.write_text(prod_file.read_text(encoding="utf-8").replace(old_narration, "reworded"), encoding="utf-8")
+    findings_file = tmp_path / "findings.json"
+
+    result = _run_check(repo, "HEAD..HEAD", "--findings-file", str(findings_file))
+
+    assert result.returncode == 0, result.stderr
+    assert "## Stale Literal Risks" in result.stdout
+    assert "diff range HEAD..HEAD contains no committed change; commit the work first" in result.stdout
+    assert "(none" not in result.stdout
+    assert "error:   coder_stale_literal_check.range_empty" in result.stderr
+    assert "commit -m" in result.stderr and "--diff HEAD~1..HEAD" in result.stderr
+    (finding,) = json.loads(findings_file.read_text(encoding="utf-8"))
+    assert finding["kind"] == "check-not-run"
+    assert "HEAD..HEAD" in finding["summary"]
+
+
 # ---------------------------------------------------------------------------
 # Generated-artifact exclusion: a frozen ICD baseline snapshot is not
 # authored production code, so none of its strings reaches the search
@@ -376,19 +434,23 @@ def _freeze_baseline(repo: pathlib.Path) -> None:
 def test_frozen_icd_baseline_contributes_no_literal_to_the_search(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A diff adding a baseline snapshot under docs/api/baselines/ next to an
-    authored production change reports the authored literal a test pins and
-    none of the baseline's literals, although the same test pins those too --
-    so they never reached the search, rather than reaching it and missing."""
+    """A diff removing a baseline snapshot's strings under docs/api/baselines/
+    next to an authored production change reports the authored literal a
+    test pins and none of the baseline's literals, although the same test
+    pins those too -- so they never reached the search, rather than reaching
+    it and missing. Both sides are removed values, the only candidates."""
     repo = tmp_path / "repo"
     _make_repo_with_recorded_output_fixture(repo, narration="a narration sentence")
     _pin_literals_in_a_test(repo)
     _freeze_baseline(repo)
-    (repo / "team" / "scripts" / "contract.sh").write_text(
-        f'#!/usr/bin/env bash\necho "{_AUTHORED_LITERAL}"\n', encoding="utf-8"
-    )
+    contract = repo / "team" / "scripts" / "contract.sh"
+    contract.write_text(f'#!/usr/bin/env bash\necho "{_AUTHORED_LITERAL}"\n', encoding="utf-8")
     _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "freeze an ICD baseline beside an authored change")
+    _git(repo, "commit", "-m", "freeze an ICD baseline and an authored literal")
+    _git(repo, "rm", "-q", "docs/api/baselines/icd-v9.9.9.json")
+    contract.write_text('#!/usr/bin/env bash\necho "authored-production-replacement"\n', encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "drop the ICD baseline beside an authored change")
     findings_file = tmp_path / "findings.json"
 
     result = _run_check(repo, "HEAD~1..HEAD", "--findings-file", str(findings_file))

@@ -13,6 +13,8 @@ contract in its usage comment:
     or a usage error;
   * CRLF files read the same as LF files;
   * the reading flags select the heading match and the end of a section;
+  * ``--drop-comments`` prints a body without its HTML comments (body mode
+    only);
   * a byte that is not valid UTF-8 reads as U+FFFD instead of making the
     file unreadable, while the paths that write a file back (``render``,
     the status writer) still refuse it and leave its bytes as they were;
@@ -176,6 +178,13 @@ def test_end_at_subheading_and_rule_readings_end_the_body(tmp_path: pathlib.Path
     assert _read(tmp_path, "--end-at-rule", "FILE", "Other", text=text)[:2] == (0, "- a\n")
 
 
+def test_drop_comments_prints_the_body_without_its_html_comments(tmp_path: pathlib.Path) -> None:
+    text = "## State\n<!-- One of: BACKLOG WAITING -->\nBACKLOG\n\n## Goal\na <!-- b --> c\nd\n"
+    assert _read(tmp_path, "--drop-comments", "FILE", "State", text=text)[:2] == (0, "BACKLOG\n")
+    assert _read(tmp_path, "--drop-comments", "FILE", "Goal", text=text)[:2] == (0, "a  c\nd\n")
+    assert _read(tmp_path, "--drop-comments", "FILE", "Absent", text=text)[:2] == (3, "")
+
+
 # --- usage errors ------------------------------------------------------------------
 
 
@@ -186,8 +195,9 @@ def test_end_at_subheading_and_rule_readings_end_the_body(tmp_path: pathlib.Path
         (("FILE",), "needs <file> and at least one <heading>"),
         (("FILE", "Owner", "Goal"), "pass --value to read several"),
         (("--exact-heading", "--free-spacing", "FILE", "Owner"), "cannot be combined"),
+        (("--value", "--drop-comments", "FILE", "Owner"), "--drop-comments applies to --raw only"),
     ],
-    ids=["unknown-option", "no-heading", "several-headings-in-body-mode", "two-heading-readings"],
+    ids=["unknown-option", "no-heading", "several-headings-in-body-mode", "two-heading-readings", "drop-in-value-mode"],
 )
 def test_usage_error_names_the_problem_and_exits_1(tmp_path: pathlib.Path, args: tuple, needle: str) -> None:
     rc, out, err = _read(tmp_path, *args)

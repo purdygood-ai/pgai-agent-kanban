@@ -20,13 +20,17 @@ Coverage:
      every refusal, ``--help`` and the usage errors -- stdout, stderr, the
      exit code, every file under the project directory, the branch and tag
      list of the repository and of its origin, and the checked-out branch
-     are unchanged. The scenario whose behaviour changed on purpose is
+     are unchanged. The scenarios whose behaviour changed on purpose are
      listed in ``_CHANGED`` with what the port does instead.
      The scenarios for a project the shared push-decision resolver cannot
      resolve (``ship-without-project-cfg``, ``dev-tree-from-environment``,
      ``repo-root-override``, ``not-a-repository``) are recorded with the
      push gate applied: one skipped-unresolved-project line and no origin
      step, so origin's refs are left as built.
+     A stop between the squash and the tag (a content conflict, a fidelity
+     divergence, a failing pre-tag hook, and a SIGTERM to ship-rc.sh while
+     the pre-tag hook runs) leaves main at its pre-ship commit with a clean
+     index and says so on stderr.
   3. The REST twin on its own sandbox: for the scenarios an HTTP caller can
      reach (the typed confirmation, ``dry_run`` as given), the response's
      exit code, stdout and stderr and every on-disk effect equal the CLI's
@@ -40,6 +44,21 @@ Coverage:
      refused before any git; a registered project with no push_to_remote
      key still pushes main, the tag and the RC branch delete; and
      ``push_to_remote = false`` makes no network call.
+  5. The approval gate (TestShipApprovalGate), on the CLI and the REST twin:
+     a pending or WONT-DO gate of the RC's current open is refused with
+     ``cm-release.approval-gate-not-done`` -- the key and message
+     ``cm/release.sh`` prints -- and leaves every branch, tag and the
+     checked-out branch as built; once the gate is DONE the same command
+     ships. No recorded scenario has a gate, so section 2 applies the
+     no-gate narration, the dry run's gate line and the --help paragraph
+     over the recording.
+  6. The Active RC guard (TestShipActiveRcGuard), on the CLI and the REST
+     twin: with another version the Active RC and this version's RC branch
+     left over, the ship and its dry run are refused
+     ``ship_rc.active_rc_mismatch`` naming both versions, release-state.md
+     stays byte-identical and no branch or tag moves; shipping the Active RC
+     goes ahead. No recorded scenario has another version open, so section 2
+     applies only the --help paragraph over the recording.
 
 Every root and repository is a throwaway directory under ``tmp_path``.
 ``origin`` is a bare repository beside the working one, so every push lands
@@ -54,8 +73,10 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -148,12 +169,16 @@ _HOOK = (
 #   cfg_extra     extra project.cfg lines (a [hooks] section)
 #   hooks         {phase: exit code} kanban-side hooks under projects/P/hooks/
 #   in_repo_hooks {phase: "exec"|"noexec"} untracked hooks under the
-#                 repository's .pgai/hooks/
+#                 repository's .pgai/hooks/ (with cfg_extra allowing them)
 #   abs_hook      {phase: exit code} hooks outside both trees, named by an
 #                 absolute path in project.cfg [hooks]
 #   rerun         run the CLI twice; the second run is the one recorded
 #   rest          the REST twin can reach this scenario: its CLI arguments
 #                 are --project, --key and optionally --dry-run
+# The project.cfg lines an in-repo hook scenario needs: tier (c) is consulted
+# only when the project allows it.
+_ALLOW_IN_REPO_HOOKS = "[hooks]\nallow_in_repo_hooks = true\n"
+
 _SCENARIOS: dict[str, dict] = {
     "help": {"args": ["--help"]},
     "help-short": {"args": ["-h"]},
@@ -211,10 +236,26 @@ _SCENARIOS: dict[str, dict] = {
         "cfg_extra": "[hooks]\ncm_release_pre_tag_hook_required = True\n",
         "rest": True,
     },
-    "hook-in-repo-pre-squash-not-executable": {"in_repo_hooks": {"pre-squash": "noexec"}, "rest": True},
-    "hook-in-repo-pre-tag-not-executable": {"in_repo_hooks": {"pre-tag": "noexec"}, "rest": True},
-    "hook-in-repo-post-tag-not-executable": {"in_repo_hooks": {"post-tag": "noexec"}, "rest": True},
-    "hook-in-repo-pre-tag-runs": {"in_repo_hooks": {"pre-tag": "exec"}, "rest": True},
+    "hook-in-repo-pre-squash-not-executable": {
+        "in_repo_hooks": {"pre-squash": "noexec"},
+        "cfg_extra": _ALLOW_IN_REPO_HOOKS,
+        "rest": True,
+    },
+    "hook-in-repo-pre-tag-not-executable": {
+        "in_repo_hooks": {"pre-tag": "noexec"},
+        "cfg_extra": _ALLOW_IN_REPO_HOOKS,
+        "rest": True,
+    },
+    "hook-in-repo-post-tag-not-executable": {
+        "in_repo_hooks": {"post-tag": "noexec"},
+        "cfg_extra": _ALLOW_IN_REPO_HOOKS,
+        "rest": True,
+    },
+    "hook-in-repo-pre-tag-runs": {
+        "in_repo_hooks": {"pre-tag": "exec"},
+        "cfg_extra": _ALLOW_IN_REPO_HOOKS,
+        "rest": True,
+    },
     "hook-cfg-absolute-path": {"abs_hook": {"pre-tag": 0}, "rest": True},
     "hook-cfg-absolute-path-missing-file": {
         "cfg_extra": "[hooks]\ncm_release_post_tag_hook = /nonexistent/ship-fixture-post-tag.sh\n",
@@ -526,6 +567,22 @@ def _golden() -> dict:
     return json.loads(_GOLDEN_FILE.read_text(encoding="utf-8"))
 
 
+_AUTO_RESOLVE_NAMES_THE_RC = (
+    "the auto-resolve lines used to say \"main's\" while the squash kept the RC's side; "
+    "they now name the RC branch, the side kept, and the kept side is unchanged"
+)
+
+_ROLLED_BACK = (
+    "a stop between the squash and the tag used to leave an untagged release commit (or a "
+    "conflicted index) on main; the ship now resets main to its pre-ship commit and says so"
+)
+
+_IN_REPO_HOOKS_OPT_IN = (
+    "an in-repo hook used to be consulted with no project.cfg setting; it is now consulted only "
+    "with [hooks] allow_in_repo_hooks = true, which the scenario's project.cfg carries, and an "
+    "allowed hook's resolution line names its path and blob id"
+)
+
 # Scenarios whose behaviour changed on purpose. Their recorded pre-port
 # outcome stays in the golden file's "scenarios" next to the expected one
 # under "changed".
@@ -535,15 +592,83 @@ _CHANGED = {
         "origin was refused at the origin branch check (exit 1); the port "
         "skips every origin step for such a project and ships locally"
     ),
+    "delete-modify-auto-resolved": _AUTO_RESOLVE_NAMES_THE_RC,
+    "modify-delete-auto-resolved": _AUTO_RESOLVE_NAMES_THE_RC,
+    "fidelity-divergence": _ROLLED_BACK,
+    "content-conflict": _ROLLED_BACK,
+    "hook-pre-tag-fails": _ROLLED_BACK,
+    "hook-in-repo-pre-tag-not-executable": _ROLLED_BACK,
+    "hook-pre-tag-required-missing": _ROLLED_BACK,
+    "hook-in-repo-pre-squash-not-executable": _IN_REPO_HOOKS_OPT_IN,
+    "hook-in-repo-post-tag-not-executable": _IN_REPO_HOOKS_OPT_IN,
+    "hook-in-repo-pre-tag-runs": _IN_REPO_HOOKS_OPT_IN,
+    "dev-tree-from-environment": (
+        "a project that sets no dev_tree_path used to fall back to the global dev tree silently; "
+        "the fallback now prints one dev_tree notice on stderr naming the tree it uses"
+    ),
 }
 
 
+# The --kanban-root option line every operator verb's --help prints; the
+# recorded --help scenarios carry it between --dry-run and --help.
+_KANBAN_ROOT_HELP_LINE = (
+    "  --kanban-root DIR  Kanban root to act on, anywhere on the command line "
+    "(default: $PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)\n"
+)
+
+# The approval gate is applied over the recording: no recorded scenario has
+# a gate, so a ship narrates that none holds the RC just before Step 1, a dry
+# run's plan names the gate's state, and --help says the gate is applied.
+_APPROVAL_GATE_CHANGES = (
+    (
+        "[Step 1] Verifying ",
+        f"[Pre-flight] Checking {_VERSION}'s approval gate...\n"
+        f"  No approval gate holds {_VERSION}: its current open has none.\n[Step 1] Verifying ",
+    ),
+    (
+        "  (dry-run: exiting before any git step)\n",
+        f"  Approval gate: none holds {_VERSION} (its current open has none)\n"
+        "  (dry-run: exiting before any git step)\n",
+    ),
+    (
+        "  --dry-run         Print the plan (project, version, branch names) and exit 0.\n"
+        "                    No git operations are performed. Safe to use from the API.\n"
+        f"{_KANBAN_ROOT_HELP_LINE}"
+        "  --help            Print this help and exit 0.\n",
+        "  --dry-run         Print the plan (project, version, branch names, the approval\n"
+        "                    gate's state) and exit 0, or report the Active RC refusal\n"
+        "                    below and exit 1. No git operations are performed.\n"
+        "                    Safe to use from the API.\n"
+        f"{_KANBAN_ROOT_HELP_LINE}"
+        "  --help            Print this help and exit 0.\n"
+        "\n"
+        "Active RC guard\n"
+        "---------------\n"
+        "A version that is not the open release candidate is refused with\n"
+        "ship_rc.active_rc_mismatch while release-state.md names another version as\n"
+        "its Active RC: the message names both versions, and nothing changes (no\n"
+        "branch, tag or state file). --dry-run reports the same refusal. Shipping the\n"
+        "Active RC, or shipping while Active RC is none, goes ahead.\n"
+        "\n"
+        "Approval gate\n"
+        "-------------\n"
+        "The approval gate is applied as cm/release.sh applies it: an RC whose\n"
+        "HUMAN-APPROVE task is not DONE (pending, or WONT-DO: rejected) is refused\n"
+        "with cm-release.approval-gate-not-done before any branch or tag changes.\n"
+        "The remedy approves the gate with close.sh, then re-runs this command, or\n"
+        "cancels the RC with cm/cancel-rc.sh. An RC with no gate is not held.\n",
+    ),
+)
+
+
 def expected(name: str) -> dict:
-    """The recorded outcome *name* must produce: pre-port, or the listed change."""
+    """The recorded outcome *name* must produce: pre-port, or the listed change,
+    with the approval-gate lines applied to its stdout."""
     golden = _golden()
-    if name in _CHANGED:
-        return golden["changed"][name]["outcome"]
-    return golden["scenarios"][name]
+    recorded = dict(golden["changed"][name]["outcome"] if name in _CHANGED else golden["scenarios"][name])
+    for old, new in _APPROVAL_GATE_CHANGES:
+        recorded["stdout"] = recorded["stdout"].replace(old, new)
+    return recorded
 
 
 # ---------------------------------------------------------------------------
@@ -578,7 +703,7 @@ def test_route_and_cli_reach_cm_ship_ship_rc(tmp_path: pathlib.Path, monkeypatch
     assert result.target.dotted == "pgai_agent_kanban.cm.ship.ship_rc"
     assert result.cli is not None
     body = result.response.json()
-    assert result.response.status_code == 500, body
+    assert result.response.status_code == 409, body
     assert body["exit_code"] == result.cli.completed.returncode == 1
     assert normalise(body["stdout"], rest_base) == normalise(result.cli.completed.stdout, cli_base)
     assert normalise(body["stderr"], rest_base) == normalise(result.cli.completed.stderr, cli_base)
@@ -634,6 +759,65 @@ def test_dry_run_changes_nothing(tmp_path: pathlib.Path) -> None:
     assert outcome["after"]["files"] == untouched["files"]
 
 
+@pytest.mark.parametrize("name", sorted(n for n, reason in _CHANGED.items() if reason == _ROLLED_BACK))
+def test_a_stop_before_the_tag_leaves_main_as_it_was(tmp_path: pathlib.Path, name: str) -> None:
+    """A squash conflict, a fidelity divergence and each pre-tag hook stop roll main back."""
+    built = tmp_path / "built"
+    root, repo = build_sandbox(built, name)
+    untouched = snapshot(built, root, repo)
+    outcome = run_scenario(tmp_path / "run", name)
+    assert outcome["rc"] == 1, outcome
+    assert outcome["after"]["refs"] == untouched["refs"], "main is at its pre-ship commit and no tag exists"
+    # A clean index: no merge in progress and no squash left staged (an
+    # untracked fixture hook is the only status line a scenario starts with).
+    assert outcome["after"]["status"] == untouched["status"]
+    assert "[ship-rc] Rollback complete: main restored to its pre-ship commit" in outcome["stderr"]
+
+
+def test_sigterm_during_the_pre_tag_hook_rolls_main_back(tmp_path: pathlib.Path) -> None:
+    """ship-rc.sh hands a SIGTERM to ship_rc, which restores main before it exits 143.
+
+    The pre-tag hook writes a marker and then blocks; the signal is sent once
+    the marker exists, so the test never sleeps for a fixed time.
+    """
+    spec = {"hooks": {"pre-tag": 0}}
+    repo = _build_repo(tmp_path, spec)
+    root = _seed_root(tmp_path, repo, spec)
+    marker = tmp_path / "pre-tag-hook-started"
+    hook = root / "projects" / _PROJECT / "hooks" / "cm-release-pre-tag.sh"
+    hook.write_text(f"#!/usr/bin/env bash\n: > {str(marker)!r}\nexec sleep 60\n", encoding="utf-8")
+    main_before = _git(repo, "rev-parse", "main").strip()
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    proc = subprocess.Popen(
+        ["bash", str(_SCRIPT), *_default_args()],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_cli_env(tmp_path, root, repo, spec),
+        cwd=str(cwd),
+    )
+    try:
+        deadline = time.monotonic() + _TIMEOUT_SECONDS
+        while not marker.exists():
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline, "the pre-tag hook never started"
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=_TIMEOUT_SECONDS)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 143, stdout + stderr
+    assert "[Step 5b] Running pre-tag hook" in stdout and "[Step 6]" not in stdout
+    assert "[ship-rc] Rollback complete: main restored to its pre-ship commit" in stderr, stderr
+    assert _git(repo, "rev-parse", "main").strip() == main_before
+    assert _git(repo, "status", "--porcelain") == ""
+    assert _git(repo, "tag", "--list") == ""
+
+
 # ---------------------------------------------------------------------------
 # 3. The REST twin leaves what the CLI leaves
 # ---------------------------------------------------------------------------
@@ -649,9 +833,13 @@ def _rest_body(spec: dict) -> dict:
     return body
 
 
-#: The HTTP status a REST scenario's refusal answers with when it is not 500:
-#: an unknown project is a not-found refusal (adapter.http_status_for).
-_REST_REFUSAL_STATUS = {"project-not-registered": 404}
+#: The HTTP status a REST scenario's refusal answers with when it is not 409
+#: (a refusal by design; adapter.http_status_for): an unknown project is a
+#: not-found refusal, and a failing hook is a fault.
+_REST_REFUSAL_STATUS = {
+    "project-not-registered": 404,
+    "hook-pre-squash-fails": 500,
+}
 
 
 @pytest.mark.parametrize("name", sorted(n for n, s in _SCENARIOS.items() if s.get("rest")))
@@ -673,7 +861,7 @@ def test_rest_twin_matches_the_recorded_cli_behaviour(
     recorded = expected(name)
 
     assert body["exit_code"] == recorded["rc"], body
-    refused_status = _REST_REFUSAL_STATUS.get(name, 500)
+    refused_status = _REST_REFUSAL_STATUS.get(name, 409)
     assert response.status_code == (200 if recorded["rc"] == 0 else refused_status), body
     assert normalise(body["stdout"], tmp_path) == recorded["stdout"]
     assert normalise(body["stderr"], tmp_path) == recorded["stderr"]
@@ -815,6 +1003,172 @@ class TestShipPushGate:
         assert _gate_skip_lines(_ship_out(run)) == []
         assert "[ship-rc] Push policy: push_to_remote=false" in run.stdout
         assert f"refs/tags/{_VERSION}" in " ".join(_refs(case.repo))
+
+
+# ---------------------------------------------------------------------------
+# 5. The approval gate
+# ---------------------------------------------------------------------------
+
+# The gate of the fixture RC's current open (release-state.md's RC Opened By Task).
+_GATE_ID = f"HUMAN-APPROVE-{_VERSION}-002"
+
+
+def _gate(root: pathlib.Path, state: str) -> pathlib.Path:
+    folder = root / "projects" / _PROJECT / "tasks" / _GATE_ID
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "README.md").write_text(
+        f"# Task\n\n## Task ID\n{_GATE_ID}\n\n## Role\nHUMAN\n\n## RC Open Task\nCM-20260101-000-open\n",
+        encoding="utf-8",
+    )
+    (folder / "status.md").write_text(f"# Status\n\n## State\n{state}\n", encoding="utf-8")
+    return folder
+
+
+def _gate_refusal(root: pathlib.Path, state: str) -> tuple[str, str, str]:
+    """The refusal cm/release.sh prints for this gate, with ship-rc.sh as the step after approval."""
+    from pgai_agent_kanban.cm import approval_gate
+
+    rerun = f"{root}/scripts/ship-rc.sh --project {_PROJECT} --key {_VERSION}"
+    return approval_gate.gate_refusal(
+        approval_gate.ApprovalGateCheck(gates=[(_GATE_ID, state)]),
+        _VERSION,
+        f"rc/{_VERSION}",
+        "main",
+        kanban_root=root,
+        project=_PROJECT,
+        after_approval=approval_gate.rerun_step(rerun),
+    )
+
+
+class TestShipApprovalGate:
+    """ship-rc refuses an RC whose approval gate is not DONE, as cm/release.sh does."""
+
+    @pytest.mark.parametrize("state", ["BACKLOG", "WONT-DO"])
+    def test_cli_refuses_until_the_gate_is_done_then_ships(self, tmp_path: pathlib.Path, state: str) -> None:
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+
+        spec = _SCENARIOS["ship"]
+        root, repo = build_sandbox(tmp_path, "ship")
+        gate = _gate(root, state)
+        before = snapshot(tmp_path, root, repo)
+
+        refused = _run_cli(_SCRIPT, tmp_path, root, repo, spec)
+        assert refused.returncode == 1, _ship_out(refused)
+        block = parse_error_contract(refused.stderr)
+        assert block is not None, _ship_out(refused)
+        assert (block["error"], block["message"], block["remedy"]) == _gate_refusal(root, state)
+        after = snapshot(tmp_path, root, repo)
+        assert (after["refs"], after["origin_refs"], after["head"]) == (
+            before["refs"],
+            before["origin_refs"],
+            before["head"],
+        )
+
+        dry = _run_cli(_SCRIPT, tmp_path, root, repo, {"args": [*_default_args(), "--dry-run"]})
+        assert dry.returncode == 0, _ship_out(dry)
+        assert f"  Approval gate: not DONE ({_GATE_ID}:{state}); a ship would be refused\n" in dry.stdout
+
+        (gate / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+        shipped = _run_cli(_SCRIPT, tmp_path, root, repo, spec)
+        assert shipped.returncode == 0, _ship_out(shipped)
+        assert f"  Approval gate DONE: {_GATE_ID}\n" in shipped.stdout
+        assert f"refs/tags/{_VERSION}" in " ".join(_refs(repo))
+
+    def test_rest_twin_returns_the_same_refusal(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.fixtures.route_cli_parity import build_api_client
+
+        for var in _AMBIENT_NAMES:
+            monkeypatch.delenv(var, raising=False)
+        for var, value in _GIT_ENV.items():
+            monkeypatch.setenv(var, value)
+        root, repo = build_sandbox(tmp_path, "ship")
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(root / "tmp"))
+        _gate(root, "BACKLOG")
+        before = snapshot(tmp_path, root, repo)
+        client = build_api_client(root)
+
+        response = client.post("/operations/ship-rc", json=_rest_body(_SCENARIOS["ship"]))
+        body = response.json()
+        assert body["exit_code"] == 1, body
+        assert (body["error"], body["message"], body["remedy"]) == _gate_refusal(root, "BACKLOG")
+        assert snapshot(tmp_path, root, repo)["refs"] == before["refs"]
+
+
+_OPEN_VERSION = "v0.5.0"
+
+
+def _open_another_version(root: pathlib.Path) -> pathlib.Path:
+    """Make _OPEN_VERSION the Active RC, leaving <prefix>rc/_VERSION as a leftover branch."""
+    state = root / "projects" / _PROJECT / "release-state.md"
+    state.write_text(
+        _RELEASE_STATE.format(
+            active=_OPEN_VERSION, opened_at="2026-01-01T00:00:00+00:00", opened_by="CM-20260101-000-open"
+        ),
+        encoding="utf-8",
+    )
+    return state
+
+
+class TestShipActiveRcGuard:
+    """ship-rc refuses a version that is not the Active RC while another one is open."""
+
+    def test_cli_refuses_a_version_that_is_not_the_open_rc_and_changes_nothing(self, tmp_path: pathlib.Path) -> None:
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+
+        spec = _SCENARIOS["ship"]
+        root, repo = build_sandbox(tmp_path, "ship")
+        state = _open_another_version(root)
+        state_bytes = state.read_bytes()
+        before = snapshot(tmp_path, root, repo)
+
+        for args in (_default_args(), [*_default_args(), "--dry-run"]):
+            refused = _run_cli(_SCRIPT, tmp_path, root, repo, {"args": args})
+            assert refused.returncode == 1, _ship_out(refused)
+            block = parse_error_contract(refused.stderr)
+            assert block is not None, _ship_out(refused)
+            assert block["error"] == "ship_rc.active_rc_mismatch", block
+            assert _OPEN_VERSION in block["message"] and _VERSION in block["message"], block
+            assert f"--key {_OPEN_VERSION} --dry-run" in block["remedy"], block
+            assert state.read_bytes() == state_bytes
+            after = snapshot(tmp_path, root, repo)
+            assert (after["refs"], after["origin_refs"], after["head"]) == (
+                before["refs"],
+                before["origin_refs"],
+                before["head"],
+            )
+            assert f"refs/tags/{_VERSION}" not in " ".join(after["refs"])
+
+        state.write_text(state.read_text(encoding="utf-8").replace(_OPEN_VERSION, _VERSION), encoding="utf-8")
+        shipped = _run_cli(_SCRIPT, tmp_path, root, repo, spec)
+        assert shipped.returncode == 0, _ship_out(shipped)
+
+    def test_help_names_the_refusal_key(self, tmp_path: pathlib.Path) -> None:
+        root, repo = build_sandbox(tmp_path, "help")
+        shown = _run_cli(_SCRIPT, tmp_path, root, repo, _SCENARIOS["help"])
+        assert shown.returncode == 0 and "ship_rc.active_rc_mismatch" in shown.stdout, _ship_out(shown)
+
+    def test_rest_twin_answers_409_with_the_same_refusal(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.fixtures.route_cli_parity import build_api_client
+
+        for var in _AMBIENT_NAMES:
+            monkeypatch.delenv(var, raising=False)
+        for var, value in _GIT_ENV.items():
+            monkeypatch.setenv(var, value)
+        root, repo = build_sandbox(tmp_path, "ship")
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(root / "tmp"))
+        state = _open_another_version(root)
+        state_bytes = state.read_bytes()
+        before = snapshot(tmp_path, root, repo)
+
+        response = build_api_client(root).post("/operations/ship-rc", json=_rest_body(_SCENARIOS["ship"]))
+        body = response.json()
+        assert response.status_code == 409, body
+        assert body["exit_code"] == 1 and body["error"] == "ship_rc.active_rc_mismatch", body
+        assert body["message"] and body["remedy"], body
+        assert state.read_bytes() == state_bytes
+        assert snapshot(tmp_path, root, repo)["refs"] == before["refs"]
 
 
 def record_golden(work_dir: pathlib.Path, out_file: pathlib.Path | None = None) -> dict:

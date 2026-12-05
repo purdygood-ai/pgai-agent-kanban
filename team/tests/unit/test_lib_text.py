@@ -5,7 +5,7 @@ Behavioural tests for pgai_agent_kanban.lib.text: the three ways a text is
 flattened onto one line, and that each keeps exactly the spacing its
 docstring promises -- and that the bash flattener overwatch_flatten_field
 (scripts/lib/overwatch_protocol.sh) returns the same bytes as one_line for
-a value holding a tab, CR or LF, whatever the locale bash runs under.
+every value, whatever the locale bash runs under.
 """
 
 from __future__ import annotations
@@ -89,12 +89,24 @@ def test_no_flattening_leaves_a_line_break(flatten) -> None:
 _UNICODE_SPACES = ("\u00a0", "\u2003", "\u3000")
 _BREAKS = ("\t", "\r", "\n")
 
-#: Every fixture value holds one of the spaces above next to one of the breaks.
+#: Each of the spaces above next to each of the breaks, then values with no
+#: tab, CR or LF at all: non-ASCII spaces, doubled, leading and trailing ASCII
+#: spaces, a lone space, and text with no whitespace to change.
 _FLATTEN_FIXTURES = [
-    shape.format(s=space, b=brk)
-    for space in _UNICODE_SPACES
-    for brk in _BREAKS
-    for shape in ("a{s}b{b}c", "{s}{b}lead", "trail{b}{s}", "x{s}{b}{s}y", "{s}{s}{b}{s}")
+    *(
+        shape.format(s=space, b=brk)
+        for space in _UNICODE_SPACES
+        for brk in _BREAKS
+        for shape in ("a{s}b{b}c", "{s}{b}lead", "trail{b}{s}", "x{s}{b}{s}y", "{s}{s}{b}{s}")
+    ),
+    "a\u00a0b",
+    "x\u3000 y",
+    " lead  and  trail ",
+    " ",
+    "x\u3000\u2003y",
+    "\u00a0",
+    "plain",
+    "",
 ]
 
 #: Every character Python's str.split() treats as whitespace.
@@ -124,28 +136,20 @@ def _bash_flatten(tmp_path: pathlib.Path, values: list[str], locale: str) -> lis
 
 
 @pytest.mark.parametrize("locale", _LOCALES)
-def test_bash_flattener_returns_one_line_bytes_for_unicode_spaces_beside_breaks(
-    tmp_path: pathlib.Path, locale: str
-) -> None:
+def test_bash_flattener_returns_one_line_bytes_for_every_fixture(tmp_path: pathlib.Path, locale: str) -> None:
     got = _bash_flatten(tmp_path, _FLATTEN_FIXTURES, locale)
     expected = [one_line(v).encode() for v in _FLATTEN_FIXTURES]
     mismatches = [(v, g, e) for v, g, e in zip(_FLATTEN_FIXTURES, got, expected, strict=True) if g != e]
     assert not mismatches, f"bash and one_line disagree under LC_ALL={locale}: {mismatches!r}"
 
 
+@pytest.mark.parametrize("tail", ["\n", ""])
 @pytest.mark.parametrize("locale", _LOCALES)
 def test_bash_flattener_collapses_every_character_str_split_treats_as_whitespace(
-    tmp_path: pathlib.Path, locale: str
+    tmp_path: pathlib.Path, locale: str, tail: str
 ) -> None:
-    values = [f"a{ch}b\n" for ch in _PYTHON_WHITESPACE]
+    values = [f"a{ch}b{tail}" for ch in _PYTHON_WHITESPACE]
     got = _bash_flatten(tmp_path, values, locale)
     kept = [f"U+{ord(ch):04X}" for ch, g in zip(_PYTHON_WHITESPACE, got, strict=True) if g != b"a b"]
     assert not kept, f"bash kept these str.split() separators under LC_ALL={locale}: {kept}"
 
-
-@pytest.mark.parametrize("locale", _LOCALES)
-def test_bash_flattener_passes_a_value_without_tab_cr_or_lf_through_unchanged(
-    tmp_path: pathlib.Path, locale: str
-) -> None:
-    values = ["a\u00a0b", " lead and  trail ", "x\u3000\u2003y", "\u00a0"]
-    assert _bash_flatten(tmp_path, values, locale) == [v.encode() for v in values]

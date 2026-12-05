@@ -17,9 +17,11 @@ Acceptance criteria exercised:
      machine error key defer.sh emits for the same input, byte-identical in
      stderr.
   4. POST /operations/deep-verify returns promptly (well before the
-     underlying lane finishes) and its response never asserts a verdict the
-     lane has not produced; the backgrounded run still completes and writes
-     a real ledger record.
+     project's hook finishes) and its response never asserts a verdict the
+     hook has not produced; the backgrounded run still completes and writes
+     a real ledger record. Its ``args`` list reaches the hook unchanged
+     after a bare ``--``, and an entry holding a NUL character is refused
+     422 before anything is spawned.
   5. POST /operations/wake-now with bg=true returns promptly without waiting
      for the fired agent's wake cycle to finish, and a test observes that the
      invocation actually happened.
@@ -290,42 +292,46 @@ class TestDeferUntilRefusalMachineKeyParityAcrossSurfaces:
 
 # ---------------------------------------------------------------------------
 # Acceptance criterion 4 -- POST /operations/deep-verify returns promptly and
-# never asserts a verdict the (still-running) lane has not produced
+# never asserts a verdict the (still-running) hook has not produced
 # ---------------------------------------------------------------------------
 
 
-_STUB_SLOW_GREEN = """\
+_HOOK_SLOW_PASS = """\
 #!/usr/bin/env bash
 sleep 3
-echo "[cold-build] [docker] [claude-code] Image built successfully: tag:test"
-echo "Cold-build lane PASSED"
+exit 0
+"""
+
+# Records how many arguments it got, each one on its own line, and its
+# working directory, then passes.
+_HOOK_RECORD_ARGS = """\
+#!/usr/bin/env bash
+{{
+    printf 'count=%s\\n' "$#"
+    for arg in "$@"; do printf 'arg=%s\\n' "$arg"; done
+    printf 'cwd=%s\\n' "$PWD"
+}} > "{record}"
 exit 0
 """
 
 
 class TestDeepVerifyReturnsPromptlyWithoutAssertingAVerdict:
-    def test_response_returns_before_the_backgrounded_lane_finishes(
+    def test_response_returns_before_the_backgrounded_hook_finishes(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         root = tmp_path / "root"
         _register_project(root, "proj")
 
-        stub = tmp_path / "slow_cold_lane.sh"
-        stub.write_text(_STUB_SLOW_GREEN, encoding="utf-8")
-        stub.chmod(0o755)
-        monkeypatch.setenv("PGAI_DEEP_VERIFY_COLD_LANE_CMD", str(stub))
-        # The stubbed lane stands in for the container tier, which runs only
-        # with operator authorization and never inside an agent wake.
-        monkeypatch.setenv("PGAI_CONTAINER_TIER", "1")
+        # The project's deep-verify hook: slow, then passes.
+        hook = root / "projects" / "proj" / "hooks" / "deep-verify.sh"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(_HOOK_SLOW_PASS, encoding="utf-8")
+        hook.chmod(0o755)
         monkeypatch.delenv("PGAI_AGENT_WAKE_ACTIVE", raising=False)
         # Deep-verify.sh resolves the tree it records against PGAI_DEV_TREE_PATH
         # (or its own repo-root fallback) -- pin it to this dev tree explicitly
         # so the run does not depend on ambient kanban.cfg state.
         monkeypatch.setenv("PGAI_DEV_TREE_PATH", str(_TEAM_DIR.parent))
-        # The REST twin passes no --image, so the operator's kanban.cfg
-        # default is what selects the images the backgrounded run builds.
-        with (root / "kanban.cfg").open("a", encoding="utf-8") as cfg:
-            cfg.write("\n[release]\ncontainer_images = all\n")
 
         with _make_client(root, monkeypatch) as client:
             started = time.monotonic()
@@ -336,28 +342,28 @@ class TestDeepVerifyReturnsPromptlyWithoutAssertingAVerdict:
         body = resp.json()
         assert elapsed < 2.0, (
             f"POST /operations/deep-verify took {elapsed:.2f}s to return; the "
-            "stubbed lane sleeps 3s, so a prompt response must return well "
-            "before that -- suspect the endpoint is blocking on the lane."
+            "hook sleeps 3s, so a prompt response must return well "
+            "before that -- suspect the endpoint is blocking on the hook."
         )
         assert body["exit_code"] == 0
         assert "not completed" in body["stdout"] or "no verdict" in body["stdout"], body
-        assert "Verdict: built" not in body["stdout"], (
-            "The response must never assert a verdict the backgrounded lane " f"has not produced yet: {body!r}"
+        assert "Verdict: passed" not in body["stdout"], (
+            "The response must never assert a verdict the backgrounded hook " f"has not produced yet: {body!r}"
         )
 
         # The backgrounded run genuinely happens: poll the ledger for the
-        # verdict the stubbed lane eventually produces.
+        # verdict the hook eventually produces.
         ledger_path = root / "projects" / "proj" / "deep-verify-ledger.md"
         deadline = time.monotonic() + 15
         ledger_text = ""
         while time.monotonic() < deadline:
             if ledger_path.exists():
                 ledger_text = ledger_path.read_text(encoding="utf-8")
-                if "Verdict: built" in ledger_text:
+                if "Verdict: passed" in ledger_text:
                     break
             time.sleep(0.2)
-        assert "Verdict: built" in ledger_text, (
-            f"Backgrounded deep-verify run never wrote a built verdict to "
+        assert "Verdict: passed" in ledger_text, (
+            f"Backgrounded deep-verify run never wrote a passed verdict to "
             f"{ledger_path} within the poll window.\nLedger contents: {ledger_text!r}"
         )
 
@@ -378,6 +384,54 @@ class TestDeepVerifyReturnsPromptlyWithoutAssertingAVerdict:
         assert "dry-run: would execute deep-verify.sh" in body["stdout"], body
         assert not (root / "projects" / "proj" / "deep-verify-ledger.md").exists()
 
+    def test_args_follow_a_bare_double_dash_shell_quoted_in_the_dry_run(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "root"
+        _register_project(root, "proj")
+
+        with _make_client(root, monkeypatch) as client:
+            resp = client.post(
+                "/operations/deep-verify",
+                json={"project": "proj", "args": ["one", "two words"], "dry_run": True},
+            )
+        assert resp.status_code == 200, resp.json()
+        body = resp.json()
+        assert body["stdout"] == "dry-run: would execute deep-verify.sh --project proj -- one 'two words'", body
+        assert body["warnings"] == [], body
+        assert not (root / "projects" / "proj" / "deep-verify-ledger.md").exists()
+
+    def test_args_reach_the_hook_as_exactly_those_arguments(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "root"
+        _register_project(root, "proj")
+        record = tmp_path / "hook-args.txt"
+        hook = root / "projects" / "proj" / "hooks" / "deep-verify.sh"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(_HOOK_RECORD_ARGS.format(record=record), encoding="utf-8")
+        hook.chmod(0o755)
+        monkeypatch.delenv("PGAI_AGENT_WAKE_ACTIVE", raising=False)
+        monkeypatch.setenv("PGAI_DEV_TREE_PATH", str(_TEAM_DIR.parent))
+
+        with _make_client(root, monkeypatch) as client:
+            resp = client.post("/operations/deep-verify", json={"project": "proj", "args": ["one", "two words"]})
+        assert resp.status_code == 200, resp.json()
+
+        ledger_path = root / "projects" / "proj" / "deep-verify-ledger.md"
+        deadline = time.monotonic() + 15
+        ledger_text = ""
+        while time.monotonic() < deadline:
+            if ledger_path.exists():
+                ledger_text = ledger_path.read_text(encoding="utf-8")
+                if "Verdict: passed" in ledger_text:
+                    break
+            time.sleep(0.2)
+        assert "Verdict: passed" in ledger_text, ledger_text
+        lines = record.read_text(encoding="utf-8").splitlines()
+        assert lines[:3] == ["count=2", "arg=one", "arg=two words"], lines
+        assert lines[3] == f"cwd={_TEAM_DIR.parent}", lines
+
     def test_missing_project_without_scheduled_is_422(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -385,6 +439,39 @@ class TestDeepVerifyReturnsPromptlyWithoutAssertingAVerdict:
         with _make_client(root, monkeypatch) as client:
             resp = client.post("/operations/deep-verify", json={})
         assert resp.status_code == 422
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["real-call", "dry-run"])
+    def test_an_args_entry_holding_a_nul_character_is_refused_422_and_nothing_is_spawned(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+    ) -> None:
+        from unittest.mock import patch
+
+        from pgai_agent_kanban.api.routers import operations
+
+        root = tmp_path / "root"
+        _register_project(root, "proj")
+        spawned: list = []
+        monkeypatch.setattr(operations, "_spawn_detached", lambda argv, log_path: spawned.append(argv) or 4242)
+
+        body = {"project": "proj", "args": ["--image", "a\u0000b", "all"], "dry_run": dry_run}
+        with _make_client(root, monkeypatch) as client, patch("subprocess.Popen") as mock_popen:
+            resp = client.post("/operations/deep-verify", json=body)
+            mock_popen.assert_not_called()
+
+        assert resp.status_code == 422, resp.text
+        payload = resp.json()
+        for key in ("error", "message", "remedy"):
+            assert isinstance(payload.get(key), str) and payload[key].strip(), payload
+        assert payload["error"] == "deep_verify.nul_in_args"
+        assert 'entry 1 "a\\u0000b"' in payload["message"], payload["message"]
+        assert "Nothing was spawned" in payload["message"], payload["message"]
+        assert payload["remedy"].startswith("curl "), payload["remedy"]
+        assert "/operations/deep-verify" in payload["remedy"], payload["remedy"]
+        assert '"args": ["--image", "all"]' in payload["remedy"], payload["remedy"]
+        assert "\\u0000" not in payload["remedy"] and "<" not in payload["remedy"], payload["remedy"]
+        assert payload["warnings"] == [], payload
+        assert spawned == []
+        assert not (root / "projects" / "proj" / "deep-verify-ledger.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +557,86 @@ class TestWakeNowBackgroundDoesNotBlockOnASlowFire:
         assert resp.status_code == 200
         body = resp.json()
         assert "dry-run: would execute wake-now.sh" in body["stdout"], body
+
+
+class TestWakeNowDetachedPathChecksTheAgentBeforeSpawning:
+    """bg/all check ``agent`` against wake-now.sh's own agent list before the detached spawn."""
+
+    @staticmethod
+    def _sandbox(tmp_path: pathlib.Path) -> pathlib.Path:
+        import shutil
+
+        root = tmp_path / "kanban"
+        shutil.copytree(_SCRIPTS_DIR, root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(_TEAM_DIR / "config", root / "config")
+        return root
+
+    @staticmethod
+    def _record_spawns(monkeypatch: pytest.MonkeyPatch) -> list:
+        from pgai_agent_kanban.api.routers import operations
+
+        spawned: list = []
+
+        def fake_spawn(argv, log_path):
+            spawned.append(list(argv))
+            return 4242
+
+        monkeypatch.setattr(operations, "_spawn_detached", fake_spawn)
+        return spawned
+
+    @pytest.mark.parametrize("body", [{"agent": "bogus", "bg": True}, {"agent": "bogus", "all": True}])
+    def test_an_unknown_agent_is_refused_422_and_nothing_is_spawned(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: dict
+    ) -> None:
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+        from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+
+        root = self._sandbox(tmp_path)
+        spawned = self._record_spawns(monkeypatch)
+        with _make_client(root, monkeypatch, kanban_root_for_scripts=root) as client:
+            resp = client.post("/operations/wake-now", json=body)
+
+        assert resp.status_code == 422, resp.json()
+        assert spawned == []
+        payload = resp.json()
+        assert payload["error"] == "wake_now.unknown_agent"
+
+        (tmp_path / "home").mkdir()
+        env = build_scrubbed_env(
+            home_dir=tmp_path / "home",
+            extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path)},
+        )
+        cli = subprocess.run(
+            ["bash", str(root / "scripts" / "wake-now.sh"), "--agent", "bogus"],
+            capture_output=True,
+            text=True,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+        triple = parse_error_contract(cli.stderr)
+        assert triple is not None, cli.stderr
+        assert (payload["error"], payload["message"], payload["remedy"]) == (
+            triple["error"],
+            triple["message"],
+            triple["remedy"],
+        )
+
+    @pytest.mark.parametrize(
+        "body", [{"agent": "coder", "bg": True}, {"agent": "overwatch", "bg": True}, {"all": True}]
+    )
+    def test_a_known_agent_and_all_still_start(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, body: dict
+    ) -> None:
+        root = self._sandbox(tmp_path)
+        spawned = self._record_spawns(monkeypatch)
+        with _make_client(root, monkeypatch, kanban_root_for_scripts=root) as client:
+            resp = client.post("/operations/wake-now", json=body)
+
+        assert resp.status_code == 200, resp.json()
+        assert "wake-now: started" in resp.json()["stdout"]
+        assert len(spawned) == 1
 
 
 # ---------------------------------------------------------------------------

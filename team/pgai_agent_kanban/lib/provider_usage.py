@@ -14,7 +14,9 @@ The flat usage record has exactly these keys::
      "cache_read_input_tokens": N, "cache_creation_input_tokens": N}
 
 and may carry an optional ``canonical_model_id`` naming the model the
-tokens were spent on, when the output stream itself does not say.
+tokens were spent on, when the output stream itself does not say, and an
+optional ``session_id`` naming the provider session the call ran as, when
+only the output names it.
 
 Claude
 ------
@@ -35,6 +37,15 @@ token counts are in the ``usage`` block of the ``turn.completed`` event.
 Codex reports cache reads as ``cached_input_tokens`` (mapped to
 ``cache_read_input_tokens``), includes them in ``input_tokens``, and never
 reports cache creation, so ``cache_creation_input_tokens`` is always 0.
+``input_tokens`` is recorded as Codex reports it, cache reads included;
+``fresh_input_tokens`` gives the part not served from cache, which a pricer
+charges at the input rate and the roll-ups count as input
+(``record_fresh_input_tokens`` reads it from a flat tokens.json record). The
+``thread_id`` of the stream's ``thread.started`` event is the call's session
+id, recorded as the usage record's ``session_id``. A stream with no
+``turn.completed`` event reports no usage: its record is
+``{"captured": false, "reason": ...}``, with the ``session_id`` when the
+stream named one.
 
 The bash caller is ``team/scripts/lib/provider_codex.sh``, which reaches
 these functions through ``python3 -m pgai_agent_kanban.lib.codex_provider``.
@@ -42,10 +53,16 @@ these functions through ``python3 -m pgai_agent_kanban.lib.codex_provider``.
 Public API:
     WARNING_PREFIX
     CLAUDE_WARNING_PREFIX
+    CODEX_NO_USAGE_REASON
+    INPUT_INCLUDES_CACHE_READS
+    SCRIPT_PROVIDER
     UnparseableOutputError
     compact_json(record) -> str
+    fresh_input_tokens(provider, input_tokens, cache_read_input_tokens) -> int
+    record_fresh_input_tokens(record) -> int
     parse_claude_json(json_path, result_path, requested_model="", warn=None) -> dict
     parse_codex_jsonl(jsonl_path, result_path, warn=None) -> dict
+    codex_thread_id(jsonl_path) -> str | None
     stamp_canonical_model_id(record, model) -> dict
 """
 
@@ -55,16 +72,22 @@ import json
 import os
 import pathlib
 import sys
-from typing import Union
-from collections.abc import Callable
+from typing import Any, Union
+from collections.abc import Callable, Mapping
 
 __all__ = [
     "CLAUDE_WARNING_PREFIX",
+    "CODEX_NO_USAGE_REASON",
+    "INPUT_INCLUDES_CACHE_READS",
+    "SCRIPT_PROVIDER",
     "UnparseableOutputError",
     "WARNING_PREFIX",
+    "codex_thread_id",
     "compact_json",
+    "fresh_input_tokens",
     "parse_claude_json",
     "parse_codex_jsonl",
+    "record_fresh_input_tokens",
     "stamp_canonical_model_id",
 ]
 
@@ -73,6 +96,19 @@ WARNING_PREFIX = "provider_codex"
 
 #: Prefix of every warning the claude parser writes to stderr.
 CLAUDE_WARNING_PREFIX = "token_capture"
+
+#: The ``reason`` of the codex record for a stream with no ``turn.completed``
+#: event: the call reported no usage (a killed or failed turn).
+CODEX_NO_USAGE_REASON = "no turn.completed event in the codex stream"
+
+#: The providers whose usage record's ``input_tokens`` already counts the
+#: cache reads it also reports as ``cache_read_input_tokens``.
+INPUT_INCLUDES_CACHE_READS = frozenset({"codex"})
+
+#: The ``provider`` of a CM operation the wake ran itself: no model call was
+#: made, so its record carries no tokens and a cost of 0.0, and the cost and
+#: metrics readers count it under this name in place of a model.
+SCRIPT_PROVIDER = "script"
 
 
 class UnparseableOutputError(ValueError):
@@ -85,6 +121,36 @@ PathLike = Union[str, "os.PathLike[str]"]
 def _stderr_warning(text: str) -> None:
     """Write one warning line to stderr."""
     print(text, file=sys.stderr)
+
+
+def fresh_input_tokens(provider: str, input_tokens: int, cache_read_input_tokens: int) -> int:
+    """The input tokens of a *provider* usage record that are priced at the input rate.
+
+    For a provider in ``INPUT_INCLUDES_CACHE_READS`` (codex) that is
+    *input_tokens* less *cache_read_input_tokens*, never below 0, so each
+    cache read is priced once, at the cache-read rate. For any other
+    provider (claude) *input_tokens* already excludes cache reads and is
+    returned unchanged.
+    """
+    if provider in INPUT_INCLUDES_CACHE_READS:
+        return max(0, input_tokens - cache_read_input_tokens)
+    return input_tokens
+
+
+def record_fresh_input_tokens(record: Mapping[str, Any]) -> int:
+    """The input tokens of a flat tokens.json *record* that were not served from cache.
+
+    :func:`fresh_input_tokens` of the record's ``provider`` (``claude`` when
+    absent), ``input_tokens`` and ``cache_read_input_tokens``; an absent or
+    null count is 0. This is the count the roll-ups record as a record's
+    input and the pricers charge at the input rate; the record itself keeps
+    the provider's own ``input_tokens``.
+    """
+    return fresh_input_tokens(
+        str(record.get("provider") or "claude"),
+        int(record.get("input_tokens", 0) or 0),
+        int(record.get("cache_read_input_tokens", 0) or 0),
+    )
 
 
 def compact_json(record: dict) -> str:
@@ -242,6 +308,44 @@ def parse_claude_json(
     return record
 
 
+def _thread_started_id(event: object) -> str | None:
+    """The ``thread_id`` of a ``thread.started`` event, stripped, or None for
+    any other event or a blank or non-string id."""
+    if not isinstance(event, dict) or event.get("type") != "thread.started":
+        return None
+    thread_id = event.get("thread_id")
+    if isinstance(thread_id, str) and thread_id.strip():
+        return thread_id.strip()
+    return None
+
+
+def codex_thread_id(jsonl_path: PathLike) -> str | None:
+    """Return the session id a captured ``codex exec --json`` stream names.
+
+    That is the ``thread_id`` of the first ``thread.started`` event with a
+    non-blank string id. Blank lines, lines that are not JSON and JSON that
+    is not an object are skipped; undecodable bytes are replaced. None when
+    the file cannot be read or names no thread. Never raises for the file's
+    contents, so a caller can name the session of a stream
+    ``parse_codex_jsonl`` refused.
+    """
+    try:
+        lines = pathlib.Path(jsonl_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for raw_line in lines:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            thread_id = _thread_started_id(json.loads(raw_line))
+        except json.JSONDecodeError:
+            continue
+        if thread_id is not None:
+            return thread_id
+    return None
+
+
 def parse_codex_jsonl(
     jsonl_path: PathLike,
     result_path: PathLike,
@@ -255,6 +359,14 @@ def parse_codex_jsonl(
     one, when there are several). Blank lines and lines that are not JSON
     are skipped.
 
+    The record's ``session_id`` is the ``thread_id`` of the first
+    ``thread.started`` event (see ``codex_thread_id``), added last; it is
+    absent when the stream names no thread. A stream with no
+    ``turn.completed`` event reported no usage, so its record is
+    ``{"captured": false, "reason": CODEX_NO_USAGE_REASON}`` (plus the
+    ``session_id``), which the token-capture merge records as a call that
+    captured nothing.
+
     Args:
         jsonl_path:  The captured JSONL stream.
         result_path: Where the agent's text is written (an empty file when
@@ -262,8 +374,7 @@ def parse_codex_jsonl(
         warn:        Called with each warning line; default writes it to
                      stderr. Warnings: the result file cannot be written
                      (parsing still returns the record), and no
-                     ``turn.completed`` event was found (the record is all
-                     zeros).
+                     ``turn.completed`` event was found.
 
     Returns:
         The usage record (see the module docstring).
@@ -288,13 +399,14 @@ def parse_codex_jsonl(
         raise
 
     agent_text_parts = []
-    record = {
+    record: dict = {
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 0,
     }
     usage_found = False
+    session_id = None
 
     for raw_line in lines:
         raw_line = raw_line.strip()
@@ -307,7 +419,10 @@ def parse_codex_jsonl(
 
         event_type = event.get("type", "")
 
-        if event_type == "item.completed":
+        if event_type == "thread.started":
+            session_id = session_id or _thread_started_id(event)
+
+        elif event_type == "item.completed":
             item = event.get("item", {})
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 text = item.get("text", "")
@@ -329,8 +444,10 @@ def parse_codex_jsonl(
         warn(f"{WARNING_PREFIX}: cannot write result_text_file: {exc}")
 
     if not usage_found:
-        warn(f"{WARNING_PREFIX}: WARNING: no turn.completed event found in JSONL — usage will be 0")
-
+        warn(f"{WARNING_PREFIX}: WARNING: no turn.completed event found in JSONL — no usage captured")
+        record = {"captured": False, "reason": CODEX_NO_USAGE_REASON}
+    if session_id is not None:
+        record["session_id"] = session_id
     return record
 
 

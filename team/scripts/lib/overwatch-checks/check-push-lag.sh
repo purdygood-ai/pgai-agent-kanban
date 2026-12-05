@@ -61,6 +61,18 @@
 # a successful listing feeds the unpushed-tag count. With no local release
 # tags the remote is not read, so this outcome cannot arise.
 #
+# An unfinished release is never pushed: while release-state.md names an
+# Active RC and no <prefix>vX.Y.Z tag points at local <prefix>main's tip,
+# main is held until the release closes. That tip may be a release commit
+# not yet tagged (a release stopped between the squash and the tag, or still
+# running) or any other commit, such as an operator's own; the check does not
+# tell them apart and its log claims neither. It leaves main unpushed,
+# writes one 'held-untagged-release' action-log row naming the Active RC and
+# the tip and saying main is pushed after the release closes, and still
+# pushes any unpushed release tag. It decides from the Active RC and the
+# tags alone, read again under the per-repo lock just before the push. With
+# no Active RC, a main that is ahead is pushed as before.
+#
 # The per-repo flock ($KANBAN_ROOT/locks/repo-wake-<project-repo-id>.lock,
 # resolved via pp_repo_lock_path in project_paths.sh) is the proxy for "a CM
 # or other agent is actively running." If that lock is held, OVERWATCH backs
@@ -85,8 +97,8 @@
 # a test, a no-git project, or a half-built config therefore resolves to
 # 'unresolved' and the check declines without contacting any remote.
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
 #
 # Usage:
@@ -109,6 +121,9 @@ _CPL_LIB_DIR="${_CPL_SELF_DIR%/*}"
 # overwatch_registered_projects: the shared projects.cfg reader.
 # shellcheck source=../overwatch_config.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../overwatch_config.sh"
+# release_state_active_rc reads Active RC through the one release-state reader.
+# shellcheck source=../cm/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../cm/common.sh"
 
 # ---------------------------------------------------------------------------
 # _cpl_resolve_env
@@ -172,19 +187,13 @@ _cpl_resolve_env() {
     fi
 
     # This check pushes only on an explicit push_to_remote = true (see the
-    # header); the resolver also answers "push" for an absent key.
+    # header); the resolver also answers "push" for an absent key. The
+    # setting is read by pp_push_lag_setting, which the release reads too
+    # before it says whether a refused push is retried.
     _CPL_PUSH_SETTING="false"
     if [[ "${_CPL_DECISION}" == "push" ]]; then
-        local _cpl_raw
-        _cpl_raw="$(_pp_read_cfg_key "${_CPL_CFG_FILE}" project push_to_remote "")"
-        _cpl_raw="${_cpl_raw//\"/}"
-        _cpl_raw="$(tr '[:upper:]' '[:lower:]' <<< "${_cpl_raw}" | tr -d '[:space:]')"
-        if [[ "${_cpl_raw}" == "true" ]]; then
-            _CPL_PUSH_SETTING="true"
-        else
-            _CPL_PUSH_SETTING="${_cpl_raw:-unset}"
-            _CPL_DECISION="no-push"
-        fi
+        _CPL_PUSH_SETTING="$(pp_push_lag_setting "${_CPL_CFG_FILE}")"
+        [[ "${_CPL_PUSH_SETTING}" == "true" ]] || _CPL_DECISION="no-push"
     fi
 
     return 0
@@ -276,6 +285,25 @@ _cpl_unpushed_tags() {
 }
 
 # ---------------------------------------------------------------------------
+# _cpl_untagged_release_rc <dev_tree> <main_branch> <tag_prefix> <release_state>
+# Echo the Active RC and return 0 when <release_state> names an Active RC
+# (vX.Y.Z) and no <tag_prefix>vX.Y.Z tag points at local <main_branch>'s tip,
+# whatever commit that tip is. Return 1 when no RC is open or the tip
+# carries a release tag.
+# ---------------------------------------------------------------------------
+_cpl_untagged_release_rc() {
+    local dev_tree="$1" main_branch="$2" tag_prefix="$3" release_state="$4"
+    local active_rc tag
+    active_rc="$(release_state_active_rc "${release_state}" "")"
+    [[ -n "${active_rc}" ]] || return 1
+    while IFS= read -r tag; do
+        [[ "${tag}" == "${tag_prefix}"v* && "${tag#"${tag_prefix}"}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && return 1
+    done < <(git -C "${dev_tree}" tag --points-at "refs/heads/${main_branch}" 2>/dev/null)
+    printf '%s\n' "${active_rc}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _cpl_do_push
 # Inner function invoked via overwatch_halt_first_fix.
 # Reads from environment:
@@ -284,9 +312,14 @@ _cpl_unpushed_tags() {
 #   _CPL_MAIN_BRANCH    — the project's main branch (<branch_prefix>main)
 #   _CPL_PUSH_MAIN      — "1" if that branch needs pushing, "0" otherwise
 #   _CPL_UNPUSHED_TAGS  — newline-separated list of release tags to push (may be empty)
+#   _CPL_TAG_PREFIX     — the project's branch_prefix (release tags are <prefix>vX.Y.Z)
+#   _CPL_RELEASE_STATE  — the project's release-state.md
+# Sets _CPL_MAIN_HELD to 1 when main was held back, 0 otherwise.
 #
 # Actions:
-#   1. Push refs/heads/<main_branch> to the remote if _CPL_PUSH_MAIN == 1
+#   1. Push refs/heads/<main_branch> to the remote if _CPL_PUSH_MAIN == 1,
+#      unless an Active RC is open and main's tip carries no release tag
+#      (_cpl_untagged_release_rc): main is then held and the reason logged
 #   2. Push each tag in _CPL_UNPUSHED_TAGS to the remote by refs/tags/<tag>
 #   3. Log each successful push via overwatch_log_action
 # ---------------------------------------------------------------------------
@@ -297,6 +330,25 @@ _cpl_do_push() {
     local push_main="${_CPL_PUSH_MAIN:-0}"
     local unpushed_tags="${_CPL_UNPUSHED_TAGS:-}"
     local push_errors=0
+
+    # While a release is open, a main whose tip carries no release tag is
+    # held back: read under the lock, just before the push, so a release
+    # stopped since detection is still seen.
+    local held_rc tip
+    _CPL_MAIN_HELD=0
+    if [[ "${push_main}" == "1" ]] && held_rc="$(_cpl_untagged_release_rc "${dev_tree}" "${main_branch}" \
+            "${_CPL_TAG_PREFIX:-}" "${_CPL_RELEASE_STATE:-}")"; then
+        push_main=0 _CPL_MAIN_HELD=1
+        tip="$(git -C "${dev_tree}" rev-parse --short "refs/heads/${main_branch}" 2>/dev/null)" || tip="unknown"
+        echo "check-push-lag: not pushing ${main_branch}: Active RC ${held_rc} is open and its tip ${tip} carries no ${_CPL_TAG_PREFIX:-}vX.Y.Z release tag; ${main_branch} is pushed after the release closes" >&2
+        overwatch_log_action \
+            "check-push-lag" \
+            "${main_branch}" \
+            "held-untagged-release" \
+            "none" \
+            "Active RC ${held_rc} is open and local ${main_branch} tip ${tip} carries no release tag, so ${main_branch} was not pushed to ${remote}; it is pushed after the release closes" \
+        || true
+    fi
 
     # Push the project's main branch, by its explicit ref
     if [[ "${push_main}" == "1" ]]; then
@@ -544,11 +596,13 @@ overwatch_check_push_lag() {
     export _CPL_MAIN_BRANCH="${main_branch}"
     export _CPL_PUSH_MAIN="${push_main}"
     export _CPL_UNPUSHED_TAGS="${unpushed_tags}"
+    export _CPL_TAG_PREFIX="${tag_prefix}"
+    export _CPL_RELEASE_STATE="${project_root}/release-state.md"
 
     local fix_exit=0
     overwatch_halt_first_fix _cpl_do_push || fix_exit=$?
 
-    unset _CPL_MAIN_BRANCH _CPL_PUSH_MAIN _CPL_UNPUSHED_TAGS
+    unset _CPL_MAIN_BRANCH _CPL_PUSH_MAIN _CPL_UNPUSHED_TAGS _CPL_TAG_PREFIX _CPL_RELEASE_STATE
     # Note: _CPL_DEV_TREE is kept (set by _cpl_resolve_env) — do not unset here
 
     if (( fix_exit == 3 )); then
@@ -565,7 +619,11 @@ overwatch_check_push_lag() {
         return 1
     fi
 
-    echo "check-push-lag: push complete (${main_branch} ahead=${ahead} fixed, tags=${tag_count} pushed)" >&2
+    if [[ "${_CPL_MAIN_HELD:-0}" == "1" ]]; then
+        echo "check-push-lag: push complete (${main_branch} ahead=${ahead} held: no release tag on its tip while an RC is open, tags=${tag_count} pushed)" >&2
+    else
+        echo "check-push-lag: push complete (${main_branch} ahead=${ahead} fixed, tags=${tag_count} pushed)" >&2
+    fi
     return 0
 }
 

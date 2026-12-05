@@ -12,6 +12,9 @@ Coverage:
   - Seeding a one-character change into a previously captured surface makes
     a subsequent `--compare` on that same directory exit non-zero and print
     the differing file and a diff hunk locating the change.
+  - A `--capture` leaves no logs/dashboard folder under the team/ tree the
+    harness runs from: the board render keeps its dashboard state in the
+    harness's own scratch root.
 
 Design notes:
   - No seam is mocked. Both tests invoke the real harness script, which in
@@ -298,3 +301,45 @@ def test_compare_is_stable_across_invoking_shell_budget_values(
             f"stdout: {result.stdout}\nstderr: {result.stderr}"
         )
         assert "FAIL" not in result.stdout, f"Expected no diff output on an unmodified tree.\nstdout: {result.stdout}"
+
+
+def _dashboard_state_listing(tree: pathlib.Path) -> set[str] | None:
+    """Return every path under <tree>/logs/dashboard, or None when it is absent."""
+    state_dir = tree / "logs" / "dashboard"
+    if not state_dir.exists():
+        return None
+    return {str(path.relative_to(state_dir)) for path in state_dir.rglob("*")}
+
+
+def test_capture_leaves_no_dashboard_state_in_the_tree_it_runs_from(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A --capture writes no dashboard state under the tree the harness runs from.
+
+    column-render.sh keeps its board snapshots under <kanban root>/logs/dashboard,
+    so the board-render capture must name a kanban root inside the harness's own
+    scratch tree. When the harness's tree (the team/ folder it self-locates) had
+    no logs/dashboard folder before the run, it must have none after; when one
+    was already there, the run must add nothing to it.
+    """
+    temp_root = tmp_path / "pgai_kanban_tmp"
+    temp_root.mkdir()
+    scratch = tmp_path / "capture-scratch-only"
+    before = _dashboard_state_listing(_TEAM_DIR)
+
+    result = _run_harness(["--capture", str(scratch)], temp_root=temp_root)
+
+    assert result.returncode == 0, f"Expected --capture to succeed.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    after = _dashboard_state_listing(_TEAM_DIR)
+    state_dir = _TEAM_DIR / "logs" / "dashboard"
+    if before is None:
+        assert after is None, (
+            f"--capture created {state_dir} in the tree it runs from; the board render "
+            f"must keep its dashboard state in the harness's scratch root.\n"
+            f"created: {sorted(after or ())}"
+        )
+    else:
+        assert after == before, (
+            f"--capture wrote into the pre-existing {state_dir}; the board render must keep "
+            f"its dashboard state in the harness's scratch root.\nadded: {sorted((after or set()) - before)}"
+        )

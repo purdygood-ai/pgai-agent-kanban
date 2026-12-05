@@ -108,8 +108,7 @@ from pgai_agent_kanban import task_status  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.lib.text import join_lines  # noqa: E402
 from pgai_agent_kanban.lib.timeutil import format_iso, try_parse_iso  # noqa: E402
-from pgai_agent_kanban.ops.errors import IoError  # noqa: E402
-from pgai_agent_kanban.ops.write import parse_scan_rule, scan_queue  # noqa: E402
+from pgai_agent_kanban.lib.queue_scan import IoError, parse_scan_rule, scan_queue  # noqa: E402
 from pgai_agent_kanban.overwatch import block_record  # noqa: E402
 
 #: Seconds back from now inside which two same-code blocks are a storm.
@@ -235,7 +234,7 @@ def scan_human_gated_blocks(
 
     Reads every ``*_backlog.md`` in *queue_dir* (in name order) for ``[B]``
     lines whose task's ``## State`` is BLOCKED (the wake's own queue scan,
-    :func:`pgai_agent_kanban.ops.write.scan_queue`), then keeps the tasks
+    :func:`pgai_agent_kanban.lib.queue_scan.scan_queue`), then keeps the tasks
     whose ``## Needs Human`` reads ``yes``. A task listed in more than one
     queue is returned once. An unreadable queue file or status.md is
     skipped, never fatal: the gate reads what it can.

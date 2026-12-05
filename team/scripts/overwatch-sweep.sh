@@ -72,8 +72,15 @@
 #   projects are swept as usual.
 #
 # Exit codes:
-#   0  — completed (all projects swept, or suppressed by a halt flag)
-#   1  — fatal setup error (library missing, registry unreadable)
+#   0  — completed (all projects swept, or suppressed by a halt flag); the
+#        last line counts each project with a failed sweep or a check that
+#        returned non-zero as one error. No projects.cfg, or one holding only
+#        comments and blank lines, is nothing to sweep: one line naming
+#        scripts/create-project.sh, exit 0
+#   1  — fatal setup error (library missing, a projects.cfg that cannot be
+#        read or from whose content no project can be read, or a python3 on
+#        PATH older than 3.12: the guard's FATAL line, then its dual-channel
+#        refusal and an operator-inbox entry; no check runs)
 #   2  — invalid argument (an unknown --only slug, a malformed --lock-wait,
 #        an unrecognised option); refused dual-channel, nothing swept
 #
@@ -281,7 +288,9 @@ _sweep_print_help() {
     echo ""
     echo "Exit codes:"
     echo "  0   Completed (all projects swept, or suppressed by a halt flag)."
-    echo "  1   Fatal setup error (library missing, registry unreadable)."
+    echo "  1   Fatal setup error (library missing, registry unreadable, python3"
+    echo "      older than 3.12: a FATAL line, then a dual-channel refusal and an"
+    echo "      operator-inbox entry; no check runs)."
     echo "  2   Invalid argument (unknown --only slug, malformed --lock-wait,"
     echo "      unrecognised option); nothing is swept."
 }
@@ -318,7 +327,7 @@ while (( $# > 0 )); do
                 # check or wait to apply; refused rather than guessed.
                 _sweep_emit_refusal "overwatch_sweep.option_value_required" \
                     "overwatch-sweep: $1 needs a value and none was given." \
-                    "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh --only block-triage --lock-wait 60"
+                    "$(printf '%q' "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh") --only block-triage --lock-wait 60"
                 # CENSUS-ANCHOR: overwatch-sweep-option-value-required-01
                 exit 2
             fi
@@ -338,7 +347,7 @@ while (( $# > 0 )); do
             # sweep it could run; refused rather than ignored.
             _sweep_emit_refusal "overwatch_sweep.unknown_argument" \
                 "overwatch-sweep: unrecognised argument '$1'. Accepted: --only <check-slug>, --lock-wait <seconds>, --help." \
-                "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh --help"
+                "$(printf '%q' "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh") --help"
             # CENSUS-ANCHOR: overwatch-sweep-unknown-argument-01
             exit 2
             ;;
@@ -350,7 +359,7 @@ if [[ ! "${_SWEEP_LOCK_WAIT_SECONDS}" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; th
     # honoured; refused rather than silently read as no wait.
     _sweep_emit_refusal "overwatch_sweep.invalid_lock_wait" \
         "overwatch-sweep: --lock-wait must be a whole number of seconds (got '${_SWEEP_LOCK_WAIT_SECONDS}')." \
-        "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh --only block-triage --lock-wait 60"
+        "$(printf '%q' "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh") --only block-triage --lock-wait 60"
     # CENSUS-ANCHOR: overwatch-sweep-invalid-lock-wait-01
     exit 2
 fi
@@ -373,7 +382,7 @@ if [[ -n "${_SWEEP_ONLY_SLUG}" ]]; then
         # would do far more than the caller asked. Nothing is swept.
         _sweep_emit_refusal "overwatch_sweep.unknown_check" \
             "overwatch-sweep: --only '${_SWEEP_ONLY_SLUG}' names no check module in ${_SWEEP_CHECKS_DIR}. Available check slugs: ${_sweep_available:-none}." \
-            "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh --only ${_sweep_example:-block-triage}"
+            "$(printf '%q' "${_SWEEP_SCRIPT_DIR}/overwatch-sweep.sh") --only $(printf '%q' "${_sweep_example:-block-triage}")"
         # CENSUS-ANCHOR: overwatch-sweep-unknown-check-01
         exit 2
     fi
@@ -388,6 +397,18 @@ OVERWATCH_LOCK_WAIT_SECONDS="${_SWEEP_LOCK_WAIT_SECONDS}"
 # header). Set by the sweep alone and not exported: the checks run in this
 # shell, and the overwatch wake's own run of the check keeps block triage.
 OVERWATCH_DECISION_WAKE=1
+
+# The checks run package Python (the decision wake, push decisions): an
+# interpreter older than the kanban needs would crash each of them on import,
+# so the sweep refuses at once with the wake's own check, before any check runs.
+# shellcheck source=lib/python_version_guard.sh
+source "${_SWEEP_LIB_DIR}/python_version_guard.sh"
+if ! pgai_python_version_check; then
+    # BLOCK-WORTHY: a sweep whose every check crashes on import would report
+    # nothing useful; one loud line and a non-zero exit instead.
+    # CENSUS-ANCHOR: overwatch-sweep-python-version-01
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Source required libraries.
@@ -463,16 +484,43 @@ fi
 
 # ---------------------------------------------------------------------------
 # Enumerate registered projects via the canonical project registry.
-# projects_cfg_list echoes project names in priority order, one per line.
+# projects_cfg_list echoes project names in priority order, one per line,
+# and fails when projects.cfg is missing or registers no project. A missing
+# file (install.sh creates none) or one holding only comments and blank
+# lines is an install with nothing registered yet: one line naming the
+# command that registers a project, exit 0. A file that cannot be read, or
+# that has content from which no project can be read, fails loudly.
 # ---------------------------------------------------------------------------
+_sweep_projects_cfg="$(projects_cfg_path)"
 _sweep_project_list=""
 if ! _sweep_project_list="$(projects_cfg_list 2>/dev/null)"; then
-    echo "overwatch-sweep: fatal: projects_cfg_list failed — is projects.cfg present and non-empty?" >&2
-    exit 1
+    _sweep_project_list=""
+    _sweep_cfg_state="no-data"
+    if [[ -e "${_sweep_projects_cfg}" ]]; then
+        if [[ -f "${_sweep_projects_cfg}" && -r "${_sweep_projects_cfg}" ]]; then
+            _projects_cfg_first_data_line_format_into _sweep_cfg_state "${_sweep_projects_cfg}"
+        else
+            _sweep_cfg_state="unreadable"
+        fi
+    fi
+    if [[ "${_sweep_cfg_state}" != "no-data" ]]; then
+        if [[ "${_sweep_cfg_state}" == "unreadable" ]]; then
+            _sweep_cfg_problem="is not a readable file"
+        else
+            _sweep_cfg_problem="has content but no project can be read from it (expected [project:NAME] sections with lowercase names)"
+        fi
+        # BLOCK-WORTHY: a registry that exists but cannot be read would make
+        # every sweep silently skip every project; one loud line, nothing swept.
+        # CENSUS-ANCHOR: overwatch-sweep-registry-unparseable-01
+        _sweep_emit_refusal "overwatch_sweep.registry_unparseable" \
+            "overwatch-sweep: fatal: ${_sweep_projects_cfg} ${_sweep_cfg_problem}; nothing was swept." \
+            "cat $(printf '%q' "${_sweep_projects_cfg}")"
+        exit 1
+    fi
 fi
 
 if [[ -z "${_sweep_project_list}" ]]; then
-    echo "overwatch-sweep: no projects registered in projects.cfg; nothing to sweep." >&2
+    echo "overwatch-sweep: no project registered in ${_sweep_projects_cfg}; nothing to sweep (register one with scripts/create-project.sh)." >&2
     exit 0
 fi
 
@@ -546,7 +594,8 @@ done
 #   $1 — project_name
 #
 # Returns 0 on success; non-zero if the sweep encountered a fatal per-project
-# error (the runner continues to the next project regardless).
+# error or any check failed or returned non-zero (the runner continues to the
+# next project regardless and counts the project as one error).
 # ---------------------------------------------------------------------------
 _sweep_one_project() {
     local project_name="$1"
@@ -735,7 +784,7 @@ _sweep_one_project() {
     2>/dev/null || true
 
     echo "overwatch-sweep: [${project_name}] sweep end — ${check_pass_count} ok, ${check_fail_count} error${na_tail}" >&2
-    return 0
+    (( check_fail_count == 0 ))
 }
 
 # ---------------------------------------------------------------------------

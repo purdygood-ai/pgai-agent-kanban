@@ -22,6 +22,7 @@ Functions under test:
   - pp_verbose_mode:   reads [debug] verbose_mode from project.cfg
   - pp_verbose_agents: reads [debug] verbose_agents from project.cfg
   - pp_reasoning_trace: reads [training] reasoning_trace from project.cfg
+  - pp_verify_project: [project] verify_project, false only for false
   - pp_deep_verify_mode / pp_deep_verify_offhours_window: project.cfg >
     kanban.cfg > default, aliases, refusals and the misplaced-key warning
   - pp_resolve_project_name: exact-then-prefix resolution against
@@ -1059,6 +1060,59 @@ def test_block_triage_non_boolean_kanban_value_refuses_dual_channel(tmp_path: pa
 
 
 # ---------------------------------------------------------------------------
+# pp_verify_project — whether OVERWATCH still checks the project README:
+# project.cfg [project] verify_project only (no kanban.cfg tier). false reads
+# false; absent, blank or any other value reads true, an unrecognized value
+# adding one warning-clause line; never a refusal.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cfg_text", "expected"),
+    [
+        (None, "true"),
+        ("[project]\nproject_name=myproj\n", "true"),
+        ("[project]\nverify_project =\n", "true"),
+        ("[project]\nverify_project = true\n", "true"),
+        ("[project]\n  verify_project  =  false  \n", "false"),
+        ("[project]\nverify_project = false\n", "false"),
+    ],
+    ids=["no-project-cfg", "absent", "blank", "true", "false-spaced", "false"],
+)
+def test_verify_project_reads_false_only_for_false(tmp_path: pathlib.Path, cfg_text: str | None, expected: str) -> None:
+    proj = _make_project(tmp_path, "myproj")
+    if cfg_text is not None:
+        (proj / "project.cfg").write_text(cfg_text, encoding="utf-8")
+    result = _run(tmp_path, "pp_verify_project myproj", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{expected}\n"
+    assert result.stderr == ""
+
+
+def test_verify_project_unrecognized_value_reads_true_with_a_warning_clause(tmp_path: pathlib.Path) -> None:
+    """A value other than true/false is never refused: line 1 is true, line 2
+    the clause naming the value, the file and the accepted set."""
+    proj = _make_project(tmp_path, "myproj")
+    cfg = proj / "project.cfg"
+    cfg.write_text("[project]\nverify_project = maybe\n", encoding="utf-8")
+    result = _run(tmp_path, "pp_verify_project myproj", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["true", f"verify_project = 'maybe' in {cfg} is not true|false; read as true"]
+    assert result.stderr == ""
+
+
+def test_verify_project_reads_only_the_project_section_and_never_kanban_cfg(tmp_path: pathlib.Path) -> None:
+    proj = _make_project(tmp_path, "myproj")
+    (proj / "project.cfg").write_text(
+        "[project]\nproject_name=myproj\n\n[overwatch]\nverify_project = false\n", encoding="utf-8"
+    )
+    (tmp_path / "kanban.cfg").write_text("[project]\nverify_project = false\n", encoding="utf-8")
+    result = _run(tmp_path, "pp_verify_project myproj", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "true\n"
+
+
+# ---------------------------------------------------------------------------
 # pp_stale_lock_reap_after_wake_periods — the stale-lock reap threshold, in
 # wake periods: project.cfg [locks] stale_lock_reap_after_wake_periods
 # override when present, else kanban.cfg [locks]
@@ -1412,3 +1466,89 @@ def test_load_config_legacy_failing_line_under_strict_caller(
         assert after["PP_TEMP_DIR"] == f"{temp_root}/projects/idiom2"
     else:
         assert "stopped before it finished loading" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# pp_integration_tests — [testing] integration_tests: off | standard | full,
+# default standard; never refuses and always exits 0.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cfg_body, expected",
+    [
+        (None, "standard"),
+        ("[project]\nproject_name=lvl\n", "standard"),
+        ("[testing]\nintegration_tests =\n", "standard"),
+        ("[testing]\nintegration_tests = standard\n", "standard"),
+        ("[testing]\nintegration_tests = full\n", "full"),
+        ("[testing]\nintegration_tests = off\n", "off"),
+        ('[testing]\nintegration_tests = "Full"  # before the public tag\n', "full"),
+        ("[release]\nintegration_tests = full\n", "standard"),
+    ],
+    ids=["no-project-cfg", "absent-key", "blank", "standard", "full", "off", "quoted-any-case", "other-section"],
+)
+def test_integration_tests_reads_the_level_silently(
+    tmp_path: pathlib.Path, cfg_body: str | None, expected: str
+) -> None:
+    """pp_integration_tests prints the configured level, or standard when the key is absent, with no stderr."""
+    proj = _make_project(tmp_path, "lvl")
+    if cfg_body is not None:
+        (proj / "project.cfg").write_text(cfg_body, encoding="utf-8")
+    result = _run(tmp_path, "pp_integration_tests lvl", tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, f"{expected}\n", "")
+
+
+def test_integration_tests_reads_a_legacy_project_cfg_bare_line(tmp_path: pathlib.Path) -> None:
+    """A sectionless legacy PROJECT.cfg answers its bare integration_tests line."""
+    (_make_project(tmp_path, "lvl") / "PROJECT.cfg").write_text("integration_tests=off\n", encoding="utf-8")
+    result = _run(tmp_path, "pp_integration_tests", tmp_path, PGAI_PROJECT_NAME="lvl")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "off\n", "")
+
+
+def test_integration_tests_invalid_value_reads_standard_with_one_warning(tmp_path: pathlib.Path) -> None:
+    """Any value outside off|standard|full reads standard with exactly one warning line naming it."""
+    cfg = _make_project(tmp_path, "lvl") / "project.cfg"
+    cfg.write_text("[testing]\nintegration_tests = fast\n", encoding="utf-8")
+    result = _run(tmp_path, "pp_integration_tests lvl", tmp_path)
+    assert (result.returncode, result.stdout) == (0, "standard\n")
+    warning = result.stderr.splitlines()
+    assert len(warning) == 1, result.stderr
+    assert "'fast'" in warning[0] and str(cfg) in warning[0] and "off, standard, full" in warning[0]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_integration_tests_unreadable_project_cfg_reads_standard_with_one_warning(tmp_path: pathlib.Path) -> None:
+    """A project.cfg that cannot be read reads standard with exactly one warning line naming the file."""
+    cfg = _make_project(tmp_path, "lvl") / "project.cfg"
+    cfg.write_text("[testing]\nintegration_tests = full\n", encoding="utf-8")
+    cfg.chmod(0o000)
+    try:
+        result = _run(tmp_path, "pp_integration_tests lvl", tmp_path)
+    finally:
+        cfg.chmod(0o644)
+    assert (result.returncode, result.stdout) == (0, "standard\n")
+    warning = result.stderr.splitlines()
+    assert len(warning) == 1, result.stderr
+    assert "cannot read" in warning[0] and str(cfg) in warning[0]
+
+
+@pytest.mark.parametrize("cause", ["no-project-name", "no-kanban-root", "classifier-unavailable"])
+def test_integration_tests_never_fails_when_it_cannot_read_the_level(tmp_path: pathlib.Path, cause: str) -> None:
+    """No project name, no kanban root or a failing classifier still prints standard and exits 0, warning once."""
+    (_make_project(tmp_path, "lvl") / "project.cfg").write_text(
+        "[testing]\nintegration_tests = full\n", encoding="utf-8"
+    )
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "python3").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (stub_bin / "python3").chmod(0o755)
+    scripts = {
+        "no-project-name": "unset PGAI_PROJECT_NAME; pp_integration_tests",
+        "no-kanban-root": "unset KANBAN_ROOT PGAI_AGENT_KANBAN_ROOT_PATH; pp_integration_tests lvl",
+        "classifier-unavailable": f"PATH={shlex.quote(str(stub_bin))}:$PATH; pp_integration_tests lvl",
+    }
+    result = _run(tmp_path, f"set -euo pipefail; {scripts[cause]}", tmp_path)
+    assert (result.returncode, result.stdout) == (0, "standard\n"), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "reading standard" in result.stderr

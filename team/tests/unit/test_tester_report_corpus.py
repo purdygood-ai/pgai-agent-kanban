@@ -27,10 +27,10 @@ copied once.
 
 By project: 133 pgai-agent-kanban, 14 pgai-chomp-man. Each file is named
 ``<project>--<task folder>.md`` and holds the report verbatim except for
-five scrubs: an absolute path under the home-directory root reads ``$HOME``
+six scrubs: an absolute path under the home-directory root reads ``$HOME``
 in place of its home-directory prefix, a personal email address reads
 ``operator@example.invalid``, an operator's git handle reads ``operator``,
-a project name from outside the kanban and
+an operator's login name reads ``op``, a project name from outside the kanban and
 its demos reads ``my-app``, and a container directory path reads
 ``/opt/requirements``.
 

@@ -32,11 +32,13 @@ a backstop, not a license to write bare ticket IDs here.
 
 STATUS FIELD GUIDE
 ==================
-WRITER authors notes with "## Status: PENDING-RELEASE" as a placeholder.
-scripts/cm/release.sh stamps the actual ship decision at release time based on TESTER's recommendation:
-  PASS                    → Status: FUNCTIONAL
-  SHIP-WITH-CONCERNS      → Status: KNOWN-BUGS
-  SHIP-WITH-SERIOUS-CONCERNS → Status: NON-FUNCTIONAL
+WRITER authors notes with the "## Status" heading and, on the line below
+it, the placeholder PENDING-RELEASE, as the Status section below shows.
+scripts/cm/release.sh stamps the actual ship decision over that line at
+release time, based on TESTER's recommendation:
+  PASS                    → FUNCTIONAL
+  SHIP-WITH-CONCERNS      → KNOWN-BUGS
+  SHIP-WITH-SERIOUS-CONCERNS → NON-FUNCTIONAL
 
 Do NOT change "PENDING-RELEASE" to a concrete value — scripts/cm/release.sh will
 replace it with the correct decision. Writing a concrete value here risks

@@ -1,0 +1,4 @@
+
+  [training-logs] no trace files found yet
+
+  Active projects checked: project-a project-b

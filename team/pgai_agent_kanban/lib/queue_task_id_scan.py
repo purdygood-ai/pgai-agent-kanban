@@ -27,20 +27,21 @@ Usage:
 
 prints one ``<line number>\\t<line, stripped>`` line on stdout per entry in
 MARKER_CLASS whose id does not match CANONICAL_PATTERN, in file order, and
-exits 0. A queue file that cannot be read (missing, a directory, no
-permission) prints nothing and exits 0: there is nothing to refuse.
+exits 0. The queue file is read as UTF-8, whatever the locale. A queue
+file that cannot be read (missing, a directory, no permission, or bytes
+that are not UTF-8) prints nothing and exits 0: there is nothing to refuse.
 ``--help`` prints this text and exits 0.
 
 Public API:
     queue_entry_pattern(marker_class) -> re.Pattern
     malformed_queue_entries(lines, marker_class, canonical_pattern) -> list[tuple[int, str]]
     scan_queue_file(queue_file, marker_class, canonical_pattern) -> list[tuple[int, str]]
+    print_malformed_entries(queue_file, marker_class, canonical_pattern) -> int
     main(argv=None) -> int
 """
 
 from __future__ import annotations
 
-import argparse
 import pathlib
 import re
 import sys
@@ -49,6 +50,7 @@ from collections.abc import Iterable
 __all__ = [
     "main",
     "malformed_queue_entries",
+    "print_malformed_entries",
     "queue_entry_pattern",
     "scan_queue_file",
 ]
@@ -87,17 +89,29 @@ def malformed_queue_entries(lines: Iterable[str], marker_class: str, canonical_p
 def scan_queue_file(queue_file: pathlib.Path | str, marker_class: str, canonical_pattern: str) -> list:
     """Read *queue_file* and return :func:`malformed_queue_entries` over its lines.
 
-    The file is read as text in the interpreter's default encoding. A file
-    that cannot be opened or read (``OSError``) returns an empty list.
+    The file is read as UTF-8, whatever the locale. A file that cannot be
+    opened or read (``OSError``) or decoded as UTF-8 (``UnicodeDecodeError``)
+    is unreadable and returns an empty list.
     """
     try:
-        lines = pathlib.Path(queue_file).read_text().splitlines()
-    except OSError:
+        lines = pathlib.Path(queue_file).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
         return []
     return malformed_queue_entries(lines, marker_class, canonical_pattern)
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def print_malformed_entries(queue_file: pathlib.Path | str, marker_class: str, canonical_pattern: str) -> int:
+    """Print the command line's ``<line number>\\t<line>`` lines for *queue_file*; return 0."""
+    for number, line in scan_queue_file(queue_file, marker_class, canonical_pattern):
+        print(f"{number}\t{line}")
+    return 0
+
+
+def _build_parser():
+    # argparse is imported here, not at the top: lib/queue_scan's snapshot
+    # prints the same lines through print_malformed_entries without it.
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="python3 -m pgai_agent_kanban.lib.queue_task_id_scan",
         description=__doc__,
@@ -118,9 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list | None = None) -> int:
     """Command-line entry point; see the module docstring."""
     args = _build_parser().parse_args(argv)
-    for number, line in scan_queue_file(args.queue_file, args.marker_class, args.canonical_pattern):
-        print(f"{number}\t{line}")
-    return 0
+    return print_malformed_entries(args.queue_file, args.marker_class, args.canonical_pattern)
 
 
 if __name__ == "__main__":

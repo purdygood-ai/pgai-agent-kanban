@@ -16,6 +16,15 @@ WHAT IS TESTED
 
 2. **``--help`` lists ``none`` for ``--wake-tier``.**
 
+3. **``--force`` over an existing install with no ``--wake-tier`` keeps its
+   schedule.** The crontab is never run, pseudocron.cfg stays byte-identical,
+   and the pseudocron hook names the tier from pseudocron.cfg's own header
+   with ``--keep-existing``.
+
+4. **No terminal, no shell error.** Every install runs in a session of its
+   own, with no controlling terminal: the output holds no line naming
+   ``/dev/tty`` and says exactly once that prompts are skipped.
+
 SANDBOX DESIGN
 --------------
 install.sh runs from this checkout against a throwaway root under pytest's
@@ -87,6 +96,7 @@ def _run_install(argv: list[str], env: dict) -> subprocess.CompletedProcess:
         env=env,
         cwd=str(_REPO_ROOT),
         stdin=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
 
@@ -125,3 +135,45 @@ def test_help_lists_none_for_wake_tier(tmp_path: pathlib.Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "--wake-tier small|medium|large|none" in result.stdout, result.stdout
     assert "small (default), medium, large, or none" in result.stdout, result.stdout
+
+
+def test_force_over_an_existing_install_without_a_tier_keeps_its_schedule(tmp_path: pathlib.Path) -> None:
+    """A forced re-install over a medium-tier root leaves the crontab and
+    pseudocron.cfg as they were."""
+    root = tmp_path / "kanban_root"
+    bin_dir = tmp_path / "stub_bin"
+    calls_log = tmp_path / "crontab_calls.log"
+    _crontab_stub(bin_dir, calls_log)
+    env = _sandbox_env(tmp_path, root, bin_dir)
+    first = _run_install(["--force", "--wake-tier", "none", "--stamp-version", "v0.0.0-sandbox-test"], env)
+    assert first.returncode == 0, f"{first.stdout}\n{first.stderr}"
+    pseudocron_cfg = root / "pseudocron.cfg"
+    pseudocron_cfg.write_bytes(
+        (_TEAM_DIR / "templates" / "install" / "pseudocron-medium.cfg.example").read_bytes() + b"# hand-tuned\n"
+    )
+    before = pseudocron_cfg.read_bytes()
+
+    result = _run_install(["--force", "--stamp-version", "v0.0.0-sandbox-test"], env)
+    output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode == 0, output
+    assert "Crontab: left untouched" in output, f"the crontab hook did not keep the schedule:\n{output}"
+    assert not calls_log.exists(), f"crontab was invoked:\n{calls_log.read_text(encoding='utf-8')}"
+    assert "--wake-tier=medium --keep-existing" in output, f"pseudocron was not kept at its own tier:\n{output}"
+    assert "--wake-tier=small" not in output, output
+    assert pseudocron_cfg.read_bytes() == before
+
+
+def test_an_install_with_no_terminal_says_once_that_prompts_are_skipped(tmp_path: pathlib.Path) -> None:
+    """With no controlling terminal the install prints no /dev/tty error and one skipped-prompts line."""
+    root = tmp_path / "kanban_root"
+    bin_dir = tmp_path / "stub_bin"
+    _crontab_stub(bin_dir, tmp_path / "crontab_calls.log")
+    env = _sandbox_env(tmp_path, root, bin_dir)
+
+    result = _run_install(["--wake-tier", "none", "--stamp-version", "v0.0.0-sandbox-test"], env)
+    output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode == 0, output
+    assert not [line for line in output.splitlines() if "/dev/tty" in line], output
+    assert output.count("No terminal: prompts are skipped and take their default answer.") == 1, output

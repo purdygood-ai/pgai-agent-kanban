@@ -65,7 +65,9 @@ With ``--suite unit`` (the default), in this order:
    ``guard: env-bootstrap``          ``team/scripts/lint_env_bootstrap.py``
        every Python module reads the kanban root through
        ``resolve_kanban_root()``, and every bash entry point that reads
-       it sources the bootstrap prelude
+       it sources the bootstrap prelude in a way that stops the script
+       when the prelude fails (``|| exit 1`` on the source line, or
+       ``set -e`` above it)
    ``guard: operator-verb-docs``     ``team/scripts/generate_operator_verb_docs.py --check``
        the generated verb and route references in
        ``docs/operator-commands.md`` and ``docs/operator-api.md`` match a
@@ -239,8 +241,9 @@ IGNORED_TEST_FILES: dict[str, tuple[str, ...]] = {
     "integration": (),
 }
 
-#: The marker selection every gated run applies by default.
-MARKER_SELECTION = "not quarantine"
+#: The marker selection every gated run applies by default: quarantined tests
+#: and the slow tier stay out (gated_runner_quarantine_marker_expression).
+MARKER_SELECTION = "not quarantine and not slow"
 
 #: pytest exit code for "no tests collected".
 _PYTEST_NO_TESTS = 5
@@ -315,7 +318,9 @@ WHOLE_TREE_GUARDS: tuple[WholeTreeGuard, ...] = (
         "env-bootstrap",
         ("scripts/lint_env_bootstrap.py",),
         "read the kanban root through resolve_kanban_root() from pgai_agent_kanban.env "
-        "(Python) or source scripts/lib/env_bootstrap.sh (bash) at each site named above, "
+        "(Python) or source scripts/lib/env_bootstrap.sh (bash) at each site named above; "
+        "where the prelude source does not stop the script on failure, append '|| exit 1' "
+        "to that source line, as the finding's remedy does; "
         "then re-check: python3 team/scripts/lint_env_bootstrap.py",
         findings_file=True,
     ),

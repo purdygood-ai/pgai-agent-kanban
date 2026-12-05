@@ -16,7 +16,12 @@ Coverage:
   - the helper never creates or changes the log;
   - both results are values of the blocked ledger's cause vocabulary;
   - the ``cause`` command line prints the same answer and exits 0, and
-    refuses an --at that is not ISO-8601 as a usage error.
+    refuses an --at that is not ISO-8601 as a usage error;
+  - removed_since is true only for a removal record (sha256=absent) of the
+    same path at or after the time given (the same second counts), never
+    for a write, an earlier removal, another path or an absent log; the
+    ``removed-since`` command prints yes/no, and the real unhalt's removal
+    record is seen.
 
 Every log and sentinel path lives under tmp_path; nothing reads or writes
 the live kanban root.
@@ -37,6 +42,7 @@ from pgai_agent_kanban.lib.sentinel_provenance import (
     OPERATOR_OPS,
     log_path,
     record_sentinel_write,
+    removed_since,
     sentinel_cause,
 )
 from pgai_agent_kanban.metrics.blocked_ledger import VALID_CAUSES
@@ -232,3 +238,53 @@ def test_cause_command_refuses_an_unparseable_at_as_a_usage_error(tmp_path: Path
         main(["cause", str(_project_halt(root)), "--at", "not-a-time"])
     assert excinfo.value.code == 2
     assert "ISO-8601" in capsys.readouterr().err
+
+
+def test_removed_since_sees_only_a_removal_of_the_path_at_or_after_the_time(tmp_path: Path) -> None:
+    root = _kanban_root(tmp_path)
+    halt = root / "projects" / "alpha" / "HALT"
+    other = root / "projects" / "beta" / "HALT"
+
+    assert removed_since(halt, _EPOCH_EARLY) is False  # no log at all
+    assert not log_path(root).exists()
+
+    _write_log(
+        root,
+        _log_line(halt, "unhalt", _EPOCH_EARLY, sha256="absent"),
+        _log_line(halt, "halt", _EPOCH_LATE, sha256="ab" * 32),
+        _log_line(other, "unhalt", _EPOCH_LATE, sha256="absent"),
+    )
+    assert removed_since(halt, _EPOCH_EARLY) is True  # the same second counts
+    assert removed_since(halt, _EPOCH_EARLY + 1) is False  # only a write follows it
+    assert removed_since(halt, dt.datetime.fromtimestamp(_EPOCH_EARLY, dt.UTC).isoformat()) is True
+
+    _write_log(root, _log_line(halt, "unhalt", _EPOCH_LATE, sha256="absent"))
+    assert removed_since(halt, _EPOCH_EARLY + 1) is True
+
+
+def test_removed_since_sees_the_real_unhalt_removal(tmp_path: Path) -> None:
+    from pgai_agent_kanban.ops import OpsContext
+    from pgai_agent_kanban.ops.write import unhalt
+
+    root = _kanban_root(tmp_path).resolve()  # the path OpsContext records under
+    halt = _project_halt(root)
+    before = int(dt.datetime.now().timestamp())
+
+    unhalt(OpsContext(kanban_root=root), "alpha")
+
+    assert not halt.exists()
+    assert removed_since(halt, before) is True
+
+
+def test_removed_since_command_prints_yes_or_no(tmp_path: Path, capsys) -> None:
+    root = _kanban_root(tmp_path)
+    halt = root / "projects" / "alpha" / "HALT"
+    _write_log(root, _log_line(halt, "unhalt", _EPOCH_EARLY, sha256="absent"))
+
+    assert main(["removed-since", str(halt), "--since", str(_EPOCH_EARLY)]) == 0
+    assert capsys.readouterr().out.strip() == "yes"
+    assert main(["removed-since", str(halt), "--since", str(_EPOCH_LATE), "--kanban-root", str(root)]) == 0
+    assert capsys.readouterr().out.strip() == "no"
+    with pytest.raises(SystemExit) as excinfo:
+        main(["removed-since", str(halt), "--since", "not-a-time"])
+    assert excinfo.value.code == 2

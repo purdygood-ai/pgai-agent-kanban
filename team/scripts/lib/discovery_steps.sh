@@ -3,19 +3,9 @@
 #
 # Discovery pipeline step stage: the two bundle-minting per-category step
 # functions (bugs, priority) and the patch-version-slot computation they
-# share. Sourced by team/scripts/lib/discovery.sh; extracted from that
-# file's former inline body so discovery.sh's own body stays a thin driver
-# composing these steps in order. This is a behavior-preserving move: no
-# stdout/stderr line, exit code, bundle filename, or bundle body text changes
-# as a result of this file existing — it is one stage of a driver that
-# was split into single-purpose stage libraries so each stays a focused,
-# independently testable unit.
-#
-# Step 3 of the pipeline, discovery_step_requirements, lives in its own
-# sibling file, team/scripts/lib/discovery_step_requirements.sh -- it had
-# grown large enough on its own that sharing a file with these two minting
-# steps pushed this file over the engine-decomposition's line ceiling
-# (docs/blocking-site-census.md row 53).
+# share. Sourced by team/scripts/lib/discovery.sh, which composes the steps
+# in order. Step 3, discovery_step_requirements, lives in the sibling file
+# team/scripts/lib/discovery_step_requirements.sh.
 #
 # Public entry points
 # --------------------
@@ -30,14 +20,17 @@
 #       below the resolved deferral level -- unless a deferral bound is
 #       exceeded ([release] deferred_max_count / deferred_max_age_days) or
 #       the hygiene sweep condition fires (bug queue and requirements queue
-#       both empty), in which case the held-back litter is what gets
-#       bundled. Mint governor:
+#       both empty, and no priority item waiting), in which case the
+#       held-back litter is what gets bundled. Mint governor:
 #       declines (returns 1, narrating the holder's path) when a bug-type
 #       bundle already pending in requirements/ (## Status not yet a
 #       terminal value -- done or wont-do -- and neither superseded by an
 #       unwind nor stuck behind a finished PM task) would otherwise be
 #       joined by a second one; a stuck bundle is reported instead -- see
-#       _disc_pending_bundle_of_type below. Returns 0 if
+#       _disc_pending_bundle_of_type below. Before declining, it marks
+#       running every item the pending bundle lists that is still open
+#       (_disc_mark_pending_bundle_items), completing a pass that was
+#       stopped between writing the bundle and marking its items. Returns 0 if
 #       a bundle was produced (caller stops the iteration); returns 1 if nothing to
 #       bundle or the mint governor declined (caller proceeds to Step 2).
 #       Called directly by discovery_run_pipeline in discovery.sh.
@@ -51,31 +44,31 @@
 #       in discovery.sh.
 #
 # discovery_compute_next_patch <project_name> is a shared primitive, not a
-# pipeline step itself — it computes the next free patch (vX.Y.Z) slot for
-# bug/priority bundle output, bumping around requirements/ drafts, materialized
-# markers, and git tags. It is called by discovery_step_bugs and
-# discovery_step_priority in this file, and by discovery_step_requirements
-# (team/scripts/lib/discovery_step_requirements.sh, for auto-sentinel Target
-# Version resolution) and directly by team/scripts/pm-agent.sh and
-# team/scripts/cm/promote_bundled_items.py's shell-out equivalents elsewhere
-# in the tree.
+# step: the next free patch (vX.Y.Z) slot, bumping around requirements/
+# drafts and release tags. Called by both steps here,
+# by discovery_step_requirements (auto-sentinel Target Version), and by
+# team/scripts/pm-agent.sh and team/scripts/cm/promote_bundled_items.py.
 #
-# Dependencies (must already be sourced/defined by the caller before this
-# file's functions are called)
+# Dependencies (the caller sources these before calling this file's
+# functions, except those marked self-sourced)
 # -----------------------------------------------------------------------
 #   team/scripts/lib/project_paths.sh — pp_require_project_context,
-#     pp_last_released_version, pp_prefix_tag, pp_requirements_dir, pp_tasks_dir,
-#     pp_bugs_dir, pp_priority_dir, pp_queue_path, pp_project_root,
+#     pp_last_released_version, pp_prefix_tag, pp_resolve_dev_tree,
+#     pp_requirements_dir, pp_tasks_dir, pp_bugs_dir, pp_priority_dir,
+#     pp_queue_path, pp_project_root,
 #     pp_max_priorities_per_run, pp_max_minor, pp_max_major, pp_max_patch,
 #     pp_workflow_type, _pp_project_cfg_file, _pp_read_cfg_key.
 #   team/scripts/lib/discovery_guards.sh — _disc_active_rc_blocks,
-#     _disc_check_ceiling_and_log, _disc_git_tag_exists.
+#     _disc_check_ceiling_and_log, _disc_git_tag_exists; self-sourced below
+#     when _disc_git_tag_exists is undefined (discovery_compute_next_patch
+#     refuses, naming it, if it still is).
 #   team/scripts/lib/discovery_items.sh — _disc_check_bug_id_collisions,
 #     _disc_convert_carried_items, _disc_find_unhandled_items.
 #   team/scripts/lib/discovery_defer.sh — _disc_bug_deferral_filter (the
 #     bug-step deferral gate discovery_step_bugs applies before bundling).
 #   team/scripts/lib/discovery_state.sh — _disc_write_bundle,
-#     _disc_mark_cache_bundled, _disc_set_status_field, _disc_read_bundle_field.
+#     _disc_mark_cache_bundled, _disc_set_status_field, _disc_read_bundle_field,
+#     _disc_mark_pending_bundle_items.
 #   team/scripts/lib/workflow.sh — wf_load_plugin, wf_version_semantics,
 #     WF_LOAD_ERROR.
 #   team/scripts/lib/discovery.sh itself — the log() shim, TEAM_ROOT for
@@ -101,18 +94,32 @@ if declare -F discovery_step_bugs >/dev/null 2>&1; then
     return 0
 fi
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load and
+# kept for the tag-check remedy below.
+_DISC_STEPS_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_STEPS_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_STEPS_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_STEPS_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DISC_STEPS_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/error_contract.sh"
+    source "${_DISC_STEPS_LIB_DIR}/error_contract.sh"
 fi
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pp_run_ops.sh"
+    source "${_DISC_STEPS_LIB_DIR}/pp_run_ops.sh"
+fi
+if ! declare -F _disc_git_tag_exists >/dev/null 2>&1; then
+    # shellcheck source=discovery_guards.sh
+    source "${_DISC_STEPS_LIB_DIR}/discovery_guards.sh"
 fi
 
 # The operator close tool in this file's own tree, named by the stuck-bundle
 # remedy so the printed command runs as shown.
-_DISC_CLOSE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/close.sh"
+path_abs_dir_into _DISC_CLOSE_SCRIPT "${_DISC_STEPS_LIB_DIR}/../close.sh"
+_DISC_CLOSE_SCRIPT+="/close.sh"
 
 # ---------------------------------------------------------------------------
 # _disc_scan_output_has_item_paths <step_name> <scan_output>
@@ -288,30 +295,39 @@ _disc_pending_bundle_of_type() {
 # in source 1 below, so a file named after the slot it is about to get does
 # not push itself to the next one.
 # Bumps the Z component of current_live (X.Y.Z) and bumps-around within patch
-# space if the slot is taken in any of three sources:
+# space if the slot is taken in either of two sources:
 #   1. requirements/vX.Y.Z-*.md or vX.Y.Z.md exists (drafted; exact-version match)
-#   2. tasks/queues/plans/.materialized.* marker whose content references vX.Y.Z
-#   3. the project's release tag for vX.Y.Z exists (pp_prefix_tag: the
+#   2. the project's release tag for vX.Y.Z exists (pp_prefix_tag: the
 #      branch_prefix in front, e.g. ai_vX.Y.Z; bare vX.Y.Z with no prefix) --
 #      exact match in the project's own dev tree (_disc_git_tag_exists: local
 #      tags, then the project's git_remote_name unless PGAI_GIT_LOCAL_ONLY
 #      is set)
 #
-# Fresh-system semantics: if Last Released = v0.0.0 (or unset), starts at v0.0.1.
+# Last Released is read with --minting (fetches first in the wake's own pass); v0.0.0 starts at v0.0.1.
 #
-# Echoes the chosen version (e.g. "v0.18.5") on stdout. Exit 0 on success.
+# Echoes the chosen version (e.g. "v0.18.5") on stdout. Exit 0 on success;
+# 1, with an error contract, when the tag check _disc_git_tag_exists is undefined.
 # ---------------------------------------------------------------------------
 discovery_compute_next_patch() {
     local project_name="$1"
     local _exclude_file="${2:-}"
     project_name="$(pp_require_project_context "${project_name:-}")" || return 1
 
-    local last_released requirements_dir plans_dir
-    last_released="$(pp_last_released_version "$project_name" 2>/dev/null || echo "v0.0.0")"
+    # BLOCK-WORTHY: without the tag check a released version could be reused.
+    if ! declare -F _disc_git_tag_exists >/dev/null 2>&1; then
+        pgai_emit_error_contract "discovery.tag-check-undefined" \
+            "discovery_compute_next_patch cannot choose a patch slot for project '${project_name}': the release-tag check _disc_git_tag_exists (defined in discovery_guards.sh) is not loaded" \
+            "source $(printf '%q' "${_DISC_STEPS_LIB_DIR}/discovery_guards.sh") && discovery_compute_next_patch $(printf '%q' "$project_name")" \
+            "$project_name" || true
+        # CENSUS-ANCHOR: discovery-steps-tag-check-undefined-01
+        return 1
+    fi
+
+    local last_released requirements_dir
+    last_released="$(pp_last_released_version --minting "$project_name" 2>/dev/null || echo "v0.0.0")"
     [[ -z "$last_released" || "$last_released" == "none" ]] && last_released="v0.0.0"
 
     requirements_dir="$(pp_requirements_dir "$project_name")"
-    plans_dir="$(pp_tasks_dir "$project_name")/queues/plans"
 
     # Resolve the dev tree path from project.cfg (INI) or PROJECT.cfg (fallback)
     # once and reuse for all bump-around tag-existence checks.  This ensures
@@ -335,7 +351,7 @@ discovery_compute_next_patch() {
     y="${y:-0}"
     z="${z:-0}"
 
-    # Loop: increment z, check all three sources
+    # Loop: increment z, check both sources
     local candidate
     while true; do
         z=$((z + 1))
@@ -358,21 +374,7 @@ discovery_compute_next_patch() {
             continue
         fi
 
-        # Source 2: materialized marker in tasks/queues/plans/
-        # The marker filename convention is .materialized.<sha256-hash>
-        # (pure lowercase hex), so the version string cannot appear in the filename.
-        # Search marker file CONTENTS for the candidate version as a delimited token
-        # (i.e., not followed by another digit) to avoid vX.Y.Z matching vX.Y.Z+N.
-        # One grep -q, no pipe: listing matching files into a second grep -q
-        # under pipefail could SIGPIPE the lister once several markers match,
-        # reporting a taken slot as free.
-        if [[ -d "${plans_dir}" ]] && \
-           grep -rqE "(^|[^.0-9])${candidate//./\\.}([^0-9]|$)" \
-               "${plans_dir}"/.materialized.* 2>/dev/null; then
-            continue
-        fi
-
-        # Source 3: git tag — use the dev tree resolved above so this check
+        # Source 2: git tag — use the dev tree resolved above so this check
         # works when the caller is the live install (no .git directory). The
         # tag is the project's release tag name (branch_prefix + version),
         # the same name release tags with, so a hybrid repo's bare tags from
@@ -472,7 +474,7 @@ discovery_step_bugs() {
     # severity-vs-posture decision, the deferral bounds that bundle the
     # held-back litter once it has waited too long or grown too large, and
     # the hygiene-sweep condition that bundles it once the bug queue and
-    # the requirements queue are both empty.
+    # the requirements queue are both empty and no priority item waits.
     unhandled_files="$(_disc_bug_deferral_filter "$project_name" "$unhandled_files")" || return 1
     if [[ -z "$unhandled_files" ]]; then
         return 1
@@ -542,6 +544,7 @@ discovery_step_bugs() {
     if _pending_bug_bundle="$(_disc_pending_bundle_of_type "$requirements_dir" "bugfix" \
             "$project_name" "$(pp_tasks_dir "$project_name")" "$(pp_release_state "$project_name")")"; then
         log "discovery_step_bugs: declining to mint -- a bug bundle is already pending at ${_pending_bug_bundle}"
+        _disc_mark_pending_bundle_items "$_pending_bug_bundle" "$bug_backlog" "discovery_step_bugs"
         pgai_emit_error_contract \
             "discovery.bug-bundle-already-pending" \
             "discovery_step_bugs: a bug-type bundle for project '${project_name}' is already pending at ${_pending_bug_bundle}; refusing to mint a second bundle of the same type while it holds the slot." \
@@ -738,6 +741,7 @@ discovery_step_priority() {
     if _pending_priority_bundle="$(_disc_pending_bundle_of_type "$requirements_dir" "priority" \
             "$project_name" "$(pp_tasks_dir "$project_name")" "$(pp_release_state "$project_name")")"; then
         log "discovery_step_priority: declining to mint -- a priority bundle is already pending at ${_pending_priority_bundle}"
+        _disc_mark_pending_bundle_items "$_pending_priority_bundle" "$priority_backlog" "discovery_step_priority"
         pgai_emit_error_contract \
             "discovery.priority-bundle-already-pending" \
             "discovery_step_priority: a priority-type bundle for project '${project_name}' is already pending at ${_pending_priority_bundle}; refusing to mint a second bundle of the same type while it holds the slot." \

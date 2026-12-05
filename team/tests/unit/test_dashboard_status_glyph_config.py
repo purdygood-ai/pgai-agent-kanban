@@ -36,11 +36,13 @@ Tests invoke bash scripts via subprocess, matching the pattern in
 test_status_bar_glyphs.py.  TERM=xterm-256color enables color output so the
 glyph character is present in the tagged column line.
 
-PGAI_AGENT_KANBAN_ROOT_PATH is set to the team/ directory of the dev tree so
-that the Python subprocess inside column-render.sh can resolve the
-pgai_agent_kanban package.  The kanban DATA root (projects.cfg, queue files,
-kanban.cfg) is always the test's tmp_path, passed via --kanban-root.  The
-live kanban install is never written to.
+For column-render.sh, PGAI_AGENT_KANBAN_ROOT_PATH names the fixture root
+itself, which links the dev tree's pgai_agent_kanban package in as an
+install carries it, so the Python subprocess inside column-render.sh can
+import it and the board snapshot lands in the fixture's own dashboard state
+folder (logs/dashboard), never the dev tree's.  The kanban DATA root
+(projects.cfg, queue files, kanban.cfg) is the same fixture, passed via
+--kanban-root.  The live kanban install is never written to.
 """
 
 from __future__ import annotations
@@ -49,7 +51,6 @@ import os
 import pathlib
 import subprocess
 
-
 # ---------------------------------------------------------------------------
 # Script paths (relative to this file: team/tests/unit/ → team/)
 # ---------------------------------------------------------------------------
@@ -57,10 +58,9 @@ _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _COLUMN_RENDER = _TEAM_DIR / "scripts" / "dashboard" / "column-render.sh"
 _CONFIG_LOADER = _TEAM_DIR / "scripts" / "lib" / "config_loader.sh"
 
-# The team/ directory contains the pgai_agent_kanban Python package.
-# column-render.sh inserts PGAI_AGENT_KANBAN_ROOT_PATH into sys.path so the
-# Python inline section can import the package.  Using _TEAM_DIR here gives
-# the subprocess access to the package without touching the live kanban root.
+# The team/ directory contains the pgai_agent_kanban Python package; the
+# load_config tests below name it as the kanban root so they never touch the
+# live kanban root.
 _PYTHON_PKG_ROOT = str(_TEAM_DIR)
 
 # Default dashboard status glyph (U+25A0 BLACK SQUARE)
@@ -114,14 +114,16 @@ def _run_column_render(
     """Invoke column-render.sh in queue --all-projects coder mode.
 
     Sets TERM=xterm-256color so color/glyph output is enabled.
-    Sets PGAI_AGENT_KANBAN_ROOT_PATH to the team/ directory so the
-    embedded Python subprocess can import pgai_agent_kanban.
-    Uses --kanban-root to point at the synthetic test fixture root.
+    Sets PGAI_AGENT_KANBAN_ROOT_PATH to the fixture root, with the dev
+    tree's pgai_agent_kanban package linked in so the embedded Python
+    subprocess can import it; its dashboard state stays in the fixture.
+    Uses --kanban-root to point at the same fixture root.
     """
+    package = kanban_root / "pgai_agent_kanban"
+    if not package.exists():
+        package.symlink_to(_TEAM_DIR / "pgai_agent_kanban", target_is_directory=True)
     env = dict(os.environ)
-    # Redirect PGAI_AGENT_KANBAN_ROOT_PATH to team/ for Python package access.
-    # Data (projects.cfg, queue files, kanban.cfg) comes from --kanban-root.
-    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = _PYTHON_PKG_ROOT
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     # Unset derivative env vars so they do not bleed from the test process.
     for var in ("PGAI_TASKS_DIR", "PGAI_QUEUE_DIR", "PGAI_RELEASE_STATE_PATH"):
         env.pop(var, None)
@@ -332,3 +334,44 @@ def test_multichar_glyph_rejected_with_error_naming_key(tmp_path: pathlib.Path) 
     assert "dashboard_status_glyph" in result.stderr, (
         f"Expected 'dashboard_status_glyph' in error message; " f"stderr: {result.stderr!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Test 4 — the glyph check does not depend on the caller's locale
+# ---------------------------------------------------------------------------
+
+_STOCK_KANBAN_CFG = _TEAM_DIR.parent / "kanban.cfg_example"
+
+
+def _load_config_without_locale(cfg_file: pathlib.Path, home: pathlib.Path) -> subprocess.CompletedProcess:
+    """load_config from a caller with no LANG / LC_* set at all (as env -i)."""
+    home.mkdir(parents=True, exist_ok=True)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "PGAI_AGENT_KANBAN_ROOT_PATH": _PYTHON_PKG_ROOT}
+    return subprocess.run(
+        ["bash", "-c", f"source {str(_CONFIG_LOADER)!r} && load_config {str(cfg_file)!r} && echo LOADED"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+
+def test_stock_config_loads_with_no_locale_set(tmp_path: pathlib.Path) -> None:
+    cfg_file = tmp_path / "kanban.cfg"
+    cfg_file.write_text(_STOCK_KANBAN_CFG.read_text(encoding="utf-8"), encoding="utf-8")
+    assert f"dashboard_status_glyph = {_DEFAULT_GLYPH}" in cfg_file.read_text(encoding="utf-8")
+
+    result = _load_config_without_locale(cfg_file, tmp_path / "home")
+
+    assert result.returncode == 0 and "LOADED" in result.stdout, f"stderr: {result.stderr!r}"
+    assert "dashboard_status_glyph" not in result.stderr
+
+
+def test_two_character_glyph_is_refused_with_no_locale_set(tmp_path: pathlib.Path) -> None:
+    cfg_file = tmp_path / "kanban.cfg"
+    cfg_file.write_text(f"[dashboard]\ndashboard_status_glyph = {_DEFAULT_GLYPH}#\n", encoding="utf-8")
+
+    result = _load_config_without_locale(cfg_file, tmp_path / "home")
+
+    assert result.returncode != 0, f"stdout: {result.stdout!r}"
+    assert "dashboard_status_glyph must be exactly one character (got 2)" in result.stderr, result.stderr

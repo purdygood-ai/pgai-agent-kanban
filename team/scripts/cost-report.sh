@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 # team/scripts/cost-report.sh
-# Backward-compatible cost reporting wrapper.
+# Cost report for a day, week, month, year, date range or RC.
 #
-# This script preserves the existing cost-by-day / cost-by-RC interface for
-# operators and cron jobs that depend on it.  The human-readable output now
-# includes a footer pointing to the new metrics-report.sh CLI, which provides
-# richer per-RC JSON rollup, cumulative CSV, JSONL streaming, and live-tail
-# surfaces.
-#
-# New code should use metrics-report.sh directly.  cost-report.sh is retained
-# for backward compatibility.
+# The human-readable output ends with a footer pointing to metrics-report.sh,
+# which provides a per-RC JSON rollup, a cumulative CSV, JSONL streaming and
+# a live tail of RC close events.
 #
 # Reads roll-up files produced by pm-agent/aggregate_tokens.py and
 # pricing data from the kanban's scripts/lib/token_pricing.json to produce
@@ -51,8 +46,17 @@
 #   -h, --help            Show this help and exit.
 #
 # AUTO-AGGREGATION:
-#   If the required roll-up file is missing, the script invokes
-#   aggregate_tokens.py to build it on demand, then produces the report.
+#   If a roll-up the scope needs is missing, older than the newest task
+#   tokens.json it is built from, or still counts a task whose record has
+#   since moved to another day or release, the script invokes
+#   aggregate_tokens.py to rebuild it on demand, then produces the report.
+#   A roll-up is never rebuilt into less than it holds: a task it counts
+#   whose folder has since been purged is carried into the rebuild from the
+#   roll-up's own per-task figures. One that counts such a task without
+#   holding its figures, or that names no tasks and has none in its scope
+#   now, is read as saved, and one "NOTE:" line on stderr names it when its
+#   inputs changed since it was written. Days are UTC days, and "today" is
+#   the UTC date.
 #
 # PRICING:
 #   Reads the kanban's own pricing table, the one aggregate_tokens.py prices
@@ -71,6 +75,12 @@
 #   present (legacy-schema data lacking total_cost_usd), the aggregator falls
 #   back to pricing-table computation; a visible WARNING is shown at the top
 #   of the report in that case.
+#
+# CODE-GRAPH QUERIES:
+#   When the scope's roll-ups count code-graph verb runs made inside its
+#   tasks, the human-readable report adds a "codegraph_queries:" line with
+#   their total under "Total invocations:". A scope with no counted run
+#   prints no such line. The --csv columns never change.
 #
 # GRACEFUL DEGRADATION:
 #   - If a model in a roll-up lacks a pricing entry, a warning is emitted to
@@ -93,7 +103,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # calls; this script hands it its own arguments unchanged. --help prints
 # this file's header (line 2 up to the "set -euo pipefail" line).
 #
-# For a missing roll-up the report runs the aggregator beside this script
+# For a missing or stale roll-up the report runs the aggregator beside this script
 # (../pm-agent/aggregate_tokens.py), else the kanban root's pm-agent/ copy.
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"

@@ -161,12 +161,16 @@ _PROBE_DONE = "PROBE-DONE"
 # pinned as the operator-facing contract a shell-history grep relies on.
 _TYPED_TAG = " # pgai-agent-kanban-dashboard"
 
+# The start of the armed report a re-arm line carries (lib/pane_readiness.sh
+# dashboard_pane_arm_report): the pane's own pane id written to its marker.
+_ARM_REPORT = 'printf %s "${TMUX_PANE:-}" > '
+
 # The lines dashboard_init_operator_shell types into an operator shell pane,
 # in order, each identified by a fragment of its command: the wrapped first
 # command, the re-arm, the guarded ~/.bashrc source, the shell-env re-source
 # and the screen clear. The resident shell runs (and records) all but the
 # first.
-_OPERATOR_SHELL_LINE_FRAGMENTS = ("exec bash -l'", ": > ", ".bashrc", "/shell-env", "printf '\\033[H")
+_OPERATOR_SHELL_LINE_FRAGMENTS = ("exec bash -l'", "TMUX_PANE", ".bashrc", "/shell-env", "printf '\\033[H")
 
 # A fragment of each start-up line create.sh types into an operator shell
 # pane: the wrapped first command, the trap re-arm, the guarded ~/.bashrc
@@ -538,7 +542,7 @@ def _first_pane_commands(private_tmux: PrivateTmux, session: str, window: str) -
         pane = int(target[len(target_prefix) :])
         if pane in first:
             continue
-        loop_at = command.find("/cadence-loop.sh ")
+        loop_at = command.find("/cadence-loop.sh --")
         if loop_at != -1:
             command = command[command.rfind(" ", 0, loop_at) + 1 :]
         first[pane] = command
@@ -695,6 +699,19 @@ def _assert_resident_shell_initialised(
         )
 
 
+def _install_export(sandbox: Sandbox) -> str:
+    """The export every pane's first command carries right after its trap
+    (lib/pane_readiness.sh dashboard_install_env_export): the sandbox's root,
+    temp root and session name. The sandbox paths hold no character bash's
+    %q would escape."""
+    root = sandbox.kanban_root
+    return (
+        f"export PGAI_AGENT_KANBAN_ROOT_PATH={root} KANBAN_ROOT={root} "
+        f"PGAI_AGENT_KANBAN_TEMP_DIR={sandbox.env['PGAI_AGENT_KANBAN_TEMP_DIR']} "
+        f"PGAI_DASHBOARD_SESSION_NAME={sandbox.session}"
+    )
+
+
 def _assert_every_typed_line_tagged(private_tmux: PrivateTmux, sandbox: Sandbox, output: str) -> None:
     """Every line create.sh typed into any pane ends with the typed-line
     source tag; each operator shell pane got exactly the five
@@ -712,11 +729,12 @@ def _assert_every_typed_line_tagged(private_tmux: PrivateTmux, sandbox: Sandbox,
         assert len(lines) == len(_OPERATOR_SHELL_LINE_FRAGMENTS) and all(
             fragment in line for fragment, line in zip(_OPERATOR_SHELL_LINE_FRAGMENTS, lines)
         ), f"operator shell pane {pane} lines {lines}:\n{context}"
-        assert lines[1].startswith(f"trap '' {_PANE_SIGNAL}; : > "), context
+        assert lines[1].startswith(f"trap '' {_PANE_SIGNAL}; {_ARM_REPORT}"), context
 
     terminal = [line for t, line in typed if t == f"{sandbox.session}:terminal.1"]
-    assert len(terminal) == 2 and terminal[0].startswith(f"trap '' {_PANE_SIGNAL}; cd "), context
-    assert terminal[1].startswith(f"trap '' {_PANE_SIGNAL}; : > "), context
+    assert len(terminal) == 2, context
+    assert terminal[0].startswith(f"trap '' {_PANE_SIGNAL}; {_install_export(sandbox)}; cd "), context
+    assert terminal[1].startswith(f"trap '' {_PANE_SIGNAL}; {_ARM_REPORT}"), context
 
 
 def _assert_no_workbench(private_tmux: PrivateTmux, sandbox: Sandbox, output: str) -> None:
@@ -788,6 +806,93 @@ def test_cmdline_and_workbench_shells_are_initialised_and_cmdline_is_active(
     _assert_clean_prompt(private_tmux, sandbox, workbench_pane, "workbench")
     _assert_resident_shell_initialised(private_tmux, tmp_path, sandbox, shell_pane, "cmdline")
     _assert_resident_shell_initialised(private_tmux, tmp_path, sandbox, workbench_pane, "workbench")
+
+
+# The four values every pane of a dashboard runs with (lib/pane_readiness.sh,
+# DASHBOARD_INSTALL_ENV_NAMES).
+_INSTALL_ENV_NAMES = (
+    "PGAI_AGENT_KANBAN_ROOT_PATH",
+    "KANBAN_ROOT",
+    "PGAI_AGENT_KANBAN_TEMP_DIR",
+    "PGAI_DASHBOARD_SESSION_NAME",
+)
+
+
+def _proc_environ(pid: int) -> dict[str, str]:
+    raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    pairs = (entry.decode(errors="replace").partition("=") for entry in raw.split(b"\0") if entry)
+    return {name: value for name, _, value in pairs}
+
+
+def test_every_pane_runs_with_this_installs_values_on_a_server_another_install_started(
+    private_tmux: PrivateTmux, tmp_path: pathlib.Path
+) -> None:
+    """The tmux server was started by another install, whose dashboard is up
+    and stamped with its root. create.sh --session for this install still
+    builds its own session: stamped with this root, its environment and every
+    pane's shell holding this install's root, KANBAN_ROOT, temp root and
+    session name, and halt-global.sh typed in its operator pane writes this
+    install's HALT. Nothing appears under the other install's root."""
+    require_procfs(_TMUX_SKIP_LABEL)
+    sandbox = _sandbox(private_tmux, tmp_path)
+    other_root = tmp_path / "other-install"
+    other_root.mkdir()
+    other_env = dict(sandbox.env)
+    other_env.update(
+        KANBAN_ROOT=str(other_root),
+        PGAI_AGENT_KANBAN_ROOT_PATH=str(other_root),
+        PGAI_AGENT_KANBAN_TEMP_DIR=str(tmp_path / "other-install-temp"),
+        PGAI_DASHBOARD_SESSION_NAME="other-dash",
+    )
+    # The other install's dashboard starts the server, so the server's own
+    # environment is the other install's.
+    started = subprocess.run(
+        ["tmux", "new-session", "-d", "-s", "other-dash", "-x", "80", "-y", "24"],
+        env=other_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert started.returncode == 0, started.stderr
+    for option, value in (("@pgai_kanban_root", str(other_root)), ("@pgai_dashboard", "1")):
+        assert private_tmux.run("set-option", "-t", "other-dash", option, value).returncode == 0
+
+    output = _run_create(private_tmux, tmp_path, sandbox)
+
+    expected = {
+        "PGAI_AGENT_KANBAN_ROOT_PATH": str(sandbox.kanban_root),
+        "KANBAN_ROOT": str(sandbox.kanban_root),
+        "PGAI_AGENT_KANBAN_TEMP_DIR": sandbox.env["PGAI_AGENT_KANBAN_TEMP_DIR"],
+        "PGAI_DASHBOARD_SESSION_NAME": sandbox.session,
+    }
+    stamp = private_tmux.run("show-options", "-qv", "-t", sandbox.session, "@pgai_kanban_root").stdout.strip()
+    assert stamp == str(sandbox.kanban_root), output
+    session_env = private_tmux.run("show-environment", "-t", sandbox.session).stdout.splitlines()
+    assert all(f"{name}={value}" in session_env for name, value in expected.items()), session_env
+    listed = private_tmux.run(
+        "list-panes", "-s", "-t", sandbox.session, "-F", "#{pane_pid} #{window_name}.#{pane_index}"
+    )
+    panes = [line.split(" ", 1) for line in listed.stdout.splitlines()]
+    assert panes, listed.stderr
+    wrong = {}
+    for pid, label in panes:
+        environ = _proc_environ(int(pid))
+        seen = {name: environ.get(name) for name in _INSTALL_ENV_NAMES}
+        if seen != expected:
+            wrong[label] = seen
+    assert not wrong, f"panes started with another install's values: {wrong}\n{output}"
+
+    halt_out = tmp_path / "halt-global.out"
+    halt_global = shlex.quote(str(_TEAM_DIR / "scripts" / "halt-global.sh"))
+    out = shlex.quote(str(halt_out))
+    typed = f"bash {halt_global} > {out} 2>&1; echo {_PROBE_DONE} >> {out}"
+    target = f"{sandbox.session}:operator.{_cmdline_pane_index()}"
+    assert private_tmux.run("send-keys", "-t", target, typed, "Enter").returncode == 0
+    text = _wait_for_probe(halt_out, deadline_seconds=30)
+    assert _PROBE_DONE in text, text
+    assert (sandbox.kanban_root / "HALT").exists(), f"halt-global.sh did not write this install's HALT:\n{text}"
+    assert not (other_root / "HALT").exists(), text
+    assert sorted(os.listdir(other_root)) == [], "nothing may be written under the other install's root"
 
 
 def test_zero_workbench_pct_builds_no_workbench(private_tmux: PrivateTmux, tmp_path: pathlib.Path) -> None:
@@ -1363,7 +1468,8 @@ def test_attach_and_detach_session_flag_wins_over_env(
     """With PGAI_DASHBOARD_SESSION_NAME naming a session that does not exist,
     --session <name> still acts on <name>: the script names it and does not
     report the environment's session as missing. (attach.sh's final
-    attach-session fails headless; the line before it is what is checked.)"""
+    attach-session fails headless; the line before it is what is checked.
+    The session carries the build-complete marker attach.sh requires.)"""
     env_name = f"absent-{uuid.uuid4().hex[:6]}"
     sandbox = _sandbox(
         private_tmux,
@@ -1372,6 +1478,14 @@ def test_attach_and_detach_session_flag_wins_over_env(
         extra_env={"PGAI_DASHBOARD_SESSION_NAME": env_name},
     )
     _new_bare_session(tmp_path, sandbox, sandbox.session)
+    marked = subprocess.run(
+        [str(tmp_path / "bin" / "tmux"), "set-option", "-t", sandbox.session, "@pgai_build_complete", "1"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=sandbox.env,
+    )
+    assert marked.returncode == 0, marked.stderr
 
     result = _run_dashboard_script(script, tmp_path, sandbox, "--session", sandbox.session)
     output = f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"

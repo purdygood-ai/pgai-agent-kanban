@@ -18,10 +18,8 @@ from __future__ import annotations
 
 import os
 import pathlib
-import shutil
 import socket
 import subprocess
-import tempfile
 import time
 
 from tests.fixtures.binary_guard import require_binary, teardown_private_tmux
@@ -51,11 +49,9 @@ def _sweep(env: dict[str, str]) -> subprocess.CompletedProcess:
     )
 
 
-def test_sweep_removes_only_stale_pgai_sockets(pgai_tests_temp_dir: pathlib.Path) -> None:
+def test_sweep_removes_only_stale_pgai_sockets(short_tmux_tmpdir: pathlib.Path) -> None:
     guard = require_binary("tmux", label="gated-runner-tmux-socket-sweep")
-    # Short on purpose: a long TMUX_TMPDIR can push the socket path past the
-    # kernel's unix-socket length limit.
-    tmux_tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="tmx", dir=str(pgai_tests_temp_dir)))
+    tmux_tmpdir = short_tmux_tmpdir
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
     env["TMUX_TMPDIR"] = str(tmux_tmpdir)
     socket_dir = tmux_tmpdir / f"tmux-{os.getuid()}"
@@ -97,7 +93,6 @@ def test_sweep_removes_only_stale_pgai_sockets(pgai_tests_temp_dir: pathlib.Path
         assert "tmux_socket_sweep: OK" in again.stdout, again.stdout + again.stderr
     finally:
         teardown_private_tmux(guard, live_name, env=env)
-        shutil.rmtree(tmux_tmpdir, ignore_errors=True)
 
 
 def test_sweep_with_no_tmux_directory_is_a_quiet_no_op(tmp_path: pathlib.Path) -> None:

@@ -4,7 +4,7 @@ test_halt_after_rc_close_gate.py
 Behavioral fixtures for the HALT-AFTER RC-close gate
 (team/pgai_agent_kanban/halt_after/rc_gate.py) and CM's synchronous spend of
 a version-pinned sentinel at ship time
-(team/scripts/lib/cm/release_finalize.sh, Step 12c).
+(team/scripts/lib/cm/release_close.sh, Step 12c).
 
 Two families of coverage:
 

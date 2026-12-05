@@ -5,7 +5,7 @@
 # pollution sweep, final-state resolution (transient-error retry, the
 # CODER/WRITER completion gate), the backlog-marker case (and the record
 # that this chain blocked a task, for the on-BLOCK nudge run_project_chain
-# fires after releasing its repo lock), the post-session litter check, the training-corpus copy, the
+# fires after releasing its repo lock), the post-session litter check, the task-notes copy, the
 # TESTER finalize=report intake-closure hook, PM auto-materialization, and
 # worktree teardown. Extracted from team/scripts/wake/claude.sh's
 # process_one_task so the shared pipeline in wake_driver.sh stays under the
@@ -35,9 +35,6 @@
 #       before any work began: returns it to BACKLOG with its durable
 #       ## Zero Progress record untouched and echoes "BACKLOG". See its own
 #       header below.
-#
-#   wd_pollution_new_lines <pre_snapshot> <post_snapshot>
-#       The porcelain lines <post_snapshot> adds over <pre_snapshot> (whole lines).
 #
 #   wd_drain_provider_process_group
 #       Holds until the provider's process group has no live member,
@@ -79,31 +76,29 @@
 # LAST_TASK_FINAL_STATE is the shared cross-task-result global this function
 # sets before returning.
 #
-# Dependencies: handle_working_after_exit / coder_writer_completion_gate
-# (wake_lifecycle.sh), normalize_status_file / mark_backlog / set_block / block_task_with_record /
-# block_task_with_unreadable_state (wake_task_state.sh), transition_task_state (wake_task_transition.sh),
-# provider_dispatch_refused (the provider interface — provider_claude.sh /
-# provider_codex.sh), zero_progress_reset (overwatch_protocol.sh — resets
-# the durable zero-progress count on any cycle where the agent moved the
-# task's own state), wake_bracket_post_session (wake_bracket.sh),
-# _resolve_training_gate (wake_bootstrap.sh), pp_project_root
-# (project_paths.sh), close_intake_on_finalize_report (wake_lifecycle.sh),
-# teardown_task_worktree (worktree.sh), pgai_temp_dir (temp.sh), task_finalize_record_write
-# (wake_reconcile_sweeps.sh), pgai_lock_reverify_or_narrate (lock_provenance.sh),
-# metrics_rollup_refresh_for_task (metrics_rollup_refresh.sh — recomputes
-# the per-RC rollup when this task's tokens.json lands after that rollup
-# was written), log() (wake_bootstrap.sh) — all sourced before this file's
-# function is called. pp_run_ops.sh, atomic_write.sh, block_record.sh,
-# md_field.sh (read_md_field), wake_task_budget.sh (the budget-stop and
-# timeout requeues) and wake_agent_block_scan.sh (reclassify_agent_unclassified_block,
-# the transient check of an agent's own catch-all block) are self-sourced
-# when the caller has not loaded them: the ## Model
-# read and ## Summary append are pgai_agent_kanban.task_status calls (read --raw,
-# render --append), the tokens.json dominant-model read is
-# pgai_agent_kanban.lib.token_capture dominant-model, and the PM README's
-# ## Inputs read is read_md_field, not inline Python.
+# Dependencies: handle_working_after_exit / coder_writer_completion_gate (wake_lifecycle.sh), normalize_status_file /
+# mark_backlog / set_block / block_task_with_record / block_task_with_unreadable_state (wake_task_state.sh),
+# transition_task_state (wake_task_transition.sh), provider_dispatch_refused (the provider interface —
+# provider_claude.sh / provider_codex.sh), zero_progress_reset (overwatch_protocol.sh — resets the durable
+# zero-progress count on any cycle where the agent moved the task's own state), wake_bracket_post_session
+# (wake_bracket.sh), _resolve_training_gate (wake_bootstrap.sh), pp_project_root (project_paths.sh),
+# close_intake_on_finalize_report (wake_lifecycle.sh), teardown_task_worktree (worktree.sh), pgai_temp_dir (temp.sh),
+# task_finalize_record_write (wake_reconcile_sweeps.sh), pgai_lock_reverify_or_narrate (lock_provenance.sh),
+# metrics_rollup_refresh_for_task (metrics_rollup_refresh.sh — recomputes the per-RC rollup when this task's
+# tokens.json lands after that rollup was written), log() (wake_bootstrap.sh) — all sourced before this file's
+# function is called. path_builtins.sh, pp_run_ops.sh, atomic_write.sh, block_record.sh, md_field.sh (read_md_field),
+# wake_task_budget.sh (the budget-stop and timeout requeues), wake_agent_block_scan.sh
+# (reclassify_agent_unclassified_block, the transient check of an agent's own catch-all block) and wake_cm_scripted.sh
+# (wd_cm_scripted_task_marked and wd_cm_scripted_is_model_stamp, which keep a scripted CM task out of that check and
+# out of the model-mismatch narration) and wake_driver_devtree.sh (wd_pollution_sweep, wd_devtree_restore and
+# wd_devtree_forget) are self-sourced when the caller has not loaded them: the ## Model read and
+# ## Summary append are pgai_agent_kanban.task_status calls (read --raw, render --append), the tokens.json
+# dominant-model read is pgai_agent_kanban.lib.token_capture dominant-model, and the PM README's ## Inputs read is
+# read_md_field, not inline Python.
 
-_WD_FINALIZE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ "${BASH_SOURCE[0]}" == */* ]] && _WD_FINALIZE_LIB_DIR="${BASH_SOURCE[0]%/*}" || _WD_FINALIZE_LIB_DIR="."
+source "${_WD_FINALIZE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WD_FINALIZE_LIB_DIR "${BASH_SOURCE[0]}"
 # A caller's own pp_run_ops (wake_bootstrap.sh's, or a test stub) wins.
 declare -F pp_run_ops >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/pp_run_ops.sh"
 source "${_WD_FINALIZE_LIB_DIR}/atomic_write.sh"
@@ -112,6 +107,8 @@ declare -F block_record_write >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/bloc
 declare -F read_md_field >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/md_field.sh"
 declare -F wd_task_limit_was_budget_cap >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/wake_task_budget.sh"
 declare -F reclassify_agent_unclassified_block >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/wake_agent_block_scan.sh"
+declare -F wd_cm_scripted_is_model_stamp >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/wake_cm_scripted.sh"
+declare -F wd_devtree_restore >/dev/null || source "${_WD_FINALIZE_LIB_DIR}/wake_driver_devtree.sh"
 
 # _wd_append_summary_finding <task_status> <finding> — append <finding> to
 # the ## Summary body after one blank line (task_status render --append);
@@ -141,9 +138,9 @@ _wd_append_summary_finding() {
 #   - tokens_json_path is empty, missing, or an empty file
 #   - the JSON fails to parse
 #   - model_usage is absent, null, or an empty object — the legacy schema
-#     (no per-model breakdown was ever captured) and the captured:false
-#     failure record (no usage was captured at all) both write model_usage
-#     this way, and both cases are "cannot determine", not "zero usage"
+#     (no per-model breakdown was ever captured) and a task whose every
+#     call was captured:false with no usage both write model_usage this
+#     way, and both cases are "cannot determine", not "zero usage"
 #   - every model_usage entry's output_tokens is zero or unparseable
 #
 # Returns 0 with the model name on stdout otherwise.
@@ -187,7 +184,9 @@ resolve_dominant_output_token_model() {
 # omit it and the line names the task as "<unknown>".
 #
 # Silent no-op (no warning, no error) when:
-#   - <task_status> is empty, missing, or has no non-empty ## Model value
+#   - <task_status> is empty, missing, or has no non-empty ## Model value,
+#     or its ## Model is a scripted run's "none (scripted)", which names no
+#     model (wd_cm_scripted_is_model_stamp, wake_cm_scripted.sh)
 #   - resolve_dominant_output_token_model cannot determine an observed
 #     model (tokens.json missing, empty, unparseable, or model_usage
 #     absent/null/empty — including a provider that reported no usage at
@@ -208,7 +207,7 @@ narrate_model_mismatch() {
   local stamped_model
   stamped_model="$(read_md_field "$task_status" Model 2>/dev/null)" || stamped_model=""
 
-  if [[ -z "$stamped_model" ]]; then
+  if [[ -z "$stamped_model" ]] || wd_cm_scripted_is_model_stamp "$stamped_model"; then
     return 0
   fi
 
@@ -248,7 +247,8 @@ requeue_after_dispatch_refusal() {
   local log_file="${3:-}"
 
   if transition_task_state "$task_id" "$task_status" "BACKLOG"; then
-    set_block "$task_status" "Summary" "Returned to BACKLOG by the wake: the provider CLI refused this dispatch before any work began (infrastructure condition, not task progress — zero-progress count unchanged). See ${log_file}."
+    pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+      --wake-note="Returned to BACKLOG by the wake: the provider CLI refused this dispatch before any work began (infrastructure condition, not task progress — zero-progress count unchanged). See ${log_file}."
     log "task ${task_id}: provider CLI refused the dispatch before any work began — returned to BACKLOG without counting a zero-progress cycle"
     normalize_status_file "$task_status"
     printf 'BACKLOG\n'
@@ -257,16 +257,6 @@ requeue_after_dispatch_refusal() {
   log "task ${task_id}: WARNING atomic transition to BACKLOG failed after a refused dispatch; status.md/marker left as they were (no partial update)"
   printf 'BACKLOG\n'
   return 1
-}
-
-# wd_pollution_new_lines <pre> <post>: each non-empty porcelain line of <post> not a WHOLE
-# line of <pre> (grep -xF: a substring match hid '?? a/b.md' behind '?? a/b.md.bak').
-wd_pollution_new_lines() {
-  local _line
-  while IFS= read -r _line; do
-    [[ -n "$_line" ]] && ! grep -qxF -- "$_line" <<< "$1" 2>/dev/null && printf '%s\n' "$_line"
-  done <<< "$2"
-  return 0
 }
 
 # _wd_provider_group_members <pgid>: prints the pids still in the group,
@@ -351,17 +341,18 @@ wd_finalize_task() {
   # group has a live member (its header above); then the exit trap forgets it ---
   wd_drain_provider_process_group; CLEANUP_ON_EXIT_PROCESS_GROUP=""
 
-  # --- Per-task timeout kill detection (the watchdog fired) --- A kill at a
-  # limit the remaining project/batch budget armed is requeued (wake_task_budget.sh);
+  # --- Per-task timeout kill detection (the watchdog fired) --- Any agent-written state but WORKING is kept; a kill
+  # at a limit the remaining project/batch budget armed is requeued, bounded by the zero-progress count (wake_task_budget.sh);
   # one at max_task_seconds (unset: its registry default) after committed work is requeued on its
   # feature branch while the requeue budget allows; otherwise a BLOCKED reason an operator tells from a crash.
-  if [[ "${_task_killed}" == "true" ]] \
-      && ! requeue_after_budget_stop "$task_id" "$task_status" "${LOG_FILE:-}" "${_provider_timeout_seconds:-}" "${_max_task_cfg}"; then
+  if [[ "${_task_killed}" == "true" ]] && ! wd_watchdog_found_final_state "$task_id" "$task_status"; then
     local _killed_at="${_provider_timeout_seconds:-${_max_task_cfg}}" _timeout_owner="" _timeout_evidence=""
     _timeout_owner="$(block_record_owner_role "$task_status" "${role:-}" "$SUBAGENT")" || true
     _timeout_evidence="$(block_record_evidence --worktree "${_task_worktree_path:-}" --repo "${_canonical_dev_tree_path:-}" --branch "${_task_feature_branch:-}" \
         --source "${_task_source_branch:-}" --task-dir "$task_dir" --diag-log "${LOG_FILE:-}")" || true
-    if ! requeue_after_timeout_with_commits "$task_id" "$task_status" "${LOG_FILE:-}" "$_killed_at" "$_timeout_owner" "$_timeout_evidence"; then
+    if ! requeue_after_budget_stop "$task_id" "$task_status" "${LOG_FILE:-}" "${_provider_timeout_seconds:-}" "${_max_task_cfg}" \
+          "$_timeout_owner" "$_timeout_evidence" "${_task_feature_branch:-}" "${_task_worktree_path:-}" "${_canonical_dev_tree_path:-}" \
+        && ! requeue_after_timeout_with_commits "$task_id" "$task_status" "${LOG_FILE:-}" "$_killed_at" "$_timeout_owner" "$_timeout_evidence"; then
       log "task ${task_id}: per-task timeout expired (${_killed_at}s); process killed — marking BLOCKED"
       block_task_with_record "$task_id" "$task_status" per_task_timeout "$_timeout_owner" \
         "exceeded max_task_seconds (${_killed_at}s effective per-task limit; configured max_task_seconds=${_max_task_cfg}s). Agent was still running after the hard timeout. See ${LOG_FILE} for execution log." \
@@ -376,95 +367,13 @@ wd_finalize_task() {
   if [[ "$SUBAGENT" == "tester" && -n "${_task_worktree_path:-}" ]]; then
     export PGAI_DEV_TREE_PATH="${_canonical_dev_tree_path}"
     log "task ${task_id}: PGAI_DEV_TREE_PATH restored to canonical value (${_canonical_dev_tree_path:-<unset>})"
-    # Restore the canonical dev tree's git HEAD to the resting branch.
-    # The worktree teardown below removes the detached worktree; this restores
-    # the canonical HEAD so the operator finds the dev tree on its resting
-    # branch, not parked or detached.
-    if [[ -n "${_park_resting_branch:-}" && -n "${_canonical_dev_tree_path:-}" && -d "${_canonical_dev_tree_path}/.git" ]]; then
-      set +e
-      git -C "$_canonical_dev_tree_path" checkout "$_park_resting_branch" 2>/dev/null
-      set -e
-      log "task ${task_id}: canonical dev tree HEAD restored to ${_park_resting_branch} (post-tester)"
-    fi
+    # A parked dev tree goes back on the branch it was found on (its detached
+    # worktree holds no branch, so this need not wait for the teardown).
+    wd_devtree_restore "post-tester"
   fi
 
-  # --- Post-task pollution sweep ---
-  # Compare the canonical dev tree's porcelain state against the pre-task
-  # snapshot.  On new untracked files: quarantine (move) to the pollution dir.
-  # On tracked modifications during git-read-only tasks: log ERROR, record
-  # in the task's status.md Summary.  CM tasks are exempt from the tracked
-  # check.  The sweep is best-effort: any failure logs a WARNING and never
-  # blocks or fails the task.
-  if [[ "${_pollution_snapshot_ok}" == "true" ]]; then
-    {
-      local _pollution_post_snapshot=""
-      local _pollution_sweep_err=0
-      _pollution_post_snapshot="$(git -C "${_sweep_canonical_tree}" status --porcelain=v1 --untracked-files=all 2>/dev/null)" || _pollution_sweep_err=1
-      if [[ $_pollution_sweep_err -ne 0 ]]; then
-        log "WARNING: pollution sweep: post-task snapshot failed for ${task_id}; sweep skipped"
-      else
-        # Build sorted lists of pre/post lines to diff.
-        local _new_untracked=()
-        local _modified_tracked=()
-        local _pol_line _pol_xy _pol_path
-        # Only the lines the task added (wd_pollution_new_lines: whole-line compare).
-        while IFS= read -r _pol_line; do
-          [[ -z "$_pol_line" ]] && continue
-          _pol_xy="${_pol_line:0:2}"
-          _pol_path="${_pol_line:3}"
-          case "$_pol_xy" in
-            "??") _new_untracked+=( "$_pol_path" ) ;;     # new untracked file/dir: quarantine candidate
-            *)    _modified_tracked+=( "$_pol_path" ) ;;  # tracked file with a new/changed status
-          esac
-        done < <(wd_pollution_new_lines "$_pollution_pre_snapshot" "$_pollution_post_snapshot")
-
-        # --- Handle new untracked files: quarantine ---
-        if [[ ${#_new_untracked[@]} -gt 0 ]]; then
-          local _pol_quarantine_root
-          _pol_quarantine_root="$(pgai_temp_dir)/pollution/${task_id}"
-          mkdir -p "$_pol_quarantine_root" 2>/dev/null || true
-          local _pol_src _pol_dst _pol_dst_dir _pol_moved=()
-          for _pol_src in "${_new_untracked[@]}"; do
-            # Strip trailing slash (directories show as "path/" in porcelain).
-            _pol_src="${_pol_src%/}"
-            local _pol_abs_src="${_sweep_canonical_tree}/${_pol_src}"
-            _pol_dst="${_pol_quarantine_root}/${_pol_src}"
-            _pol_dst_dir="$(dirname "$_pol_dst")"
-            if [[ -e "$_pol_abs_src" ]]; then
-              mkdir -p "$_pol_dst_dir" 2>/dev/null && \
-                mv "$_pol_abs_src" "$_pol_dst" 2>/dev/null && \
-                _pol_moved+=( "$_pol_src" ) || \
-                log "WARNING: pollution sweep: could not quarantine '${_pol_src}' for task ${task_id}"
-            fi
-          done
-          if [[ ${#_pol_moved[@]} -gt 0 ]]; then
-            local _pol_names
-            _pol_names="$(printf ' %s' "${_pol_moved[@]}")"
-            log "WARNING: pollution sweep: task ${task_id} (agent ${SUBAGENT}) left untracked file(s) in dev tree; quarantined to ${_pol_quarantine_root}:${_pol_names}"
-          fi
-        fi
-
-        # --- Handle tracked modifications during git-read-only tasks ---
-        # Git-read-only agents: tester, pm, po.  CM is exempt.
-        if [[ ${#_modified_tracked[@]} -gt 0 ]]; then
-          case "$SUBAGENT" in
-            tester|pm|po)
-              local _mod_names
-              _mod_names="$(printf ' %s' "${_modified_tracked[@]}")"
-              log "ERROR: pollution sweep: task ${task_id} (agent ${SUBAGENT}) modified tracked file(s) in dev tree:${_mod_names}"
-              # Record the finding in the task's status.md Summary (append, best-effort).
-              _wd_append_summary_finding "${task_status}" \
-                "POLLUTION SWEEP WARNING: agent ${SUBAGENT} modified tracked file(s) during this task:${_mod_names}" \
-                || log "WARNING: pollution sweep: could not append finding to ${task_status}"
-              ;;
-            *)
-              # CM (and other agents): exempt from tracked-file check.
-              ;;
-          esac
-        fi
-      fi
-    } 2>/dev/null || log "WARNING: pollution sweep: sweep error for task ${task_id}; task result is unaffected"
-  fi
+  # --- Post-task pollution sweep (wd_pollution_sweep, wake_driver_devtree.sh) ---
+  wd_pollution_sweep || true
 
   # --- Model-mismatch narration ---
   # Runs once per finalize, independent of final_state, so even a
@@ -519,19 +428,21 @@ wd_finalize_task() {
     # overwatch_protocol.sh's zero_progress_* header). Excluded when
     # _task_killed is true: that BLOCKED was forced by the per-task timeout
     # above, not written by the agent, so it is not real progress. The same
-    # progress clears the usage-limit requeue count (wake_provider_pause.sh).
+    # progress clears the usage-limit requeue count (wake_provider_pause.sh),
+    # and a finished task's ## Transient Retry count (overwatch_protocol.sh).
     zero_progress_reset "$task_status"
     wake_usage_limit_requeue_reset "$task_status"
-    # The agent's own agent_unclassified block gets the transient check a
-    # WORKING exit gets; a transient tail makes it a transient retry.
-    if [[ "$final_state" == "BLOCKED" ]]; then
+    [[ ! "$final_state" =~ ^(DONE|WONT-DO)$ ]] || transient_retry_reset "$task_status"
+    # The agent's own agent_unclassified block gets the transient check a WORKING exit gets; a transient tail
+    # makes it a transient retry. A scripted CM task's block (a release HALT) is never checked.
+    if [[ "$final_state" == "BLOCKED" ]] && ! wd_cm_scripted_task_marked; then
       reclassify_agent_unclassified_block "$task_id" "$task_status" "$LOG_FILE" "$agent_exit" >/dev/null || true
     fi
   fi
 
   # --- CODER/WRITER completion gate ---
   # Runs BEFORE the DONE transition is accepted anywhere below (mark_backlog,
-  # the on-BLOCK overwatch trigger, training-corpus copy, worktree teardown).
+  # the on-BLOCK overwatch trigger, task-notes copy, worktree teardown).
   # Delegates to coder_writer_completion_gate in wake_common.sh, which verifies
   # the feature branch is merged into the task's source (RC) branch and the
   # task worktree is clean, mechanically rather than trusting the agent's own
@@ -562,7 +473,7 @@ wd_finalize_task() {
   # _project_lock_lost via bash dynamic scoping, exactly as process_one_task
   # does — this function declares no local of either name. A loss here skips
   # the queue write and every mutation below it (on-BLOCK overwatch trigger,
-  # training-corpus copy, worktree teardown, dev-tree HEAD restore) and
+  # task-notes copy, worktree teardown, dev-tree HEAD restore) and
   # leaves final_state unrecorded (LAST_TASK_FINAL_STATE stays "") rather
   # than risk a marker write racing the chain that now legitimately owns
   # this project's queue files; process_one_task's own dispatch-boundary
@@ -571,6 +482,7 @@ wd_finalize_task() {
   if ! pgai_lock_reverify_or_narrate "${_project_lock_file:-}" "$$" "queue write" "wake-chain:${_CURRENT_PROJECT:-}" "$task_id"; then
     _project_lock_lost=true
     log "task ${task_id}: chain stopping before queue write — repo lock ownership lost (see narration above)"
+    wd_devtree_forget "$task_id" "repo lock ownership lost"
     LAST_TASK_FINAL_STATE=""
     return 0
   fi
@@ -600,7 +512,7 @@ wd_finalize_task() {
   # --- Post-session /tmp litter check ---
   wake_bracket_post_session "$final_state" "${_litter_snapshot_file:-}" "$task_status" "$task_id" "${_CURRENT_PROJECT:-}" "${KANBAN_ROOT:-}"
 
-  # --- Post-task training corpus copy ---
+  # --- Post-task task-notes copy (to the project's task-notes folder) ---
   # Gate: per-project [training] reasoning_trace=true AND current SUBAGENT in
   # [training] training_agents list.  Empty training_agents means NO agents
   # (narrow-start default).  The global PGAI_REASONING_TRACE=1 env var is a
@@ -608,7 +520,7 @@ wd_finalize_task() {
   # a single deprecation notice per wake (mirroring the PGAI_VERBOSE_MODE shim).
   # The destination is always per-project regardless of how the gate was opened.
   # Counterpart of the documentation-feedback prompt-injection gate in
-  # wake_driver_invoke.sh's _wd_build_task_prompt — not a block in
+  # wake_driver_prompt.sh's _wd_build_task_prompt — not a block in
   # wake_common.sh, which carries no prompt-injection or copy logic of its
   # own (it is a thin sourcing shell over the staged lib files).
   if [[ "$final_state" == "DONE" ]]; then
@@ -755,25 +667,19 @@ wd_finalize_task() {
     elif [[ "${_completion_gate_refused:-false}" == "true" ]]; then
       log "task ${task_id}: completion-gate worktree retained for operator inspection (BLOCKED path: ${_task_worktree_path})"
     else
-      teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}" || true
-      log "task ${task_id}: worktree torn down (final_state=${final_state})"
+      if teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}"; then
+        log "task ${task_id}: worktree torn down (final_state=${final_state})"
+      else
+        log "task ${task_id}: worktree teardown FAILED (left at ${_task_worktree_path})"
+      fi
     fi
   fi
 
-  # Restore canonical dev tree HEAD to the resting branch (CODER/WRITER
-  # post-teardown). For CODER/WRITER tasks the env-var restore above is not
-  # needed (TESTER is the only path that overrides PGAI_DEV_TREE_PATH), but
-  # the git HEAD MUST be restored here so the dev tree is never left parked
-  # after the worktree is torn down. The TESTER restore already ran above;
-  # this block is for CODER/WRITER tasks only (guard: SUBAGENT != tester).
-  # Restore is also skipped when the worktree was retained (tester BLOCKED path)
-  # because in that case the dev tree may still be needed parked.
-  if [[ "$SUBAGENT" != "tester" && -n "${_park_resting_branch:-}" && -n "${_canonical_dev_tree_path:-}" && -d "${_canonical_dev_tree_path}/.git" ]]; then
-    set +e
-    git -C "$_canonical_dev_tree_path" checkout "$_park_resting_branch" 2>/dev/null
-    set -e
-    log "task ${task_id}: canonical dev tree HEAD restored to ${_park_resting_branch} (post-teardown)"
-  fi
+  # Put a parked dev tree back on the branch it was found on (CODER/WRITER
+  # post-teardown: the torn-down worktree no longer holds the feature
+  # branch; a retained one is checked out past). The TESTER restore already
+  # ran above, so this is a no-op for TESTER.
+  wd_devtree_restore "post-teardown"
 
   log "finished task ${task_id} with state ${final_state}"
   LAST_TASK_FINAL_STATE="$final_state"

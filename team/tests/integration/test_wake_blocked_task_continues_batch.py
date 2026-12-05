@@ -184,6 +184,9 @@ def _install_stub_provider(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathli
         echo "${{PGAI_PROJECT_NAME:-<unset>}} $task" >> {str(ledger)!r}
         prompt="" _prev=""
         for _a in "$@"; do [[ "$_prev" == "-p" ]] && prompt="$_a"; _prev="$_a"; done
+        # A hand-over names the prompt files: the prompt is their joined text.
+        _handover_re='"Read (.+) in full, in order, and follow it[.]"'
+        [[ "$prompt" =~ $_handover_re ]] && prompt="$(cat ${{BASH_REMATCH[1]//, then / }})"
         status="$(printf '%s\\n' "$prompt" | grep -oE 'Read the status at [^[:space:]]+' | head -n1 | awk '{{print $NF}}')"
         if [[ -n "$status" && -f "$status" ]]; then
           if [[ "$task" == *-blocks* ]]; then

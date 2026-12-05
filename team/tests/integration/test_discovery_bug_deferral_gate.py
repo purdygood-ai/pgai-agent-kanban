@@ -422,6 +422,36 @@ class TestHygieneSweep:
         assert _bug_status(bug1) == "open"
         assert _bug_status(bug2) == "open"
 
+    def test_sweep_is_withheld_while_a_priority_item_waits_and_the_priority_is_bundled(
+        self, two_project_root: pathlib.Path
+    ) -> None:
+        """An open priority item is bundled ahead of the held-back bugs: the
+        sweep is withheld, naming the priority item, and both bugs stay open.
+        """
+        root = two_project_root
+        _set_defer_posture(root, "project-a", deferred_bugs=True, deferred_bug_level="medium")
+        bug1 = _add_bug_file(root, "project-a", bug_id="BUG-0001", slug="one", severity="low")
+        bug2 = _add_bug_file(root, "project-a", bug_id="BUG-0002", slug="two", severity="medium")
+        priority_dir = root / "projects" / "project-a" / "priority"
+        priority_dir.mkdir(parents=True, exist_ok=True)
+        priority = priority_dir / "PRIORITY-0001-faster-login.md"
+        priority.write_text("# PRIORITY-0001: faster login\n\n## Status\nopen\n", encoding="utf-8")
+
+        result = _run_discovery(root, "project-a")
+
+        assert result.returncode == 0, result.stderr
+        assert "hygiene sweep --" not in result.stderr.lower(), result.stderr
+        assert (
+            "priority item PRIORITY-0001-faster-login.md is waiting to be bundled first, hygiene sweep withheld"
+            in result.stderr
+        ), result.stderr
+        assert not _bundle_files(root, "project-a"), result.stderr
+        (bundle,) = _requirements_dir(root, "project-a").glob("*-priority-bundle-*.md")
+        assert "PRIORITY-0001-faster-login.md" in bundle.read_text(encoding="utf-8")
+        assert _bug_status(priority) == "running"
+        assert _bug_status(bug1) == "open"
+        assert _bug_status(bug2) == "open"
+
 
 class TestUnparseableSeverityIsNeverDeferred:
     def test_missing_severity_field_is_kept_and_the_run_names_the_file(self, two_project_root: pathlib.Path) -> None:

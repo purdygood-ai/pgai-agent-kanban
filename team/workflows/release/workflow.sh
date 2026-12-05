@@ -5,8 +5,6 @@
 #
 # This plugin captures the standard software-release behavior: semver
 # versioning, read-write git, RC branch lifecycle, finalize by tagging.
-# It is a verbatim port of the release-workflow behavior that was previously
-# inline in the engine — all hooks reproduce the prior behavior exactly.
 #
 # Hook implementations
 # --------------------

@@ -112,6 +112,38 @@ def parse_config(text, source="pseudocron.cfg"):
     return jobs
 
 
+def crontab_text(jobs: list[tuple[int, str]], root: str) -> str:
+    """Render parsed jobs as crontab lines that fire on the same schedule.
+
+    pseudocron fires a job every hour at its minute, and a command listed at
+    several minutes is listed once per minute; each distinct command becomes
+    one ``<minutes> * * * * <command>`` line, its minutes comma-joined in
+    ascending order, in the order the commands first appear. A job runs with
+    the kanban root as its working directory, so a command whose first word
+    is a root-relative path (``scripts/wake-batch.sh ...``) is written with
+    that path anchored at *root*, the form a crontab line carries; any other
+    command is copied as written. The dashboard's schedule readers parse
+    this to show a pseudocron host's schedule.
+
+    Args:
+        jobs: ``(minute, command)`` pairs, as ``parse_config`` returns them.
+        root: The kanban root the jobs run in.
+
+    Returns:
+        One crontab line per distinct command, newline-terminated; "" for no
+        jobs.
+    """
+    minutes: dict[str, set[int]] = {}
+    for minute, command in jobs:
+        first = command.split(maxsplit=1)[0]
+        if "/" in first and not first.startswith(("/", "~", "$")):
+            command = f"{root.rstrip('/')}/{command}"
+        minutes.setdefault(command, set()).add(minute)
+    return "".join(
+        f"{','.join(str(m) for m in sorted(mins))} * * * * {command}\n" for command, mins in minutes.items()
+    )
+
+
 def parse_env(text, source="pseudocron.env"):
     """Parse pseudocron env text into a dict of NAME -> VALUE pairs.
 
@@ -288,7 +320,8 @@ def main():
         )
     except FileNotFoundError:
         print(
-            f"pseudocron starting: env file not found ({env_path});" " continuing with bare environment",
+            f"pseudocron starting: env file not found ({env_path});"
+            " jobs run with the scheduler's own environment and nothing laid over it",
             file=sys.stderr,
         )
 

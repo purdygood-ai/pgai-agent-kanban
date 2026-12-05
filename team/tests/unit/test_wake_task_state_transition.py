@@ -1,9 +1,9 @@
 """
 test_wake_task_state_transition.py
 ===================================
-Behavioral fixtures for transition_task_state, the single write path that
-moves a task's status.md ## State block and its queue marker together, as
-one operation, instead of leaving callers to pair set_state and mark_backlog
+Behavioral fixtures for transition_task_state, the paired write that moves
+a task's status.md ## State block and its queue marker together, as one
+operation, instead of leaving its callers to pair set_state and mark_backlog
 by hand.
 
 This module exercises the real production function bodies in
@@ -38,11 +38,11 @@ Fixtures exercised:
   (G) handle_working_after_exit's BLOCKED transition (both the generic
       crash path and the transient-retry path) goes through
       transition_task_state, and both surfaces agree afterward.
-  (H) wake_driver_prep.sh's marker self-correction switch routes its
-      BLOCKED/WAITING/DONE/WONT-DO branches through transition_task_state
-      (surfaces agree), while its documented WORKING exception (state stays
-      WORKING, marker becomes "B") still bypasses transition_task_state by
-      design.
+  (H) wake_driver_prep.sh's marker self-correction switch routes every
+      valid non-BACKLOG state -- BLOCKED, WAITING, WORKING, DONE, WONT-DO --
+      through transition_task_state (surfaces agree; WORKING renders [A]),
+      and skips the task without preparing it; a WORKING task's log line
+      never calls it BLOCKED.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -68,6 +68,7 @@ _WAKE_RECONCILE_SWEEPS_LIB = pathlib.Path("scripts/lib/wake_reconcile_sweeps.sh"
 _WAKE_TASK_TRANSITION_LIB = pathlib.Path("scripts/lib/wake_task_transition.sh")
 _WAKE_LIFECYCLE_LIB = pathlib.Path("scripts/lib/wake_lifecycle.sh")
 _WAKE_DRIVER_PREP_LIB = pathlib.Path("scripts/lib/wake_driver_prep.sh")
+_WAKE_AGENT_BLOCK_SCAN_LIB = pathlib.Path("scripts/lib/wake_agent_block_scan.sh")
 
 # Real, checked-in team/scripts/ directory (holds error_contract.sh and
 # temp.sh, both dependencies of transition_task_state). This file lives at
@@ -112,7 +113,8 @@ def _extract_functions_snippet(func_names: list[str]) -> str:
                     }}
                 }}
             }}
-        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_RECONCILE_SWEEPS_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}')"
+        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_RECONCILE_SWEEPS_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}' \\
+          '{_WAKE_AGENT_BLOCK_SCAN_LIB}')"
     """)
 
 
@@ -223,7 +225,7 @@ def _script_header(
     get_state / set_state / set_block / mark_backlog / transition_task_state
     / task_liveness_record_path / task_liveness_record / task_liveness_verdict
     / task_liveness_is_alive (wake_task_state.sh) /
-    _sweep_correct_terminal_marker (wake_reconcile_sweeps.sh) /
+    _sweep_correct_marker (wake_reconcile_sweeps.sh) /
     handle_working_after_exit (wake_lifecycle.sh)
     (plus any extra_functions requested) extracted from their respective
     stage files.
@@ -254,7 +256,8 @@ def _script_header(
         "task_liveness_record",
         "task_liveness_verdict",
         "task_liveness_is_alive",
-        "_sweep_correct_terminal_marker",
+        "_sweep_queue_marker",
+        "_sweep_correct_marker",
     ]
     if extra_functions:
         funcs += [f for f in extra_functions if f not in funcs]
@@ -534,7 +537,7 @@ def test_generic_crash_resets_task_through_transition_path(tmp_path: pathlib.Pat
     header = _script_header(
         log_file,
         tmp_path / "kanban_temp",
-        extra_functions=["handle_working_after_exit"],
+        extra_functions=["handle_working_after_exit", "agent_block_provider_lines"],
         backlog_file=backlog_file,
     )
 
@@ -561,7 +564,7 @@ def test_transient_signature_blocks_task_through_transition_path(tmp_path: pathl
     header = _script_header(
         log_file,
         tmp_path / "kanban_temp",
-        extra_functions=["handle_working_after_exit"],
+        extra_functions=["handle_working_after_exit", "agent_block_provider_lines"],
         backlog_file=backlog_file,
     )
 
@@ -581,21 +584,18 @@ def test_transient_signature_blocks_task_through_transition_path(tmp_path: pathl
 
 
 # ---------------------------------------------------------------------------
-# (H) wake_driver_prep.sh's marker self-correction switch routes its
-#     BLOCKED/WAITING/DONE/WONT-DO branches through transition_task_state;
-#     its documented WORKING exception still bypasses it.
+# (H) wake_driver_prep.sh's marker self-correction switch routes every valid
+#     non-BACKLOG state (WORKING included) through transition_task_state,
+#     skipping the task without preparing it.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("current_state", ["BLOCKED", "WAITING", "DONE", "WONT-DO"])
-def test_prep_switch_normalizes_marker_through_transition_path(tmp_path: pathlib.Path, current_state: str) -> None:
-    task_id = f"CODER-20260101-028-fixture-h-{current_state.lower().replace('-', '')}"
-    # Seed a marker that DISAGREES with current_state (but is still one of
-    # the five legal bracket values mark_backlog's own regex accepts), so a
-    # passing test proves the switch actually corrected it, not merely that
-    # it was already right. None of BLOCKED/WAITING/DONE/WONT-DO map to "A",
-    # so "A" is always the wrong-but-legal starting marker here.
-    stale_marker = "A"
+def _run_prep_switch(
+    tmp_path: pathlib.Path, task_id: str, current_state: str, stale_marker: str
+) -> tuple[subprocess.CompletedProcess, str, str, str]:
+    """Run the real prep switch for a task whose ## State reads *current_state*
+    under a queue marker of *stale_marker*; return (result, status text, queue
+    text, wake log text)."""
     status_file = _build_status_file(tmp_path, task_id, state=current_state)
     backlog_file = _build_backlog_file(tmp_path, task_id, marker=stale_marker)
     log_file = tmp_path / "wake.log"
@@ -614,42 +614,44 @@ def test_prep_switch_normalizes_marker_through_transition_path(tmp_path: pathlib
         printf 'LAST_TASK_FINAL_STATE=[%s]\\n' "$LAST_TASK_FINAL_STATE"
     """)
     result = _run(script)
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    return result, _read(status_file), _read(backlog_file), log_text
+
+
+# Seed a marker that DISAGREES with current_state (but is still one of the
+# five legal bracket values mark_backlog's own regex accepts), so a passing
+# test proves the switch actually corrected it, not merely that it was
+# already right. "A" is wrong for every state but WORKING; for WORKING the
+# wrong-but-legal start is "B", the marker the selection scan also serves.
+@pytest.mark.parametrize(
+    ("current_state", "stale_marker"),
+    [("BLOCKED", "A"), ("WAITING", "A"), ("WORKING", "B"), ("WORKING", " "), ("DONE", "A"), ("WONT-DO", "A")],
+)
+def test_prep_switch_normalizes_marker_through_transition_path(
+    tmp_path: pathlib.Path, current_state: str, stale_marker: str
+) -> None:
+    task_id = f"CODER-20260101-028-fixture-h-{current_state.lower().replace('-', '')}"
+    result, status_text, queue_text, _ = _run_prep_switch(tmp_path, task_id, current_state, stale_marker)
     assert result.returncode == 0, f"prep switch should not error\nstdout={result.stdout}\nstderr={result.stderr}"
     assert f"LAST_TASK_FINAL_STATE=[{current_state}]" in result.stdout, result.stdout
 
-    status_text = _read(status_file)
-    queue_text = _read(backlog_file)
     assert _field(status_text, "State") == current_state, "the switch must not change the task's own state"
     _assert_state_and_marker_agree(status_text, queue_text, task_id)
 
 
-def test_prep_switch_working_exception_bypasses_transition_path(tmp_path: pathlib.Path) -> None:
-    """The documented exception (team/SOP-core.md, "The two WORKING
-    situations"): a task rediscovered here still in WORKING is marked "B"
-    while ## State is deliberately left at WORKING — a disagreement by
-    design, not a bug, so this scenario is exempt from the shared agreement
-    check the other branches satisfy."""
+def test_prep_switch_skips_a_working_task_unprepared_and_never_calls_it_blocked(tmp_path: pathlib.Path) -> None:
+    """A task whose ## State reads WORKING at preparation is skipped: the
+    switch sets LAST_TASK_FINAL_STATE to WORKING (the caller then returns
+    before any later stage), leaves ## State at WORKING and renders its
+    marker as [A], the shape the stale-[A] reconciliation heals when no run
+    holds the task. Its log line names the marker normalization and never
+    calls the task BLOCKED."""
     task_id = "CODER-20260101-029-fixture-h-working"
-    status_file = _build_status_file(tmp_path, task_id, state="WORKING")
-    backlog_file = _build_backlog_file(tmp_path, task_id, marker=" ")
-    log_file = tmp_path / "wake.log"
-    header = _script_header(log_file, tmp_path / "kanban_temp", backlog_file=backlog_file)
-
-    block = "\n".join(_extract_prep_switch_block())
-    script = header + textwrap.dedent(f"""\
-        task_id="{task_id}"
-        task_status="{status_file}"
-        current_state="WORKING"
-        LAST_TASK_FINAL_STATE=""
-        _run_prep_switch() {{
-        {block}
-        }}
-        _run_prep_switch
-    """)
-    result = _run(script)
+    result, status_text, queue_text, log_text = _run_prep_switch(tmp_path, task_id, "WORKING", "B")
     assert result.returncode == 0, f"prep switch should not error\nstdout={result.stdout}\nstderr={result.stderr}"
+    assert "LAST_TASK_FINAL_STATE=[WORKING]" in result.stdout, result.stdout
 
-    status_text = _read(status_file)
-    queue_text = _read(backlog_file)
-    assert _field(status_text, "State") == "WORKING", "state must be left alone for the WORKING exception"
-    assert _marker_for_task(queue_text, task_id) == "B", "marker must still normalize to B for a stuck WORKING task"
+    assert _field(status_text, "State") == "WORKING", "the switch must not change the task's own state"
+    assert _marker_for_task(queue_text, task_id) == "A", queue_text
+    assert f"task {task_id} is not BACKLOG (WORKING); normalizing marker and skipping" in log_text, log_text
+    assert "BLOCKED" not in log_text, log_text

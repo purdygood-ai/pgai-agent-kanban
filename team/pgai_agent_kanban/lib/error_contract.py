@@ -44,10 +44,17 @@ Public API
         operator API's JSON refusal bodies) shares, so a change to the
         house shape is made in this module and nowhere else.
 
+    shell_quote(text) -> str
+        *text* quoted for a remedy line so bash reads back the original
+        bytes: ``shlex.quote`` for valid UTF-8, ANSI-C ``$'...\\xHH...'``
+        for a path holding bytes that are not (decoded by Python as
+        surrogates, which would otherwise print as escape text).
+
     module_file_command(module_file, *args) -> str
         A ``python3 <module file> <args>`` command line, every argument
-        shell-quoted: a remedy that runs a package module by its file path
-        works as printed from any directory, with no PYTHONPATH set.
+        quoted with shell_quote: a remedy that runs a package module by its
+        file path works as printed from any directory, with no PYTHONPATH
+        set.
 
     dual_channel_from_text(text, fallback_error_key, fallback_remedy) -> dict
         parse_error_contract with a guaranteed answer: the parsed triple
@@ -149,10 +156,62 @@ def format_error_contract(error: str, message: str, remedy: str) -> str:
     return f"{_ERROR_LABEL}{error}\n" f"{_MESSAGE_LABEL}{message}\n" f"{_REMEDY_LABEL}{remedy}"
 
 
+# Bytes an ANSI-C quoted word may carry literally: printable ASCII apart
+# from the two characters that are special inside $'...'.
+_ANSI_C_LITERAL = frozenset(range(0x20, 0x7F)) - {ord("'"), ord("\\")}
+
+
+def shell_quote(text: str | os.PathLike[str]) -> str:
+    """Return *text* quoted so bash reads it back as the original bytes.
+
+    Text that is valid UTF-8 is quoted exactly as ``shlex.quote`` quotes
+    it. A file name holding bytes that are not valid UTF-8 reaches Python
+    as a string carrying surrogates (``os.fsdecode``); ``shlex.quote``
+    would keep them, and stderr would print each as the literal text
+    ``\\udcff``, naming a path that does not exist. Such text is encoded
+    back to its file-system bytes and written in ANSI-C quoting instead:
+    printable ASCII as itself, ``'`` and ``\\`` backslash-escaped, every
+    other byte as ``\\xHH`` -- pure ASCII that prints on any stream.
+
+    Example:
+        >>> shell_quote("/srv/a b")
+        "'/srv/a b'"
+        >>> shell_quote(os.fsdecode(b"/srv/bad\\xff"))
+        "$'/srv/bad\\\\xff'"
+    """
+    text = os.fsdecode(text)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raw = _filesystem_bytes(text)
+    else:
+        return shlex.quote(text)
+    return "$'" + "".join(chr(b) if b in _ANSI_C_LITERAL else _ansi_c_escape(b) for b in raw) + "'"
+
+
+def _filesystem_bytes(text: str) -> bytes:
+    """*text*'s bytes as the file system holds them: ``os.fsencode`` turns
+    the surrogates ``os.fsdecode`` made back into the original bytes; a
+    surrogate it cannot map is kept as its own UTF-8 code units."""
+    try:
+        return os.fsencode(text)
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "surrogatepass")
+
+
+def _ansi_c_escape(byte: int) -> str:
+    """One byte as an ANSI-C escape: ``\\'`` and ``\\\\`` for the two
+    quoting characters, ``\\xHH`` (always two hex digits) for the rest."""
+    if byte in (ord("'"), ord("\\")):
+        return "\\" + chr(byte)
+    return f"\\x{byte:02x}"
+
+
 def module_file_command(module_file: str | os.PathLike[str], *args: str) -> str:
     """Return a runnable ``python3 <module_file> <args...>`` command line.
 
-    Every part is shell-quoted, so the line can be pasted as a remedy. The
+    Every part is quoted with :func:`shell_quote`, so the line can be
+    pasted as a remedy, a path that is not valid UTF-8 included. The
     module must run by file path (it puts its own package root on
     ``sys.path``), which every package CLI does.
 
@@ -160,7 +219,7 @@ def module_file_command(module_file: str | os.PathLike[str], *args: str) -> str:
         >>> module_file_command("/opt/k/pgai_agent_kanban/overwatch/inbox.py", "list", "--project", "demo")
         'python3 /opt/k/pgai_agent_kanban/overwatch/inbox.py list --project demo'
     """
-    return " ".join(["python3", shlex.quote(str(module_file)), *(shlex.quote(a) for a in args)])
+    return " ".join(["python3", shell_quote(module_file), *(shell_quote(a) for a in args)])
 
 
 def emit_error_contract(

@@ -13,7 +13,7 @@ them, and the scripts and libraries that used bare EXIT traps go through it:
   3. A trap that replaced the dispatcher is kept and run after the chain
      when another command is registered.
   4. dashboard/event-band.sh, rendering a day's events (so it creates all
-     three of its scratch files), leaves none of them behind on exit.
+     of its scratch files), leaves none of them behind on exit.
   5. A library sourced after a script set its own EXIT trap
      (lock_provenance.sh standalone, docker_use.sh's session) keeps that
      trap running.
@@ -102,7 +102,7 @@ def test_a_trap_that_replaced_the_dispatcher_still_runs(tmp_path) -> None:
     assert result.stdout.splitlines() == ["b", "a", "replaced"], result.stdout
 
 
-def test_event_band_removes_all_three_scratch_files_on_exit(tmp_path) -> None:
+def test_event_band_removes_all_its_scratch_files_on_exit(tmp_path) -> None:
     root = tmp_path / "kanroot"
     logs = root / "logs"
     logs.mkdir(parents=True)

@@ -1,4 +1,4 @@
-# Tutorial: Your First Custom Workflow Type (in ~15 minutes)
+# Tutorial: Your First Custom Workflow Type
 
 _This is the worked-example companion to `creating-a-workflow.md`. That
 document is the reference; this one builds a real (deliberately silly)
@@ -34,7 +34,7 @@ python3 -m pgai_agent_kanban.workflows.create_new_workflow \
 
 The generator writes `$KANBAN_ROOT/workflows/bulletin/` with a manifest
 (`status = scaffold`), eight hook stubs that fail loudly, and a
-`contract_check.sh`. Nothing can route work to it yet — scaffold-status
+self-contained contract-check script. Nothing can route work to it yet — scaffold-status
 types are discovered but refused.
 
 ## Step 2 — Implement the hooks (mostly: delete code)
@@ -146,7 +146,7 @@ scripts/intake.sh --project btc-watch --file v20260714-btc-morning.md
 Next PM tick: discovery selects the file (label semantics — the
 filename just needs the `v<digits>-slug.md` shape), PM decomposes to
 the pm→writer roster, WRITER fetches, writes, and the report lands at
-the finalize location. Total wall time: a few minutes.
+the finalize location.
 
 ```bash
 scripts/dashboard/show-queues.sh --details --project btc-watch

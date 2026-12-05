@@ -2,7 +2,7 @@
 test_container_tier_gate.py
 ===========================
 The container tier (image builds, base-image pulls, containers) is
-operator-invoked only, and the operator picks the images. Each of the four
+operator-invoked only, and the operator picks the images. Each of the three
 container-tier harnesses (team/scripts/lib/container_tier.sh):
 
   * without operator authorization (PGAI_CONTAINER_TIER=1 or
@@ -10,11 +10,19 @@ container-tier harnesses (team/scripts/lib/container_tier.sh):
     line and exits 0 -- nothing built, no verdict, no ledger record;
   * with authorization, builds only the images selected with --image NAME /
     --image all (or kanban.cfg [release] container_images), lists the
-    images and builds nothing when none is selected, and refuses an image
-    name the manifest does not declare;
+    images and builds nothing when none is selected, accepts a flavor the
+    manifest leaves out when it is named explicitly and has its own
+    docker/<flavor>/Dockerfile (a fixture dev tree supplies one: every
+    flavor the repository ships is declared), and refuses a name of
+    neither kind, listing both;
   * records each run in logs/docker-use.log (START/FINISH for an operator
     run, SKIPPED for an unauthorized call), and keeps working when that log
-    cannot be written.
+    cannot be written -- its warning names a kanban root to export only when
+    the library runs from an install, never a checkout's team/ folder.
+
+run-cold-build-tests.sh and run-three-host-matrix.sh also answer --help/-h
+with the configured dev tree missing, while every other invocation is still
+refused with require_dev_tree's error before the gate.
 
 Every harness here runs as a real subprocess in an environment built from
 an explicit minimal set of names (tests.fixtures.scrubbed_subprocess_env),
@@ -23,8 +31,7 @@ stubs that append every invocation to a log file and exit 0, so "started no
 container" is checked as "the engine log is empty": zero builds, pulls,
 creates or runs of any kind.
 
-The authorized cases never reach a real engine either: deep-verify.sh runs
-a stubbed lane through its documented PGAI_DEEP_VERIFY_COLD_LANE_CMD seam,
+The authorized cases never reach a real engine either:
 run-cold-build-tests.sh hands its pytest launch to a python3 stand-in that
 records the launch (and the image selection it was given) and exits 0, and
 run-three-host-matrix.sh is pointed at an engine name that does not exist,
@@ -57,7 +64,7 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _REPO_ROOT = _TEAM_DIR.parent
 _SCRIPTS = _TEAM_DIR / "scripts"
 _LIB = _SCRIPTS / "lib" / "container_tier.sh"
-_DEEP_VERIFY = _SCRIPTS / "deep-verify.sh"
+_STRANGERS = _SCRIPTS / "harness" / "strangers-path-check.sh"
 _COLD_RUNNER = _SCRIPTS / "run-cold-build-tests.sh"
 _MATRIX = _SCRIPTS / "run-three-host-matrix.sh"
 
@@ -66,12 +73,18 @@ _UNKNOWN_IMAGE_KEY = "error:   container_tier.unknown_image"
 _REFUSAL_EXIT = 3
 _PROJECT = "demo"
 
+# The flavors team/config/container-images.txt declares, in manifest order.
+_DECLARED_FLAVORS = ("debian", "rocky9", "claude-abliterated")
+
+# A flavor a fixture dev tree carries under docker/ and the manifest leaves
+# out: the repository itself ships none.
+_UNDECLARED_FLAVOR = "experimental"
+
 # (id, script path, argv after the script)
 _HARNESSES = [
     ("run-cold-build-tests", _COLD_RUNNER, ["--image", "all"]),
     ("run-three-host-matrix", _MATRIX, ["--image", "all"]),
     ("strangers-path-check", _SCRIPTS / "harness" / "strangers-path-check.sh", ["--image", "all"]),
-    ("deep-verify", _DEEP_VERIFY, ["--project", _PROJECT, "--image", "all"]),
 ]
 _HARNESS_IDS = [h[0] for h in _HARNESSES]
 
@@ -93,21 +106,6 @@ fi
 exec "{real}" "$@"
 """
 
-_GREEN_LANE_STUB = """#!/usr/bin/env bash
-echo "lane-ran $*" >> "{record}"
-echo "Cold-build lane PASSED"
-exit 0
-"""
-
-_PRIOR_LEDGER = (
-    "# Deep-Verify Ledger — demo\n\n"
-    "Append-only. One record per deep-verify run.\n\n"
-    "## Deep-Verify Run: 2026-09-01T03:15:00+00:00 — demo — v1.0.0\n"
-    "- Commit: abc1234\n"
-    "- Verdict: built\n"
-    "- Detail: docker/debian: built\n"
-)
-
 
 class _Sandbox:
     """A throwaway kanban root, temp root, HOME, and stub bin directory."""
@@ -127,15 +125,12 @@ class _Sandbox:
         for engine in ("docker", "podman"):
             self._write_exec(self.bin / engine, _ENGINE_STUB.format(log=self.engine_log))
         (self.bin / "python3").symlink_to(pathlib.Path(sys.executable).resolve())
+        self.dev_tree: str | None = str(_REPO_ROOT)
 
     @staticmethod
     def _write_exec(path: pathlib.Path, text: str) -> None:
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
-
-    @property
-    def ledger(self) -> pathlib.Path:
-        return self.root / "projects" / _PROJECT / "deep-verify-ledger.md"
 
     @property
     def docker_use_log(self) -> pathlib.Path:
@@ -149,22 +144,39 @@ class _Sandbox:
             _PYTHON3_STAND_IN.format(record=self.record, real=sys.executable),
         )
 
-    def green_lane(self) -> pathlib.Path:
-        lane = self.bin.parent / "green_lane.sh"
-        self._write_exec(lane, _GREEN_LANE_STUB.format(record=self.record))
-        return lane
-
     def set_cfg_images(self, value: str) -> None:
         (self.root / "kanban.cfg").write_text(f"[release]\ncontainer_images = {value}\n", encoding="utf-8")
 
+    def use_dev_tree_with_undeclared_flavor(self) -> pathlib.Path:
+        """Point the dev tree at a fixture tree whose docker/ holds a
+        Dockerfile for every declared flavor and for _UNDECLARED_FLAVOR,
+        which the manifest leaves out. Returns the tree."""
+        tree = self.root.parent / "dev-tree"
+        for flavor in (*_DECLARED_FLAVORS, _UNDECLARED_FLAVOR):
+            (tree / "docker" / flavor).mkdir(parents=True)
+            (tree / "docker" / flavor / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        self.dev_tree = str(tree)
+        return tree
+
+    def missing_dev_tree(self) -> tuple[pathlib.Path, pathlib.Path]:
+        """Point kanban.cfg [paths] dev_tree_path at a directory that does
+        not exist and leave PGAI_DEV_TREE_PATH out of the environment.
+        Returns (missing dev-tree path, kanban.cfg path)."""
+        missing = self.root.parent / "nonexistent" / "checkout"
+        cfg = self.root / "kanban.cfg"
+        cfg.write_text(f"[paths]\ndev_tree_path = {missing}\n", encoding="utf-8")
+        self.dev_tree = None
+        return missing, cfg
+
     def env(self, **extra: str) -> dict:
+        dev_tree = {"PGAI_DEV_TREE_PATH": self.dev_tree} if self.dev_tree is not None else {}
         return build_scrubbed_env(
             home_dir=self.home,
             extra_path_dirs=(self.bin,),
             extra_env={
                 "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
                 "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp),
-                "PGAI_DEV_TREE_PATH": str(_REPO_ROOT),
+                **dev_tree,
                 **extra,
             },
         )
@@ -250,59 +262,19 @@ def test_harness_inside_an_agent_wake_skips_even_with_authorization_set(
     ), lines
 
 
-def test_skipped_deep_verify_leaves_the_ledger_exactly_as_it_was(tmp_path: pathlib.Path) -> None:
-    sandbox = _Sandbox(tmp_path)
-    sandbox.ledger.write_text(_PRIOR_LEDGER, encoding="utf-8")
-    lane = sandbox.green_lane()
-    result = sandbox.run(
-        _DEEP_VERIFY,
-        ["--project", _PROJECT, "--image", "all"],
-        PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane),
-    )
-    _assert_skipped(result, sandbox, _DEEP_VERIFY)
-    assert sandbox.recorded() == "", "the lane must not run when the call is skipped"
-    assert sandbox.ledger.read_text(encoding="utf-8") == _PRIOR_LEDGER
-    assert "verdict=" not in result.stdout
-
-
-def test_skipped_deep_verify_with_no_prior_ledger_writes_none(tmp_path: pathlib.Path) -> None:
-    sandbox = _Sandbox(tmp_path)
-    lane = sandbox.green_lane()
-    result = sandbox.run(_DEEP_VERIFY, ["--project", _PROJECT], PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane))
-    _assert_skipped(result, sandbox, _DEEP_VERIFY)
-    assert not sandbox.ledger.exists()
-
-
 # ---------------------------------------------------------------------------
 # Authorized: environment variable or --operator-approved
 # ---------------------------------------------------------------------------
 
 
-def test_deep_verify_runs_its_lane_with_operator_authorization(tmp_path: pathlib.Path) -> None:
-    sandbox = _Sandbox(tmp_path)
-    lane = sandbox.green_lane()
-    result = sandbox.run(
-        _DEEP_VERIFY,
-        ["--project", _PROJECT, "--image", "debian"],
-        PGAI_CONTAINER_TIER="1",
-        PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane),
-    )
-    assert result.returncode == 0, _detail(result)
-    assert sandbox.recorded().strip() == "lane-ran --image debian"
-    assert "SKIPPED" not in result.stdout
-    assert "Verdict: built" in sandbox.ledger.read_text(encoding="utf-8")
-
-
 def test_operator_approved_flag_authorizes_like_the_environment_variable(tmp_path: pathlib.Path) -> None:
     sandbox = _Sandbox(tmp_path)
-    lane = sandbox.green_lane()
-    result = sandbox.run(
-        _DEEP_VERIFY,
-        ["--operator-approved", "--project", _PROJECT, "--image", "all"],
-        PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane),
-    )
+    sandbox.use_python3_stand_in()
+    result = sandbox.run(_COLD_RUNNER, ["--operator-approved", "--image", "all"])
     assert result.returncode == 0, _detail(result)
-    assert sandbox.recorded().strip() == "lane-ran --image debian --image rocky9"
+    assert (
+        sandbox.recorded().strip() == "pytest-launched tests/cold/ --capture=no images=debian rocky9 claude-abliterated"
+    )
     assert "SKIPPED" not in result.stdout
 
 
@@ -325,7 +297,8 @@ def test_image_all_selects_every_manifest_image(tmp_path: pathlib.Path) -> None:
     sandbox.use_python3_stand_in()
     result = sandbox.run(_COLD_RUNNER, ["--image", "all"], PGAI_CONTAINER_TIER="1")
     assert result.returncode == 0, _detail(result)
-    assert sandbox.recorded().strip() == "pytest-launched tests/cold/ --capture=no images=debian rocky9"
+    recorded = sandbox.recorded().strip()
+    assert recorded == "pytest-launched tests/cold/ --capture=no images=debian rocky9 claude-abliterated"
 
 
 def test_repeated_image_flags_select_each_named_image_in_manifest_order(tmp_path: pathlib.Path) -> None:
@@ -342,7 +315,7 @@ def test_no_image_flag_and_no_cfg_default_lists_the_images_and_builds_nothing(tm
     result = sandbox.run(_COLD_RUNNER, [], PGAI_CONTAINER_TIER="1")
     assert result.returncode == 0, _detail(result)
     assert "no container image selected -- nothing was built" in result.stdout
-    assert "debian rocky9" in result.stdout
+    assert "debian rocky9 claude-abliterated" in result.stdout
     assert "--image all" in result.stdout
     assert sandbox.recorded() == "", "nothing may be launched without an image selection"
     assert sandbox.engine_calls() == ""
@@ -385,17 +358,16 @@ def test_unknown_image_name_refuses_naming_the_manifest_list(
 ) -> None:
     sandbox = _Sandbox(tmp_path)
     sandbox.use_python3_stand_in()
-    lane = sandbox.green_lane()
     bad_args = [a if a != "all" else "nope" for a in args]
-    result = sandbox.run(script, bad_args, PGAI_CONTAINER_TIER="1", PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane))
+    result = sandbox.run(script, bad_args, PGAI_CONTAINER_TIER="1")
     detail = _detail(result)
     assert result.returncode == _REFUSAL_EXIT, detail
     assert _UNKNOWN_IMAGE_KEY in result.stderr, detail
-    assert "'nope'" in result.stderr and "Declared images: debian rocky9" in result.stderr, detail
+    assert "'nope'" in result.stderr and "Declared images: debian rocky9 claude-abliterated." in result.stderr, detail
+    assert "Other buildable flavors (named explicitly only): (none)." in result.stderr, detail
     assert f"remedy:  PGAI_CONTAINER_TIER=1 bash {script}" in result.stderr, detail
     assert "--image all" in result.stderr.split("remedy:", 1)[1], detail
     assert sandbox.recorded() == "" and sandbox.engine_calls() == "", detail
-    assert not sandbox.ledger.exists()
     lines = sandbox.docker_use_lines()
     assert len(lines) == 1 and " REFUSED actor=operator " in lines[0], lines
     assert "images=nope" in lines[0] and "reason=unknown-image" in lines[0], lines
@@ -408,6 +380,64 @@ def test_unknown_image_in_cfg_default_is_refused_too(tmp_path: pathlib.Path) -> 
     result = sandbox.run(_COLD_RUNNER, [], PGAI_CONTAINER_TIER="1")
     assert result.returncode == _REFUSAL_EXIT, _detail(result)
     assert "kanban.cfg [release] container_images names 'ubuntu'" in result.stderr
+    assert sandbox.recorded() == ""
+
+
+# ---------------------------------------------------------------------------
+# A buildable flavor the manifest does not declare, named explicitly
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_declares_every_flavor_the_repository_ships() -> None:
+    """Every docker/<flavor>/Dockerfile in the repository is declared, in
+    the manifest's order, so --image all checks every shipped image."""
+    manifest = (_TEAM_DIR / "config" / "container-images.txt").read_text(encoding="utf-8")
+    names = [line.strip() for line in manifest.splitlines() if line.strip() and not line.startswith("#")]
+    assert names == list(_DECLARED_FLAVORS)
+    shipped = sorted(path.parent.name for path in (_REPO_ROOT / "docker").glob("*/Dockerfile"))
+    assert shipped == sorted(_DECLARED_FLAVORS)
+
+
+def test_three_host_matrix_accepts_an_undeclared_flavor_named_explicitly(tmp_path: pathlib.Path) -> None:
+    sandbox = _Sandbox(tmp_path)
+    sandbox.use_dev_tree_with_undeclared_flavor()
+    result = sandbox.run(
+        _MATRIX,
+        ["--host", "gitless", "--image", _UNDECLARED_FLAVOR, "--engine", "pgai-no-such-engine"],
+        PGAI_CONTAINER_TIER="1",
+    )
+    # Past the selection, a missing engine is the harness's own not-attempted verdict.
+    assert result.returncode == 1, _detail(result)
+    assert f"--- host: gitless@{_UNDECLARED_FLAVOR} ---" in result.stdout
+    assert "gitless@debian" not in result.stdout
+    assert sandbox.engine_calls() == ""
+
+
+def test_strangers_path_check_runs_only_the_flavor_it_is_named(tmp_path: pathlib.Path) -> None:
+    """An empty --doc-root makes every stage fail at its first documented
+    step, so the run stops before any build, install or session -- what it
+    shows is that the selection let the named flavor, and only it, through."""
+    sandbox = _Sandbox(tmp_path)
+    doc_root = tmp_path / "empty-doc-root"
+    doc_root.mkdir()
+    flavor = _DECLARED_FLAVORS[-1]
+    result = sandbox.run(_STRANGERS, ["--image", flavor, "--doc-root", str(doc_root)], PGAI_CONTAINER_TIER="1")
+    detail = _detail(result)
+    assert _UNKNOWN_IMAGE_KEY not in result.stderr, detail
+    assert f"[{flavor}]" in result.stdout and "[debian]" not in result.stdout, detail
+    lines = sandbox.docker_use_lines()
+    assert lines and f" START actor=operator task=- script=strangers-path-check.sh images={flavor}" in (lines[0]), lines
+    calls = sandbox.engine_calls().splitlines()
+    assert all(call.split()[1] == "version" for call in calls), calls
+
+
+def test_listing_from_the_repository_names_no_other_buildable_flavor(tmp_path: pathlib.Path) -> None:
+    sandbox = _Sandbox(tmp_path)
+    sandbox.use_python3_stand_in()
+    result = sandbox.run(_COLD_RUNNER, [], PGAI_CONTAINER_TIER="1")
+    assert result.returncode == 0, _detail(result)
+    assert "available images (team/config/container-images.txt): debian rocky9 claude-abliterated" in result.stdout
+    assert "other buildable flavors (docker/<flavor>/Dockerfile, built only when named): (none)" in result.stdout
     assert sandbox.recorded() == ""
 
 
@@ -433,36 +463,18 @@ def test_three_host_matrix_builds_each_container_host_once_per_selected_image(tm
 
 def test_operator_run_writes_start_then_finish_with_images_duration_and_exit(tmp_path: pathlib.Path) -> None:
     sandbox = _Sandbox(tmp_path)
-    lane = sandbox.green_lane()
-    result = sandbox.run(
-        _DEEP_VERIFY,
-        ["--project", _PROJECT, "--image", "all"],
-        PGAI_CONTAINER_TIER="1",
-        PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(lane),
-    )
+    sandbox.use_python3_stand_in()
+    result = sandbox.run(_COLD_RUNNER, ["--image", "all"], PGAI_CONTAINER_TIER="1")
     assert result.returncode == 0, _detail(result)
     lines = sandbox.docker_use_lines()
     assert len(lines) == 2, lines
-    assert re.match(r"^\S+Z START actor=operator task=- script=deep-verify\.sh images=debian,rocky9$", lines[0]), lines
+    images = "debian,rocky9,claude-abliterated"
+    script = r"run-cold-build-tests\.sh"
+    assert re.match(rf"^\S+Z START actor=operator task=- script={script} images={images}$", lines[0]), lines
     assert re.match(
-        r"^\S+Z FINISH actor=operator task=- script=deep-verify\.sh images=debian,rocky9 " r"duration=\d+s exit=0$",
+        rf"^\S+Z FINISH actor=operator task=- script={script} images={images} duration=\d+s exit=0$",
         lines[1],
     ), lines
-
-
-def test_nested_harness_run_is_recorded_once_by_the_outer_session(tmp_path: pathlib.Path) -> None:
-    sandbox = _Sandbox(tmp_path)
-    sandbox.use_python3_stand_in()
-    result = sandbox.run(
-        _DEEP_VERIFY,
-        ["--project", _PROJECT, "--image", "debian"],
-        PGAI_CONTAINER_TIER="1",
-        PGAI_DEEP_VERIFY_COLD_LANE_CMD=str(_COLD_RUNNER),
-    )
-    assert result.returncode == 0, _detail(result)
-    assert "pytest-launched tests/cold/ --capture=no images=debian" in sandbox.recorded()
-    events = [line.split()[1] for line in sandbox.docker_use_lines()]
-    assert events == ["START", "FINISH"], sandbox.docker_use_lines()
 
 
 def test_failing_run_records_its_exit_code_on_finish(tmp_path: pathlib.Path) -> None:
@@ -491,18 +503,15 @@ def test_unwritable_docker_use_log_never_changes_the_harness_outcome(tmp_path: p
     # A plain file where the logs/ directory should be: nothing can be
     # created or appended beneath it.
     (sandbox.root / "logs").write_text("not a directory\n", encoding="utf-8")
-    lane = sandbox.green_lane()
-    extra = {"PGAI_DEEP_VERIFY_COLD_LANE_CMD": str(lane)}
-    if authorized:
-        extra["PGAI_CONTAINER_TIER"] = "1"
-    result = sandbox.run(_DEEP_VERIFY, ["--project", _PROJECT, "--image", "all"], **extra)
+    sandbox.use_python3_stand_in()
+    extra = {"PGAI_CONTAINER_TIER": "1"} if authorized else {}
+    result = sandbox.run(_COLD_RUNNER, ["--image", "all"], **extra)
     assert result.returncode == 0, _detail(result)
     assert "docker-use log: WARNING: cannot append to" in result.stderr
     if authorized:
-        assert sandbox.recorded().startswith("lane-ran")
-        assert "Verdict: built" in sandbox.ledger.read_text(encoding="utf-8")
+        assert sandbox.recorded().startswith("pytest-launched")
     else:
-        _assert_skipped(result, sandbox, _DEEP_VERIFY)
+        _assert_skipped(result, sandbox, _COLD_RUNNER)
         assert sandbox.recorded() == ""
 
 
@@ -519,6 +528,68 @@ def test_harness_help_needs_no_authorization(tmp_path: pathlib.Path) -> None:
     assert "--operator-approved" in result.stdout
     assert "--image NAME" in result.stdout
     assert sandbox.engine_calls() == ""
+
+
+# ---------------------------------------------------------------------------
+# Missing dev tree: --help/-h answers ahead of require_dev_tree; every other
+# invocation is still refused before the gate
+# ---------------------------------------------------------------------------
+
+_DEV_TREE_HARNESSES = [h for h in _HARNESSES if h[1] in (_COLD_RUNNER, _MATRIX)]
+_DEV_TREE_HARNESS_IDS = [h[0] for h in _DEV_TREE_HARNESSES]
+
+# (id, script path, a non-help argv). The help-shaped values are consumed
+# by a value-taking flag rather than answered, so they are not help either.
+_NON_HELP_INVOCATIONS = [
+    *_DEV_TREE_HARNESSES,
+    ("run-cold-build-tests-image-value-h", _COLD_RUNNER, ["--image", "-h"]),
+    ("run-three-host-matrix-image-value-help", _MATRIX, ["--image", "--help"]),
+    ("run-three-host-matrix-engine-value-h", _MATRIX, ["--engine", "-h", "--image", "all"]),
+]
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+@pytest.mark.parametrize("name,script,args", _DEV_TREE_HARNESSES, ids=_DEV_TREE_HARNESS_IDS)
+def test_harness_help_answers_when_the_dev_tree_is_missing(
+    tmp_path: pathlib.Path, name: str, script: pathlib.Path, args: list[str], flag: str
+) -> None:
+    """With kanban.cfg naming a dev tree that does not exist and
+    PGAI_DEV_TREE_PATH unset, --help/-h prints the usage and exits 0, with
+    no authorization, no engine call and no docker-use record."""
+    sandbox = _Sandbox(tmp_path)
+    sandbox.missing_dev_tree()
+    result = sandbox.run(script, [flag])
+    detail = _detail(result)
+    assert result.returncode == 0, detail
+    assert "Usage:" in result.stdout, detail
+    assert "PGAI_CONTAINER_TIER=1" in result.stdout, detail
+    assert "--image NAME" in result.stdout, detail
+    assert "does not exist (resolved from" not in result.stderr, detail
+    assert _SKIP_KEY not in result.stdout, detail
+    assert sandbox.engine_calls() == "", detail
+    assert sandbox.docker_use_lines() == [], detail
+
+
+@pytest.mark.parametrize("name,script,args", _NON_HELP_INVOCATIONS, ids=[h[0] for h in _NON_HELP_INVOCATIONS])
+def test_harness_non_help_invocation_is_refused_when_the_dev_tree_is_missing(
+    tmp_path: pathlib.Path, name: str, script: pathlib.Path, args: list[str]
+) -> None:
+    """Authorized, a non-help invocation still stops at require_dev_tree,
+    naming the missing path and the kanban.cfg it was resolved from, before
+    the gate: nothing launched, no engine call, no docker-use record. The
+    python3 stand-in records a cold-lane pytest launch, so a harness that
+    skipped the dev-tree check would show one here."""
+    sandbox = _Sandbox(tmp_path)
+    sandbox.use_python3_stand_in()
+    missing, cfg = sandbox.missing_dev_tree()
+    result = sandbox.run(script, args, PGAI_CONTAINER_TIER="1")
+    detail = _detail(result)
+    assert result.returncode == 1, detail
+    assert f"ERROR: dev_tree_path '{missing}' does not exist (resolved from {cfg})." in result.stderr, detail
+    assert "Usage:" not in result.stdout, detail
+    assert sandbox.recorded() == "", detail
+    assert sandbox.engine_calls() == "", detail
+    assert sandbox.docker_use_lines() == [], detail
 
 
 # (PGAI_CONTAINER_TIER, PGAI_AGENT_WAKE_ACTIVE, --operator-approved, exit status)
@@ -607,6 +678,89 @@ def test_python_twin_of_authorized_agrees_with_the_library(value: str, wake: str
     if wake:
         env["PGAI_AGENT_WAKE_ACTIVE"] = wake
     assert container_tier_authorized(env) is (expected == 0)
+
+
+def _decoy_home(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A scratch HOME holding a decoy kanban at HOME/pgai_agent_kanban whose
+    kanban.cfg selects an image and whose logs/ folder is empty: anything
+    that falls back to the home path reads or writes there."""
+    home = tmp_path / "home"
+    decoy = home / "pgai_agent_kanban"
+    (decoy / "logs").mkdir(parents=True)
+    (decoy / "kanban.cfg").write_text("[release]\ncontainer_images = debian\n", encoding="utf-8")
+    return home, decoy
+
+
+def _run_unrooted(home: pathlib.Path, script: str) -> subprocess.CompletedProcess:
+    """Run *script* with neither KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH set."""
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=build_scrubbed_env(home_dir=home),
+        cwd=str(home),
+        timeout=30,
+    )
+
+
+def test_cfg_default_with_no_kanban_root_names_the_variable_and_reads_no_home_kanban(
+    tmp_path: pathlib.Path,
+) -> None:
+    home, _ = _decoy_home(tmp_path)
+    result = _run_unrooted(home, f'source "{_LIB}"; printf "value=[%s]\\n" "$(_container_tier_cfg_default)"')
+    assert result.returncode == 0, _detail(result)
+    assert result.stdout == "value=[]\n", _detail(result)
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH is unset" in result.stderr, _detail(result)
+    assert str(home) not in result.stderr, _detail(result)
+
+
+def test_docker_use_log_with_no_kanban_root_warns_once_and_writes_nothing(tmp_path: pathlib.Path) -> None:
+    home, decoy = _decoy_home(tmp_path)
+    script = (
+        f'source "{_SCRIPTS / "lib" / "docker_use.sh"}"; '
+        'docker_use_log_path && echo "path-rc=0" || echo "path-rc=$?"; '
+        "docker_use_record SKIPPED harness.sh - && echo record-rc=0; "
+        "docker_use_record SKIPPED harness.sh - && echo record-rc=0; "
+        'printf "last=[%s]\\n" "$(docker_use_last_line)"'
+    )
+    result = _run_unrooted(home, script)
+    assert result.returncode == 0, _detail(result)
+    assert result.stdout.splitlines() == ["path-rc=1", "record-rc=0", "record-rc=0", "last=[]"], _detail(result)
+    assert result.stderr.count("PGAI_AGENT_KANBAN_ROOT_PATH is unset") == 2, _detail(result)
+    assert result.stderr.count("docker-use log: WARNING:") == 1, _detail(result)
+    assert list((decoy / "logs").iterdir()) == [], _detail(result)
+
+
+def test_docker_use_warning_from_a_checkout_names_no_checkout_folder(tmp_path: pathlib.Path) -> None:
+    home, _ = _decoy_home(tmp_path)
+    result = _run_unrooted(home, f'source "{_SCRIPTS / "lib" / "docker_use.sh"}"; docker_use_record SKIPPED h.sh -')
+    warning = [line for line in result.stderr.splitlines() if "docker-use log: WARNING:" in line]
+    assert len(warning) == 1, _detail(result)
+    assert str(_TEAM_DIR) not in warning[0], warning[0]
+    assert "no kanban root is set" in warning[0], warning[0]
+    assert "export PGAI_AGENT_KANBAN_ROOT_PATH=/path/to/kanban-root" in warning[0], warning[0]
+    assert "--kanban-root /path/to/kanban-root" in warning[0], warning[0]
+
+
+def test_docker_use_warning_from_an_install_names_that_install_root(tmp_path: pathlib.Path) -> None:
+    import shutil
+
+    home, _ = _decoy_home(tmp_path)
+    install_root = tmp_path / "installed-kanban"
+    shutil.copytree(_SCRIPTS / "lib", install_root / "scripts" / "lib")
+    result = _run_unrooted(
+        home, f'source "{install_root / "scripts" / "lib" / "docker_use.sh"}"; docker_use_record SKIPPED h.sh -'
+    )
+    warning = [line for line in result.stderr.splitlines() if "docker-use log: WARNING:" in line]
+    assert len(warning) == 1, _detail(result)
+    assert warning[0].endswith(f"Fix: export PGAI_AGENT_KANBAN_ROOT_PATH={install_root}"), warning[0]
+
+
+def test_cfg_default_hint_from_a_checkout_names_no_checkout_folder(tmp_path: pathlib.Path) -> None:
+    home, _ = _decoy_home(tmp_path)
+    result = _run_unrooted(home, f'source "{_LIB}"; _container_tier_cfg_default')
+    assert "--kanban-root /path/to/kanban-root" in result.stderr, _detail(result)
+    assert str(_TEAM_DIR) not in result.stderr, _detail(result)
 
 
 # ---------------------------------------------------------------------------
@@ -825,3 +979,29 @@ def test_cold_module_with_authorization_reaches_its_daemon_check(tmp_path: pathl
     assert any(c.startswith("docker build ") for c in calls), detail
     assert outcomes, detail
     assert all(_SKIP_KEY not in message for _status, message in outcomes.values()), detail
+
+
+def test_real_flavor_cold_tests_build_the_first_selected_flavor(tmp_path: pathlib.Path) -> None:
+    """A run that selects one flavor other than debian collects and runs the
+    two real-flavor tests under both engines: they build the first flavor of
+    the selection, never ask for debian, and never report a flavor missing
+    from the selection. The recording stub answers every build, so the
+    tests' verdicts against it are not under test."""
+    flavor = _DECLARED_FLAVORS[-1]
+    sandbox = _Sandbox(tmp_path)
+    result, outcomes = _run_test_modules(
+        sandbox,
+        ("tests/cold/test_docker_cold_build.py", "-k", "test_real_flavor"),
+        PGAI_CONTAINER_TIER="1",
+        PGAI_CONTAINER_IMAGES=flavor,
+    )
+    detail = f"{_detail(result)}\noutcomes: {outcomes}\nengine:\n{sandbox.engine_calls()}"
+    real_flavor_ids = sorted(test_id for test_id in outcomes if "::test_real_flavor_" in test_id)
+    assert len(real_flavor_ids) == 4, detail
+    assert all("not in this run's image selection" not in message for _status, message in outcomes.values()), detail
+    calls = sandbox.engine_calls().splitlines()
+    for engine in ("docker", "podman"):
+        unpinned = [c for c in calls if c.startswith(f"{engine} build ") and f"-{flavor}-unpinned-guard:" in c]
+        assert len(unpinned) == 1, detail
+        assert f" --file {_REPO_ROOT}/docker/{flavor}/Dockerfile " in unpinned[0], detail
+    assert not any("/docker/debian/" in c or "-debian-" in c for c in calls), detail

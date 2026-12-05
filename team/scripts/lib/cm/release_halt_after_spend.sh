@@ -2,7 +2,7 @@
 # team/scripts/lib/cm/release_halt_after_spend.sh
 #
 # Ship-time HALT-AFTER spend step: the moment a project's Active RC is
-# rewritten to "none" (team/scripts/lib/cm/release_finalize.sh, Step 12) is
+# rewritten to "none" (team/scripts/lib/cm/release_close.sh, Step 12) is
 # an RC close, and every HALT-AFTER token converts (promotes HALT-AFTER ->
 # HALT) only at RC close -- the RC-close gate
 # (team/pgai_agent_kanban/halt_after/rc_gate.py). The wake loop would also
@@ -23,7 +23,7 @@
 # -------------------
 #   cm_release_spend_halt_after_sentinel <project_root> <kanban_root>
 #
-#     Called from release_finalize.sh's Step 12c, immediately after Step 12
+#     Called from release_close.sh's Step 12c, immediately after Step 12
 #     has rewritten release-state.md (Active RC=none, Last Released=the
 #     just-shipped version). Resolves the HALT-AFTER scope root exactly as
 #     the wake loop does -- project scope
@@ -35,7 +35,7 @@
 #     token.describe_token so the release output names the target the same
 #     way the status bar and arm confirmation do. Never fails the release:
 #     every path through this function returns 0, because by this point in
-#     cm_release_finalize the tag is already cut and release-state.md
+#     cm_release_close the tag is already cut and release-state.md
 #     already rewritten -- irreversible steps a HALT-AFTER bookkeeping
 #     concern must never roll back.
 #
@@ -91,13 +91,13 @@ cm_release_spend_halt_after_sentinel() {
   fi
 
   if [[ "$ha_exit" -ne 0 ]]; then
-    # 1/2/3/5 — not yet drained, invalid token, absent (shouldn't happen
-    # since resolve_scope_root just confirmed presence), or drained-but-
-    # still-deferred (an outer/root-scope sentinel while this project's own
-    # RC just closed, but Active RC at that OTHER scope's release-state.md
-    # is unrelated and could still be open — see pgai_halt_after_run's own
-    # exit-code contract). Nothing more to do; the wake loop's next firing
-    # re-evaluates normally.
+    # 1/2/3/5/6 — not yet drained, invalid token, absent (shouldn't happen
+    # since resolve_scope_root just confirmed presence), drained-but-
+    # still-deferred (a root-scope sentinel while this project's own RC
+    # just closed but another enabled project's RC is still open), or a
+    # HALT already in place (HALT-AFTER kept) — see pgai_halt_after_run's
+    # own exit-code contract. Nothing more to do; the wake loop's next
+    # firing re-evaluates normally.
     return 0
   fi
 

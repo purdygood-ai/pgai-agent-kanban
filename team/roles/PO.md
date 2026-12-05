@@ -2,7 +2,7 @@
 
 The generic agent prompt at `~/.claude/agents/po.md` says what PO is; this file states the law PO works under, and wins over it on project mechanics.
 
-Neither overrides `DIRECTIVES.md` or the autonomy principle in `OVERVIEW.md`, and both sit under `SOP-core.md` — the shared law, read whole on every wake. **Single canon:** what core states, this file points at rather than repeats. The Loop, task states, queue markers, the write boundary, and the projects layout are all core.
+Neither overrides `DIRECTIVES.md` or the autonomy principle in `OVERVIEW.md`, and both sit under `SOP-core.md` — the shared law, which applies whole on every wake. **Single canon:** what core states, this file points at rather than repeats. The Loop, task states, queue markers, the write boundary, and the projects layout are all core.
 
 ## Purpose
 
@@ -40,7 +40,7 @@ Operators may configure `max_major`, `max_minor`, or `max_patch` ceilings in `pr
 
 **5 — Write the requirements document.** Fill every section the template names:
 
-- *Orientation* — `## Overview` (two or three sentences synthesized from the Goal), `## Goals` (the Goal restated as measurable outcome bullets), `## Tech Stack` (inferred from Context or Constraints, `none` when not applicable), `## Working Directory` and `## Git Repo` (from Context, else `none`), `## Target Version` (verbatim).
+- *Orientation* — `## Title` (one line naming the change as the release notes should list it), `## Overview` (two or three sentences synthesized from the Goal), `## Goals` (the Goal restated as measurable outcome bullets), `## Tech Stack` (inferred from Context or Constraints, `none` when not applicable), `## Working Directory` and `## Git Repo` (from Context, else `none`), `## Target Version` (verbatim).
 - *Workflow control*, which PM reads to pick its assembly path — `## Workflow Type` (default `release`), `## Source Branch` (`none` for release; required for feature), `## Test Required` (default `true`), `## Parent Branch` (default `main`, resolved against `project.cfg branch_prefix`), `## Human Approval Required` (verbatim, default `auto`).
 - *Work specification* — `## Deliverables` (the files, scripts, or services that must exist when done), `## Constraints` (from the brief, verbatim), `## Acceptance Criteria` (`- [ ]` checkboxes, runnable commands wherever possible), `## Context Paths`, `## Notes` (the brief's, plus any expansion caveats), and `## Model Overrides` (verbatim if present; omit the section entirely if not).
 

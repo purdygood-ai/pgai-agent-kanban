@@ -10,7 +10,8 @@ The shared helpers several modules now import instead of copying:
      inclusive) and raises MarkerNotFoundError, a ValueError, naming the
      missing marker; the docs generators re-export that one class.
   3. env.resolve_kanban_root_or_default prefers an explicit root, then the
-     variable, then ~/pgai_agent_kanban, read on every call.
+     variable, read on every call, and with neither raises the shared
+     fail-loud error rather than return a path under HOME.
   4. metrics.task_tokens.all_rc_versions lists each distinct RC once,
      'v'-prefixed.
 """
@@ -25,7 +26,7 @@ import sys
 import pytest
 
 from pgai_agent_kanban.deep_verify.ledger import DeepVerifyRecord
-from pgai_agent_kanban.env import resolve_kanban_root_or_default
+from pgai_agent_kanban.env import _FAIL_LOUD_MSG, resolve_kanban_root_or_default
 from pgai_agent_kanban.lib.dataclass_records import from_known_fields
 from pgai_agent_kanban.lib.doc_markers import MarkerNotFoundError, extract_between_markers, replace_between_markers
 from pgai_agent_kanban.metrics.task_tokens import all_rc_versions
@@ -84,12 +85,19 @@ def test_the_generators_share_one_marker_error(monkeypatch) -> None:
 
 
 def test_kanban_root_or_default_precedence(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
     monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(tmp_path / "from-env"))
     assert resolve_kanban_root_or_default(tmp_path / "explicit") == tmp_path / "explicit"
     assert resolve_kanban_root_or_default() == tmp_path / "from-env"
     monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH")
+    (tmp_path / "home" / "pgai_agent_kanban").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    assert resolve_kanban_root_or_default() == tmp_path / "home" / "pgai_agent_kanban"
+    assert resolve_kanban_root_or_default(tmp_path / "explicit") == tmp_path / "explicit"
+    with pytest.raises(RuntimeError, match=_FAIL_LOUD_MSG):
+        resolve_kanban_root_or_default()
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", "  ")
+    with pytest.raises(RuntimeError, match=_FAIL_LOUD_MSG):
+        resolve_kanban_root_or_default()
 
 
 def test_all_rc_versions_lists_each_rc_once_prefixed() -> None:

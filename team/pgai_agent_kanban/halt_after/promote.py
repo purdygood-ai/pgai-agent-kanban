@@ -6,12 +6,19 @@ Called only after the RC-close gate (``rc_gate.evaluate``) has confirmed a
 drain condition is both satisfied AND the project's Active RC reads "none"
 -- either from the wake loop (`team/scripts/lib/wake_project.sh`) or from
 CM spending a version-pinned sentinel synchronously at ship time
-(`team/scripts/lib/cm/release_finalize.sh`, Step 12). ``promote()`` itself
+(`team/scripts/lib/cm/release_close.sh`, Step 12c). ``promote()`` itself
 does not evaluate drain or RC state; it performs the mechanical steps:
 
-  1. Remove the ``HALT-AFTER`` file at the project scope.
-  2. Create a ``HALT`` file at the same scope.
+  1. Create a ``HALT`` file at the scope.
+  2. Remove the ``HALT-AFTER`` file at the same scope.
   3. Append a ``## HALT Event`` audit entry to ``release-state.md``.
+
+Steps 2 and 3 happen only when step 1 created the HALT. A HALT already in
+place -- an operator's, CM's, OVERWATCH's, or one a concurrent promotion of
+the same sentinel just wrote -- is left exactly as it is, and so is
+HALT-AFTER: the stop the operator armed still happens once that HALT is
+cleared, and two evaluations that race to promote append one audit entry
+between them. :func:`promote_unless_halted` reports which happened.
 
 HALT body:
 
@@ -150,29 +157,35 @@ def _build_halt_body(project_root: pathlib.Path, kanban_root: pathlib.Path, even
     return "\n".join(lines) + "\n"
 
 
-def promote(project_root: "str | pathlib.Path", event: str) -> None:
-    """Promote a HALT-AFTER sentinel to HALT and write an audit entry.
+def promote_unless_halted(project_root: str | pathlib.Path, event: str) -> bool:
+    """Promote a HALT-AFTER sentinel to HALT unless a HALT is already in place.
 
     Steps:
       1. Create the ``HALT`` file at *project_root*, carrying the body the
-         module docstring shows.  A HALT already present is left exactly
-         as it is.
+         module docstring shows. The create is exclusive: a HALT already
+         present -- or one that appears between a check and the write -- is
+         never overwritten, and this call then stops here, changing
+         nothing.
       2. Remove the ``HALT-AFTER`` file from *project_root*.
       3. Append a ``## HALT Event`` block to *project_root*/release-state.md.
 
     Steps 1 and 2 each append a ``promote`` provenance record when they
-    change the sentinel (a HALT already present is left as it was and not
-    recorded). Recording never raises.
+    change the sentinel. Recording never raises.
 
     HALT is created before HALT-AFTER is removed so that if this process is
     interrupted mid-way the project is still in a stopped state (both HALT and
     HALT-AFTER present is safe — the wake script will halt on HALT).
 
     Args:
-        project_root: Filesystem path to the project root.
+        project_root: Filesystem path to the scope root.
         event:        The canonical event token (e.g. 'rc', 'coder').  Used
-                      only to compose the audit entry — drain must already have
-                      been verified by the caller.
+                      only to compose the HALT body and the audit entry —
+                      drain must already have been verified by the caller.
+
+    Returns:
+        True when this call created the HALT (and so removed HALT-AFTER and
+        appended the audit entry); False when a HALT was already in place
+        and nothing was changed.
 
     Raises:
         OSError: if the HALT file cannot be created or HALT-AFTER cannot be
@@ -187,29 +200,32 @@ def promote(project_root: "str | pathlib.Path", event: str) -> None:
 
     timestamp = _utc_now_iso()
 
-    # Step 1 — create HALT with its provenance body. Exclusive create: a
-    # HALT that is already there (an operator's, or CM's) is never
-    # overwritten, even one that appears between a check and the write.
+    # Step 1 — create HALT with its provenance body. Exclusive create: the
+    # one call that wins it is the one that promotes.
     body = _build_halt_body(project_root, pathlib.Path(kanban_root), event, timestamp)
     try:
         with halt_path.open("x", encoding="utf-8") as fh:
             fh.write(body)
     except FileExistsError:
-        logger.info("promote: %s already present; left as it was", halt_path)
-    else:
-        logger.info("promote: created %s", halt_path)
-        record_sentinel_write(kanban_root, halt_path, "promote")
+        logger.info(
+            "promote: %s already present; left as it was, and HALT-AFTER kept so it promotes once that HALT is cleared",
+            halt_path,
+        )
+        return False
+    logger.info("promote: created %s", halt_path)
+    record_sentinel_write(kanban_root, halt_path, "promote")
 
     # Step 2 — remove HALT-AFTER
-    if halt_after_path.exists():
+    try:
         halt_after_path.unlink()
-        logger.info("promote: removed %s", halt_after_path)
-        record_sentinel_write(kanban_root, halt_after_path, "promote")
-    else:
+    except FileNotFoundError:
         logger.warning(
             "promote: HALT-AFTER not found at %s; continuing with audit entry",
             halt_after_path,
         )
+    else:
+        logger.info("promote: removed %s", halt_after_path)
+        record_sentinel_write(kanban_root, halt_after_path, "promote")
 
     # Step 3 — append audit entry to release-state.md
     entry = _build_audit_entry(event, timestamp)
@@ -231,3 +247,13 @@ def promote(project_root: "str | pathlib.Path", event: str) -> None:
         project_root,
         timestamp,
     )
+    return True
+
+
+def promote(project_root: str | pathlib.Path, event: str) -> None:
+    """Promote a HALT-AFTER sentinel to HALT and write an audit entry.
+
+    :func:`promote_unless_halted` without its answer: a HALT already in
+    place is left as it is, with HALT-AFTER kept and no audit entry.
+    """
+    promote_unless_halted(project_root, event)

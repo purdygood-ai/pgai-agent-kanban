@@ -184,3 +184,109 @@ ENGINE_UNAVAILABLE_OTHER_TESTS_PASSED_OUTPUT = (
     "Cold-build lane wall-clock runtime: 4s\n"
     "Cold-build lane PASSED\n"
 )
+
+# Exit 0: every (engine, flavor) pair built and every other cold test passed.
+ALL_PAIRS_BUILT_PAIRS = ("docker/debian", "podman/debian", "docker/rocky9", "podman/rocky9")
+ALL_PAIRS_BUILT_OUTPUT = (
+    _SESSION_HEADER
+    + "tests/cold/test_docker_cold_build.py "
+    + "".join(
+        f"\n[cold-build] [{pair.split('/')[0]}] [{pair.split('/')[1]}] Image built successfully: "
+        f"pgai-kanban-cold:{pair.replace('/', '-')}\n..."
+        for pair in ALL_PAIRS_BUILT_PAIRS
+    )
+    + "\n======================== 104 passed in 790.40s =========================\n"
+    "Cold-build lane wall-clock runtime: 791s\n"
+    "Cold-build lane PASSED\n"
+)
+
+# Exit 1: rocky9 failed to build under podman (the structured step line in
+# the build test's failure); every other pair built and no other test failed.
+ONE_PAIR_FAILED_ENGINE = "podman"
+ONE_PAIR_FAILED_FLAVOR = "rocky9"
+ONE_PAIR_FAILED_STEP = "RUN dnf install -y tmux"
+ONE_PAIR_FAILED_OUTPUT = (
+    _SESSION_HEADER + "tests/cold/test_docker_cold_build.py "
+    "\n[cold-build] [docker] [debian] Image built successfully: pgai-kanban-cold:docker-debian\n..."
+    "\n[cold-build] [podman] [debian] Image built successfully: pgai-kanban-cold:podman-debian\n..."
+    "\n[cold-build] [docker] [rocky9] Image built successfully: pgai-kanban-cold:docker-rocky9\n..."
+    "\n[cold-build] [podman] [rocky9] Building (--no-cache --pull) from /repo/docker/rocky9/Dockerfile ...\nFEE\n"
+    "=================================== FAILURES ===================================\n"
+    "_______ test_image_builds_without_error[podman-rocky9] _______\n"
+    f"E       Failed: podman build of docker/rocky9/Dockerfile failed (exit 1) at step: {ONE_PAIR_FAILED_STEP}; "
+    "base-image reachability was confirmed for every FROM in this Dockerfile before the build started, so "
+    "this is a Dockerfile defect, not an environmental gap — see build output above\n"
+    "=========================== short test summary info ============================\n"
+    "FAILED tests/cold/test_docker_cold_build.py::test_image_builds_without_error[podman-rocky9]"
+    " - Failed: podman build of docker/rocky9/Dockerfile failed (exit 1) at step: RUN...\n"
+    "ERROR tests/cold/test_docker_cold_build.py::test_tmux_version_meets_floor_in_built_image[podman-rocky9]"
+    " - Failed: podman build of docker/rocky9/Dockerfile failed (exit 1) at step: RUN...\n"
+    "ERROR tests/cold/test_docker_cold_build.py::test_entrypoint_present_in_built_image[podman-rocky9]"
+    " - Failed: podman build of docker/rocky9/Dockerfile failed (exit 1) at step: RUN...\n"
+    "=================== 1 failed, 101 passed, 2 errors in 802.66s ==================\n" + _LANE_FAILED_TRAILER
+)
+
+# Exit 0: docker/debian built; rocky9's base-image registry was unreachable
+# under docker, so that pair narrate-skipped; every other cold test passed.
+REGISTRY_UNREACHABLE_SKIP_REASON = (
+    "rocky9 base-image reachability probe failed under docker: `docker pull rockylinux:9` did not "
+    "succeed (Error response from daemon: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup "
+    "registry-1.docker.io: no such host); treating this as an environmental network gap rather than a "
+    "Dockerfile defect"
+)
+REGISTRY_UNREACHABLE_OUTPUT = (
+    _SESSION_HEADER.replace("collected 104 items", "collected 52 items")
+    + "tests/cold/test_docker_cold_build.py "
+    "\n[cold-build] [docker] [debian] Image built successfully: pgai-kanban-cold:docker-debian\n..."
+    f"\n[cold-build] SKIP — {REGISTRY_UNREACHABLE_SKIP_REASON}\nsss\n"
+    "================== 49 passed, 3 skipped in 402.17s ===================\n"
+    "Cold-build lane wall-clock runtime: 403s\n"
+    "Cold-build lane PASSED\n"
+)
+
+# The cold-build module's own check that an unreachable base image skips
+# (test_unreachable_base_image_skips_naming_the_probe, flavor
+# "synthetic-unreachable-base"), run once under docker and once under
+# podman. It captures its narrated "[cold-build] SKIP" line, so all it
+# leaves in the lane's output is one passing progress character per engine;
+# tests/unit/test_cold_lane_output_evidence.py checks that on real pytest
+# output from the real test's source.
+SELF_TEST_UNREACHABLE_BASE_PROGRESS = ".."
+
+
+def _declared_pairs_with_self_test(built_pairs: tuple, skip_reasons: tuple, passed: int, skipped: int) -> str:
+    """Lane output for a run in which every pair in *built_pairs* built, a
+    declared pair was narrate-skipped for each of *skip_reasons*, and the
+    unreachable-base self-test ran under both engines; exit 0."""
+    built = "".join(
+        f"\n[cold-build] [{pair.split('/')[0]}] [{pair.split('/')[1]}] Image built successfully: "
+        f"pgai-kanban-cold:{pair.replace('/', '-')}\n..."
+        for pair in built_pairs
+    )
+    skips = "".join(f"\n[cold-build] SKIP — {reason}\nsss" for reason in skip_reasons)
+    counts = f"{passed} passed" + (f", {skipped} skipped" if skipped else "")
+    return (
+        _SESSION_HEADER
+        + "tests/cold/test_docker_cold_build.py "
+        + built
+        + skips
+        + "\n"
+        + SELF_TEST_UNREACHABLE_BASE_PROGRESS
+        + f"\n======================== {counts} in 795.12s =========================\n"
+        "Cold-build lane wall-clock runtime: 796s\n"
+        "Cold-build lane PASSED\n"
+    )
+
+
+# Exit 0: every declared (engine, flavor) pair built, and the
+# unreachable-base self-test passed under docker and podman.
+ALL_PAIRS_BUILT_WITH_SELF_TEST_OUTPUT = _declared_pairs_with_self_test(ALL_PAIRS_BUILT_PAIRS, (), 104, 0)
+
+# Exit 0: the same run, except rocky9's base-image registry was unreachable
+# under docker, so that declared pair narrate-skipped.
+ONE_DECLARED_PAIR_SKIPPED_WITH_SELF_TEST_OUTPUT = _declared_pairs_with_self_test(
+    tuple(pair for pair in ALL_PAIRS_BUILT_PAIRS if pair != "docker/rocky9"),
+    (REGISTRY_UNREACHABLE_SKIP_REASON,),
+    101,
+    3,
+)

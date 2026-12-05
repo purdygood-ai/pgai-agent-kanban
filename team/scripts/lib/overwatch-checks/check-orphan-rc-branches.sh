@@ -20,16 +20,29 @@
 # Proof before deletion: releases squash the RC onto main, so the RC tip is
 # never an ancestor of main and `git branch -d` always refuses. Instead the
 # branch's work is proven released through the tag: the RC tip's tree equals
-# the tagged commit's tree, or the RC tip is an ancestor of the tag. Only a
-# proven branch is deleted, with `git branch -D`.
+# the tagged commit's tree, or the RC tip is an ancestor of the tag. The
+# proof is made against one commit, read from the branch once, and only that
+# commit is deleted: under the repo lock the branch is removed with
+# `git update-ref -d refs/heads/<branch> <proven commit>`, which deletes the
+# ref only while it still points at the proven commit. A branch whose tip
+# moved after the proof is kept, the move is logged, and the next sweep
+# proves the new tip afresh. A branch checked out in a worktree is never
+# deleted (its delete fails, as `git branch -D` would).
 #
 # Corrective action (per proven branch):
 #   1. Touch HALT via overwatch_halt_first_fix before any mutation.
-#   2. Delete the local branch (git branch -D).
+#   2. Delete the local branch at its proven commit (git update-ref -d).
 #   3. Delete the branch on the project's remote (pp_git_remote_name) only
 #      when the shared push decision (pp_push_decision) answers "push"; with
 #      push_to_remote = false, or an unresolved project, no remote is
-#      contacted and the skip is logged.
+#      contacted and the skip is logged. The remote delete is leased on the
+#      proven commit (git push --force-with-lease=refs/heads/<branch>:<proven>
+#      <remote> :refs/heads/<branch>), so the remote refuses it unless its
+#      branch still points at that commit. A refused lease keeps the remote
+#      branch: the sweep output and the action log say "kept" with the proven
+#      commit and the remote tip (read with git ls-remote), and one
+#      operator-inbox entry names the branch (written once; the local branch
+#      is already gone, so no later sweep reaches it again).
 #   4. Log each step via overwatch_log_action.
 #
 # A branch that cannot be proven released, or whose proven delete fails,
@@ -62,8 +75,8 @@
 #   $KANBAN_ROOT/projects/$OVERWATCH_PROJECT/PROJECT.cfg (legacy fallback)
 # or falls back to $PGAI_DEV_TREE_PATH if set.
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
 #
 # Usage:
@@ -73,7 +86,7 @@
 #   0 — completed successfully (no orphan branches, or branches deleted without error)
 #   1 — internal error (missing dependencies, unreadable state dir, etc.)
 #
-# --dry-run: scans and logs findings but does NOT delete branches or push to origin.
+# --dry-run: scans and logs findings but does NOT delete branches or contact a remote.
 
 # This file's directory, and the lib directory above it, as absolute paths
 # resolved once at load: no function depends on the caller's current
@@ -127,6 +140,11 @@ _corb_resolve_env() {
     return 0
 }
 
+# operator_inbox_notice: the one operator-inbox entry a remote branch kept
+# by its lease gets (inbox module, write_entry --once).
+# shellcheck source=../operator_inbox_notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../operator_inbox_notice.sh"
+
 # release_state_value reads Active RC through the one release-state reader.
 # shellcheck source=../cm/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../cm/common.sh"
@@ -169,18 +187,148 @@ _corb_list_local_rc_branches() {
 }
 
 # ---------------------------------------------------------------------------
-# _corb_release_proven <dev_tree> <branch> <tag>
-# Returns 0 when <branch>'s work is on the release <tag>: the branch tip's
-# tree is the tagged commit's tree (a squash release), or the tip is an
-# ancestor of the tag (a merge release). Returns 1 otherwise.
+# _corb_branch_tip <dev_tree> <branch>
+# Echo the full commit SHA <branch> points at; empty (and return 1) when
+# the branch does not exist.
+# ---------------------------------------------------------------------------
+_corb_branch_tip() {
+    git -C "$1" rev-parse --verify --quiet "refs/heads/$2^{commit}" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# _corb_release_proven <dev_tree> <commit> <tag>
+# Returns 0 when <commit>'s work is on the release <tag>: the commit's tree
+# is the tagged commit's tree (a squash release), or the commit is an
+# ancestor of the tag (a merge release). Returns 1 otherwise. The caller
+# passes the branch tip it read, so the proof names one commit and the
+# delete can be pinned to it.
 # ---------------------------------------------------------------------------
 _corb_release_proven() {
-    local dev_tree="$1" branch="$2" tag="$3"
-    local branch_tree tag_tree
-    branch_tree="$(git -C "${dev_tree}" rev-parse --verify --quiet "refs/heads/${branch}^{tree}" 2>/dev/null)" || return 1
+    local dev_tree="$1" commit="$2" tag="$3"
+    local commit_tree tag_tree
+    [[ -n "${commit}" ]] || return 1
+    commit_tree="$(git -C "${dev_tree}" rev-parse --verify --quiet "${commit}^{tree}" 2>/dev/null)" || return 1
     tag_tree="$(git -C "${dev_tree}" rev-parse --verify --quiet "refs/tags/${tag}^{tree}" 2>/dev/null)" || return 1
-    [[ -n "${branch_tree}" && "${branch_tree}" == "${tag_tree}" ]] && return 0
-    git -C "${dev_tree}" merge-base --is-ancestor "refs/heads/${branch}" "refs/tags/${tag}" 2>/dev/null
+    [[ -n "${commit_tree}" && "${commit_tree}" == "${tag_tree}" ]] && return 0
+    git -C "${dev_tree}" merge-base --is-ancestor "${commit}" "refs/tags/${tag}" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# _corb_checked_out_at <dev_tree> <branch>
+# Echo the path of the worktree that has <branch> checked out, and return
+# 0; return 1 when no worktree has it checked out.
+# ---------------------------------------------------------------------------
+_corb_checked_out_at() {
+    local dev_tree="$1" branch="$2" line wt_path=""
+    while IFS= read -r line; do
+        case "${line}" in
+            "worktree "*) wt_path="${line#worktree }" ;;
+            "branch refs/heads/${branch}")
+                printf '%s\n' "${wt_path}"
+                return 0
+                ;;
+        esac
+    done < <(git -C "${dev_tree}" worktree list --porcelain 2>/dev/null)
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _corb_keep_moved_branch <branch> <proven> <current> <tag>
+# Narrate and log that <branch> is kept because its tip is no longer the
+# <proven> commit (it is <current>, or empty when the branch is gone).
+# Sets _CORB_TIP_MOVED=1.
+# ---------------------------------------------------------------------------
+_corb_keep_moved_branch() {
+    local branch="$1" proven="$2" current="$3" tag="$4"
+    local now="${current:-nothing (the branch no longer exists)}"
+    _CORB_TIP_MOVED=1
+    if ! declare -F pgai_emit_error_contract >/dev/null 2>&1 && [[ -f "${_CORB_LIB_DIR}/error_contract.sh" ]]; then
+        # shellcheck source=../error_contract.sh
+        source "${_CORB_LIB_DIR}/error_contract.sh"
+    fi
+    # CONVERT: a report, not a stop -- the branch is kept exactly as found
+    # and the next sweep proves its new tip.
+    # CENSUS-ANCHOR: orphan-rc-branches-tip-moved-01
+    if declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+        pgai_emit_error_contract "overwatch.orphan_rc_branch_tip_moved" \
+            "orphan RC branch ${branch} was kept, not deleted: its tip moved from ${proven} to ${now} after it was proven released on ${tag}; the next sweep checks the new tip." \
+            "git -C $(printf '%q' "${_CORB_DEV_TREE}") for-each-ref $(printf '%q' "refs/heads/${branch}")" "${OVERWATCH_PROJECT:-}" || true
+    else
+        echo "check-orphan-rc-branches: ${branch} kept: its tip moved from ${proven} to ${now} after it was proven released on ${tag}" >&2
+    fi
+    overwatch_log_action \
+        "check-orphan-rc-branches" \
+        "${branch}" \
+        "local-branch-kept-tip-moved" \
+        "none" \
+        "Orphan RC branch ${branch} kept: its tip moved from ${proven} to ${now} after it was proven released on ${tag}; only the proven commit is ever deleted, and the next sweep checks the new tip" \
+    || true
+}
+
+# ---------------------------------------------------------------------------
+# _corb_remote_tip <dev_tree> <remote> <branch>
+# Echo the full commit SHA refs/heads/<branch> points at on <remote> (read
+# with git ls-remote), or nothing when the remote has no such branch.
+# Returns 1 when the remote could not be read.
+# ---------------------------------------------------------------------------
+_corb_remote_tip() {
+    local dev_tree="$1" remote="$2" branch="$3"
+    local listing sha ref
+    listing="$(git -C "${dev_tree}" ls-remote "${remote}" "refs/heads/${branch}" 2>/dev/null)" || return 1
+    while IFS=$' \t' read -r sha ref; do
+        if [[ "${ref}" == "refs/heads/${branch}" ]]; then
+            printf '%s\n' "${sha}"
+            return 0
+        fi
+    done <<< "${listing}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _corb_keep_remote_branch <branch> <remote> <proven> <remote_tip> <tag> <version>
+# Narrate and log that <remote>/<branch> is kept because the remote refused
+# the delete leased on the <proven> commit: the remote branch points at
+# <remote_tip> (or a tip that could not be read). Writes one operator-inbox
+# entry naming the branch (write_entry --once, so a repeat leaves the one
+# open entry) and names the entry, or why none was written, in the output
+# and the action log.
+# ---------------------------------------------------------------------------
+_corb_keep_remote_branch() {
+    local branch="$1" remote="$2" proven="$3" remote_tip="$4" tag="$5" version="$6"
+    local dev_tree="${_CORB_DEV_TREE}" project="${OVERWATCH_PROJECT:-}"
+    local root="${KANBAN_ROOT:-}"
+    local question meanwhile how_to_answer entry inbox_note
+    if ! declare -F pgai_emit_error_contract >/dev/null 2>&1 && [[ -f "${_CORB_LIB_DIR}/error_contract.sh" ]]; then
+        # shellcheck source=../error_contract.sh
+        source "${_CORB_LIB_DIR}/error_contract.sh"
+    fi
+
+    question="OVERWATCH kept the remote branch ${remote}/${branch}: its tip is not the commit proven released on ${tag}, so the later work on it may be wanted. Keep it, or delete it?"
+    meanwhile="OVERWATCH deleted the local branch ${branch} at its proven commit ${proven}. The remote delete was leased on that commit and the remote refused it: ${remote}/${branch} points at ${remote_tip}. The remote branch is left exactly as found, and OVERWATCH does not touch it again."
+    how_to_answer="See the later work: git -C $(printf '%q' "${dev_tree}") fetch $(printf '%q' "${remote}") $(printf '%q' "refs/heads/${branch}") && git -C $(printf '%q' "${dev_tree}") log --oneline $(printf '%q' "${proven}")..FETCH_HEAD. To keep it, leave the branch. To discard it: git -C $(printf '%q' "${dev_tree}") push $(printf '%q' "${remote}") --delete $(printf '%q' "${branch}"). Close this entry with \`$(printf '%q' "${root}/scripts/inbox.sh") --project $(printf '%q' "${project}") close --id\` and the entry ID."
+    if entry="$(operator_inbox_notice "${root}" "${project}" "rc:${version}" \
+        "${question}" "${meanwhile}" "${how_to_answer}")"; then
+        inbox_note="operator inbox ${entry} names it"
+    else
+        inbox_note="no operator-inbox entry: ${entry}"
+    fi
+
+    # CONVERT: a report, not a stop -- the remote branch is kept exactly as
+    # found and the local delete already done stands.
+    # CENSUS-ANCHOR: orphan-rc-branches-remote-kept-01
+    if declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+        pgai_emit_error_contract "overwatch.orphan_rc_remote_branch_kept" \
+            "remote branch ${remote}/${branch} was kept, not deleted: the delete was leased on ${proven}, the commit proven released on ${tag}, and the remote branch points at ${remote_tip}." \
+            "git -C $(printf '%q' "${dev_tree}") ls-remote $(printf '%q' "${remote}") $(printf '%q' "refs/heads/${branch}")" "${project}" || true
+    fi
+    echo "check-orphan-rc-branches: remote branch kept: ${remote}/${branch} is at ${remote_tip}, not the proven commit ${proven}; ${inbox_note}" >&2
+    overwatch_log_action \
+        "check-orphan-rc-branches" \
+        "${branch}" \
+        "remote-branch-kept-tip-differs" \
+        "none" \
+        "Remote branch ${remote}/${branch} kept: the delete was leased on the proven commit ${proven} and the remote tip is ${remote_tip}; ${inbox_note}" \
+    || true
 }
 
 # ---------------------------------------------------------------------------
@@ -307,17 +455,26 @@ _corb_report_unresolved() {
 # branch. Reads from environment:
 #   _CORB_BRANCH_NAME — the <prefix>rc/vX.Y.Z branch name
 #   _CORB_VERSION     — the version string vX.Y.Z
+#   _CORB_TAG         — the release tag the branch was proven on
+#   _CORB_PROVEN_TIP  — the full SHA of the commit that was proven released
 #   _CORB_PUSH        — "push" when the shared push decision allows the
 #                       remote delete; anything else skips it
 #   _CORB_REMOTE      — the project's remote name
 #
 # Actions:
-#   1. Delete the local branch: git branch -D <branch> (its work is proven
-#      on the release tag; a squash release never makes it an ancestor of
-#      main, so -d would always refuse)
-#   2. Delete the branch on the remote, only when _CORB_PUSH is "push" and
-#      the local delete succeeded
-#   3. Log each action via overwatch_log_action
+#   1. Under the lock, re-read the branch tip: when it is no longer
+#      _CORB_PROVEN_TIP the branch is kept, the move is logged, and
+#      _CORB_TIP_MOVED is set to 1 (return 0: nothing failed)
+#   2. Delete the local branch at the proven commit only:
+#      git update-ref -d refs/heads/<branch> <proven> (its work is proven on
+#      the release tag; a squash release never makes it an ancestor of main,
+#      so `git branch -d` would always refuse). A branch checked out in a
+#      worktree is not deleted
+#   3. Delete the branch on the remote, only when _CORB_PUSH is "push" and
+#      the local delete succeeded, leased on the proven commit; a refused
+#      lease whose remote tip differs keeps the remote branch, says so with
+#      both commits, and writes one operator-inbox entry
+#   4. Log each action via overwatch_log_action
 # Sets _CORB_DELETE_ERROR to git's message when the local delete fails.
 # ---------------------------------------------------------------------------
 _corb_do_delete_branch() {
@@ -325,21 +482,54 @@ _corb_do_delete_branch() {
     local version="${_CORB_VERSION}"
     local dev_tree="${_CORB_DEV_TREE}"
     local remote="${_CORB_REMOTE:-}"
+    local tag="${_CORB_TAG:-${version}}"
+    local proven="${_CORB_PROVEN_TIP:-}"
+    local current="" checked_out=""
     _CORB_DELETE_ERROR=""
+    _CORB_TIP_MOVED=0
 
-    # Step 1: Delete local branch
-    echo "check-orphan-rc-branches: deleting local branch ${branch}" >&2
-    local local_del_output
-    if local_del_output="$(git -C "${dev_tree}" branch -D "${branch}" 2>&1)"; then
-        echo "check-orphan-rc-branches: local branch deleted: ${branch}" >&2
-        overwatch_log_action \
-            "check-orphan-rc-branches" \
-            "${branch}" \
-            "local-branch-deleted" \
-            "none" \
-            "Orphan RC branch deleted locally: release tag for ${version} exists; branch ${branch} removed" \
-        || true
+    if [[ -z "${proven}" ]]; then
+        _CORB_DELETE_ERROR="no proven commit was recorded for ${branch}, so there is nothing safe to delete"
+        echo "check-orphan-rc-branches: ${branch}: ${_CORB_DELETE_ERROR}" >&2
+        return 1
+    fi
+
+    # Step 1: the tip must still be the commit the proof named.
+    current="$(_corb_branch_tip "${dev_tree}" "${branch}")" || current=""
+    if [[ "${current}" != "${proven}" ]]; then
+        _corb_keep_moved_branch "${branch}" "${proven}" "${current}" "${tag}"
+        return 0
+    fi
+
+    # Step 2: Delete the local branch at the proven commit only.
+    local local_del_output=""
+    if checked_out="$(_corb_checked_out_at "${dev_tree}" "${branch}")"; then
+        local_del_output="branch ${branch} is checked out at ${checked_out}; it is not deleted"
     else
+        echo "check-orphan-rc-branches: deleting local branch ${branch} at ${proven}" >&2
+        if local_del_output="$(git -C "${dev_tree}" update-ref -d "refs/heads/${branch}" "${proven}" 2>&1)"; then
+            # What `git branch -D` also removes: the branch's own config section.
+            git -C "${dev_tree}" config --remove-section "branch.${branch}" >/dev/null 2>&1 || true
+            echo "check-orphan-rc-branches: local branch deleted: ${branch} (was ${proven})" >&2
+            overwatch_log_action \
+                "check-orphan-rc-branches" \
+                "${branch}" \
+                "local-branch-deleted" \
+                "none" \
+                "Orphan RC branch deleted locally: release tag ${tag} holds its work; branch ${branch} removed at its proven tip ${proven}" \
+            || true
+            local_del_output=""
+        else
+            # A commit that landed after the re-read makes the delete refuse.
+            current="$(_corb_branch_tip "${dev_tree}" "${branch}")" || current=""
+            if [[ "${current}" != "${proven}" ]]; then
+                _corb_keep_moved_branch "${branch}" "${proven}" "${current}" "${tag}"
+                return 0
+            fi
+            [[ -n "${local_del_output}" ]] || local_del_output="git update-ref -d failed"
+        fi
+    fi
+    if [[ -n "${local_del_output}" ]]; then
         echo "check-orphan-rc-branches: local branch delete failed for ${branch}: ${local_del_output}" >&2
         overwatch_log_action \
             "check-orphan-rc-branches" \
@@ -353,7 +543,7 @@ _corb_do_delete_branch() {
         return 1
     fi
 
-    # Step 2: Delete the remote branch (only if local delete succeeded, and
+    # Step 3: Delete the remote branch (only if local delete succeeded, and
     # only for a project whose push decision is "push").
     if [[ "${_CORB_PUSH:-}" != "push" || -z "${remote}" ]]; then
         echo "check-orphan-rc-branches: push_to_remote is not in effect for this project; ${remote:-the remote} not contacted" >&2
@@ -366,30 +556,57 @@ _corb_do_delete_branch() {
         || true
         return 0
     fi
-    echo "check-orphan-rc-branches: deleting remote branch ${remote}/${branch}" >&2
-    local remote_del_output
-    if remote_del_output="$(git -C "${dev_tree}" push "${remote}" --delete "${branch}" 2>&1)"; then
-        echo "check-orphan-rc-branches: remote branch deleted: ${remote}/${branch}" >&2
+    # Leased on the proven commit: the remote deletes its branch only while
+    # it still points there, so a commit another clone pushed is never lost.
+    echo "check-orphan-rc-branches: deleting remote branch ${remote}/${branch} at ${proven}" >&2
+    local remote_del_output remote_tip=""
+    if remote_del_output="$(git -C "${dev_tree}" push "--force-with-lease=refs/heads/${branch}:${proven}" \
+        "${remote}" ":refs/heads/${branch}" 2>&1)"; then
+        echo "check-orphan-rc-branches: remote branch deleted: ${remote}/${branch} (was ${proven})" >&2
         overwatch_log_action \
             "check-orphan-rc-branches" \
             "${branch}" \
             "remote-branch-deleted" \
             "none" \
-            "Orphan RC branch deleted from ${remote}: git push ${remote} --delete ${branch}" \
+            "Orphan RC branch deleted from ${remote} at its proven tip ${proven}: git push --force-with-lease=refs/heads/${branch}:${proven} ${remote} :refs/heads/${branch}" \
         || true
-    else
-        echo "check-orphan-rc-branches: remote branch delete failed for ${remote}/${branch}: ${remote_del_output}" >&2
-        overwatch_log_action \
-            "check-orphan-rc-branches" \
-            "${branch}" \
-            "remote-branch-delete-failed" \
-            "none" \
-            "Failed to delete remote branch ${remote}/${branch}: ${remote_del_output}" \
-        || true
-        # Local delete already succeeded; log warning but return 0 so the local
-        # deletion is counted as a success — partial success is better than none.
-        echo "check-orphan-rc-branches: WARNING: local branch ${branch} deleted but remote delete failed" >&2
+        return 0
     fi
+
+    # Refused: a remote branch at another commit is kept; one that is gone
+    # needs nothing; anything else is a failed delete, as before.
+    if remote_tip="$(_corb_remote_tip "${dev_tree}" "${remote}" "${branch}")"; then
+        if [[ -z "${remote_tip}" ]]; then
+            echo "check-orphan-rc-branches: remote branch ${remote}/${branch} does not exist; nothing to delete" >&2
+            overwatch_log_action \
+                "check-orphan-rc-branches" \
+                "${branch}" \
+                "remote-branch-absent" \
+                "none" \
+                "Remote delete of ${branch} not needed: ${remote} has no branch ${branch}" \
+            || true
+            return 0
+        fi
+        if [[ "${remote_tip}" != "${proven}" ]]; then
+            _corb_keep_remote_branch "${branch}" "${remote}" "${proven}" "${remote_tip}" "${tag}" "${version}"
+            return 0
+        fi
+    elif [[ "${remote_del_output}" == *"stale info"* ]]; then
+        _corb_keep_remote_branch "${branch}" "${remote}" "${proven}" \
+            "a commit other than the proven one (its tip could not be read)" "${tag}" "${version}"
+        return 0
+    fi
+    echo "check-orphan-rc-branches: remote branch delete failed for ${remote}/${branch}: ${remote_del_output}" >&2
+    overwatch_log_action \
+        "check-orphan-rc-branches" \
+        "${branch}" \
+        "remote-branch-delete-failed" \
+        "none" \
+        "Failed to delete remote branch ${remote}/${branch}: ${remote_del_output}" \
+    || true
+    # Local delete already succeeded; log warning but return 0 so the local
+    # deletion is counted as a success — partial success is better than none.
+    echo "check-orphan-rc-branches: WARNING: local branch ${branch} deleted but remote delete failed" >&2
 
     return 0
 }
@@ -527,7 +744,15 @@ overwatch_check_orphan_rc_branches() {
             continue
         fi
 
-        if ! _corb_release_proven "${_CORB_DEV_TREE}" "${branch}" "${prefixed_tag_for_log}"; then
+        # The proof and the delete name one commit: the tip read here.
+        local proven_tip
+        proven_tip="$(_corb_branch_tip "${_CORB_DEV_TREE}" "${branch}")" || proven_tip=""
+        if [[ -z "${proven_tip}" ]]; then
+            echo "check-orphan-rc-branches: ${branch} no longer exists; nothing to do" >&2
+            continue
+        fi
+
+        if ! _corb_release_proven "${_CORB_DEV_TREE}" "${proven_tip}" "${prefixed_tag_for_log}"; then
             local unproven_reason="its tip's tree differs from ${prefixed_tag_for_log} and it is not an ancestor of the tag, so its work cannot be proven released"
             if (( dry_run == 1 )); then
                 echo "check-orphan-rc-branches: [dry-run] would report ${branch}: ${unproven_reason}" >&2
@@ -552,15 +777,18 @@ overwatch_check_orphan_rc_branches() {
         # Live mode: delete branch via overwatch_halt_first_fix
         export _CORB_BRANCH_NAME="${branch}"
         export _CORB_VERSION="${version}"
+        export _CORB_TAG="${prefixed_tag_for_log}"
+        export _CORB_PROVEN_TIP="${proven_tip}"
         export _CORB_DEV_TREE="${_CORB_DEV_TREE}"
         export _CORB_PUSH="${push_decision}"
         export _CORB_REMOTE="${remote}"
         _CORB_DELETE_ERROR=""
+        _CORB_TIP_MOVED=0
 
         local fix_exit=0
         overwatch_halt_first_fix _corb_do_delete_branch || fix_exit=$?
 
-        unset _CORB_BRANCH_NAME _CORB_VERSION _CORB_PUSH _CORB_REMOTE
+        unset _CORB_BRANCH_NAME _CORB_VERSION _CORB_TAG _CORB_PROVEN_TIP _CORB_PUSH _CORB_REMOTE
 
         if (( fix_exit == 3 )); then
             echo "check-orphan-rc-branches: HALT_OVERWATCH guard tripped; aborting" >&2
@@ -575,6 +803,8 @@ overwatch_check_orphan_rc_branches() {
             echo "check-orphan-rc-branches: delete failed for ${branch} (exit ${fix_exit})" >&2
             _corb_report_unresolved "${project_root}" "${_CORB_DEV_TREE}" "${branch}" "${prefixed_tag_for_log}" \
                 "deleting it failed: ${_CORB_DELETE_ERROR:-exit ${fix_exit}}"
+            continue
+        elif [[ "${_CORB_TIP_MOVED:-0}" == "1" ]]; then
             continue
         fi
 

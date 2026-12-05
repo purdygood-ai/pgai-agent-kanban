@@ -44,8 +44,17 @@
 # wake/harness.sh carries its own self-contained copies of these three
 # functions and sources neither this file nor wake_driver.sh.
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_WD_TASK_SETUP_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WD_TASK_SETUP_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WD_TASK_SETUP_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WD_TASK_SETUP_LIB_DIR}/path_builtins.sh"
+path_dirname_into _WD_TASK_SETUP_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=md_field.sh
-declare -F read_md_field >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/md_field.sh"
+declare -F read_md_field >/dev/null || source "${_WD_TASK_SETUP_LIB_DIR}/md_field.sh"
+unset _WD_TASK_SETUP_LIB_DIR
 
 # ---------------------------------------------------------------------------
 # setup_project_directories <task_log_dir> <task_artifact_dir>

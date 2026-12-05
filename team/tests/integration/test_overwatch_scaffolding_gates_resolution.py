@@ -55,12 +55,10 @@ import pytest
 
 from pgai_agent_kanban.overwatch.resolution_stage import DECLINED, EXECUTED, run_resolution_stage
 from tests.fixtures.binary_guard import require_binary
-from tests.fixtures.section_reader_modules import copy_section_reader_modules
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _CREATE_PROJECT_SCRIPT = _TEAM_DIR / "scripts" / "create-project.sh"
 _MIGRATION_SCRIPT = _TEAM_DIR / "scripts" / "migrations" / "migrate_v2.22.5_to_v2.23.0.sh"
-_KANBAN_PY_CM_DIR = _TEAM_DIR / "pgai_agent_kanban" / "cm"
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +112,7 @@ def _build_minimal_kanban_root(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def _install_operator_verb_scripts(kanban_root: pathlib.Path) -> None:
-    """Copy scripts/ and pgai_agent_kanban/cm/*.py into *kanban_root* — the
+    """Copy scripts/ and the whole pgai_agent_kanban package into *kanban_root* — the
     live-install layout the Lane A drill's subprocess calls (unwind-rc.sh,
     cancel-rc.sh) resolve against. create-project.sh itself does not need
     or write these; they are added here only so a subsequent
@@ -122,11 +120,11 @@ def _install_operator_verb_scripts(kanban_root: pathlib.Path) -> None:
     actually execute the drill."""
     import shutil
 
-    cm_py_dir = kanban_root / "pgai_agent_kanban" / "cm"
-    cm_py_dir.mkdir(parents=True, exist_ok=True)
-    for py_file in _KANBAN_PY_CM_DIR.glob("*.py"):
-        (cm_py_dir / py_file.name).write_text(py_file.read_text(encoding="utf-8"), encoding="utf-8")
-    copy_section_reader_modules(cm_py_dir.parent)
+    shutil.copytree(
+        _TEAM_DIR / "pgai_agent_kanban",
+        kanban_root / "pgai_agent_kanban",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     shutil.copytree(_TEAM_DIR / "scripts", kanban_root / "scripts")
 
 
@@ -267,9 +265,7 @@ def _attach_fix_rewrite(kanban_root: pathlib.Path, project_name: str, bug_id: st
     rewrite — through the REAL shipped CLI
     (team/scripts/overwatch-attach-fix-rewrite.sh, invoked from its actual
     dev-tree location so its own-tree-root resolves the full
-    pgai_agent_kanban package; *kanban_root* here only ever carries
-    pgai_agent_kanban/cm/*.py via _install_operator_verb_scripts, not the
-    whole package), as a subprocess — never a direct call to
+    pgai_agent_kanban package), as a subprocess — never a direct call to
     rewrite_bug_fix_section() from this test file, mirroring
     test_overwatch_lane_a_drill.py's own convention. Satisfies
     pgai_agent_kanban.overwatch.resolution_stage._run_lane_a()'s

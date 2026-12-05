@@ -158,8 +158,8 @@ def build_lane(
     """Build a lane for *fixture* under the ship posture *posture*.
 
     *posture* None leaves the ship_posture key out of both config files,
-    which on this push_to_remote = false lane resolves to the default,
-    always.
+    which resolves to matrix (the key has no built-in value) and leaves one
+    operator inbox entry in the lane's project.
     With *writer_notes*, WRITER-authored notes carrying the PENDING-RELEASE
     placeholder are committed on the RC branch, so Step 4e stamps them.
     """

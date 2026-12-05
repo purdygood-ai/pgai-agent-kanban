@@ -269,6 +269,12 @@ _SCRIPTS_DIR = _TEAM_DIR / "scripts"
 #: of the literal or remedy, why). A fragment of None exempts the whole file.
 _SOURCE_TREE_TEXT = (
     (
+        "pgai_agent_kanban/lib/temp_names.py",
+        None,
+        "the temp-name list records each name's creator as a repository path, which the temp-name lint "
+        "compares with the files of the checkout it scans",
+    ),
+    (
         "pgai_agent_kanban/testing/pre_merge.py",
         None,
         "the pre-merge runner runs only in a repository checkout and names the files to commit there",
@@ -320,7 +326,7 @@ _SOURCE_TREE_TEXT = (
     ),
     (
         "scripts/lib/wake_driver_invoke.sh",
-        "(team/scripts/lib/wake_driver_invoke.sh)",
+        "(team/scripts/lib/wake_driver_prompt.sh)",
         "names the source file whose text a developer rewords",
     ),
     (

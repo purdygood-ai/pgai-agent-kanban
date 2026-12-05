@@ -83,8 +83,11 @@ def _operator_env(
 ) -> dict:
     """Build the environment an operator bash script runs under in these tests.
 
-    Sets PGAI_AGENT_KANBAN_ROOT_PATH and PYTHONPATH so the script operates
-    against the caller's temp tree and can resolve python3 -m pgai_agent_kanban.ops.
+    Sets PGAI_AGENT_KANBAN_ROOT_PATH, KANBAN_ROOT and PYTHONPATH so the script
+    operates against the caller's temp tree and can resolve
+    python3 -m pgai_agent_kanban.ops.  Both root names point at the temp tree:
+    an inherited KANBAN_ROOT that differs makes the bootstrap print its
+    mismatch line on stderr ahead of the script's own output.
 
     Args:
         kanban_root: Path to the temporary kanban root (from two_project_root
@@ -97,6 +100,7 @@ def _operator_env(
     """
     base_env = dict(os.environ)
     base_env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
+    base_env["KANBAN_ROOT"] = str(kanban_root)
     # PYTHONPATH must point at the team/ directory so that the scripts can
     # resolve `python3 -m pgai_agent_kanban.ops` (the package lives at
     # team/pgai_agent_kanban/).
@@ -974,6 +978,94 @@ class TestWontdoCommand:
             task_id in result.stdout or "WONT-DO" in result.stdout.upper()
         ), f"Expected task ID or 'WONT-DO' in stdout.\nstdout: {result.stdout}"
 
+    def test_wontdo_note_is_recorded_in_close_note(self, two_project_root: pathlib.Path) -> None:
+        """wontdo.sh --note writes the reason under ## Close Note, right after ## State."""
+        root = two_project_root
+        task_id = "CODER-20260628-T033-wontdo-with-reason"
+        task_dir = _build_task_folder(root, "project-a", task_id, state="BACKLOG")
+
+        result = _run_operator(
+            _WONTDO_SCRIPT,
+            ["--project", "project-a", "--key", task_id, "--note", "superseded by the next ticket"],
+            root,
+        )
+
+        assert result.returncode == 0, f"wontdo.sh exited non-zero.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+        text = (task_dir / "status.md").read_text(encoding="utf-8")
+        assert "## State\nWONT-DO\n\n## Close Note\nsuperseded by the next ticket\n" in text, text
+
+    def test_wontdo_without_note_changes_only_the_state(self, two_project_root: pathlib.Path) -> None:
+        """wontdo.sh with no --note writes no ## Close Note; only ## State changes."""
+        root = two_project_root
+        task_id = "CODER-20260628-T034-wontdo-no-reason"
+        task_dir = _build_task_folder(root, "project-a", task_id, state="BACKLOG")
+        before = (task_dir / "status.md").read_text(encoding="utf-8")
+
+        result = _run_operator(_WONTDO_SCRIPT, ["--project", "project-a", "--key", task_id], root)
+
+        assert result.returncode == 0, f"wontdo.sh exited non-zero.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+        after = (task_dir / "status.md").read_text(encoding="utf-8")
+        assert "## Close Note" not in after, after
+        assert after == before.replace("## State\nBACKLOG\n", "## State\nWONT-DO\n"), after
+
+    def test_wontdo_note_without_value_is_refused(self, two_project_root: pathlib.Path) -> None:
+        """wontdo.sh --note with no text exits 1 and leaves the task untouched."""
+        root = two_project_root
+        task_id = "CODER-20260628-T035-wontdo-empty-note"
+        task_dir = _build_task_folder(root, "project-a", task_id, state="BACKLOG")
+        before = (task_dir / "status.md").read_text(encoding="utf-8")
+
+        result = _run_operator(_WONTDO_SCRIPT, ["--project", "project-a", "--key", task_id, "--note"], root)
+
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "wontdo.note_required" in result.stderr
+        assert (task_dir / "status.md").read_text(encoding="utf-8") == before
+        remedy = re.search(r"^remedy:\s+(.*)$", result.stderr, re.MULTILINE)
+        assert remedy, result.stderr
+        assert remedy.group(1).startswith(
+            f"{root}/scripts/wontdo.sh --project project-a --key {task_id} --note "
+        ), remedy.group(1)
+
+    @pytest.mark.parametrize(
+        ("note_args", "remedy_note"),
+        [(["--note", "x"], "--note x"), ([], "--note 'not planned'")],
+        ids=["with-note", "without-note"],
+    )
+    def test_wontdo_on_a_bug_names_the_close_command_and_changes_nothing(
+        self, two_project_root: pathlib.Path, note_args: list[str], remedy_note: str
+    ) -> None:
+        """wontdo.sh --key <a bug> is refused dual-channel; the remedy is the
+        close.sh --state wont-do command for that bug, the operator's note kept."""
+        root = two_project_root
+        bug = _build_bug_file(root, "project-a", bug_id="BUG-0042", slug="retire-me")
+        before = bug.read_text(encoding="utf-8")
+
+        result = _run_operator(_WONTDO_SCRIPT, ["--project", "project-a", "--key", "BUG-0042", *note_args], root)
+
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "error:   wontdo.not_a_task" in result.stderr, result.stderr
+        assert result.stderr.endswith(
+            f"remedy:  {root}/scripts/close.sh --project project-a --key BUG-0042-retire-me "
+            f"--state wont-do {remedy_note}\n"
+        ), result.stderr
+        assert "failed to mark task" not in result.stderr
+        assert bug.read_text(encoding="utf-8") == before
+
+    def test_wontdo_failure_with_no_refusal_block_still_says_what_failed(self, two_project_root: pathlib.Path) -> None:
+        """A failure that prints no error/message/remedy block of its own ends
+        with the one line naming the task wontdo.sh failed to mark."""
+        root = two_project_root
+        task_id = "CODER-20260628-T041-no-status-file"
+        task_dir = _build_task_folder(root, "project-a", task_id)
+        (task_dir / "status.md").unlink()
+
+        result = _run_operator(_WONTDO_SCRIPT, ["--project", "project-a", "--key", task_id], root)
+
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "status.md is missing" in result.stderr, result.stderr
+        assert result.stderr.endswith(f"wontdo: failed to mark task {task_id} as WONT-DO (rc=1)\n"), result.stderr
+        assert not (task_dir / "status.md").exists()
+
 
 # ---------------------------------------------------------------------------
 # Tests: delete command
@@ -1051,6 +1143,35 @@ class TestDeleteCommand:
         ), f"delete.sh --force exited non-zero.\nstdout: {result.stdout}\nstderr: {result.stderr}"
         assert not task_dir.exists(), "Task directory must be removed when --force is used, even for BACKLOG state."
 
+    def test_forced_delete_of_a_blocked_task_closes_its_open_ledger_block(self, two_project_root: pathlib.Path) -> None:
+        """delete.sh --force of a task with an open block writes that block's block-end, naming the delete.
+
+        Deleting a task with no open block leaves the ledger as it was.
+        """
+        from pgai_agent_kanban.metrics.blocked_ledger import append_block_start, block_intervals
+
+        root = two_project_root
+        blocked = "CODER-20260628-T046-delete-blocked"
+        idle = "CODER-20260628-T047-delete-unblocked"
+        _build_task_folder(root, "project-a", blocked, state="BLOCKED")
+        _build_task_folder(root, "project-a", idle, state="DONE")
+        ledger = root / "projects" / "project-a" / "metrics" / "blocked-intervals.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        append_block_start(str(ledger), "v9.9.9", f"task:{blocked}", "2026-06-28T10:00:00+00:00")
+
+        result = _run_operator(_DELETE_SCRIPT, ["--project", "project-a", "--key", blocked, "--force"], root)
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        [block] = block_intervals(str(ledger))
+        assert block["source"] == f"task:{blocked}" and block["end"] is not None, block
+        assert (block["resolution_class"], block["resolution_reason_code"]) == ("human", "delete"), block
+        before = ledger.read_text(encoding="utf-8")
+
+        result = _run_operator(_DELETE_SCRIPT, ["--project", "project-a", "--key", idle], root)
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert ledger.read_text(encoding="utf-8") == before, "a delete with no open block wrote to the ledger"
+
     def test_delete_dry_run_reports_without_removing(self, two_project_root: pathlib.Path) -> None:
         """delete.sh --dry-run reports the target path without removing it.
 
@@ -1074,6 +1195,97 @@ class TestDeleteCommand:
             task_id in result.stdout or str(task_dir) in result.stdout
         ), f"Expected task ID or path in dry-run output.\nstdout: {result.stdout}"
         assert task_dir.exists(), "Task directory must NOT be removed after --dry-run."
+
+    def test_delete_dry_run_refuses_a_working_task_as_the_real_run_does(self, two_project_root: pathlib.Path) -> None:
+        """delete.sh --dry-run on a WORKING task prints the real run's refusal and exit code.
+
+        The preview applies the terminal-state guard: without --force it says
+        what the real run says (exit 2, same stderr) and removes nothing; with
+        --force it previews 'would delete'.
+        """
+        root = two_project_root
+        task_id = "CODER-20260628-T044-delete-dry-run-guard"
+        task_dir = _build_task_folder(root, "project-a", task_id, state="WORKING")
+        args = ["--project", "project-a", "--key", task_id]
+
+        dry = _run_operator(_DELETE_SCRIPT, [*args, "--dry-run"], root)
+        real = _run_operator(_DELETE_SCRIPT, args, root)
+
+        assert (dry.returncode, real.returncode) == (2, 2), f"dry: {dry.stderr}\nreal: {real.stderr}"
+        assert dry.stderr == real.stderr
+        assert "would delete" not in dry.stdout
+        assert task_dir.exists(), "Neither a refused dry run nor a refused real run may remove the task."
+
+        forced = _run_operator(_DELETE_SCRIPT, [*args, "--dry-run", "--force"], root)
+        assert forced.returncode == 0, forced.stderr
+        assert "would delete task" in forced.stdout
+        assert task_dir.exists()
+
+    def test_delete_dry_run_refuses_an_ambiguous_key_with_exit_2(self, two_project_root: pathlib.Path) -> None:
+        """An ambiguous key exits 2 in both modes with one refusal naming every candidate.
+
+        Both modes say nothing was deleted because the key is ambiguous, list
+        each matching task folder, and never claim the key resolved; the dry
+        run previews no first match and neither run removes anything.
+        """
+        root = two_project_root
+        task_dirs = [
+            _build_task_folder(root, "project-a", f"CODER-20260628-T045-{slug}", state="DONE")
+            for slug in ("alpha", "beta")
+        ]
+        args = ["--project", "project-a", "--key", "CODER-20260628-T045"]
+
+        dry = _run_operator(_DELETE_SCRIPT, [*args, "--dry-run"], root)
+        real = _run_operator(_DELETE_SCRIPT, args, root)
+
+        assert (dry.returncode, real.returncode) == (2, 2), f"dry: {dry.stderr}\nreal: {real.stderr}"
+        assert "would delete" not in dry.stdout
+        assert dry.stderr == real.stderr
+        lines = real.stderr.splitlines()
+        assert lines[0].startswith(
+            "delete_item: refused to delete 'CODER-20260628-T045' — the key is ambiguous, so nothing was deleted"
+        ), real.stderr
+        for task_dir in task_dirs:
+            assert f"delete_item:   {task_dir}" in lines, real.stderr
+            assert task_dir.is_dir(), "A refused ambiguous delete must remove nothing."
+        assert "resolving to first match" not in real.stderr
+        assert "resolved" not in real.stderr + real.stdout
+
+    def test_wontdo_on_an_ambiguous_key_prints_the_close_and_reset_refusal(
+        self, two_project_root: pathlib.Path
+    ) -> None:
+        """wontdo.sh, close.sh and reset.sh refuse a key two tasks share with one wording.
+
+        Each exits 2 and prints the same lines apart from its own operation
+        name and verb: the key is ambiguous, nothing was changed, every
+        candidate, and the whole-name example. No status.md changes.
+        """
+        root = two_project_root
+        task_dirs = [
+            _build_task_folder(root, "project-a", f"CODER-20260628-T046-{slug}", state="BACKLOG")
+            for slug in ("alpha", "beta")
+        ]
+        before = [(task_dir / "status.md").read_bytes() for task_dir in task_dirs]
+        args = ["--project", "project-a", "--key", "CODER-20260628-T046"]
+
+        printed = {}
+        for script, op, verb in (
+            (_WONTDO_SCRIPT, "wontdo_item", "retire"),
+            (_CLOSE_SCRIPT, "close_item", "close"),
+            (_RESET_SCRIPT, "reset_item", "reset"),
+        ):
+            result = _run_operator(script, args, root)
+            assert result.returncode == 2, f"{script.name}: {result.stderr}"
+            assert result.stdout == "", f"{script.name}: {result.stdout}"
+            printed[script.name] = result.stderr.replace(f"{op}:", "OP:").replace(f"to {verb} ", "to VERB ")
+
+        assert printed["wontdo.sh"] == printed["close.sh"] == printed["reset.sh"], printed
+        lines = printed["wontdo.sh"].splitlines()
+        assert lines[0] == (
+            "OP: refused to VERB 'CODER-20260628-T046' — the key is ambiguous, so nothing was changed; 2 items match:"
+        ), lines
+        assert lines[1:3] == [f"OP:   {task_dir}" for task_dir in task_dirs], lines
+        assert [(task_dir / "status.md").read_bytes() for task_dir in task_dirs] == before
 
 
 # ---------------------------------------------------------------------------
@@ -1809,3 +2021,129 @@ class TestScrubbedEnvCensusCloser:
             f"Task must be DONE after close_item via pp_run_ops under scrubbed env.\n"
             f"status.md:\n{(task_dir / 'status.md').read_text(encoding='utf-8')}"
         )
+
+
+# ---------------------------------------------------------------------------
+# --kanban-root on every manifest verb
+# ---------------------------------------------------------------------------
+
+# Arguments each manifest verb runs with beside --kanban-root: real flags of
+# that verb, chosen so the run either reads the scratch root or stops at its
+# own validation before changing anything outside it. A verb added to the
+# manifest gets an entry here; the coverage test below names a missing one.
+_ROOT_FLAG_VERB_ARGS: dict[str, list[str]] = {
+    "halt": ["--project", "project-a"],
+    "unhalt": ["--project", "project-a"],
+    "halt-global": [],
+    "unhalt-global": [],
+    "halt-after": ["--project", "project-a", "--until", "not-a-version"],
+    "defer": ["--project", "project-a", "--until", "not-a-version"],
+    "undefer": ["--project", "project-a"],
+    "deep-verify": ["--project", "project-a"],
+    "cold-build-now": ["--project", "project-a"],
+    "wake-now": ["--agent", "not-a-role"],
+    "show": ["--project", "project-a", "--key", "NOPE-1"],
+    "show-queues": ["--project", "project-a"],
+    "why": ["--project", "project-a"],
+    "release-locks": ["--release", "nothing-held"],
+    "unwind-rc": ["--project", "project-a", "--key", "v9.9.9", "--dry-run"],
+    "verify-rc-state": ["project-a"],
+    "reset": ["--project", "project-a", "--key", "NOPE-1"],
+    "close": ["--project", "project-a", "--key", "NOPE-1"],
+    "wontdo": ["--project", "project-a", "--key", "NOPE-1"],
+    "delete": ["--project", "project-a", "--key", "NOPE-1", "--dry-run"],
+    "intake": ["--project", "project-a", "--file", "no-such-file.md"],
+    "set-version-ceiling": ["--project", "project-a", "--show"],
+    "set-integration-tests": ["--project", "project-a", "--show"],
+    "switch-provider": ["--provider", "not-a-provider"],
+    "create-project": ["--project", "Not_A_Valid_Name"],
+    "add-project": ["--project", "Not_A_Valid_Name"],
+    "remove-project": ["--project", "no-such-project", "--dry-run"],
+    "ship-rc": ["--project", "project-a", "--key", "v9.9.9", "--dry-run"],
+    "rc-metrics": ["--project", "project-a"],
+    "agent-metrics": ["--project", "project-a"],
+    "cancel-rc": ["--project", "project-a", "--key", "not-a-version"],
+    "release-state": ["--project", "project-a"],
+    "deep-verify-status": ["--project", "project-a"],
+    "archive": ["--project", "project-a", "--dry-run"],
+    "inbox": ["list", "--project", "project-a"],
+    "install-skills": ["--list"],
+    "install-agents": ["--list"],
+    "provider-status": [],
+    "code-graph": ["--project", "project-a", "status"],
+}
+
+# What a parser says when it meets an option or a value it does not take.
+_ROOT_FLAG_REFUSED_RE = re.compile(
+    r"unknown (argument|flag|option)|unexpected (positional|argument)|unrecognized arguments|"
+    r"positional argument|kanban_root_unset",
+    re.IGNORECASE,
+)
+
+
+def _active_manifest_verbs() -> list[tuple[str, str]]:
+    """``(verb, script)`` for every active verb in the operator verb manifest."""
+    from pgai_agent_kanban.lib.operator_verb_manifest import load_manifest
+
+    return [(v.name, v.script) for v in load_manifest().values() if v.status == "active" and v.script]
+
+
+def _run_unrooted(script: str, argv: list[str], tmp_path: pathlib.Path) -> subprocess.CompletedProcess:
+    """Run a dev-tree verb with no root variable exported and no shell-env beside it."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir(exist_ok=True)
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PGAI_AGENT_KANBAN_TEMP_DIR": str(temp_root),
+    }
+    return subprocess.run(
+        ["bash", str(_TEAM_DIR / script), *argv],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+
+class TestKanbanRootOptionOnEveryVerb:
+    """Every manifest verb takes --kanban-root DIR / --kanban-root=DIR anywhere on its line."""
+
+    def test_every_manifest_verb_has_arguments_for_the_root_option_run(self) -> None:
+        missing = sorted({verb for verb, _ in _active_manifest_verbs()} - set(_ROOT_FLAG_VERB_ARGS))
+        assert not missing, f"add an entry to _ROOT_FLAG_VERB_ARGS for: {', '.join(missing)}"
+
+    @pytest.mark.parametrize("form", ["separate-first", "joined-last"])
+    @pytest.mark.parametrize("verb, script", _active_manifest_verbs())
+    def test_verb_accepts_the_root_option_with_no_root_in_the_environment(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path, verb: str, script: str, form: str
+    ) -> None:
+        assert not (_TEAM_DIR / "shell-env").exists(), "a shell-env beside the dev-tree scripts would supply a root"
+        args = _ROOT_FLAG_VERB_ARGS.get(verb, [])
+        if form == "separate-first":
+            argv = ["--kanban-root", str(two_project_root), *args]
+        else:
+            argv = [*args, f"--kanban-root={two_project_root}"]
+        result = _run_unrooted(script, argv, tmp_path)
+        output = result.stdout + result.stderr
+        refused = _ROOT_FLAG_REFUSED_RE.search(output)
+        assert refused is None, f"{script} {' '.join(argv)} refused the root option:\n{output}"
+
+    def test_root_option_acts_on_the_root_it_names(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        result = _run_unrooted(
+            "scripts/halt.sh", ["--project", "project-a", f"--kanban-root={two_project_root}"], tmp_path
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (two_project_root / "projects" / "project-a" / "HALT").is_file()
+
+    @pytest.mark.parametrize("verb, script", _active_manifest_verbs())
+    def test_verb_help_lists_the_root_option(self, tmp_path: pathlib.Path, verb: str, script: str) -> None:
+        result = _run_unrooted(script, ["--help"], tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "--kanban-root" in result.stdout + result.stderr, f"{script} --help does not list --kanban-root"

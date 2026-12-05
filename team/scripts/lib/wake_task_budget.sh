@@ -108,11 +108,21 @@
 #       the shape the effective-timeout cap exists to prevent. Never
 #       fatal; returns 0.
 #
+#   wd_watchdog_found_final_state <task_id> <task_status>
+#       wd_finalize_task's first check after a watchdog kill: when the agent
+#       had already written a ## State other than WORKING (BACKLOG, WAITING,
+#       BLOCKED, DONE or WONT-DO), logs one line, clears the caller's
+#       _task_killed and returns 0, so finalize goes on as for an agent that
+#       exited by itself; returns 1 otherwise. See its own header below.
+#
 #   requeue_after_budget_stop <task_id> <task_status> <log_file> <armed_limit> <max_task>
+#                             [<owner_role> <evidence> <branch> <git_dir>...]
 #       wd_finalize_task's resolution of a watchdog kill: requeues a budget
 #       stop, recording that the next dispatch resumes in the branch mode,
-#       and returns 0, or returns 1 for a per-task timeout; see its own
-#       header below.
+#       and returns 0, or returns 1 for a per-task timeout. A budget stop
+#       whose feature branch tip has not moved since the task's previous
+#       budget stop counts as a zero-progress cycle, so repeated stops end
+#       BLOCKED; see its own header below.
 #
 #   requeue_after_timeout_with_commits <task_id> <task_status> <log_file>
 #                                      <killed_at> <owner_role> <evidence>
@@ -130,6 +140,11 @@
 #       wake-owned ## Resume Mode section (body: branch), which the worktree
 #       stage reads for a task with no Block Record. Never fatal; returns 0.
 #
+#   wd_record_branch_resume_if_committed <task_id> <task_status>
+#       wd_record_branch_resume for the other requeues (transient retry,
+#       usage-limit pause, zero-progress requeue), made only when the
+#       feature branch holds commits of its own. Never fatal; returns 0.
+#
 # Dependencies (must already be defined by the caller)
 # -----------------------------------------------------
 #   log()  — wake_bootstrap.sh's logger; used by wd_warn_runtime_bound_nesting
@@ -140,23 +155,47 @@
 #            already sourced config_loader.sh; used by
 #            wd_configured_max_task_seconds and
 #            wd_configured_max_runtime_seconds.
-#   transition_task_state, set_block, set_block_or_append,
+#   get_state, transition_task_state, set_block, set_block_or_append,
 #   normalize_status_file (wake_task_state.sh / wake_task_transition.sh) and
 #   block_record_field, block_record_update, block_record_write
 #   (block_record.sh) and pp_run_ops (pp_run_ops.sh) — used by
 #   requeue_after_budget_stop and requeue_after_timeout_with_commits, which
-#   wd_finalize_task calls.
+#   wd_finalize_task calls; pp_prefix_branch (project_paths.sh) for
+#   wd_record_branch_resume_if_committed.
 #   operator_inbox_notice (operator_inbox_notice.sh, sourced below) — the
 #   inbox entry an unreadable requeue budget leaves; it reads KANBAN_ROOT
 #   (else PGAI_AGENT_KANBAN_ROOT_PATH) and _CURRENT_PROJECT.
+#   wd_done_linger_* (wake_done_linger.sh, sourced below) -- not used here;
+#   loaded with this stage so every caller of the watchdog block has them.
+#   zero_progress_field, zero_progress_reset, zero_progress_advance_or_escalate
+#   and _overwatch_write_record (overwatch_protocol.sh, sourced below when the
+#   caller has not already loaded it) and pgai_format_error_contract
+#   (error_contract.sh) — the zero-progress count requeue_after_budget_stop
+#   spends on a budget stop that made no progress.
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_WAKE_TASK_BUDGET_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WAKE_TASK_BUDGET_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WAKE_TASK_BUDGET_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WAKE_TASK_BUDGET_LIB_DIR}/path_builtins.sh"
+path_dirname_into _WAKE_TASK_BUDGET_LIB_DIR "${BASH_SOURCE[0]}"
 # Guarded so a caller that already loaded the config keeps the cfg path its
 # load_config recorded: sourcing config_loader.sh again would reset it.
 declare -F config_wake_max_task_seconds_default >/dev/null \
   && declare -F config_wake_max_runtime_seconds_default >/dev/null \
-  || source "$(dirname "${BASH_SOURCE[0]}")/config_loader.sh"
+  || source "${_WAKE_TASK_BUDGET_LIB_DIR}/config_loader.sh"
 # shellcheck source=operator_inbox_notice.sh
-source "$(dirname "${BASH_SOURCE[0]}")/operator_inbox_notice.sh"
+source "${_WAKE_TASK_BUDGET_LIB_DIR}/operator_inbox_notice.sh"
+# Guarded like config_loader.sh: the wake bootstrap has normally loaded it.
+# shellcheck source=overwatch_protocol.sh
+declare -F zero_progress_advance_or_escalate >/dev/null \
+  || source "${_WAKE_TASK_BUDGET_LIB_DIR}/overwatch_protocol.sh"
+# The watchdog's bound on a session that outlives its task's terminal state.
+# shellcheck source=wake_done_linger.sh
+declare -F wd_done_linger_due >/dev/null || source "${_WAKE_TASK_BUDGET_LIB_DIR}/wake_done_linger.sh"
+unset _WAKE_TASK_BUDGET_LIB_DIR
 
 # Wall-clock read, isolated so tests can redefine it.
 _wd_epoch_now() {
@@ -211,6 +250,21 @@ wd_task_limit_was_budget_cap() {
   _max_task="$(_wd_budget_int "${2:-0}")"
   (( _armed > 0 )) || return 1
   (( _max_task == 0 || _armed < _max_task ))
+}
+
+# _wd_max_task_bound_phrase <max_task> [in_force_text]: how a budget-stop
+# log line or status text names the per-task bound -- <in_force_text>
+# (default "below max_task_seconds=<N>s") when one is in force,
+# "max_task_seconds off" when it is 0 (no per-task bound, so the armed limit
+# can only have come from the remaining project or batch budget).
+_wd_max_task_bound_phrase() {
+  local _max_task
+  _max_task="$(_wd_budget_int "${1:-0}")"
+  if (( _max_task > 0 )); then
+    printf '%s\n' "${2:-below max_task_seconds=${_max_task}s}"
+  else
+    printf 'max_task_seconds off\n'
+  fi
 }
 
 wd_configured_max_task_seconds() {
@@ -271,7 +325,36 @@ wd_warn_runtime_bound_nesting() {
 }
 
 # ---------------------------------------------------------------------------
+# wd_watchdog_found_final_state <task_id> <task_status>
+#
+# wd_finalize_task's first step after a watchdog kill. The wake sets WORKING
+# before it starts the agent, so any other ## State at the kill is one the
+# agent wrote itself: DONE or WONT-DO (it finished the task), BLOCKED (it
+# named an obstacle, with its ## Blockers and Block Record), WAITING or
+# BACKLOG. Requeueing or blocking it would overwrite that state -- dispatching
+# finished work again, or replacing the agent's obstacle with
+# per_task_timeout. When ## State reads one of those five this logs one line
+# naming the kill, sets the caller's _task_killed to false (dynamic scope:
+# process_one_task's local, read by the rest of wd_finalize_task) and returns
+# 0, so finalize runs exactly as for an agent that exited by itself: the
+# completion gate on DONE, the queue marker for the state, the zero-progress
+# reset and the teardown. Returns 1 -- the caller then takes the
+# budget-requeue, requeue-with-commits or per_task_timeout path -- for
+# WORKING, any value that is not a task state, or a ## State that cannot be
+# read.
+# ---------------------------------------------------------------------------
+wd_watchdog_found_final_state() {
+  local task_id="${1:-}" task_status="${2:-}" _state=""
+  _state="$(get_state "$task_status" 2>/dev/null)" || return 1
+  [[ "$_state" =~ ^(BACKLOG|WAITING|BLOCKED|DONE|WONT-DO)$ ]] || return 1
+  log "task ${task_id}: the per-task watchdog fired after the agent had already written its final state (${_state}); keeping ${_state} and finalizing as a normal exit"
+  _task_killed=false
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # requeue_after_budget_stop <task_id> <task_status> <log_file> <armed_limit> <max_task>
+#                           [<owner_role> <evidence> <branch> <git_dir>...]
 #
 # wd_finalize_task's first step after a watchdog kill. When the limit the
 # watchdog was armed with came from the wake's remaining project or batch
@@ -285,8 +368,29 @@ wd_warn_runtime_bound_nesting() {
 # WONT-DO resets, so the task's next block keeps counting from it.
 # Block-storm detection never sees the stop, because it counts tasks whose
 # ## State is BLOCKED with Needs Human yes, never a record on a BACKLOG
-# task. The zero-progress record is left exactly as it was, and the
-# outcome is recorded on the task's own ## Summary.
+# task. The outcome is recorded on the task's own ## Summary.
+#
+# Repeated stops are bounded by the zero-progress count ([wake]
+# zero_progress_cap). Each stop records the feature branch tip -- <branch>
+# read in the first existing <git_dir>, "none" when there is no branch to
+# read -- in the wake-owned ## Budget Stop section (tip, stops: the
+# consecutive stops at that tip). Against the tip the previous stop recorded:
+#   * none recorded (the first stop): requeued with a full budget; the
+#     ## Zero Progress record is left as it was.
+#   * a different tip (the agent committed since): requeued with a full
+#     budget, and the ## Zero Progress count is reset, as real progress
+#     resets it everywhere else.
+#   * the same tip (no new commit since the last stop): the stop is a
+#     zero-progress cycle (zero_progress_advance_or_escalate, reason_code
+#     budget_stop_no_progress): BACKLOG below the cap, BLOCKED with
+#     Needs Human yes at it. At the cap the Block Record is rewritten as
+#     reason_code zero_progress with <owner_role>, <evidence> (the
+#     block_record_evidence line) and budget_stops=<n>; timeout_s=<armed>,
+#     so triage and an operator read that the budget stops were the block;
+#     its resume reads branch when the feature branch holds commits of its
+#     own, so a requeue keeps them.
+# Without max_task_seconds (0), or with a project or batch budget below it,
+# this is the only bound a task the watchdog keeps stopping meets.
 #
 # The commits the stopped agent already made are kept: the stop records
 # resume mode branch (wd_record_branch_resume), so the next dispatch's
@@ -304,17 +408,85 @@ wd_warn_runtime_bound_nesting() {
 # ---------------------------------------------------------------------------
 requeue_after_budget_stop() {
   local task_id="${1:-}" task_status="${2:-}" log_file="${3:-}" armed_limit="${4:-}" max_task="${5:-0}"
+  local owner_role="${6:-}" evidence="${7:-}" branch="${8:-}"
   wd_task_limit_was_budget_cap "$armed_limit" "$max_task" || return 1
 
-  log "task ${task_id}: stopped at the wake's remaining time budget (${armed_limit}s armed, below max_task_seconds=${max_task}s) -- returning it to BACKLOG; this is not a per-task timeout"
+  local _tip _prev_tip="" _stops=1
+  _tip="$(_wd_branch_tip "$branch" "${@:9}")"
+  _prev_tip="$(pp_run_ops pgai_agent_kanban.task_status read "$task_status" \
+      --section="Budget Stop" --field=tip --default="" 2>/dev/null)" || _prev_tip=""
+  if [[ -n "$_prev_tip" && "$_prev_tip" == "$_tip" ]]; then
+    _stops="$(pp_run_ops pgai_agent_kanban.task_status read "$task_status" \
+        --section="Budget Stop" --field=stops --default=1 2>/dev/null)" || _stops=1
+    [[ "$_stops" =~ ^[0-9]+$ ]] || _stops=1
+    _stops=$(( _stops + 1 ))
+  fi
+  _overwatch_write_record requeue_after_budget_stop "$task_status" "Budget Stop" "tip: ${_tip}"$'\n'"stops: ${_stops}" \
+    || log "task ${task_id}: WARNING: ## Budget Stop record not written"
+
+  if (( _stops > 1 )); then
+    _wd_budget_stop_no_progress "$task_id" "$task_status" "$log_file" "$armed_limit" "$max_task" \
+      "$owner_role" "$evidence" "$_stops"
+    return 0
+  fi
+  [[ -z "$_prev_tip" ]] || zero_progress_reset "$task_status" \
+    || log "task ${task_id}: WARNING: ## Zero Progress record not reset after a budget stop that made progress"
+
+  log "task ${task_id}: stopped at the wake's remaining time budget (${armed_limit}s armed, $(_wd_max_task_bound_phrase "$max_task")) -- returning it to BACKLOG; this is not a per-task timeout"
   if transition_task_state "$task_id" "$task_status" "BACKLOG"; then
     set_block "$task_status" "Needs Human" "no"
-    set_block "$task_status" "Summary" "Returned to BACKLOG by the wake: the batch or project time budget ran out ${armed_limit}s into this dispatch (configured max_task_seconds=${max_task}s was not reached), so the agent was stopped and the task requeued to run again with a full budget. Not a task failure. The next dispatch resumes on the existing feature branch, keeping its commits. See ${log_file}."
+    pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+      --wake-note="Returned to BACKLOG by the wake: the batch or project time budget ran out ${armed_limit}s into this dispatch ($(_wd_max_task_bound_phrase "$max_task" "configured max_task_seconds=${max_task}s was not reached")), so the agent was stopped and the task requeued to run again with a full budget. Not a task failure. The next dispatch resumes on the existing feature branch, keeping its commits. A further budget stop with no new commit on the feature branch counts as a zero-progress cycle ([wake] zero_progress_cap), so repeated stops block the task. See ${log_file}."
     wd_record_branch_resume "$task_id" "$task_status"
     normalize_status_file "$task_status"
   else
     log "task ${task_id}: WARNING atomic transition to BACKLOG failed after a budget stop; status.md/marker left as they were (no partial update)"
   fi
+  return 0
+}
+
+# _wd_branch_tip <branch> <git_dir>...: the commit <branch> points at, read
+# in the first <git_dir> that is a directory; "none" when no branch is named
+# or none of them can resolve it.
+_wd_branch_tip() {
+  local branch="${1:-}" _dir _sha
+  shift || true
+  if [[ -n "$branch" ]]; then
+    for _dir in "$@"; do
+      [[ -n "$_dir" && -d "$_dir" ]] || continue
+      if _sha="$(git -C "$_dir" rev-parse --verify --quiet "refs/heads/${branch}^{commit}" 2>/dev/null)" \
+          && [[ -n "$_sha" ]]; then
+        printf '%s\n' "$_sha"
+        return 0
+      fi
+    done
+  fi
+  printf 'none\n'
+}
+
+# _wd_budget_stop_no_progress <task_id> <task_status> <log_file> <armed_limit>
+#                             <max_task> <owner_role> <evidence> <stops>
+#
+# requeue_after_budget_stop's path for a stop at the same feature branch tip
+# as the previous one: one zero-progress cycle. Below [wake]
+# zero_progress_cap the task returns to BACKLOG for another attempt; at the
+# cap zero_progress_advance_or_escalate blocks it (its zero-progress-cap-01
+# escalation, Needs Human yes) and the Block Record it wrote is rewritten to
+# name the budget stops. The rewrite is a re-block, so it keeps the resume
+# the escalation set: branch when the feature branch holds commits of its
+# own. A refused record write is logged and never stops the block. Returns 0.
+_wd_budget_stop_no_progress() {
+  local task_id="$1" task_status="$2" log_file="$3" armed_limit="$4" max_task="$5" owner_role="$6" evidence="$7"
+  local stops="$8" _state=""
+  log "task ${task_id}: stopped at the wake's remaining time budget (${armed_limit}s armed, $(_wd_max_task_bound_phrase "$max_task")) with no new commit on its feature branch since its previous budget stop (stop ${stops} in a row at that tip) -- counting it as a zero-progress cycle"
+  _state="$(zero_progress_advance_or_escalate "$task_id" "$task_status" budget_stop_no_progress \
+    "stopped by the watchdog at the wake's remaining time budget ${stops} times in a row (${armed_limit}s armed this time; $(_wd_max_task_bound_phrase "$max_task" "configured max_task_seconds=${max_task}s")) with no new commit on the feature branch since the previous budget stop; see ${log_file}" \
+    "wake.budget-stop.zero-progress-cap")" || true
+  [[ "$_state" == "BLOCKED" ]] || return 0
+  [[ -n "$owner_role" ]] || owner_role="$(block_record_owner_role "$task_status")" || owner_role=""
+  block_record_write "$task_status" zero_progress "$owner_role" ${evidence:+"$evidence"} \
+      "budget_stops=${stops}" "timeout_s=${armed_limit}" \
+    || log "task ${task_id}: WARNING: the Block Record could not name the budget stops"
   return 0
 }
 
@@ -389,7 +561,8 @@ requeue_after_timeout_with_commits() {
   log "task ${task_id}: per-task timeout (${killed_at}s) after ${_ahead} commit(s) on its feature branch -- returning it to BACKLOG to resume on that branch (requeue ${_spent} of ${_budget})"
   if transition_task_state "$task_id" "$task_status" "BACKLOG"; then
     set_block "$task_status" "Needs Human" "no"
-    set_block "$task_status" "Summary" "Returned to BACKLOG by the wake: the per-task timeout (max_task_seconds, ${killed_at}s) stopped the agent after it had committed ${_ahead} commit(s) ahead of the source branch. The next dispatch resumes on the existing feature branch, keeping those commits. Requeue ${_spent} of ${_budget} ([overwatch] requeue_budget); once it is spent, a further timeout blocks the task. See ${log_file}."
+    pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+      --wake-note="Returned to BACKLOG by the wake: the per-task timeout (max_task_seconds, ${killed_at}s) stopped the agent after it had committed ${_ahead} commit(s) ahead of the source branch. The next dispatch resumes on the existing feature branch, keeping those commits. Requeue ${_spent} of ${_budget} ([overwatch] requeue_budget); once it is spent, a further timeout blocks the task. See ${log_file}."
     normalize_status_file "$task_status"
   else
     log "task ${task_id}: WARNING atomic transition to BACKLOG failed after a per-task timeout; status.md/marker left as they were (no partial update)"
@@ -466,4 +639,33 @@ wd_record_branch_resume() {
     log "task ${task_id}: WARNING: could not write ## Resume Mode branch to ${task_status}; the next dispatch re-creates the feature branch from the source branch"
   fi
   return 0
+}
+
+# ---------------------------------------------------------------------------
+# wd_record_branch_resume_if_committed <task_id> <task_status>
+#
+# For a requeue the wake makes without a budget stop -- a transient-error
+# retry, a usage-limit pause, a zero-progress requeue -- records resume mode
+# branch (wd_record_branch_resume) only when the task's feature branch holds
+# commits no other branch, tag or the dev tree's HEAD reaches: the
+# stale-active sweep's test, ops unmerged_branch_commits. A check that fails
+# keeps the branch too, as that sweep does. No dev tree, no feature branch,
+# or a branch with no commits of its own records nothing, so the next
+# dispatch starts fresh. Never fatal; returns 0.
+# ---------------------------------------------------------------------------
+wd_record_branch_resume_if_committed() {
+  local task_id="${1:-}" task_status="${2:-}" _dev_tree _branch="" _unique="" _rc=0
+  _dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
+  [[ -n "$task_id" && -n "$_dev_tree" && -d "$_dev_tree/.git" ]] || return 0
+  _branch="$(pp_prefix_branch "${_CURRENT_PROJECT:-}" "feature/${task_id}" 2>/dev/null)" || _branch=""
+  [[ -n "$_branch" ]] || _branch="feature/${task_id}"
+  git -C "$_dev_tree" rev-parse --verify --quiet "refs/heads/${_branch}" >/dev/null 2>&1 || return 0
+  _unique="$(pp_run_ops pgai_agent_kanban.ops unmerged_branch_commits "$_dev_tree" "$_branch")" || _rc=$?
+  if (( _rc != 0 )); then
+    log "task ${task_id}: WARNING: could not check feature branch ${_branch} for unmerged commits (exit ${_rc}); keeping it for the next dispatch"
+  elif [[ -z "$_unique" ]]; then
+    return 0
+  fi
+  # Every caller prints a task state on stdout, so nothing here may.
+  wd_record_branch_resume "$task_id" "$task_status" >&2
 }

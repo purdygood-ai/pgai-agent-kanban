@@ -24,6 +24,8 @@ disagreement. Two functions on the finalize path now detect it:
 Acceptance criteria exercised (task README):
   - Agreeing case: no warning, exits as before.
   - Disagreeing case: one warning naming both values, still exits 0.
+  - Both cases alike for the old tokens.json shape and the dispatch shape
+    (the same file carried into a dispatches list by one failed call).
   - Absent/unparseable usage: no warning, no failure.
 
 Tests invoke wake_driver_finalize.sh via subprocess (bash -c "source ... &&
@@ -43,6 +45,7 @@ import pathlib
 import pytest
 
 from tests.fixtures.log_stub import LogStubCapture
+from tests.fixtures.tokens_json_shapes import FAILED_CALL, write_dispatch_shape
 from tests.unit.shell_harness import run_bash
 
 # ---------------------------------------------------------------------------
@@ -65,13 +68,17 @@ def _write_status(path: pathlib.Path, model_value: str | None) -> None:
         )
 
 
-def _write_tokens(path: pathlib.Path, content) -> None:
+def _write_tokens(path: pathlib.Path, content, shape: str = "old") -> None:
+    """Write *content* to *path*; in the "dispatch" *shape*, carry it into the
+    dispatch shape by merging one failed call through the real writer."""
     if content is None:
         return
     if isinstance(content, str):
         path.write_text(content, encoding="utf-8")
     else:
         path.write_text(json.dumps(content), encoding="utf-8")
+    if shape == "dispatch":
+        assert "dispatches" in write_dispatch_shape(path, [FAILED_CALL])
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +203,8 @@ def _run_narrate(
     return cap
 
 
-def test_agreeing_case_emits_no_warning(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("shape", ["old", "dispatch"])
+def test_agreeing_case_emits_no_warning(tmp_path: pathlib.Path, shape: str) -> None:
     """Stamped model equals the dominant output-token model: no warning,
     exit 0 — acceptance criterion 1."""
     status = tmp_path / "status.md"
@@ -205,6 +213,7 @@ def test_agreeing_case_emits_no_warning(tmp_path: pathlib.Path) -> None:
     _write_tokens(
         tokens,
         {"model_usage": {"claude-sonnet-5": {"output_tokens": 9000}}},
+        shape,
     )
     cap = _run_narrate(tmp_path, status, tokens)
     assert "EXIT:0" in cap.stdout
@@ -212,8 +221,10 @@ def test_agreeing_case_emits_no_warning(tmp_path: pathlib.Path) -> None:
     assert "model mismatch" not in cap.stdout
 
 
+@pytest.mark.parametrize("shape", ["old", "dispatch"])
 def test_disagreeing_case_warns_naming_both_models_and_exits_zero(
     tmp_path: pathlib.Path,
+    shape: str,
 ) -> None:
     """Stamped model differs from the dominant output-token model: exactly
     one warning naming both values, and the caller still sees exit 0 —
@@ -231,6 +242,7 @@ def test_disagreeing_case_warns_naming_both_models_and_exits_zero(
                 "claude-sonnet-5": {"output_tokens": 90000},
             }
         },
+        shape,
     )
     cap = _run_narrate(tmp_path, status, tokens)
     assert "EXIT:0" in cap.stdout, "narration must never change the caller's exit status"

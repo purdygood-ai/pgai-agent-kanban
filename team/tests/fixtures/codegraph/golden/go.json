@@ -1,0 +1,161 @@
+{
+  "fixture": "go",
+  "state": "available",
+  "depth": 3,
+  "answers": {
+    "Add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "mathx/mathx.go::Add", "file": "mathx/mathx.go", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "mathx/mathx.go::Scale", "file": "mathx/mathx.go", "line": 13, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "mathx/mathx.go::Add"},
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Add"},
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 29, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Add"},
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"},
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Scale"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"}
+      ]}
+    },
+    "Scale": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "mathx/mathx.go::Scale", "file": "mathx/mathx.go", "line": 10, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Scale"},
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "mathx/mathx.go::Add", "file": "mathx/mathx.go", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "mathx/mathx.go::Scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "Record"}
+      ]}
+    },
+    "Record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 27, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Add", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"},
+        {"kind": "external", "qualified_name": "Scale", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"},
+        {"kind": "external", "qualified_name": "Add", "file": "tally/tally.go", "line": 29, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"}
+      ]}
+    },
+    "tally/tally.go::Tally.Record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Record", "file": "tally/tally.go", "line": 27, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Add", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"},
+        {"kind": "external", "qualified_name": "Scale", "file": "tally/tally.go", "line": 28, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"},
+        {"kind": "external", "qualified_name": "Add", "file": "tally/tally.go", "line": 29, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Record"}
+      ]}
+    },
+    "Describe": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "tally/tally.go::Tally.Describe", "file": "tally/tally.go", "line": 33, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "report/report.go::PrintTotal", "file": "report/report.go", "line": 13, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Describe"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Describe"},
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 12, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "PrintTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Sprintf", "file": "tally/tally.go", "line": 34, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally.go::Tally.Describe"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Describe"}
+      ]}
+    },
+    "New": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally.go::New", "file": "tally/tally.go", "line": 22, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "New"},
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "New"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "New"}
+      ]}
+    },
+    "PrintTotal": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "report/report.go::PrintTotal", "file": "report/report.go", "line": 12, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "PrintTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Describe", "file": "report/report.go", "line": 13, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "report/report.go::PrintTotal"},
+        {"kind": "external", "qualified_name": "ToUpper", "file": "report/report.go", "line": 13, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "report/report.go::PrintTotal"},
+        {"kind": "external", "qualified_name": "Println", "file": "report/report.go", "line": 14, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "report/report.go::PrintTotal"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "main": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 9, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "New", "file": "main.go", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "main.go::main"},
+        {"kind": "external", "qualified_name": "Record", "file": "main.go", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "main.go::main"},
+        {"kind": "external", "qualified_name": "PrintTotal", "file": "main.go", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "main.go::main"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "TestRecordAddsTheScaledValue": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tally/tally_test.go::TestRecordAddsTheScaledValue", "file": "tally/tally_test.go", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "New", "file": "tally/tally_test.go", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally_test.go::TestRecordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "Record", "file": "tally/tally_test.go", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally_test.go::TestRecordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "Describe", "file": "tally/tally_test.go", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally_test.go::TestRecordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "Errorf", "file": "tally/tally_test.go", "line": 9, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tally/tally_test.go::TestRecordAddsTheScaledValue"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "Println": {
+      "where": {"outcome": "not_indexed", "hits": []},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "report/report.go::PrintTotal", "file": "report/report.go", "line": 14, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Println"},
+        {"kind": "function", "qualified_name": "main.go::main", "file": "main.go", "line": 12, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "PrintTotal"}
+      ]},
+      "callees": {"outcome": "not_indexed", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    }
+  },
+  "imports": [
+    {"file": "main.go", "source": "main.go", "target": "example.com/ledger/report", "line": 5, "resolved": false},
+    {"file": "main.go", "source": "main.go", "target": "example.com/ledger/tally", "line": 6, "resolved": false},
+    {"file": "report/report.go", "source": "report/report.go", "target": "fmt", "line": 5, "resolved": false},
+    {"file": "report/report.go", "source": "report/report.go", "target": "strings", "line": 6, "resolved": false},
+    {"file": "report/report.go", "source": "report/report.go", "target": "example.com/ledger/tally", "line": 8, "resolved": false},
+    {"file": "tally/tally.go", "source": "tally/tally.go", "target": "fmt", "line": 5, "resolved": false},
+    {"file": "tally/tally.go", "source": "tally/tally.go", "target": "example.com/ledger/mathx", "line": 7, "resolved": false},
+    {"file": "tally/tally_test.go", "source": "tally/tally_test.go", "target": "testing", "line": 3, "resolved": false}
+  ]
+}

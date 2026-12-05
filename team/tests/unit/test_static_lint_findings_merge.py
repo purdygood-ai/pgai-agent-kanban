@@ -19,8 +19,9 @@ library then writes is read back:
 
 The fixture tree is a throwaway directory under ``tmp_path`` holding copies
 of the lint scripts (each self-locates its defaults from its own file, so
-the copies scan the fixture, never this dev tree), copies of the real
-requirements files and the ``pm-agent`` directory, and a symlink to the real
+the copies scan the fixture, never this dev tree), copies of every real
+requirements file the import lint reads (the list is taken from the lint)
+and the ``pm-agent`` directory, and a symlink to the real
 ``pgai_agent_kanban`` package.
 Seeds:
 
@@ -47,6 +48,7 @@ temp root point into a sandbox under ``tmp_path``.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -108,6 +110,21 @@ def _write(path: pathlib.Path, text: str, *, executable: bool = False) -> None:
         path.chmod(0o755)
 
 
+def _requirements_files_the_import_lint_reads() -> tuple[str, ...]:
+    """The requirements files lint_python_import_completeness.py reads, relative to the repository root.
+
+    Read from the lint itself, so the seeded tree carries every file the lint
+    does and an import one of them declares is never reported as a stray.
+    """
+    lint_script = _SCRIPTS_DIR / "lint_python_import_completeness.py"
+    spec = importlib.util.spec_from_file_location("lint_python_import_completeness", lint_script)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load spec from {lint_script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module._REQUIREMENTS_FILES)
+
+
 def _seeded_tree(tmp_path: pathlib.Path) -> pathlib.Path:
     """Build the seeded fixture tree described in the module docstring; return it."""
     tree = tmp_path / "tree"
@@ -126,8 +143,11 @@ def _seeded_tree(tmp_path: pathlib.Path) -> pathlib.Path:
         tree / "team" / "pm-agent",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    for name in ("requirements.txt", "requirements-test.txt"):
-        shutil.copy2(_REPO_ROOT / name, tree / name)
+    # A requirements file absent from the repository contributes nothing to
+    # the lint, so it is left absent from the tree too.
+    for name in _requirements_files_the_import_lint_reads():
+        if (_REPO_ROOT / name).is_file():
+            shutil.copy2(_REPO_ROOT / name, tree / name)
     _write(scripts / "help_presence_exempt.txt", "# fixture exempt list: nothing exempt\n")
 
     _write(scripts / "no_help.sh", "#!/usr/bin/env bash\necho working\n", executable=True)

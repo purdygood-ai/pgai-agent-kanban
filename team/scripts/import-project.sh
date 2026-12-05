@@ -4,6 +4,10 @@
 # Import a project from a portable .tar.gz archive produced by export-project.sh
 # and optionally register it in projects.cfg.
 #
+# dev_tree_path and git_repo_url in the imported project.cfg are kept when the
+# recorded dev_tree_path is a git checkout on this host, and blanked (with a
+# notice) when it is not.
+#
 # The archive is extracted into a private staging directory under projects/
 # (projects/.import-staging-XXXXXX) and the extracted tree is moved straight
 # to projects/<final-name>/. Only the final name is ever checked for a
@@ -68,7 +72,8 @@
 #   0 — import completed successfully (or --help requested)
 #   1 — usage error, unknown option, or missing required argument
 #   2 — archive not found or not readable
-#   3 — kanban root not found (PGAI_AGENT_KANBAN_ROOT_PATH or $HOME/pgai_agent_kanban)
+#   3 — kanban root not found (PGAI_AGENT_KANBAN_ROOT_PATH, else the shell-env of
+#       the root this script is installed in; there is no default root)
 #   1 — also: the final project name (--name, else the archive's own) is not
 #       a project name the registry accepts (PROJECTS_CFG_NAME_RE in
 #       lib/projects_cfg.sh: a lowercase letter or digit, then lowercase
@@ -86,9 +91,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # ---------------------------------------------------------------------------
 # Resolve kanban root
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run install.sh" >&2
     exit 3
@@ -482,15 +488,30 @@ if [[ -d "$EXTRACTED_ARCHIVE" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Blank env-specific fields: dev_tree_path and git_repo_url in project.cfg.
-# These fields are machine-specific and must not carry over from the archive's
-# source environment.  Blank the values in-place, preserving all INI structure
-# and surrounding comments (matching create-project.sh fresh-project contract).
+# Env-specific fields: dev_tree_path and git_repo_url in project.cfg.
+# They are kept when the recorded dev_tree_path is a git checkout on this
+# host (a directory holding a .git entry): a restore on the host the archive
+# came from resumes against the same repository. Otherwise both are blanked
+# in place, preserving all INI structure and surrounding comments (matching
+# create-project.sh's fresh-project contract), and the notice below says so;
+# the wake runs no task of a project with a blank dev_tree_path until it is
+# set.
 # ---------------------------------------------------------------------------
 PROJECT_CFG="${FINAL_DIR}/project.cfg"
 BLANKED_FIELDS=()
+RECORDED_DEV_TREE=""
+KEPT_DEV_TREE=""
 
 if [[ -f "$PROJECT_CFG" ]]; then
+    RECORDED_DEV_TREE="$(pp_dev_tree_path "$FINAL_NAME" 2>/dev/null)" || RECORDED_DEV_TREE=""
+    if [[ -n "$RECORDED_DEV_TREE" && -d "$RECORDED_DEV_TREE" && -e "${RECORDED_DEV_TREE}/.git" ]]; then
+        KEPT_DEV_TREE="$RECORDED_DEV_TREE"
+    fi
+fi
+
+if [[ -n "$KEPT_DEV_TREE" ]]; then
+    : # the recorded dev tree is a checkout here: dev_tree_path and git_repo_url are kept as exported
+elif [[ -f "$PROJECT_CFG" ]]; then
     for _field in dev_tree_path git_repo_url; do
         if grep -qE "^[[:space:]]*${_field}[[:space:]]*=" "$PROJECT_CFG"; then
             sed -i "s|^[[:space:]]*${_field}[[:space:]]*=.*\$|${_field} =|" "$PROJECT_CFG" || {
@@ -844,6 +865,11 @@ fi
 # remote init-project-git-repo.sh pushes to: the imported project.cfg's
 # git_remote_name (kept from the archive), or origin when none is set.
 # ---------------------------------------------------------------------------
+if [[ -n "$KEPT_DEV_TREE" ]]; then
+    echo ""
+    echo "NOTICE: dev_tree_path and git_repo_url in ${PROJECT_CFG} were kept:"
+    echo "  the recorded dev tree ${KEPT_DEV_TREE} is a git checkout on this host."
+fi
 if [[ "${#BLANKED_FIELDS[@]}" -gt 0 ]]; then
     # An invalid git_remote_name is narrated, not refused: the import has
     # already succeeded, and init-project-git-repo.sh refuses that value
@@ -856,7 +882,12 @@ if [[ "${#BLANKED_FIELDS[@]}" -gt 0 ]]; then
         echo "  ${_f} ="
     done
     echo ""
-    echo "  These fields are machine-specific and were intentionally cleared."
+    if [[ -n "$RECORDED_DEV_TREE" ]]; then
+        echo "  The recorded dev tree ${RECORDED_DEV_TREE} is not a git checkout on this host."
+    else
+        echo "  The archive records no dev tree."
+    fi
+    echo "  No wake runs this project's tasks until dev_tree_path names its checkout."
     echo "  Edit ${PROJECT_CFG} to supply the correct paths for this environment."
     echo ""
     echo "  Suggested next steps:"

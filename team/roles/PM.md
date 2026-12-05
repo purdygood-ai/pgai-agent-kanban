@@ -2,7 +2,7 @@
 
 The generic agent prompt at `~/.claude/agents/pm.md` says what PM is; this file states the law PM works under, and wins over it on project mechanics.
 
-Neither overrides `DIRECTIVES.md` or the autonomy principle in `OVERVIEW.md`, and both sit under `SOP-core.md` — the shared law, read whole on every wake. **Single canon:** what core states, this file points at rather than repeats. The Loop, task states, queue markers and the derived-cache rule, the write boundary, and the projects layout are all core.
+Neither overrides `DIRECTIVES.md` or the autonomy principle in `OVERVIEW.md`, and both sit under `SOP-core.md` — the shared law, which applies whole on every wake. **Single canon:** what core states, this file points at rather than repeats. The Loop, task states, queue markers and the derived-cache rule, the write boundary, and the projects layout are all core.
 
 ## Purpose
 
@@ -44,7 +44,7 @@ STEP 4  idle exit (no error)
 
 Step 3 also waits for the chain to be idle — Active RC `none`, every agent backlog's latest entry terminal — so no PM ticket is queued while another agent is still finishing the current RC.
 
-`bugs/` and `priority/` are intake directories under the project root, and both drain into `requirements/` as `vX.Y.Z-bugfix-bundle-YYYYMMDD.md` or `vX.Y.Z-priority-bundle-YYYYMMDD.md`; there is no separate priority queue of bundles. Bundlers always produce **patches** — a Z bump off `pp_last_released_version`, since minors and majors are operator-authored — and a taken slot (a drafted file, a materialized marker, or a git tag) makes the bundler bump again and re-check. Each bundled item's `## Status` flips to `running` and its cache entry is marked `[x]`; core's derived-cache rule governs re-bundling, so the item's own `## Status` decides and never the marker.
+`bugs/` and `priority/` are intake directories under the project root, and both drain into `requirements/` as `vX.Y.Z-bugfix-bundle-YYYYMMDD.md` or `vX.Y.Z-priority-bundle-YYYYMMDD.md`; there is no separate priority queue of bundles. Bundlers always produce **patches** — a Z bump off `pp_last_released_version`, since minors and majors are operator-authored — and a taken slot (a drafted file or a git tag) makes the bundler bump again and re-check. Each bundled item's `## Status` flips to `running` and its cache entry is marked `[x]`; core's derived-cache rule governs re-bundling, so the item's own `## Status` decides and never the marker.
 
 PM neither scans `bugs/` nor writes `bug_backlog.md` — that is the pipeline's work. PM reads the bundle's `## Bundled Items` references and decomposes what they describe.
 
@@ -108,12 +108,19 @@ Alongside the type, read `## Target Version` (required for `release`), `## Sourc
 
 ### Decomposition standards
 
-- **Twelve tickets is the cap** for ordinary work; foundation releases (new scaffolding, major architectural change) may use fifteen. Larger is two releases. The PM ticket's "Hard ceiling (safety limit, not a target)" constraint is an outer ceiling the wake sets, never a target: the twelve/fifteen cap is the one you design to.
+- **Twelve tickets is the cap** for ordinary work; foundation releases (new scaffolding, major architectural change) may use fifteen. Larger requirement work is two releases; a discovery bundle cannot be split, so group its items by area to fit and say so in `summary`. The PM ticket's "Hard ceiling (safety limit, not a target)" constraint is an outer ceiling the wake sets, never a target: the twelve/fifteen cap is the one you design to.
 - **A ticket is roughly 15–30 minutes of agent session time** — one to three source files (tests and goldens the change forces do not count, but name them under Inputs as the blast radius), three to six acceptance criteria.
 - **The materializer injects the bookends** — CM open at the start, TESTER verification and CM release at the end, for `release`. Those are Phase 0 and the final verification; do not author filler tickets to stand in for them. Author a scaffolding ticket only when the work needs one.
 - **Order by genuine dependency**, never false serialization. **Constraints propagate** to every ticket they touch.
 - **The project's coding standard is implicit acceptance criteria on every CODER ticket** (the project README names it). CODER's role file binds its output to it; cite a directive only when a ticket must deviate.
-- **Check every fact you cite against the dev tree.** The RC does not exist yet — CM cuts it from the prefixed main branch after you finish — so read the project's dev-tree checkout (`dev_tree_path` in `project.cfg`; `$PGAI_DEV_TREE_PATH` for the kanban self-build) with `grep`, `sed` and `cat` for each file, function, test name and count a ticket names. Read files only: no `git` commands, `git grep` and `git show` included (Hard prohibitions, below); a project lint or a `--help` run read-only to confirm a count is reading, not mutation; describe a baseline by behaviour, never by a moving ref like the prefixed main branch. Stale facts in a ticket are the commonest reason workers stop to reconcile.
+- **Check every fact you cite against the dev tree.** The RC does not exist yet — CM cuts it from the prefixed main branch after you finish — so ask the code graph's `where` and `file` first, then read the project's dev-tree checkout (`dev_tree_path` in `project.cfg`; `$PGAI_DEV_TREE_PATH` for the kanban self-build) with `grep`, `sed` and `cat` for each file, function, test name and count a ticket names. Read files only: no `git` commands, `git grep` and `git show` included (Hard prohibitions, below); a project lint or a `--help` run read-only to confirm a count is reading, not mutation; describe a baseline by behaviour, never by a moving ref like the prefixed main branch. Stale facts in a ticket are the commonest reason workers stop to reconcile. A format, file or field a ticket changes has readers and writers: grep for every one of them, every-field goldens and reflective guard tests included, and list each under `## Inputs` marked `edit` or `re-run`, saying the list is a starting point; a reader you did not list is the commonest mid-task scope expansion. When a bug names a test file, fixture or reproduction that does not exist, say so in the ticket and name where the proof lives instead.
+
+**Ask the code graph first:** `search`, `where`, `callers`, `callees`, `file` and `tests-for`, through the `code-graph.sh` invocation the graph paragraph in your dispatch prompt gives. Scan the tree only when that paragraph says `unavailable`, an answer says `not indexed`, or an answer for a bash function or a file path is empty, and say so in `## Summary`. Run `refresh` after your own edits before relying on an answer.
+
+**Plan from the repo map:** when your prompt carries one after the graph paragraph, plan from it; it ranks the most-referenced definitions, grouped by file. Confirm what a ticket cites with `where` and `file`, not by reading the tree. When the map could not answer a question the plan needed, say so in the plan summary.
+
+**Scope docs from the graph:** ask `docs-for` for the definitions and files a requirement changes (`--file PATH` for a file), and name the docs its `doc` lines list in the WRITER ticket's files; it reads only code spans and fences, so an answer with only the `docs:` and coverage lines does not mean no doc names it.
+
 - **Cite sibling tickets by slug, never by ordinal** ("the `runner-targeted-files` ticket", not "ticket 2"), and give each ticket in a partitioned sweep its exhaustive file list.
 - **Scope each acceptance criterion to the files the ticket may touch.** A tree-wide grep or count belongs only on a ticket whose constraints say tree-wide. Say "existing tests pass with assertions unchanged" when that is what you mean — harness and fixture plumbing may change — and name the tests that pin the behaviour being changed.
 - **Acceptance names the behaviour, never a test to add.** Write "X refuses with a message naming Y" or "the module's tests cover the new value", not "add a unit test for X". The expected shape of the proof is a parametrised case in the module's existing test file; a new test file is in scope only on a ticket that creates a new source module, and the ticket says so.
@@ -125,7 +132,7 @@ Alongside the type, read `## Target Version` (required for `release`), `## Sourc
 
 **Consolidate.** If one agent could finish two adjacent tickets in a single session without exhausting context, they are one ticket; adjacent same-role tickets over overlapping files are the obvious candidates. Splitting investigation from implementation is the usual mistake — the agent reads the code, understands the problem, and fixes it in one session, so the split buys only handoff overhead. Separate an investigation only when it is genuinely large: analysis across many files, a cross-cutting audit.
 
-**Self-check before emitting JSON.** Count your tickets against the suggested count; exceeding it by more than two means you are over-decomposing. Find the adjacent same-role tickets, the investigation-plus-implementation splits, and the tickets touching the same one or two files, and consolidate back inside N to N+2. Absent a suggested decomposition, the hard cap and the consolidation rule apply instead.
+**Self-check before emitting JSON.** Count your tickets against the suggested count; exceeding it by more than two means you are over-decomposing. Find the adjacent same-role tickets, the investigation-plus-implementation splits, and the tickets touching the same one or two files, and consolidate back inside N to N+2. Absent a suggested decomposition, the hard cap and the consolidation rule apply instead. When one-sentence edits in several files would make several same-role tickets, consolidation wins over the one-to-three-files guide: one ticket, every file under Inputs. Tickets of one project run one at a time behind the project's lane lock (one wake chain holds it for its whole run), so `depends_on` lists direct prerequisites only; a chain is transitive through them.
 
 **Thin requirements rarely justify blocking.** Block only when `## Goal` (or `## Goals`), `## Deliverables`, and `## Acceptance Criteria` are *all* missing. If even one is present, decompose: default the rest and warn in the plan's `summary` — `Warnings: Missing sections handled with defaults — Constraints: none, Context Paths: empty list.`
 
@@ -157,13 +164,13 @@ Assign exactly one of `CODER`, `WRITER`, or `CM`. Never PO or TESTER — the mat
 
 **WRITER** takes standalone documents: role files, SOPs, guides and runbooks, README and architecture docs, release notes, user-facing documentation, articles and stories. **CODER** takes code and everything inside it: source in any language, shell scripts, configuration (YAML, JSON, TOML, Dockerfiles), tests and fixtures, build and CI files, database migrations, and inline documentation — docstrings and comments.
 
-The two never overlap. A ticket that mixes them gets split, one per role — and when that collides with the consolidation rule, the anti-role boundary wins. Documentation that must land in the same commit as code — example files, usage text, generated blocks, index lines a lint reads (core, "Documentation Discipline Rule") — stays on the CODER ticket; standalone prose the change makes stale gets a paired WRITER ticket in the same plan.
+The two never overlap. A ticket that mixes them gets split, one per role — and when that collides with the consolidation rule, the anti-role boundary wins. Documentation that must land in the same commit as code — example files, usage text, generated blocks, index lines a lint reads (core, "Documentation Discipline Rule") — stays on the CODER ticket; standalone prose the change makes stale gets a paired WRITER ticket in the same plan, unless the CODER ticket already edits that file: a sentence-level correction there stays on it (core, "A fact is fixed everywhere it is stated").
 
 ### Model overrides
 
 When the requirements document carries a `## Model Overrides` section, propagate each hint as a `model_override` field on the tasks it matches; the materializer writes it into each task's `## Model Override` and the wake script resolves it at invocation. Agents never act on the field themselves.
 
-Match loosely and case-insensitively by slug, title, or role — "scaffolding task" matches a task slugged `scaffolding`, "all `<role>` tasks" means that whole category. The aliases `opus`, `sonnet`, and `haiku` normalize to the configured default for that tier; a full model ID pins that version. An unmatchable hint is a warning, never a block. Omit the field when not overriding — never write it as an empty string, `null`, or `"none"`.
+Match loosely and case-insensitively by slug, title, or role — "scaffolding task" matches a task slugged `scaffolding`, "all `<role>` tasks" means that whole category. The aliases `opus`, `sonnet`, and `haiku` are written unchanged, and the wake passes them to the provider CLI as written — nothing maps them to `[models.<provider>]`. A full model ID pins that version. An unmatchable hint is a warning, never a block. Omit the field when not overriding — never write it as an empty string, `null`, or `"none"`.
 
 ---
 
@@ -197,7 +204,7 @@ PM writes **valid JSON only** — no markdown fences, no preamble, no explanatio
   "project_name": "short-kebab-case-name",
   "target_version": "vX.Y.Z (REQUIRED for release)",
   "requirements_path": "requirements/vX.Y.Z-descriptor.md (REQUIRED, every type)",
-  "summary": "One sentence; name the combination, e.g. Workflow: feature+true",
+  "summary": "Short paragraph: one sentence naming the combination (e.g. Workflow: feature+true), then every reading you recorded for a requirement conflict or contradiction; TESTER reads these as the spec",
   "workflow_type": "release | feature | document (default: release)",
   "source_branch": "shared branch for feature workflow, or none",
   "test_required": "true | false (default: true)",
@@ -222,7 +229,7 @@ PM writes **valid JSON only** — no markdown fences, no preamble, no explanatio
       "acceptance_criteria": ["testable criteria"],
       "depends_on": [],
       "notes": "any clarifications",
-      "model_override": "claude-opus-4-7 (optional — omit if not overriding)"
+      "model_override": "claude-opus-5-5 (optional — omit if not overriding)"
     }
   ]
 }
@@ -246,7 +253,7 @@ An explicit `## Working Directory` is used verbatim, never overridden or second-
 
 ### Invoke the materializer
 
-After writing the plan file you **must** run the materializer yourself — Bash is in your tool list. A `--dry-run` first is fine; then run the exact command below, or the task README's form when it gives one. The materializer appends the project's `[testing]` runner criteria from `project.cfg` to every CODER and WRITER ticket; a project with none set gets no runner criterion, so do not write runner commands into acceptance criteria yourself.
+After writing the plan file you **must** run the materializer yourself — Bash is in your tool list. A `--dry-run` first is fine; then run the exact command below, or the task README's form when it gives one. The materializer appends the project's `[testing]` runner criteria from `project.cfg` to every CODER and WRITER ticket. It replaces whole any criterion or constraint that asks for a run of a configured runner without its targeted option — a constraint with the targeted-run constraint — leaves a sentence that forbids a run or speaks of the runner's file as written, and drops any criterion naming the pre-merge command, whatever else it says; a project with none set gets no runner criterion, so do not write runner commands into criteria or constraints yourself.
 
 ```bash
 python3 $PGAI_AGENT_KANBAN_ROOT_PATH/pm-agent/pm_materialize.py <path-to-json>

@@ -24,15 +24,23 @@
 # Usage (of the shim):
 #   wake/<provider>.sh --agent=<agent> [--sleep=N] [--max-tasks=N] [--help]
 #   wake/<provider>.sh -a <agent> [-s N] [-h]
-#   wake/<provider>.sh <agent>    (deprecated positional form; emits a warning)
+#   wake/<provider>.sh <agent> [options]
+#                       (deprecated positional form, anywhere among the
+#                       options; emits a warning)
 #
 # Options:
-#   --agent=AGENT / -a AGENT  Agent to run (required).
+#   --agent=AGENT / -a AGENT  Agent to run (required). Read anywhere in the
+#                             list, the last one winning; without one, the
+#                             one non-option word names the agent, and two
+#                             such words are refused (exit 1). The reader is
+#                             wake_agent_from_args (wake_agents.sh), the one
+#                             wake-batch.sh's guard uses.
 #                             Must be one of: pm, coder, writer, tester, cm, bug, po, overwatch
 #   --sleep=N / -s N          Sleep N seconds before doing real work (default: 0).
 #                             Useful for sub-minute cron stagger. N must be >= 0.
 #                             Values >= 60 emit a warning but still run.
 #   --max-tasks=N             Override MAX_TASKS_PER_WAKE for this invocation.
+#                             N must be a non-negative integer (base 10).
 #   --help / -h               Print this usage and exit 0.
 #
 # Exits immediately (< 1 second, status 0) when kanban.cfg [providers]
@@ -65,13 +73,22 @@
 #   MAX_RUNTIME_SECONDS    default 14400 (4 hours)
 #   PAUSE_BETWEEN_TASKS    default 5 (seconds)
 #   STOP_ON_BLOCKED        default false (true: a BLOCKED task ends the project's batch)
-#   STOP_FILE              default <PGAI_AGENT_KANBAN_TEMP_DIR>/wakeup/stop
+#   STOP_FILE              default <kanban root>/STOP (with neither STOP_FILE
+#                          nor [wake] stop_file set, <PGAI_AGENT_KANBAN_TEMP_DIR>/wakeup/stop
+#                          also stops dispatch: its old location)
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root (wake-batch.sh sets it through
+#                                 env_bootstrap.sh). Unset, it is read from the
+#                                 shell-env of the install the shim sits in
+#                                 (<root>/shell-env); with neither naming a
+#                                 root the wake refuses
+#                                 (wake_entry.kanban_root_unset) and starts
+#                                 nothing; no default path is assumed.
 #
-# Optional sourced files (in kanban root): bashrc (personal shell config),
-# env (wake script tunables).
+# Optional sourced files (lib/wake_bootstrap.sh): shell-env, claude-env and
+# secrets in the kanban root, then ~/.config/pgai-kanban.cfg (operator user
+# config).
 #
 # Architecture: the provider-independent wake pipeline (process_one_task,
 # run_project_chain) lives in lib/wake_driver.sh and its sibling stage
@@ -86,13 +103,26 @@
 : "${WAKE_ENTRY_PROVIDER_LIB:?lib/wake_entry.sh: the sourcing wake shim must set WAKE_ENTRY_PROVIDER_LIB (e.g. provider_claude.sh) before sourcing}"
 : "${WAKE_ENTRY_API_KEY_VAR:?lib/wake_entry.sh: the sourcing wake shim must set WAKE_ENTRY_API_KEY_VAR (e.g. ANTHROPIC_API_KEY) before sourcing}"
 
-VALID_AGENTS="pm coder writer tester cm bug po overwatch"
+# This file's own directory, from BASH_SOURCE[0] by parameter expansion
+# (the path helpers are not defined until the first source below); bash has
+# just opened this file by that path, so a relative one still resolves.
+_WAKE_ENTRY_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "$_WAKE_ENTRY_LIB_DIR" == "${BASH_SOURCE[0]}" ]] && _WAKE_ENTRY_LIB_DIR="."
+
+# --- Path, clock and case helpers, before the first path or time computation ---
+# shellcheck source=path_builtins.sh
+source "${_WAKE_ENTRY_LIB_DIR}/path_builtins.sh"
+
+# The agent list is shared with wake-batch.sh's guard (wake_agents.sh).
+# shellcheck source=wake_agents.sh
+source "${_WAKE_ENTRY_LIB_DIR}/wake_agents.sh"
+VALID_AGENTS="$WAKE_VALID_AGENTS"
 
 # --- Argument parsing ---
 # Named-parameter style (--agent, --sleep, --help) with deprecated positional fallback.
 # Done before kanban root resolution so we can print usage cleanly.
 # shellcheck source=script_common.sh
-source "$(dirname "${BASH_SOURCE[0]}")/script_common.sh"
+source "${_WAKE_ENTRY_LIB_DIR}/script_common.sh"
 
 # Usage text as data (per lib/script_common.sh's documented convention).
 # The wake usage intentionally prints to stderr on every path (--help's
@@ -117,16 +147,19 @@ AGENT=""
 SLEEP=0
 _CLI_MAX_TASKS=""
 
-# Detect deprecated positional invocation: single non-flag arg as first arg.
-if [[ $# -gt 0 && "${1:-}" != -* ]]; then
-  AGENT="$1"
-  shift
+# The agent is read from the whole list by wake_agent_from_args; the loop
+# below validates the options and their values, and the agent is checked
+# after it.
+_WAKE_ENTRY_ARGS=("$@")
+wake_agent_from_args "$@" || true
+if [[ "$WAKE_AGENT_ARGS_FROM" == "positional" ]]; then
   echo "WARNING: positional agent argument is deprecated." >&2
-  echo "  Use: $(basename "$0") --agent=${AGENT}" >&2
-  echo "  Continuing with agent='${AGENT}' for backward compatibility." >&2
+  echo "  Use: $(basename "$0") --agent=${WAKE_AGENT_ARGS_AGENT}" >&2
+  echo "  Continuing with agent='${WAKE_AGENT_ARGS_AGENT}' for backward compatibility." >&2
+elif [[ -n "$WAKE_AGENT_ARGS_POSITIONAL" && -z "$WAKE_AGENT_ARGS_FAULT" ]]; then
+  echo "WARNING: positional argument '${WAKE_AGENT_ARGS_POSITIONAL}' ignored: --agent names the agent." >&2
 fi
 
-# Parse remaining options
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h)
@@ -134,7 +167,6 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     --agent=*)
-      AGENT="${1#--agent=}"
       shift
       ;;
     --agent|-a)
@@ -143,7 +175,6 @@ while [[ $# -gt 0 ]]; do
         printf '%s\n' "$_USAGE_TEXT" >&2
         exit 1
       fi
-      AGENT="$2"
       shift 2
       ;;
     --sleep=*)
@@ -171,14 +202,39 @@ while [[ $# -gt 0 ]]; do
       _CLI_MAX_TASKS="${1#--max-tasks=}"
       shift
       ;;
-    *)
+    -*)
       echo "ERROR: unknown option: $1" >&2
       echo "" >&2
       printf '%s\n' "$_USAGE_TEXT" >&2
       exit 1
       ;;
+    *)
+      # A non-option word: the positional agent, read below.
+      shift
+      ;;
   esac
 done
+
+if [[ "$WAKE_AGENT_ARGS_FAULT" == "extra_positional" ]]; then
+  echo "ERROR: more than one positional argument; name the agent once, as --agent=AGENT" >&2
+  echo "" >&2
+  printf '%s\n' "$_USAGE_TEXT" >&2
+  # BLOCK-WORTHY: an invariant by design -- two positional words name no
+  # one agent, so the firing starts nothing and exits 1 (wake-batch.sh's
+  # guard reads the same list as naming no agent).
+  _wake_entry_remedy_agent="coder"
+  ! wake_agent_known "$WAKE_AGENT_ARGS_POSITIONAL" || _wake_entry_remedy_agent="$WAKE_AGENT_ARGS_POSITIONAL"
+  # shellcheck source=error_contract.sh
+  ( source "${_WAKE_ENTRY_LIB_DIR}/error_contract.sh"
+    unset PGAI_PROJECT_NAME
+    pgai_emit_error_contract "wake_entry.extra_positional_argument" \
+      "$(basename "$0"): the arguments '${_WAKE_ENTRY_ARGS[*]}' hold more than one positional word, so no one agent is named; the wake started nothing." \
+      "$0 --agent=${_wake_entry_remedy_agent}" ) || true
+  # CENSUS-ANCHOR: wake-entry-extra-positional-01
+  exit 1
+fi
+AGENT="$WAKE_AGENT_ARGS_AGENT"
+unset _WAKE_ENTRY_ARGS
 
 # --- Validate --agent ---
 if [[ -z "$AGENT" ]]; then
@@ -212,6 +268,8 @@ if ! [[ "$SLEEP" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --sleep value must be a non-negative integer; got '${SLEEP}'" >&2
   exit 1
 fi
+# Digits are read as base 10: a leading zero ("08") is not octal.
+SLEEP=$(( 10#$SLEEP ))
 
 if [[ "$SLEEP" -lt 0 ]]; then
   echo "ERROR: --sleep value must be >= 0; got '${SLEEP}'" >&2
@@ -222,9 +280,62 @@ if [[ "$SLEEP" -ge 60 ]]; then
   echo "WARNING: --sleep=${SLEEP} is >= 60 seconds; this is likely an operator error but will proceed." >&2
 fi
 
+# --- Validate --max-tasks ---
+if [[ -n "$_CLI_MAX_TASKS" ]]; then
+  if ! [[ "$_CLI_MAX_TASKS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --max-tasks value must be a non-negative integer; got '${_CLI_MAX_TASKS}'" >&2
+    exit 1
+  fi
+  _CLI_MAX_TASKS=$(( 10#$_CLI_MAX_TASKS ))
+fi
+
 # --- Resolve kanban root ---
-# Canonical var; falls back to default install path if unset.
-TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+# The root the caller exported wins: wake-batch.sh sources env_bootstrap.sh,
+# which exports PGAI_AGENT_KANBAN_ROOT_PATH, before it runs this shim. Unset,
+# the root comes from the shell-env of the install this file sits in
+# (<root>/scripts/lib/wake_entry.sh -> <root>/shell-env), the file
+# env_bootstrap.sh reads for every other entry point. That file is read in a
+# subshell for the one variable; wake_bootstrap.sh sources it again for its
+# PATH and venv side effects once the root is known. No fixed path is ever
+# assumed: with neither source naming a root the wake refuses.
+if [[ -z "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
+  _wake_entry_install=""
+  path_abs_dir_into _wake_entry_lib_abs "${_WAKE_ENTRY_LIB_DIR}/wake_entry.sh" 2>/dev/null \
+    || _wake_entry_lib_abs=""
+  # Only an install-shaped location (<root>/scripts/lib) names an install; a
+  # directory that cannot be resolved names none, and the working directory
+  # is never searched.
+  if [[ "$_wake_entry_lib_abs" == */scripts/lib ]]; then
+    _wake_entry_install="${_wake_entry_lib_abs%/scripts/lib}"
+  fi
+  if [[ -n "$_wake_entry_install" && -f "${_wake_entry_install}/shell-env" ]]; then
+    _wake_entry_root="$(
+      set +eu
+      # shellcheck source=/dev/null
+      source "${_wake_entry_install}/shell-env" >/dev/null 2>&1
+      printf '%s' "${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+    )" || _wake_entry_root=""
+    if [[ -n "$_wake_entry_root" ]]; then
+      export PGAI_AGENT_KANBAN_ROOT_PATH="$_wake_entry_root"
+    fi
+    unset _wake_entry_root
+  fi
+fi
+if [[ -z "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
+  # BLOCK-WORTHY: with no kanban root named there is no queue, lock or log to
+  # work in, and any guessed path would act on another install; the firing
+  # starts nothing and exits 1.
+  [[ -n "$_wake_entry_install" ]] || _wake_entry_install="${_wake_entry_lib_abs:-${_WAKE_ENTRY_LIB_DIR}}"
+  # shellcheck source=error_contract.sh
+  ( source "${_WAKE_ENTRY_LIB_DIR}/error_contract.sh"
+    unset PGAI_PROJECT_NAME
+    pgai_emit_error_contract "wake_entry.kanban_root_unset" \
+      "$(basename "$0"): PGAI_AGENT_KANBAN_ROOT_PATH is unset and ${_wake_entry_install}/shell-env does not export it, so there is no kanban root to wake in; no default path is assumed and the wake started nothing." \
+      "PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "$_wake_entry_install") $(printf '%q' "$0") --agent=${AGENT}" ) || true
+  # CENSUS-ANCHOR: wake-entry-kanban-root-unset-01
+  exit 1
+fi
+TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
 if [[ ! -d "$TEAM_ROOT" ]]; then
   echo "ERROR: kanban root not found: $TEAM_ROOT" >&2
@@ -235,12 +346,21 @@ fi
 # --- Resolve script directory ---
 # The wake/ directory of the shim that sourced this file: every stage below,
 # and wake_bootstrap.sh's own sourcing, resolves lib/ as ${SCRIPT_DIR}/../lib.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[1]:-$0}")" && pwd)"
+path_abs_dir_into SCRIPT_DIR "${BASH_SOURCE[1]:-$0}"
 
 # --- Source active_provider.sh for read_active_provider ---
 # Must be sourced before the provider check below and before wake_common.sh.
 # shellcheck source=active_provider.sh
 source "${SCRIPT_DIR}/../lib/active_provider.sh"
+
+# --- One kanban.cfg load scope for the start-up reads ---
+# The provider read below and wake_bootstrap.sh's reads (the ai_auth_mode
+# pre-read, config_startup_prelude, load_config) each open their own scope on
+# kanban.cfg; this outer one makes them all answer from one read of the
+# file. It closes once wake_common.sh has loaded the configuration, so later
+# reads in the batch see the file as it is then.
+_WAKE_ENTRY_CFG_SCOPE="${TEAM_ROOT}/kanban.cfg"
+active_provider_scope_open "$TEAM_ROOT"
 
 # --- Read active provider and exit immediately if not this shim's ---
 # Done before provider_env_preflight and wake_common.sh to guarantee < 1
@@ -249,7 +369,8 @@ ACTIVE_PROVIDER="$(read_active_provider "$TEAM_ROOT" 2>/dev/null || echo "claude
 if [[ "$ACTIVE_PROVIDER" != "$WAKE_ENTRY_PROVIDER" ]]; then
   # Not the active provider — exit cleanly in < 1 second.
   # Use a direct echo since log() is not defined until wake_common.sh is sourced.
-  echo "[$(date -Iseconds)] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): active-provider is '${ACTIVE_PROVIDER}', not '${WAKE_ENTRY_PROVIDER}' — exiting immediately" >&2
+  clock_iso_seconds_into _wake_entry_stamp
+  echo "[${_wake_entry_stamp}] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): active-provider is '${ACTIVE_PROVIDER}', not '${WAKE_ENTRY_PROVIDER}' — exiting immediately" >&2
   exit 0
 fi
 
@@ -272,6 +393,8 @@ provider_env_preflight
 # exposes wake_common_preflight and wake_common_run.
 # shellcheck source=wake_common.sh
 source "${SCRIPT_DIR}/../lib/wake_common.sh"
+ini_scope_close "$_WAKE_ENTRY_CFG_SCOPE"
+unset _WAKE_ENTRY_CFG_SCOPE
 
 # --- Source worktree lifecycle helpers ---
 # Provides create_task_worktree and teardown_task_worktree for CODER/WRITER
@@ -302,12 +425,19 @@ source "${SCRIPT_DIR}/../lib/wake_driver.sh"
 # defense-in-depth and allows source-analysis tests to verify the routing.
 if [[ "$AGENT" == "overwatch" ]]; then
   if [[ -f "${TEAM_ROOT}/HALT_OVERWATCH" ]]; then
-    echo "[$(date -Iseconds)] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): HALT_OVERWATCH flag detected — exiting cleanly" >&2
+    clock_iso_seconds_into _wake_entry_stamp
+    echo "[${_wake_entry_stamp}] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): HALT_OVERWATCH flag detected — exiting cleanly" >&2
     exit 0
   fi
 else
   if [[ -f "${TEAM_ROOT}/HALT" ]]; then
-    echo "[$(date -Iseconds)] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): HALT flag detected — exiting cleanly" >&2
+    clock_iso_seconds_into _wake_entry_stamp
+    echo "[${_wake_entry_stamp}] wake-${WAKE_ENTRY_PROVIDER}(${AGENT}): HALT flag detected — exiting cleanly" >&2
+    # Open the fleet HALT's interval in every project's blocked ledger
+    # here, since this exit is the one a halted firing takes. Best-effort
+    # (CENSUS CLASS CONVERT) and cheap once recorded: no Python start when
+    # each ledger already holds the open block. Never changes the exit.
+    pgai_stamp_fleet_halt_boundary "halt:global" start || true
     exit 0
   fi
 fi
@@ -341,8 +471,9 @@ fi
 # them all.
 # PROVIDER-IDENTITY-LOG-BEGIN
 set +e
-_pil_cli_version="$(timeout 10 "$PROVIDER_CLI" --version 2>/dev/null | head -n1 | tr -d '\r')"
+_pil_cli_version="$(timeout 10 "$PROVIDER_CLI" --version 2>/dev/null | head -n1)"
 _pil_cli_version_exit=$?
+_pil_cli_version="${_pil_cli_version//$'\r'/}"
 set -e
 if [[ $_pil_cli_version_exit -ne 0 || -z "${_pil_cli_version}" ]]; then
   _pil_cli_version="unknown (version query failed, timed out, or ${PROVIDER_CLI} not on PATH)"

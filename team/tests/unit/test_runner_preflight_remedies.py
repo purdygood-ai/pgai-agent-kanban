@@ -33,13 +33,16 @@ end-to-end warn+file+continue proof.
 Rows 29 (env-bootstrap source abort) and 30 (require_dev_tree pre-flight
 abort) are shared library functions already covered end-to-end by
 test_env_bootstrap_bash.py and test_dev_tree_bash.py; this file adds
-coverage only for the per-runner call sites that are not exercised there.
+coverage only for the per-runner call sites that are not exercised there:
+with the resolved dev tree missing, --help/-h still prints the usage and
+exits 0 without touching the temp directory, and a non-help invocation is
+still refused with require_dev_tree's error.
 
 TEST-SAFETY NOTE: DELIBERATE NON-RECURSION
 -------------------------------------------
 Every test in this file forces the runner script to exit BEFORE it ever
-invokes its own real pytest run (via an invalid flag, --help, or a
-pytest-absent PATH).  None of these tests let a runner reach its own
+invokes its own real pytest run (via an invalid flag, --help, a missing
+dev tree, or a pytest-absent PATH).  None of these tests let a runner reach its own
 "python3 -m pytest ..." line — doing so from inside this pytest process
 would recursively re-run the whole suite (including this file).  The
 non-deterministic pytest-failure remedy text and the two cleanliness-check
@@ -442,6 +445,100 @@ def test_listener_cleanliness_failure_points_to_the_listener_lines_above(
     assert "Next diagnostic step" in result.stderr
     assert "[pgai-listener]" in result.stderr
     assert "To fix:" not in result.stderr
+
+
+# ===========================================================================
+# Missing dev tree: --help/-h answers ahead of require_dev_tree (row 30 call
+# sites); every other invocation is still refused
+# ===========================================================================
+
+
+def _missing_dev_tree_env(tmp_path: pathlib.Path) -> tuple[dict[str, str], pathlib.Path, pathlib.Path]:
+    """A throwaway kanban root whose kanban.cfg names a dev tree that does
+    not exist, with PGAI_DEV_TREE_PATH unset.
+
+    Built as the project README's live-install-safety recipe builds one: the
+    root, KANBAN_ROOT and the temp dir point into tmp_path, and the two
+    pre-resolved exports (PGAI_TASKS_DIR, PGAI_PROJECT_ROOT) are cleared.
+    HOME points into tmp_path too, so an operator's ~/.config/pgai-kanban.cfg
+    cannot export a dev tree that hides the missing one.
+
+    Returns (env, missing dev-tree path, kanban.cfg path).
+    """
+    root = tmp_path / "missing_tree_root"
+    temp_dir = root / "tmp"
+    home = tmp_path / "home"
+    for d in (temp_dir, home):
+        d.mkdir(parents=True, exist_ok=True)
+    missing = tmp_path / "nonexistent" / "checkout"
+    cfg = root / "kanban.cfg"
+    cfg.write_text(f"[paths]\ndev_tree_path = {missing}\n", encoding="utf-8")
+    env = dict(os.environ)
+    for name in ("PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT", "PGAI_DEV_TREE_PATH"):
+        env.pop(name, None)
+    env.update(
+        {
+            "KANBAN_ROOT": str(root),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(temp_dir),
+            "HOME": str(home),
+        }
+    )
+    return env, missing, cfg
+
+
+def _temp_dir_snapshot(temp_dir: pathlib.Path) -> dict[str, bytes | None]:
+    """Every path under *temp_dir* mapped to its bytes (None for a directory)."""
+    return {
+        str(p.relative_to(temp_dir)): (None if p.is_dir() else p.read_bytes()) for p in sorted(temp_dir.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+@pytest.mark.parametrize("script", _RUNNERS, ids=_RUNNER_IDS)
+def test_help_answers_when_the_dev_tree_is_missing(script: pathlib.Path, flag: str, tmp_path: pathlib.Path) -> None:
+    """--help/-h prints the usage and exits 0 with the configured dev tree
+    missing, and leaves the temp directory -- a prior run's findings file,
+    its .runid claim and the targeted/pre-merge exit files -- unchanged."""
+    env, _missing, _cfg = _missing_dev_tree_env(tmp_path)
+    temp_dir = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"])
+    (temp_dir / "lint").mkdir()
+    (temp_dir / "lint" / "findings-unit.json").write_text('{"prior": "run"}\n', encoding="utf-8")
+    (temp_dir / "lint" / "findings-unit.json.runid").write_text("prior-run-token\n", encoding="utf-8")
+    (temp_dir / "targeted-unit.exit").write_text("0\n", encoding="utf-8")
+    (temp_dir / "pre-merge.exit").write_text("0\n", encoding="utf-8")
+    before = _temp_dir_snapshot(temp_dir)
+
+    result = subprocess.run(["bash", str(script), flag], capture_output=True, text=True, timeout=30, env=env)
+
+    assert result.returncode == 0, (
+        f"expected {flag} to exit 0 with the dev tree missing; got {result.returncode}\n"
+        f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    )
+    assert "Usage:" in result.stdout
+    assert "does not exist (resolved from" not in result.stderr
+    assert _temp_dir_snapshot(temp_dir) == before, "a help invocation must create, remove and change nothing"
+
+
+@pytest.mark.parametrize("script", _RUNNERS, ids=_RUNNER_IDS)
+def test_non_help_invocation_is_still_refused_when_the_dev_tree_is_missing(
+    script: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """Without --help the runner still stops at require_dev_tree, naming the
+    missing path and the kanban.cfg it was resolved from. The pytest-absent
+    PATH is a second stop, so a runner that skipped the dev-tree check would
+    exit 2 here rather than reach its own pytest run."""
+    env, missing, cfg = _missing_dev_tree_env(tmp_path)
+    env.update(_pytest_absent_path_env(tmp_path))
+
+    result = subprocess.run(["bash", str(script), "--verbose"], capture_output=True, text=True, timeout=30, env=env)
+
+    assert result.returncode == 1, (
+        f"expected the dev-tree refusal (exit 1); got {result.returncode}\n"
+        f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    )
+    assert f"ERROR: dev_tree_path '{missing}' does not exist (resolved from {cfg.resolve()})." in result.stderr
+    assert "Usage:" not in result.stdout
 
 
 # ===========================================================================

@@ -3,9 +3,14 @@ test_config_loader_testing_keys.py
 ==================================
 Unit tests for the kanban-wide ``[testing]`` keys resolved by
 team/scripts/lib/config_loader.sh's ``config_testing_workers``,
-``config_testing_coverage`` and ``config_testing_pre_merge_affected_cap``.
-The last has its own section at the end of this file (default 60, 0 = no
-cap); the bullets below describe the workers and coverage keys:
+``config_testing_coverage``, ``config_testing_pre_merge_affected_cap``,
+``config_testing_detached_wait_seconds`` and
+``config_testing_live_temp_check``. The last three have their own sections
+at the end of this file (the cap: default 60, 0 = no cap; the wait bound:
+default 110 applied silently, an invalid value warning once and using 110
+instead of refusing; the live temp check: warn|fail|off, default warn,
+an invalid value warning once and reading as warn); the bullets below
+describe the workers and coverage keys:
 
   - A value present in the cfg file resolves to itself (``workers`` with
     leading zeros normalised to plain decimal digits).
@@ -303,13 +308,13 @@ def test_kanban_cfg_example_documents_testing_keys_inline() -> None:
 def test_project_cfg_example_testing_section_overrides_no_kanban_wide_key() -> None:
     """The kanban-wide [testing] keys have no per-project override: the
     project.cfg template's own [testing] section holds only the project's
-    runner commands."""
+    runner commands and its integration test level."""
     keys = {
         line.lstrip("# ").split("=", 1)[0].strip()
         for line in _section_lines(_PROJECT_CFG_EXAMPLE, "testing")
         if re.match(r"^#?\s?[a-z_]+\s*=", line)
     }
-    assert keys == {"targeted_test_command", "pre_merge_command"}
+    assert keys == {"targeted_test_command", "pre_merge_command", "integration_tests"}
     assert not keys & {"workers", "coverage", "pre_merge_affected_cap"}
 
 
@@ -485,3 +490,167 @@ def test_kanban_cfg_example_ships_and_documents_pre_merge_cap(tmp_path: pathlib.
     assert "0 means no cap" in cap_doc
     assert "Accepted: a non-negative whole number in decimal digits" in cap_doc
     assert "Default when absent or blank: 60" in cap_doc
+
+
+# ---------------------------------------------------------------------------
+# [testing] detached_wait_seconds — the default wait bound of one
+# run-detached.sh wait call (default 110; warns, never refuses)
+# ---------------------------------------------------------------------------
+
+_WAIT_FUNC = "config_testing_detached_wait_seconds"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        pytest.param("1", "1", id="lowest"),
+        pytest.param("110", "110", id="the_default_value_set_explicitly"),
+        pytest.param("3600", "3600", id="highest"),
+        pytest.param("090", "90", id="leading_zero_dropped"),
+        pytest.param("00045", "45", id="many_leading_zeros"),
+        pytest.param("45 # a comment", "45", id="inline_comment_ignored"),
+    ],
+)
+def test_detached_wait_value_resolves_silently_to_plain_decimal(
+    tmp_path: pathlib.Path, raw: str, expected: str
+) -> None:
+    cfg = _write_cfg(tmp_path, f"[testing]\ndetached_wait_seconds = {raw}\n")
+    result = _resolve(_WAIT_FUNC, cfg, tmp_path)
+    assert (result.returncode, result.stdout.strip()) == (0, expected), result.stderr
+    assert result.stderr == "", result.stderr
+
+
+@pytest.mark.parametrize(
+    "cfg_text",
+    [
+        pytest.param("[wake]\nmax_tasks_per_wake = 5\n", id="section_absent"),
+        pytest.param("[testing]\nworkers = 3\n", id="key_absent"),
+        pytest.param("[testing]\ndetached_wait_seconds =\n", id="value_blank"),
+        pytest.param("[wake]\ndetached_wait_seconds = abc\n[testing]\n", id="stray_key_in_another_section"),
+    ],
+)
+def test_detached_wait_absent_or_blank_takes_110_with_nothing_on_stderr(tmp_path: pathlib.Path, cfg_text: str) -> None:
+    cfg = _write_cfg(tmp_path, cfg_text)
+    result = _resolve(_WAIT_FUNC, cfg, tmp_path)
+    assert (result.returncode, result.stdout.strip()) == (0, "110"), result.stderr
+    assert result.stderr == "", "an absent key must print nothing on stderr"
+
+
+def test_detached_wait_missing_cfg_file_takes_110_silently(tmp_path: pathlib.Path) -> None:
+    result = _resolve(_WAIT_FUNC, tmp_path / "no-such-kanban.cfg", tmp_path)
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (0, "110", "")
+
+
+@pytest.mark.parametrize(
+    "raw", ["0", "000", "3601", "10000", "99999999999999999999", "-5", "+5", "1.5", "abc", "90s", "90 seconds"]
+)
+def test_detached_wait_invalid_value_warns_once_and_uses_110(tmp_path: pathlib.Path, raw: str) -> None:
+    """Not a refusal: exit 0, the default on stdout, one warning line on stderr."""
+    cfg = _write_cfg(tmp_path, f"[testing]\ndetached_wait_seconds = {raw}\n")
+    result = _resolve(_WAIT_FUNC, cfg, tmp_path)
+    assert (result.returncode, result.stdout) == (0, "110\n"), result.stderr
+    lines = result.stderr.splitlines()
+    assert len(lines) == 1, result.stderr
+    assert "WARNING" in lines[0] and "[testing] detached_wait_seconds" in lines[0], lines[0]
+    assert f"'{raw}'" in lines[0] and str(cfg) in lines[0], lines[0]
+    assert "whole number from 1 to 3600" in lines[0] and "default 110" in lines[0], lines[0]
+    assert _contract(result.stderr) == {}, "the warning must not be a dual-channel refusal"
+
+
+def test_load_config_knows_detached_wait_and_does_not_check_its_value(tmp_path: pathlib.Path) -> None:
+    cfg = _write_cfg(tmp_path, "[testing]\ndetached_wait_seconds = abc\n")
+    result = _run(f"load_config {str(cfg)!r}", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr and "detached_wait_seconds" not in result.stderr, result.stderr
+
+
+def test_detached_wait_defaults_to_the_cfg_load_config_recorded(tmp_path: pathlib.Path) -> None:
+    cfg = _write_cfg(tmp_path, "[testing]\ndetached_wait_seconds = 30\n")
+    result = _run(f"load_config {str(cfg)!r} && {_WAIT_FUNC}", tmp_path)
+    assert (result.returncode, result.stdout.strip()) == (0, "30"), result.stderr
+
+
+def test_kanban_cfg_example_ships_and_documents_detached_wait(tmp_path: pathlib.Path) -> None:
+    """The shipped value is the default 110, and its comment names the
+    accepted range, the warning on anything else and the default."""
+    result = _resolve(_WAIT_FUNC, _KANBAN_CFG_EXAMPLE, tmp_path)
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (0, "110", "")
+    text = "\n".join(_section_lines(_KANBAN_CFG_EXAMPLE, "testing"))
+    block = text.split("pre_merge_affected_cap = ", 1)[1].split("detached_wait_seconds = ", 1)[0]
+    doc = " ".join(line.lstrip("#").strip() for line in block.splitlines() if line.strip())
+    assert "run-detached.sh wait" in doc
+    assert "Accepted: a whole number from 1 to 3600" in doc
+    assert "prints one warning line and uses 110" in doc
+    assert "Default when absent or blank: 110" in doc
+
+
+# ---------------------------------------------------------------------------
+# [testing] live_temp_check — what the unit runner does with an entry the
+# suite added to the live temp root (default warn; warns, never refuses)
+# ---------------------------------------------------------------------------
+
+_LIVE_TEMP_FUNC = "config_testing_live_temp_check"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        pytest.param("warn", "warn", id="warn"),
+        pytest.param("fail", "fail", id="fail"),
+        pytest.param("off", "off", id="off"),
+        pytest.param("Fail", "fail", id="case_insensitive"),
+        pytest.param("off # quiet", "off", id="inline_comment_ignored"),
+    ],
+)
+def test_live_temp_check_value_resolves_silently(tmp_path: pathlib.Path, raw: str, expected: str) -> None:
+    cfg = _write_cfg(tmp_path, f"[testing]\nlive_temp_check = {raw}\n")
+    result = _resolve(_LIVE_TEMP_FUNC, cfg, tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, f"{expected}\n", ""), result.stderr
+
+
+@pytest.mark.parametrize(
+    "cfg_text",
+    [
+        pytest.param("[testing]\nworkers = 3\n", id="key_absent"),
+        pytest.param("[testing]\nlive_temp_check =\n", id="value_blank"),
+        pytest.param("[wake]\nlive_temp_check = fail\n[testing]\n", id="stray_key_in_another_section"),
+    ],
+)
+def test_live_temp_check_absent_or_blank_is_warn_with_nothing_on_stderr(tmp_path: pathlib.Path, cfg_text: str) -> None:
+    result = _resolve(_LIVE_TEMP_FUNC, _write_cfg(tmp_path, cfg_text), tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "warn\n", "")
+
+
+def test_live_temp_check_missing_cfg_file_is_warn(tmp_path: pathlib.Path) -> None:
+    result = _resolve(_LIVE_TEMP_FUNC, tmp_path / "no-such-kanban.cfg", tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "warn\n", "")
+
+
+@pytest.mark.parametrize("raw", ["strict", "true", "on", "warn,fail"])
+def test_live_temp_check_invalid_value_warns_once_and_reads_as_warn(tmp_path: pathlib.Path, raw: str) -> None:
+    cfg = _write_cfg(tmp_path, f"[testing]\nlive_temp_check = {raw}\n")
+    result = _resolve(_LIVE_TEMP_FUNC, cfg, tmp_path)
+    assert (result.returncode, result.stdout) == (0, "warn\n"), result.stderr
+    lines = result.stderr.splitlines()
+    assert len(lines) == 1, result.stderr
+    assert "WARNING" in lines[0] and f"live_temp_check='{raw}'" in lines[0] and str(cfg) in lines[0], lines[0]
+    assert "warn|fail|off" in lines[0], lines[0]
+    assert _contract(result.stderr) == {}, "the warning must not be a dual-channel refusal"
+
+
+def test_load_config_knows_live_temp_check_and_does_not_check_its_value(tmp_path: pathlib.Path) -> None:
+    cfg = _write_cfg(tmp_path, "[testing]\nlive_temp_check = strict\n")
+    result = _run(f"load_config {str(cfg)!r}", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "live_temp_check" not in result.stderr, result.stderr
+
+
+def test_kanban_cfg_example_ships_and_documents_live_temp_check(tmp_path: pathlib.Path) -> None:
+    result = _resolve(_LIVE_TEMP_FUNC, _KANBAN_CFG_EXAMPLE, tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "warn\n", "")
+    text = "\n".join(_section_lines(_KANBAN_CFG_EXAMPLE, "testing"))
+    block = text.split("detached_wait_seconds = ", 1)[1].split("live_temp_check = ", 1)[0]
+    doc = " ".join(line.lstrip("#").strip() for line in block.splitlines() if line.strip())
+    assert "Accepted: warn|fail|off" in doc
+    assert "prints one warning line and reads as warn" in doc
+    assert "Default when absent or blank: warn" in doc

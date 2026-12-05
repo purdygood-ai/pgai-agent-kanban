@@ -13,7 +13,9 @@
 # A pane renders only while it is visible:
 #   1. Arrival render: a pane renders once when its loop starts, so it
 #      always has content to show.
-#   2. Visible: it re-renders every <interval> seconds.
+#   2. Visible: it re-renders every <interval> seconds -- or, under the
+#      change and change+slow redraw classes, at a tick only when a render
+#      is due (see lib/cadence_redraw.sh).
 #   3. Hidden: it suspends -- no renders at all. The loop sleeps and only
 #      re-checks visibility (one tmux query, no render) every
 #      <interval> x PGAI_DASHBOARD_HIDDEN_MULTIPLIER seconds, as a safety
@@ -49,7 +51,8 @@
 #   1. The loop installs its handler (for both signals -- the pane signal
 #      still works when the loop is started outside a pane, as tests do).
 #   2. Only THEN does it register itself: it writes its pid to
-#      $(pgai_temp_subdir dashboard/loops)/<pane-id>, keyed by $TMUX_PANE.
+#      $(dashboard_state_dir loops)/<pane-id> (lib/state_dir.sh, under
+#      <kanban root>/logs/dashboard), keyed by $TMUX_PANE.
 #   3. The sender signals a pane's registered loop pid -- after checking
 #      that pid is still a cadence-loop.sh process -- never a pane that has
 #      not registered. A loop is never signalled before its handler exists,
@@ -89,26 +92,36 @@ PGAI_DASHBOARD_LOOP_SIGNAL="${PGAI_DASHBOARD_LOOP_SIGNAL:-USR2}"
 
 _PGAI_DASHBOARD_CADENCE_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Dependency: pgai_temp_subdir (team/scripts/lib/temp.sh) resolves the
-# pane-scoped debug log directory through the framework's existing temp
-# conventions (never a bare /tmp entry). Source only if not already
-# available -- every real caller already sources it via env_bootstrap.sh's
-# shell-env chain in practice, but a standalone sourcing of this file (as
-# team/tests/unit/test_dashboard_cadence.py does) still works.
-if ! command -v pgai_temp_subdir >/dev/null 2>&1; then
-    # this file: team/scripts/dashboard/lib/ -> team/scripts/lib/ is one dir up + lib
-    # shellcheck source=../../lib/temp.sh
-    source "${_PGAI_DASHBOARD_CADENCE_SH_DIR}/../../lib/temp.sh"
+# Dependency: dashboard_state_dir (lib/state_dir.sh) resolves the loop
+# registry and pane debug log folders in the dashboard state folder,
+# <kanban root>/logs/dashboard -- never under the temp root, so a purge of
+# the temp root under a live session leaves every loop's state in place.
+# Source only if not already available, so a standalone sourcing of this
+# file (as team/tests/unit/test_dashboard_cadence.py does) still works.
+if ! command -v dashboard_state_dir >/dev/null 2>&1; then
+    # shellcheck source=state_dir.sh
+    source "${_PGAI_DASHBOARD_CADENCE_SH_DIR}/state_dir.sh"
 fi
+
+# The redraw classes, the gather stamp and the once-resolved terminal
+# strings a render loop paints with.
+# shellcheck source=cadence_redraw.sh
+source "${_PGAI_DASHBOARD_CADENCE_SH_DIR}/cadence_redraw.sh"
+
+# The size cap on the pane debug log each loop appends to, checked at most
+# once a minute (copy to <log>.1, then truncate in place).
+# shellcheck source=debug_log_cap.sh
+source "${_PGAI_DASHBOARD_CADENCE_SH_DIR}/debug_log_cap.sh"
 
 # ---------------------------------------------------------------------------
 # dashboard_cadence_pane_debug_log_path <pane_label>
 # Echoes the absolute path of the pane-scoped debug log a running
 # cadence-loop.sh instance appends its renderer's stderr to. One file per
-# pane label (e.g. "visibility.0"), under the framework temp root's
-# dashboard/logs subtree -- cleaned up the same way lib/snapshot.sh's
-# snapshots are (kill.sh's `pgai_temp_cleanup "$(pgai_temp_subdir dashboard)"`
-# removes the whole dashboard/ subtree, logs included).
+# pane label (e.g. "visibility.0"), in the dashboard state folder's logs/
+# (dashboard_state_dir logs) -- removed with the rest of that folder when
+# kill.sh kills the last dashboard session. The loop keeps it under
+# [dashboard] pane_debug_log_max_bytes (lib/debug_log_cap.sh), keeping one
+# <pane-label>.log.1 copy.
 #
 # <pane_label> is sanitized to a safe filesystem basename: characters
 # outside [A-Za-z0-9._-] become "_", and an empty or dot-only result (e.g.
@@ -119,7 +132,7 @@ fi
 dashboard_cadence_pane_debug_log_path() {
     local pane_label="${1:-}"
     local dir
-    dir="$(pgai_temp_subdir "dashboard/logs")"
+    dir="$(dashboard_state_dir logs)"
 
     local safe
     safe="$(printf '%s' "$pane_label" | tr -c 'A-Za-z0-9._-' '_')"
@@ -139,29 +152,41 @@ dashboard_cadence_pane_debug_log_path() {
 dashboard_cadence_loop_registry_path() {
     local pane_id="${1:?dashboard_cadence_loop_registry_path: pane id required}"
     local dir safe
-    dir="$(pgai_temp_subdir "dashboard/loops")"
+    dir="$(dashboard_state_dir loops)"
     safe="$(printf '%s' "$pane_id" | tr -c 'A-Za-z0-9._-' '_')"
     printf '%s/%s\n' "$dir" "$safe"
 }
 
 # ---------------------------------------------------------------------------
-# dashboard_cadence_wake_loop <pane-id>
-# Wakes the cadence loop registered for <pane-id> with
-# PGAI_DASHBOARD_LOOP_SIGNAL. Returns 0 when a registered, still-running
-# cadence-loop.sh process was signalled; 1 when the pane has no
-# registration, or the registered pid is gone or is no longer a
-# cadence-loop.sh process (a stale file never sends a signal to an
-# unrelated process).
+# dashboard_cadence_status_loop_key <session>
+# Echoes the registry key status-bottom-loop.sh registers under for tmux
+# session <session> (its change mode only), for
+# dashboard_cadence_loop_registry_path and dashboard_cadence_wake_loop. A
+# pane id ("%12") never takes this form, so the two never share a record.
+# ---------------------------------------------------------------------------
+dashboard_cadence_status_loop_key() {
+    printf 'status-bottom.%s\n' "${1:?dashboard_cadence_status_loop_key: session required}"
+}
+
+# ---------------------------------------------------------------------------
+# dashboard_cadence_wake_loop <pane-id> [<script>]
+# Wakes the loop registered for <pane-id> with PGAI_DASHBOARD_LOOP_SIGNAL.
+# <script> is the program the registered process must be running (default
+# cadence-loop.sh; status-bottom-loop.sh for a key from
+# dashboard_cadence_status_loop_key). Returns 0 when a registered,
+# still-running process of <script> was signalled; 1 when the key has no
+# registration, or the registered pid is gone or no longer runs <script>
+# (a stale file never sends a signal to an unrelated process).
 # ---------------------------------------------------------------------------
 dashboard_cadence_wake_loop() {
-    local pane_id="${1:-}" registry pid cmdline
+    local pane_id="${1:-}" script="${2:-cadence-loop.sh}" registry pid cmdline
     [[ -n "$pane_id" ]] || return 1
     registry="$(dashboard_cadence_loop_registry_path "$pane_id" 2>/dev/null)" || return 1
     [[ -r "$registry" ]] || return 1
     pid="$(head -n 1 "$registry" 2>/dev/null)"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)" || return 1
-    [[ "$cmdline" == *cadence-loop.sh* ]] || return 1
+    [[ "$cmdline" == *"$script"* ]] || return 1
     kill -s "$PGAI_DASHBOARD_LOOP_SIGNAL" "$pid" 2>/dev/null
 }
 
@@ -303,15 +328,28 @@ dashboard_pane_visible() {
 
 # ---------------------------------------------------------------------------
 # dashboard_cadence_render_once <debug_log_path> -- <renderer argv...>
-# Flicker-free redraw: cursor-home, then print each line of the renderer's
-# stdout followed by a clear-to-end-of-line (erasing stale trailing
-# characters from the previous, possibly-wider render), then clear
-# everything below the new content.
+# Flicker-free redraw: runs the renderer to completion with its stdout
+# captured, then paints the frame in one write -- cursor-home, each line of
+# the output followed by a clear-to-end-of-line (erasing stale trailing
+# characters from the previous, possibly-wider render), then clear-below.
+# A last line with no newline is not painted. The three strings are
+# resolved once per loop (dashboard_cadence_terminal_strings), never per
+# line. The renderer's exit status is left in _PGAI_CADENCE_RENDER_STATUS.
+# A renderer that exits non-zero or prints nothing has failed
+# (_PGAI_CADENCE_RENDER_OK 0): what it printed is dropped and the last good
+# frame is painted with the failure footer as its last line
+# (dashboard_cadence_paint_failure, lib/cadence_redraw.sh).
+#
+# The output is captured by a plain command substitution, never a process
+# substitution inside one (its child would outlive the substitution's
+# subshell; see dashboard_pane_visible). A "." and the exit status follow
+# the output inside the substitution, so trailing empty lines survive it.
 #
 # The renderer's STDERR is appended to <debug_log_path> instead of being
 # left connected to this loop's own stderr (which, inside a tmux pane, IS
 # the pane's display -- see this file's "WHY RENDER STDERR IS CAPTURED
-# HERE" header). <debug_log_path> is resolved once by the caller
+# HERE" header); so is bash's own warning about a NUL byte in the output.
+# <debug_log_path> is resolved once by the caller
 # (dashboard_cadence_run_loop), which already verified it is writable
 # (falling back to /dev/null otherwise), so the redirection here can never
 # itself fail and block a render.
@@ -321,14 +359,20 @@ dashboard_cadence_render_once() {
     shift
     [[ "${1:-}" == "--" ]] && shift
 
-    tput cup 0 0
-    local _line
-    while IFS= read -r _line; do
-        printf '%s' "$_line"
-        tput el
-        printf '\n'
-    done < <("$@" 2>>"$debug_log")
-    tput ed
+    dashboard_cadence_terminal_strings
+    local output body=""
+    { output="$("$@" 2>>"$debug_log"; printf '.%s' "$?")"; } 2>>"$debug_log"
+    _PGAI_CADENCE_RENDER_STATUS="${output##*.}"
+    output="${output%.*}"
+    if [[ "$_PGAI_CADENCE_RENDER_STATUS" != "0" || -z "$output" ]]; then
+        _PGAI_CADENCE_RENDER_OK=0
+        dashboard_cadence_paint_failure "$_PGAI_CADENCE_RENDER_STATUS" "$debug_log"
+        return 0
+    fi
+    _PGAI_CADENCE_RENDER_OK=1
+    [[ "$output" == *$'\n'* ]] && body="${output%$'\n'*}"$'\n'
+    _PGAI_CADENCE_LAST_FRAME="$body"
+    dashboard_cadence_paint_frame "$body"
 }
 
 # ---------------------------------------------------------------------------
@@ -337,8 +381,8 @@ dashboard_cadence_render_once() {
 # and verifies it is writable now. A pane whose target cannot be written
 # (missing/unwritable parent, read-only filesystem) falls back to
 # /dev/null, so it still renders -- it just loses the narration. stderr is
-# suppressed on the resolution itself: pgai_temp_subdir's own `mkdir -p`
-# prints a diagnostic on an unwritable temp root, and inside a real tmux
+# suppressed on the resolution itself: dashboard_state_dir's own `mkdir -p`
+# prints a diagnostic on an unwritable kanban root, and inside a real tmux
 # pane this loop's stderr IS the display.
 # ---------------------------------------------------------------------------
 _dashboard_cadence_debug_log() {
@@ -524,22 +568,43 @@ _dashboard_cadence_hidden_seconds() {
 }
 
 # ---------------------------------------------------------------------------
-# dashboard_cadence_run_loop <active_interval> <hidden_multiplier> <jitter_bound> -- <renderer argv...>
+# dashboard_cadence_run_loop <active_interval> <hidden_multiplier> <jitter_bound> [<redraw>] -- <renderer argv...>
 # The pane's whole lifetime: one-time jitter delay, the arrival render,
-# then forever: sleep, re-check visibility, render only if visible. The
+# then forever: sleep, re-check visibility, and if visible render when
+# <redraw> (change, change+slow or periodic, the default; see
+# lib/cadence_redraw.sh) says a render is due. The
 # sleep is <active_interval> while visible and <active_interval> x
 # <hidden_multiplier> while hidden (a visibility re-check only -- a hidden
 # pane never renders), and PGAI_DASHBOARD_PANE_SIGNAL cuts it short.
+# Each render sets the gather stamp first (dashboard_cadence_gather) and
+# settles it after (dashboard_cadence_settle). The safety nets: the
+# activation signal and SIGWINCH also render a visible pane at once, and
+# <redraw> renders after a failed render and once the full repaint is due.
+# Under the off-switch (dashboard_cadence_redraw_on_change false) every
+# visible tick renders through dashboard_cadence_render_lines and none of
+# the above runs; see lib/cadence_redraw.sh.
+# After every wait the pane debug log is held to its size cap
+# (lib/debug_log_cap.sh: checked at most once a minute).
 # When the loop is ended (the pane closes: SIGHUP; or SIGTERM/SIGINT) it
-# reaps the pending sleep and any renderer still running before it exits.
+# reaps the pending sleep and any renderer still running before it exits,
+# and removes its gather stamp.
 # ---------------------------------------------------------------------------
 dashboard_cadence_run_loop() {
     local active_interval="${1:?dashboard_cadence_run_loop: active_interval required}"
     local hidden_multiplier="${2:?dashboard_cadence_run_loop: hidden_multiplier required}"
     local jitter_bound="${3:?dashboard_cadence_run_loop: jitter_bound required}"
     shift 3
+    local redraw="periodic"
+    if [[ $# -gt 0 && "$1" != "--" ]]; then
+        redraw="$1"
+        shift
+    fi
     if [[ "${1:-}" == "--" ]]; then
         shift
+    fi
+    if ! dashboard_cadence_redraw_class_valid "$redraw"; then
+        echo "dashboard_cadence_run_loop: redraw class '${redraw}' is not one of: ${PGAI_DASHBOARD_REDRAW_CLASSES}" >&2
+        return 2
     fi
 
     local identity pane_label
@@ -584,6 +649,16 @@ dashboard_cadence_run_loop() {
     trap '_dashboard_cadence_end_loop 143' TERM
     trap '_dashboard_cadence_end_loop 130' INT
     _dashboard_cadence_register_loop
+    # The loop's exit also removes its gather stamp (after the registration
+    # trap _dashboard_cadence_register_loop installed, when it installed one).
+    _pgai_cadence_loop_exit() {
+        if declare -F _pgai_cadence_unregister >/dev/null 2>&1; then
+            _pgai_cadence_unregister
+        fi
+        dashboard_cadence_redraw_cleanup
+    }
+    trap _pgai_cadence_loop_exit EXIT
+    dashboard_debug_log_cap_init "$pane_debug_log"
 
     # One-time stagger, applied ONLY before the first render (never
     # re-rolled per tick — see dashboard_cadence_jitter_seconds).
@@ -594,10 +669,30 @@ dashboard_cadence_run_loop() {
         wait $! 2>/dev/null
     fi
 
+    # The off-switch (dashboard_cadence_redraw_on_change): every visible
+    # tick renders through dashboard_cadence_render_lines, with no gather
+    # stamp, no input sets and no safety nets.
+    local on_change=0
+    if dashboard_cadence_redraw_on_change; then
+        on_change=1
+        [[ -z "$_PGAI_CADENCE_ON_CHANGE_NOTE" ]] \
+            || printf '%s\n' "$_PGAI_CADENCE_ON_CHANGE_NOTE" >>"$pane_debug_log" 2>/dev/null
+        # A resize renders at once, as an activation does.
+        trap _pgai_cadence_on_activate WINCH
+        local stamp
+        stamp="$(dashboard_cadence_gather_stamp_path "${TMUX_PANE:-no-pane}" "$$" 2>/dev/null)" || stamp=""
+        dashboard_cadence_terminal_strings
+        dashboard_cadence_redraw_init "$redraw" "$stamp" "$pane_debug_log" -- "$@"
+    fi
+
     clear
     # Arrival render: the pane always has content, visible or not.
-    dashboard_cadence_render_once "$pane_debug_log" -- "$@"
-    local visible
+    if (( on_change )); then
+        dashboard_cadence_render "$pane_debug_log" -- "$@"
+    else
+        dashboard_cadence_render_lines "$pane_debug_log" -- "$@"
+    fi
+    local visible woken
     visible="$(dashboard_pane_visible)"
     while true; do
         if [[ "$visible" == "1" ]]; then
@@ -607,11 +702,17 @@ dashboard_cadence_run_loop() {
         fi
         # Reset BEFORE the visibility query and render, never after them:
         # an activation that arrives during either must still cut the next
-        # wait short.
+        # wait short. An activation or resize that cut this wait short
+        # renders a visible pane whatever its redraw class.
+        woken="$_pgai_cadence_activated"
         _pgai_cadence_activated=0
+        dashboard_debug_log_cap_tick
         visible="$(dashboard_pane_visible)"
-        if [[ "$visible" == "1" ]]; then
-            dashboard_cadence_render_once "$pane_debug_log" -- "$@"
+        [[ "$visible" == "1" ]] || continue
+        if (( ! on_change )); then
+            dashboard_cadence_render_lines "$pane_debug_log" -- "$@"
+        elif [[ "$woken" == "1" ]] || dashboard_cadence_render_due; then
+            dashboard_cadence_render "$pane_debug_log" -- "$@"
         fi
     done
 }
@@ -631,6 +732,7 @@ dashboard_cadence_run_loop() {
 # renderer's group is continued, ended and reaped with it, so no stopped
 # stream outlives its pane. Without setsid on PATH the renderer runs in the
 # loop's own group and is never stopped (narrated once to the debug log).
+# The debug log is held to its size cap as in dashboard_cadence_run_loop.
 # ---------------------------------------------------------------------------
 dashboard_cadence_run_stream() {
     local active_interval="${1:?dashboard_cadence_run_stream: active_interval required}"
@@ -690,10 +792,14 @@ dashboard_cadence_run_stream() {
     trap '_pgai_cadence_stream_stop; _dashboard_cadence_end_loop 129' HUP
     trap '_pgai_cadence_stream_stop; _dashboard_cadence_end_loop 143' TERM
     trap '_pgai_cadence_stream_stop; _dashboard_cadence_end_loop 130' INT
+    # The renderer holds the debug log open in append mode, so the cap
+    # truncates it in place and never renames it.
+    dashboard_debug_log_cap_init "$pane_debug_log"
 
     local visible paused=0
     while kill -0 "$stream_pid" 2>/dev/null; do
         _pgai_cadence_activated=0
+        dashboard_debug_log_cap_tick
         visible="$(dashboard_pane_visible)"
         if [[ "$can_pause" -eq 1 ]]; then
             if [[ "$visible" != "1" && "$paused" -eq 0 ]]; then

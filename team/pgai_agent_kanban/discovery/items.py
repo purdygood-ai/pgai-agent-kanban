@@ -41,6 +41,18 @@ Commands (``python3 -m pgai_agent_kanban.discovery.items <command> ...``):
       old table or the new one, never a partial file.
   forget-rejection STATE_FILE NAME
       Rewrite STATE_FILE without NAME's row. A missing file is left missing.
+  quarantine-name REJECTED_DIR NAME
+      Print the name a file called NAME is quarantined under in
+      REJECTED_DIR: NAME itself when REJECTED_DIR holds no file of that
+      name, else the first of ``<stem>-2.md``, ``<stem>-3.md``, ... (the
+      counter goes before ``.md``, or at the end of a name without it) that
+      REJECTED_DIR does not hold, so an earlier rejected file is never
+      overwritten.
+  suggest-name NAME ID_PREFIX DIR
+      Print a name the ledger gate accepts for the rejected NAME:
+      ``<PREFIX>-NNNN-<slug>.md``, keeping NAME's own four-digit number or
+      else taking DIR's next free one
+      (pgai_agent_kanban.lib.ledger_filename_contract.suggest_valid_name).
   locate-quarantined PROJECT_ROOT REJECTED_DIR NAME
       Print ``<path>\t<restore-dir>`` for the quarantined file called NAME:
       where it sits now -- REJECTED_DIR (the project's rejected/ directory)
@@ -74,15 +86,20 @@ Commands (``python3 -m pgai_agent_kanban.discovery.items <command> ...``):
       ``read`` splitting on tabs keeps the columns). Blank input lines are
       skipped.
   task-state STATUS_FILE
-      Print the ``## State`` value of STATUS_FILE upper-cased, or
-      ``UNPARSEABLE`` when the section is absent or empty.
+      Print the ``## State`` value of STATUS_FILE upper-cased: its first
+      line once HTML comments are dropped, a bold wrapper unwrapped. Print
+      ``UNPARSEABLE`` when the section is absent or empty, or when the file
+      cannot be read or is not valid UTF-8 (named in one ``WARNING:``
+      stderr line); either way it exits 0.
   task-states TASKS_DIR
       Read one task ID per line on stdin and print ``<ID>\t<STATE>`` for
       each, in input order: STATE is what ``task-state`` prints for
       ``TASKS_DIR/<ID>/status.md``, or ``NO-FOLDER`` when that file does not
-      exist. Blank input lines are skipped. One process answers a whole
-      queue, which keeps the discovery chain-busy check to a few seconds on
-      a project with hundreds of queue entries.
+      exist. Blank input lines are skipped. A file that cannot be read
+      prints its UNPARSEABLE line like any other, so every ID gets a line.
+      One process answers a whole queue, which keeps the discovery
+      chain-busy check to a few seconds on a project with hundreds of queue
+      entries.
 
 Every command exits 0 on success; a wrong argument count prints the usage
 on stderr and exits 2. ``--help`` prints this text and exits 0.
@@ -116,6 +133,7 @@ from pgai_agent_kanban.lib.bug_filing import load_bug_scanner  # noqa: E402
 from pgai_agent_kanban.lib.ledger_filename_contract import (  # noqa: E402
     build_remedy as _ledger_build_remedy,
     ledger_filename_re as _ledger_filename_re,
+    suggest_valid_name as _ledger_suggest_valid_name,
 )
 from pgai_agent_kanban.lib.terminal_states import (  # noqa: E402
     NEEDS_OPERATOR_STATE,
@@ -296,6 +314,22 @@ def forget_rejection(state_file: pathlib.Path, filename: str) -> None:
         _write_rejection_state(state_file, lines)
 
 
+def quarantine_name(rejected_dir: pathlib.Path, filename: str) -> str:
+    """Return the name *filename* is quarantined under in *rejected_dir*, never one already there.
+
+    *filename* itself when *rejected_dir* holds no entry of that name;
+    otherwise the first ``<stem>-N.md`` (N from 2 up; the counter is
+    appended to a name without ``.md``) it does not hold.
+    """
+    if not (rejected_dir / filename).exists():
+        return filename
+    stem, ext = (filename[:-3], ".md") if filename.endswith(".md") else (filename, "")
+    counter = 2
+    while (rejected_dir / f"{stem}-{counter}{ext}").exists():
+        counter += 1
+    return f"{stem}-{counter}{ext}"
+
+
 def report_bug_id_collisions(bugs_dir: str, scanner_dir: str, *, err: TextIO = sys.stderr) -> None:
     """Write one ``WARNING:`` line to *err* per duplicated BUG number.
 
@@ -395,11 +429,23 @@ def bug_ages(paths: list[str], today: datetime.date | None = None) -> list[tuple
 
 
 def task_state(status_file: str) -> str:
-    """The upper-cased ``## State`` body of *status_file*, or UNPARSEABLE."""
-    body = read_section(pathlib.Path(status_file).read_text(), "State")
-    if body is None:
+    """The upper-cased ``## State`` value of *status_file*, or UNPARSEABLE.
+
+    The value is :func:`pgai_agent_kanban.task_status.section_value`'s: the
+    first line once HTML comments are dropped (so the template's
+    ``<!-- One of: ... -->`` line above ``BACKLOG`` reads BACKLOG), a bold
+    wrapper unwrapped, trailing text kept (``BACKLOG (requeued)`` is not
+    BACKLOG). UNPARSEABLE when the section is absent or carries no value,
+    and when the file cannot be read or is not valid UTF-8 -- that case is
+    also named in one ``WARNING:`` stderr line -- so a bad file reads as a
+    task still occupying the chain, never as a finished one.
+    """
+    try:
+        text = pathlib.Path(status_file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"task-state: WARNING: cannot read {status_file} ({exc}); reading it as UNPARSEABLE", file=sys.stderr)
         return "UNPARSEABLE"
-    return body.strip().upper() or "UNPARSEABLE"
+    return section_value(text, "State").upper() or "UNPARSEABLE"
 
 
 def task_states(tasks_dir: str, task_ids: list[str]) -> list[tuple[str, str]]:
@@ -415,7 +461,11 @@ def task_states(tasks_dir: str, task_ids: list[str]) -> list[tuple[str, str]]:
         if not task_id:
             continue
         status_file = root / task_id / "status.md"
-        if not status_file.is_file():
+        try:
+            present = status_file.is_file()
+        except OSError:
+            present = True  # cannot even stat it: task_state reads it as UNPARSEABLE
+        if not present:
             out.append((task_id, "NO-FOLDER"))
             continue
         out.append((task_id, task_state(str(status_file))))
@@ -426,6 +476,8 @@ _USAGE = {
     "scan": "scan DIR ID_PREFIX [REJECTED_FILE] [REQUIREMENTS_DIR]",
     "record-rejection": "record-rejection STATE_FILE NAME COUNT WHEN [REASON]",
     "forget-rejection": "forget-rejection STATE_FILE NAME",
+    "quarantine-name": "quarantine-name REJECTED_DIR NAME",
+    "suggest-name": "suggest-name NAME ID_PREFIX DIR",
     "locate-quarantined": "locate-quarantined PROJECT_ROOT REJECTED_DIR NAME",
     "collisions": "collisions BUGS_DIR SCANNER_DIR",
     "order": "order FILES",
@@ -438,6 +490,8 @@ _ARITY = {
     "scan": (2, 4),
     "record-rejection": (4, 5),
     "forget-rejection": (2, 2),
+    "quarantine-name": (2, 2),
+    "suggest-name": (3, 3),
     "locate-quarantined": (3, 3),
     "collisions": (2, 2),
     "order": (1, 1),
@@ -476,6 +530,10 @@ def main(argv: list | None = None) -> int:
         record_rejection(pathlib.Path(rest[0]), rest[1], rest[2], rest[3], rest[4] if len(rest) > 4 else "")
     elif command == "forget-rejection":
         forget_rejection(pathlib.Path(rest[0]), rest[1])
+    elif command == "quarantine-name":
+        print(quarantine_name(pathlib.Path(rest[0]), rest[1]))
+    elif command == "suggest-name":
+        print(_ledger_suggest_valid_name(rest[0], rest[1], rest[2]))
     elif command == "locate-quarantined":
         quarantined = find_quarantined(rest[0], rest[1], rest[2])
         if quarantined is not None:

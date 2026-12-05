@@ -66,6 +66,8 @@
 #   zero_progress_reset     <status_file>                          — clear the record back to "none"/0
 #   dispatch_record_append  <task_dir> <event> <batch_log> <offset_start>
 #                           [offset_end] [exit_code]             — append to the per-task dispatch ledger
+#   dispatch_record_amend_session <task_dir> <reserved_id>
+#                           [session_id]                         — correct the open record's unused session id
 #   dispatch_record_latest  <task_dir>                            — resolve the task's most recent dispatch
 #
 # transient_retry_*: a single durable, machine-readable retry
@@ -102,8 +104,14 @@
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_OVERWATCH_PROTOCOL_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _OVERWATCH_PROTOCOL_LIB_DIR=""
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet.
+_OVERWATCH_PROTOCOL_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_OVERWATCH_PROTOCOL_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _OVERWATCH_PROTOCOL_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_OVERWATCH_PROTOCOL_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _OVERWATCH_PROTOCOL_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _OVERWATCH_PROTOCOL_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # _overwatch_protocol_check_env
@@ -215,8 +223,11 @@ overwatch_backup_file() {
         return 0
     fi
 
-    # Perform the copy
-    if ! cp "$src_path" "$dst_path"; then
+    # Perform the copy, keeping the source's times (as the Python twin's
+    # shutil.copy2 does): overwatch-revert.sh restores with the times kept,
+    # so a restored file carries its pre-firing time and is not read as
+    # changed since the firing when an interrupted revert is run again.
+    if ! cp -p "$src_path" "$dst_path"; then
         echo "overwatch_protocol.sh: overwatch_backup_file: copy failed: ${src_path} -> ${dst_path}" >&2
         return 1
     fi
@@ -235,11 +246,21 @@ overwatch_backup_file() {
 # wake_tmp_litter_check_and_report in temp.sh); the caller appends the
 # output with >>.
 #
-# One record, one line, six fields, whatever the arguments hold: every
-# field goes through overwatch_flatten_field (below) first, so a tab,
-# carriage return or newline in any of them cannot split the record. An
-# empty backup_path, before or after flattening, prints "none"; an empty
-# reason prints as an empty sixth field.
+# One record, one line, six fields, whatever the arguments hold. The rule
+# is per field:
+#   timestamp, name, action, reason
+#       always go through overwatch_flatten_field (below): every whitespace
+#       run becomes one space and the ends are trimmed.
+#   target, backup_path
+#       are file-system paths, kept byte for byte so a reader such as
+#       overwatch-revert.sh finds the file they name, whatever spaces the
+#       path holds. Only a path holding a tab, carriage return or line feed
+#       -- the bytes a one-line tab-separated record cannot store -- goes
+#       through overwatch_flatten_field, whole.
+# So no field can split the record or add a field. An empty backup_path,
+# before or after flattening, prints "none"; an empty reason prints as an
+# empty sixth field. resolution_stage.log_action (Python) applies the same
+# rule and writes the same bytes for the same values.
 #
 # Returns the status of the final printf (non-zero on a write failure).
 # ---------------------------------------------------------------------------
@@ -247,6 +268,12 @@ overwatch_action_record() {
     local -a fields=("$1" "$2" "$3" "$4" "$5" "$6")
     local i value
     for i in "${!fields[@]}"; do
+        # Indices 2 and 4 (target, backup_path) are paths: kept as given
+        # unless a tab, CR or LF would break the record.
+        if (( i == 2 || i == 4 )) \
+            && [[ "${fields[i]}" != *$'\t'* && "${fields[i]}" != *$'\r'* && "${fields[i]}" != *$'\n'* ]]; then
+            continue
+        fi
         overwatch_flatten_field value "${fields[i]}"
         fields[i]="$value"
     done
@@ -256,14 +283,12 @@ overwatch_action_record() {
 
 # ---------------------------------------------------------------------------
 # overwatch_flatten_field <var_name> <value>
-# Assign <value> to the caller's variable <var_name> as one line. A value
-# holding a tab, carriage return or newline is flattened -- every whitespace
-# run becomes one space and the ends are trimmed -- producing the same bytes
-# as pgai_agent_kanban.lib.text.one_line for the same UTF-8 text. A value
-# without any of the three is assigned as-is, so ordinary spacing inside it
-# (a no-break space included) is kept.
+# Assign <value> to the caller's variable <var_name> as one line: every
+# whitespace run becomes one space and the ends are trimmed, whatever the
+# value holds -- the rule pgai_agent_kanban.lib.text.one_line states, and
+# the same bytes it returns for the same UTF-8 text.
 #
-# The whitespace set collapsed is exactly the one Python's str.split() uses
+# The whitespace set is exactly the one Python's str.split() uses
 # (the characters str.isspace() accepts):
 #   ASCII      U+0009 tab, U+000A LF, U+000B VT, U+000C FF, U+000D CR,
 #              U+001C..U+001F (file, group, record, unit separators),
@@ -274,35 +299,37 @@ overwatch_action_record() {
 # UTF-8 sequences), never through [[:space:]], so the result is the same
 # under LC_ALL=C and a UTF-8 locale alike.
 #
-# The one statement of this rule for bash writers of line-oriented records:
-# overwatch_action_record here and the bare-/tmp litter report
-# (wake_tmp_litter_check_and_report in temp.sh). Assigns through printf -v,
+# The one statement of this rule for bash writers of line-oriented records.
+# overwatch_action_record here applies it to an action-log record's
+# timestamp, name, action and reason fields always, and to its target and
+# backup_path fields only when they hold a tab, CR or LF (a path is
+# otherwise kept byte for byte); the bare-/tmp litter report
+# (wake_tmp_litter_check_and_report in temp.sh) applies it to the names it
+# shows. Assigns through printf -v,
 # so no subshell is forked per field; <var_name> must not be one of this
 # function's own locals (_owff_value, _owff_seq, _owff_unicode_spaces).
 # ---------------------------------------------------------------------------
 overwatch_flatten_field() {
     local _owff_value="$2"
-    if [[ "$_owff_value" == *[$'\t\r\n']* ]]; then
-        # The non-ASCII members of the set, as UTF-8 byte sequences.
-        local _owff_seq
-        local -a _owff_unicode_spaces=(
-            $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
-            $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83'
-            $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87'
-            $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
-            $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f'
-            $'\xe3\x80\x80'
-        )
-        for _owff_seq in "${_owff_unicode_spaces[@]}"; do
-            _owff_value="${_owff_value//"$_owff_seq"/ }"
-        done
-        _owff_value="${_owff_value//[$'\t\n\v\f\r\x1c\x1d\x1e\x1f']/ }"
-        while [[ "$_owff_value" == *"  "* ]]; do
-            _owff_value="${_owff_value//  / }"
-        done
-        _owff_value="${_owff_value# }"
-        _owff_value="${_owff_value% }"
-    fi
+    # The non-ASCII members of the set, as UTF-8 byte sequences.
+    local _owff_seq
+    local -a _owff_unicode_spaces=(
+        $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
+        $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83'
+        $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87'
+        $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
+        $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f'
+        $'\xe3\x80\x80'
+    )
+    for _owff_seq in "${_owff_unicode_spaces[@]}"; do
+        _owff_value="${_owff_value//"$_owff_seq"/ }"
+    done
+    _owff_value="${_owff_value//[$'\t\n\v\f\r\x1c\x1d\x1e\x1f']/ }"
+    while [[ "$_owff_value" == *"  "* ]]; do
+        _owff_value="${_owff_value//  / }"
+    done
+    _owff_value="${_owff_value# }"
+    _owff_value="${_owff_value% }"
     printf -v "$1" '%s' "$_owff_value"
 }
 
@@ -319,9 +346,10 @@ overwatch_flatten_field() {
 # The log is append-only: this function never reads or rewrites existing
 # content. Each call produces exactly one new LF-terminated line of exactly
 # six fields, whatever the arguments hold: the record is built by
-# overwatch_action_record (below), which flattens any field holding a tab,
-# carriage return or newline, so no field can split the record across
-# lines or add a field. A field without one is written as-is.
+# overwatch_action_record (below), which flattens name, action and reason
+# through overwatch_flatten_field and keeps target and backup_path byte for
+# byte unless they hold a tab, CR or LF, so no field can split the record
+# across lines or add a field.
 #
 # Args:
 #   $1  name         — detection script name (e.g. "check-stale-working-tasks")
@@ -333,7 +361,8 @@ overwatch_flatten_field() {
 #                      them all
 #   $5  reason       — human-readable explanation of why the action was taken;
 #                      may span lines or be empty
-# Any argument may hold tabs or line breaks; each is flattened to one field.
+# Any argument may hold tabs or line breaks; each such value is flattened
+# to one field. A target or backup_path without one is logged verbatim.
 #
 # Returns:
 #   0  — record appended successfully
@@ -443,19 +472,25 @@ overwatch_log_action() {
 #       A HALT a dead OVERWATCH repair left behind (its creator marker names
 #       a process that no longer runs; see overwatch_repair_halt_state) is
 #       removed first and does not count as present.
-#     - If it does not exist: create it to stop this project's chain agents
-#       from starting new tasks -- carrying the creator marker
-#       (overwatch_write_repair_halt) -- and remember to remove it during
-#       cleanup.
+#     - If it does not exist: create it exclusively to stop this project's
+#       chain agents from starting new tasks -- carrying the creator marker
+#       (overwatch_write_repair_halt) -- record its modification time and
+#       size (overwatch_repair_halt_stamp), and remember to remove it during
+#       cleanup. A HALT that appears between the test and the create (the
+#       operator's halt.sh does not take the repo lock) makes the create
+#       fail: release the lock, narrate the deferral and return 5.
 #     Register a trap to run cleanup on EXIT (removes HALT only if this
-#     invocation created it, and always releases the repo lock fd), so
-#     cleanup always happens even if <fn> fails or the shell exits
-#     abnormally.
+#     invocation created it and nobody has touched or edited it since, and
+#     always releases the repo lock fd), so cleanup always happens even if
+#     <fn> fails or the shell exits abnormally.
 #  6. Run <fn> (called as a shell function — must be defined in the caller's
 #     environment). Capture its exit code.
 #  7. Run cleanup explicitly (the trap also handles this if step 6 exits
 #     unexpectedly): remove HALT only if this invocation created it in step
-#     5, then release the repo lock fd. Unregister the trap.
+#     5 and its modification time and size still match the record -- a
+#     HALT the operator touched or edited is kept, with one stderr line
+#     saying it is now the operator's -- then release the repo lock fd.
+#     Unregister the trap.
 #  8. Return the exit code captured in step 6.
 #
 # --ship-policy-resolution: the one opt-in past a pre-existing project HALT.
@@ -495,7 +530,7 @@ overwatch_halt_first_fix() {
     fi
     local fn="${1:-}"
     local halt_flag halt_overwatch_flag global_halt_flag project_lock_file project_lock_fd fn_exit_code
-    local halt_pre_existing="false"
+    local halt_pre_existing="false" halt_stamp=""
 
     echo "overwatch_protocol: overwatch_halt_first_fix: fn=${fn} ship_policy_resolution=${ship_policy_resolution}" >&2
 
@@ -626,20 +661,41 @@ overwatch_halt_first_fix() {
         echo "overwatch_protocol: overwatch_halt_first_fix: HALT already present at ${halt_flag}; ship-policy resolution opt-in given, running ${fn} without touching or removing it" >&2
     else
         echo "overwatch_protocol: overwatch_halt_first_fix: touching HALT at ${halt_flag}" >&2
-        overwatch_write_repair_halt "$halt_flag" "$fn" || {
-            echo "overwatch_protocol.sh: overwatch_halt_first_fix: cannot touch HALT file: ${halt_flag}" >&2
+        if ! overwatch_write_repair_halt "$halt_flag" "$fn"; then
             pgai_lock_release "$project_lock_file" "$project_lock_fd"
+            if [[ -e "$halt_flag" ]]; then
+                # A HALT created between the test above and the exclusive
+                # create (a writer not holding the repo lock -- the
+                # operator's halt.sh) defers the fix like any other.
+                _overwatch_hff_narrate_deferral "$fn" "$halt_flag"
+                return 5
+            fi
+            echo "overwatch_protocol.sh: overwatch_halt_first_fix: cannot touch HALT file: ${halt_flag}" >&2
             return 1
-        }
+        fi
+        halt_stamp="$(overwatch_repair_halt_stamp "$halt_flag")" || halt_stamp=""
     fi
 
     # Trap: run cleanup on EXIT (covers normal exit, error exit, and signal
-    # exit) — removes HALT only if this invocation created it, and always
-    # releases the repo lock fd.
+    # exit) — removes HALT only while it is still this invocation's own
+    # repair HALT exactly as written (its creator marker names this shell,
+    # the operator has not marked it as theirs, and its modification time
+    # and size are the ones recorded at creation), and always releases the
+    # repo lock fd. A HALT that replaced the repair HALT during the repair --
+    # an operator's empty HALT, another invocation's -- stays, and so does
+    # one the operator touched or edited: it is now the operator's.
     _overwatch_hff_cleanup() {
         if [[ "$halt_pre_existing" == "false" && -f "${halt_flag}" ]]; then
-            rm -f "${halt_flag}" 2>/dev/null || true
-            echo "overwatch_protocol: overwatch_halt_first_fix: HALT removed at ${halt_flag}" >&2
+            if overwatch_halt_has_operator_mark "${halt_flag}"; then
+                echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: the operator halted the project during the repair" >&2
+            elif ! overwatch_halt_is_own_repair_halt "${halt_flag}" "$$"; then
+                echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: it no longer carries this repair's marker (pid=$$), so another writer replaced it during the repair" >&2
+            elif [[ -n "$halt_stamp" && "$(overwatch_repair_halt_stamp "${halt_flag}")" != "$halt_stamp" ]]; then
+                echo "overwatch_protocol: overwatch_halt_first_fix: HALT at ${halt_flag} kept: its modification time or content changed during the repair, so it is now the operator's" >&2
+            else
+                rm -f "${halt_flag}" 2>/dev/null || true
+                echo "overwatch_protocol: overwatch_halt_first_fix: HALT removed at ${halt_flag}" >&2
+            fi
         fi
         pgai_lock_release "$project_lock_file" "$project_lock_fd"
     }
@@ -680,8 +736,40 @@ overwatch_halt_first_fix() {
 # (pgai_agent_kanban.overwatch.halt_provenance) that marks it as the chain's:
 #   # halt-writer: overwatch-repair
 #   # halt-reason: OVERWATCH repair in progress (<fn>)
+#
+# An operator who halts the project while the repair runs appends the
+# operator mark ("# halt-operator: ...", halt_provenance's "The operator
+# mark"); from then on the HALT is the operator's, and neither the repair's
+# own cleanup nor a later sweep removes it.
 # ---------------------------------------------------------------------------
 OVERWATCH_REPAIR_HALT_MARKER="# overwatch-repair-halt:"
+
+# overwatch_halt_has_operator_mark <halt_file>
+# Return 0 when <halt_file> carries the operator mark line (any spacing
+# around '#' and ':', any letter case), 1 otherwise or when it cannot be
+# read.
+overwatch_halt_has_operator_mark() {
+    grep -qiE '^[[:space:]]*#[[:space:]]*halt-operator[[:space:]]*:' "$1" 2>/dev/null
+}
+
+# overwatch_halt_is_own_repair_halt <halt_file> <pid>
+# Return 0 when <halt_file> is the repair HALT the process <pid> created: its
+# first well-formed creator marker line names pid=<pid> and the file carries
+# no operator mark. Return 1 otherwise -- no file, no marker, another
+# process's marker, or a HALT the operator marked as theirs. The same rule
+# as halt_first._remove_own_repair_halt, the Python repair's cleanup.
+overwatch_halt_is_own_repair_halt() {
+    local halt_file="$1" pid="$2" line
+    [[ -f "$halt_file" && -n "$pid" ]] || return 1
+    overwatch_halt_has_operator_mark "$halt_file" && return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^\#\ overwatch-repair-halt:\ pid=([0-9]+)\ start=[0-9]+\ fn=[^[:space:]]+\ at=[0-9TZ:-]+$ ]]; then
+            [[ "${BASH_REMATCH[1]}" == "$pid" ]]
+            return
+        fi
+    done < "$halt_file"
+    return 1
+}
 
 # _overwatch_proc_start_time <pid>
 # Echo the start time of <pid> (field 22 of /proc/<pid>/stat, read past the
@@ -698,27 +786,51 @@ _overwatch_proc_start_time() {
 
 # overwatch_write_repair_halt <halt_file> <fn>
 # Create <halt_file> as an OVERWATCH repair HALT carrying the creator marker
-# for this shell ($$) and the provenance block. Returns non-zero when the
-# file cannot be written.
+# for this shell ($$) and the provenance block. The create is exclusive
+# (noclobber): a HALT already in place -- one an operator created after the
+# caller's test -- is never overwritten, and the call returns non-zero, as
+# it does when the file cannot be written. The new HALT's modification time
+# is set one second into the past, so any later touch or write -- even one in
+# the same clock tick -- leaves a different time (overwatch_repair_halt_stamp).
 overwatch_write_repair_halt() {
     local halt_file="$1" fn="$2" start
     start="$(_overwatch_proc_start_time "$$")" || start=0
-    printf '%s\n%s\n%s\n%s\n' \
-        "# HALT created by OVERWATCH while it repairs this project (${fn}); removed when the repair ends." \
-        "${OVERWATCH_REPAIR_HALT_MARKER} pid=$$ start=${start} fn=${fn} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        "# halt-writer: overwatch-repair" \
-        "# halt-reason: OVERWATCH repair in progress (${fn})" \
-        > "$halt_file"
+    (
+        set -o noclobber
+        printf '%s\n%s\n%s\n%s\n' \
+            "# HALT created by OVERWATCH while it repairs this project (${fn}); removed when the repair ends." \
+            "${OVERWATCH_REPAIR_HALT_MARKER} pid=$$ start=${start} fn=${fn} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "# halt-writer: overwatch-repair" \
+            "# halt-reason: OVERWATCH repair in progress (${fn})" \
+            > "$halt_file"
+    ) 2>/dev/null || return 1
+    touch -m -d "@$(($(date +%s) - 1))" "$halt_file" 2>/dev/null || true
+}
+
+# overwatch_repair_halt_stamp <halt_file>
+# Echo "<mtime in ns> <size in bytes>" for <halt_file>; return 1 when it
+# cannot be read. A repair records this right after creating its HALT and
+# compares it at cleanup -- the same stamp halt_first._repair_halt_stamp
+# takes on the Python side.
+overwatch_repair_halt_stamp() {
+    local stamp
+    stamp="$(stat -c '%.9Y %s' -- "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "${stamp/./}"
 }
 
 # overwatch_repair_halt_state <halt_file>
 # Echo "live" when <halt_file> is an OVERWATCH repair HALT whose creator
 # still runs, "dead" when it is one whose creator is gone, and "other" for
-# anything else (an operator or CM HALT, a malformed marker, no file).
+# anything else (an operator or CM HALT, a malformed marker, no file, a
+# repair HALT the operator marked as theirs).
 # Fails closed: only an exact marker line can make a HALT "dead".
 overwatch_repair_halt_state() {
     local halt_file="$1" line pid start now
     [[ -f "$halt_file" ]] || { echo other; return 0; }
+    if overwatch_halt_has_operator_mark "$halt_file"; then
+        echo other
+        return 0
+    fi
     while IFS= read -r line; do
         if [[ "$line" =~ ^\#\ overwatch-repair-halt:\ pid=([0-9]+)\ start=([0-9]+)\ fn=[^[:space:]]+\ at=[0-9TZ:-]+$ ]]; then
             pid="${BASH_REMATCH[1]}"
@@ -783,7 +895,7 @@ _overwatch_hff_narrate_deferral() {
     if declare -f pgai_emit_error_contract > /dev/null 2>&1; then
         pgai_emit_error_contract "overwatch.fix_deferred_halt_present" \
             "fix deferred: HALT present at ${halt_path}; OVERWATCH left ${fn} unrun and changed nothing. Read-only scans and bug filing continue; fixes resume once the operator removes the HALT." \
-            "cat ${halt_path}" "${OVERWATCH_PROJECT:-}" || true
+            "cat $(printf '%q' "${halt_path}")" "${OVERWATCH_PROJECT:-}" || true
     else
         echo "overwatch_protocol: overwatch_halt_first_fix: fix deferred: HALT present at ${halt_path}; ${fn} not run, nothing changed (sentinel 5)" >&2
     fi
@@ -810,9 +922,10 @@ _overwatch_hff_narrate_deferral() {
 #      config_loader.sh populates this from kanban.cfg [wake]
 #      transient_retry_cap before any transient-retry function runs, so the
 #      wake path always hits this branch.
-#   2. kanban.cfg [wake] transient_retry_cap, read directly via a minimal
-#      awk scan (no ini_parser.sh dependency) — keeps this function callable
-#      from OVERWATCH's sweep runner, which does not source config_loader.sh.
+#   2. kanban.cfg [wake] transient_retry_cap, read through the shared
+#      settings reader (_overwatch_wake_cap), so a trailing "# note" or a
+#      CRLF line ending reads as it does everywhere else. Callable from
+#      OVERWATCH's sweep runner, which does not source config_loader.sh.
 #      Uses KANBAN_ROOT (falls back to PGAI_AGENT_KANBAN_ROOT_PATH) to find
 #      kanban.cfg.
 #   3. Default: 3.
@@ -820,8 +933,25 @@ _overwatch_hff_narrate_deferral() {
 # Echoes the resolved integer ceiling to stdout. Always succeeds (returns 0).
 # ---------------------------------------------------------------------------
 transient_retry_limit() {
-    if [[ -n "${TRANSIENT_RETRY_CAP:-}" && "${TRANSIENT_RETRY_CAP}" =~ ^[0-9]+$ ]]; then
-        echo "${TRANSIENT_RETRY_CAP}"
+    _overwatch_wake_cap TRANSIENT_RETRY_CAP transient_retry_cap
+}
+
+# ---------------------------------------------------------------------------
+# _overwatch_wake_cap <env_name> <key>
+# The one reader behind transient_retry_limit and zero_progress_cap: echoes
+# <env_name>'s value when it is a whole number, else kanban.cfg [wake] <key>
+# under KANBAN_ROOT (falling back to PGAI_AGENT_KANBAN_ROOT_PATH) when that
+# is a whole number, else 3. The cfg is read with read_ini (ini_parser.sh),
+# sourced from this file's own directory on first use when the caller has
+# not loaded it, so sourcing this file stays side-effect-free and the caps
+# stay callable from a caller that sourced nothing else. A missing
+# ini_parser.sh reads as an unset key. Always returns 0.
+# ---------------------------------------------------------------------------
+_overwatch_wake_cap() {
+    local _env_name="$1" _key="$2"
+    local _env_value="${!_env_name:-}"
+    if [[ "${_env_value}" =~ ^[0-9]+$ ]]; then
+        echo "${_env_value}"
         return 0
     fi
 
@@ -829,16 +959,13 @@ transient_retry_limit() {
     local _cfg="${_root}/kanban.cfg"
     local _raw=""
     if [[ -n "${_root}" && -f "${_cfg}" ]]; then
-        _raw="$(awk '
-            /^\[wake\]/ { in_wake=1; next }
-            /^\[/ { in_wake=0 }
-            in_wake && $0 ~ /^[[:space:]]*transient_retry_cap[[:space:]]*=/ {
-                sub(/^[^=]*=[[:space:]]*/, "")
-                gsub(/[[:space:]]+$/, "")
-                print
-                exit
-            }
-        ' "${_cfg}" 2>/dev/null)"
+        if ! declare -F read_ini_into >/dev/null && [[ -f "${_OVERWATCH_PROTOCOL_LIB_DIR}/ini_parser.sh" ]]; then
+            # shellcheck source=ini_parser.sh
+            source "${_OVERWATCH_PROTOCOL_LIB_DIR}/ini_parser.sh"
+        fi
+        if declare -F read_ini_into >/dev/null; then
+            read_ini_into _raw "${_cfg}" wake "${_key}" "" 2>/dev/null || _raw=""
+        fi
     fi
 
     if [[ "${_raw}" =~ ^[0-9]+$ ]]; then
@@ -999,6 +1126,19 @@ transient_retry_write() {
 }
 
 # ---------------------------------------------------------------------------
+# transient_retry_reset <status_file>
+# Clear the ## Transient Retry record back to "none" once the task finished
+# (DONE or WONT-DO): its count belonged to the attempts that ended there. A
+# status.md with no record, or one already "none", is left untouched.
+# Returns 0; a write it cannot make is narrated on stderr.
+# ---------------------------------------------------------------------------
+transient_retry_reset() {
+    local status_file="$1"
+    [[ -n "$(transient_retry_field "${status_file}" "reason_code" "" 2>/dev/null)" ]] || return 0
+    _overwatch_write_record transient_retry_reset "${status_file}" "Transient Retry" "none" || true
+}
+
+# ---------------------------------------------------------------------------
 # transient_backoff_due <status_file>
 # Whether the backoff window before the next transient-error requeue of the
 # task has passed. Both transient requeue paths ask before requeueing: the
@@ -1038,15 +1178,25 @@ transient_backoff_due() {
 # not enough to attribute a provider error to a task: the ledger also records
 # the byte span of the batch log that belongs to this dispatch.
 #
-# File: <task_dir>/logs/dispatch.jsonl — append-only, one JSON object per
+# File: <task_dir>/logs/dispatch.jsonl — append-only but for one in-place
+# correction (dispatch_record_amend_session, below), one JSON object per
 # line, written by wd_invoke_task (wake_driver_invoke.sh) around each
 # provider invocation and read by OVERWATCH's check-transient-api-error.sh:
 #   {"recorded_at": "<UTC ISO-8601>", "event": "dispatched"|"returned",
 #    "agent": "<agent>", "provider": "<provider>", "batch_log": "<abs path>",
-#    "offset_start": <bytes>, "offset_end": <bytes>|null, "exit_code": <int>|null}
+#    "offset_start": <bytes>, "offset_end": <bytes>|null, "exit_code": <int>|null,
+#    "session_id": "<id>"|null}              (a "dispatched" record), or
+#    "session_ids": ["<id>"|null, ...]}      (a "returned" record)
 # "dispatched" is appended just before the provider runs (offset_start is the
-# batch log's size at that moment; offset_end/exit_code are null); "returned"
-# is appended after it exits with the span closed and the exit code. The
+# batch log's size at that moment; offset_end/exit_code are null; session_id
+# is the id the first provider call runs under, null when it has none: argv
+# delivery, or a Codex call, whose id exists only once its stream starts;
+# when the id reserved for that call goes unused, the open record's
+# session_id is corrected to what the call did run under);
+# "returned" is appended after it exits with the span closed, the exit code,
+# and session_ids, every call's session id in call order (a safeguard retry
+# adds a second), null for a call without one. Records written before the
+# session fields existed lack them; dispatch_record_latest reads neither. The
 # LAST line is always the task's most recent dispatch, so a re-dispatch
 # supersedes the earlier record without rewriting the file. A task that was
 # never dispatched by a wake (pre-existing tasks, hand-made fixtures) simply
@@ -1061,10 +1211,13 @@ _dispatch_record_path() {
 
 # ---------------------------------------------------------------------------
 # dispatch_record_append <task_dir> <event> <batch_log> <offset_start>
-#                        [offset_end] [exit_code]
+#                        [offset_end] [exit_code] [session_id ...]
 # Append one line to the task's dispatch ledger. <event> is "dispatched" or
 # "returned"; <offset_start>/<offset_end> are byte offsets into <batch_log>
 # (an empty or non-numeric offset_end/exit_code is recorded as null). The
+# session ids are the dispatch's call ids: a "dispatched" record stores the
+# first as session_id, a "returned" record all of them, in order, as
+# session_ids; an empty one, or none at all on "dispatched", is null. The
 # agent and provider names come from AGENT and ACTIVE_PROVIDER when set.
 # The record is built and appended by pgai_agent_kanban.lib.dispatch_ledger
 # (dispatch_record, append_dispatch_record) through pp_run_ops.
@@ -1079,6 +1232,7 @@ dispatch_record_append() {
     local offset_start="$4"
     local offset_end="${5:-}"
     local exit_code="${6:-}"
+    local -a session_ids=("${@:7}")
 
     if [[ -z "${task_dir}" || -z "${event}" || -z "${batch_log}" ]]; then
         echo "dispatch_record_append: task_dir, event and batch_log are required (got task_dir='${task_dir}', event='${event}', batch_log='${batch_log}')" >&2
@@ -1095,7 +1249,35 @@ dispatch_record_append() {
     overwatch_load_module_runner || return 1
     pp_run_ops pgai_agent_kanban.lib.dispatch_ledger append -- "${ledger}" "${event}" \
         "${AGENT:-unknown}" "${ACTIVE_PROVIDER:-unknown}" "${batch_log}" \
-        "${offset_start}" "${offset_end}" "${exit_code}"
+        "${offset_start}" "${offset_end}" "${exit_code}" ${session_ids[@]+"${session_ids[@]}"}
+}
+
+# ---------------------------------------------------------------------------
+# dispatch_record_amend_session <task_dir> <reserved_id> [session_id]
+# Correct the open dispatch's "dispatched" record when the session id it
+# names, <reserved_id>, was reserved for the first provider call and that
+# call does not run under it: the record's session_id becomes <session_id>,
+# null when blank or absent. Only the ledger's latest record is touched, and
+# only when it is a "dispatched" record naming <reserved_id>; any other
+# ledger, a missing one included, is left as it is. The rewrite is atomic,
+# by pgai_agent_kanban.lib.dispatch_ledger (amend_dispatched_session)
+# through pp_run_ops. Returns 0 when the ledger needs no change or was
+# corrected; non-zero (with a message on stderr) when it cannot be read or
+# rewritten, which callers on the wake path narrate and go on from.
+# ---------------------------------------------------------------------------
+dispatch_record_amend_session() {
+    local task_dir="$1"
+    local reserved_id="$2"
+    local session_id="${3:-}"
+
+    if [[ -z "${task_dir}" || -z "${reserved_id}" ]]; then
+        echo "dispatch_record_amend_session: task_dir and reserved_id are required (got task_dir='${task_dir}', reserved_id='${reserved_id}')" >&2
+        return 1
+    fi
+
+    overwatch_load_module_runner || return 1
+    pp_run_ops pgai_agent_kanban.lib.dispatch_ledger amend-session -- \
+        "$(_dispatch_record_path "${task_dir}")" "${reserved_id}" "${session_id}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1130,40 +1312,15 @@ dispatch_record_latest() {
 #   1. ZERO_PROGRESS_CAP env var, if already set (config_loader.sh populates
 #      this from kanban.cfg [wake] zero_progress_cap before any zero-progress
 #      function runs).
-#   2. kanban.cfg [wake] zero_progress_cap, read directly via a minimal awk
-#      scan — keeps this function callable from contexts that do not source
-#      config_loader.sh.
+#   2. kanban.cfg [wake] zero_progress_cap, read through the shared settings
+#      reader (_overwatch_wake_cap) — callable from contexts that do not
+#      source config_loader.sh.
 #   3. Default: 3.
 #
 # Echoes the resolved integer ceiling to stdout. Always succeeds (returns 0).
 # ---------------------------------------------------------------------------
 zero_progress_cap() {
-    if [[ -n "${ZERO_PROGRESS_CAP:-}" && "${ZERO_PROGRESS_CAP}" =~ ^[0-9]+$ ]]; then
-        echo "${ZERO_PROGRESS_CAP}"
-        return 0
-    fi
-
-    local _root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
-    local _cfg="${_root}/kanban.cfg"
-    local _raw=""
-    if [[ -n "${_root}" && -f "${_cfg}" ]]; then
-        _raw="$(awk '
-            /^\[wake\]/ { in_wake=1; next }
-            /^\[/ { in_wake=0 }
-            in_wake && $0 ~ /^[[:space:]]*zero_progress_cap[[:space:]]*=/ {
-                sub(/^[^=]*=[[:space:]]*/, "")
-                gsub(/[[:space:]]+$/, "")
-                print
-                exit
-            }
-        ' "${_cfg}" 2>/dev/null)"
-    fi
-
-    if [[ "${_raw}" =~ ^[0-9]+$ ]]; then
-        echo "${_raw}"
-    else
-        echo "3"
-    fi
+    _overwatch_wake_cap ZERO_PROGRESS_CAP zero_progress_cap
 }
 
 # ---------------------------------------------------------------------------
@@ -1244,7 +1401,7 @@ zero_progress_reset() {
 # owns, not a new conceptual home.
 #
 # Calls transition_task_state (wake_task_transition.sh), normalize_status_file
-# and set_block (wake_task_state.sh), log() (wake_bootstrap.sh), and
+# (wake_task_state.sh), log() (wake_bootstrap.sh), and
 # pgai_format_error_contract (error_contract.sh) — all resolved at call time,
 # not at this file's source time, so the caller must have already sourced
 # them (every real caller has, by the time reconcile_stale_active or
@@ -1268,6 +1425,15 @@ zero_progress_reset() {
 # zero_progress otherwise; owner_role from the task README's ## Role. A
 # refused record write is logged and never stops the escalation.
 #
+# Below the cap and at it, a feature branch holding commits of its own is
+# kept for the next dispatch (wd_record_branch_resume_if_committed,
+# wake_task_budget.sh, when the caller has loaded it): below the cap through
+# ## Resume Mode, at the cap through the Block Record's resume field, which a
+# re-block keeps -- so a requeue by block triage or by the operator attaches
+# the branch at its tip instead of re-creating it from the source branch.
+# Every caller gets this from here: budget_stop_no_progress,
+# clean_exit_no_progress, usage_limit_requeue and stale_active_orphan.
+#
 # Echoes the resulting state ("BACKLOG" or "BLOCKED") to stdout.
 # ---------------------------------------------------------------------------
 zero_progress_advance_or_escalate() {
@@ -1287,8 +1453,12 @@ zero_progress_advance_or_escalate() {
     if [[ "$_zp_count" -lt "$_zp_cap" ]]; then
         if transition_task_state "$task_id" "$task_status" "BACKLOG"; then
             zero_progress_record "$task_status" "$reason_code" "$_zp_count" "$_zp_cap" "$_zp_detail"
-            set_block "$task_status" "Summary" "Reset to BACKLOG by wake reconciliation: ${_zp_detail}."
+            pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+              --wake-note="Reset to BACKLOG by wake reconciliation: ${_zp_detail}."
             log "task ${task_id}: zero-progress cycle ${_zp_count}/${_zp_cap} — reset to BACKLOG for another attempt"
+            # Commits the attempt made are kept (wake_task_budget.sh, when loaded).
+            ! declare -F wd_record_branch_resume_if_committed >/dev/null \
+                || wd_record_branch_resume_if_committed "$task_id" "$task_status"
             normalize_status_file "$task_status"
             printf 'BACKLOG\n'
             return 0
@@ -1304,11 +1474,14 @@ zero_progress_advance_or_escalate() {
     # CENSUS-ANCHOR: zero-progress-cap-01
     if transition_task_state "$task_id" "$task_status" "BLOCKED"; then
         zero_progress_record "$task_status" "$reason_code" "$_zp_count" "$_zp_cap" "$_zp_detail"
-        set_block "$task_status" "Blockers" "$(pgai_format_error_contract \
+        # A missing ## Blockers or ## Needs Human heading is appended, not refused.
+        pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+            --section="Blockers" --append-missing="Blockers" --body="$(pgai_format_error_contract \
             "$error_key" \
             "This task made zero observable progress ${_zp_count} consecutive times (ceiling ${_zp_cap}) — the wake reconciler is no longer resetting it automatically. ${_zp_detail}." \
             "Investigate why the agent never reaches a terminal state for this task; once fixed, flip ## State back to BACKLOG and reset ## Zero Progress to count 0.")"
-        set_block "$task_status" "Needs Human" "yes"
+        pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+            --section="Needs Human" --body="yes" --append-missing="Needs Human"
         # The Block Record names a provider refusal (the latest dispatch ran
         # under 60 s, or its batch-log tail shows an auth, model-not-found or
         # usage-limit signature) apart from a genuine zero-progress loop.
@@ -1317,6 +1490,9 @@ zero_progress_advance_or_escalate() {
             "$(block_record_owner_role "$task_status")" \
             "$(block_record_evidence --task-dir "$(dirname "$task_status")" --refusal-signals --diag-log "${LOG_FILE:-}")" \
             || log "task ${task_id}: WARNING: Block Record not written"
+        # Commits the attempts made are kept: the record's resume reads branch.
+        ! declare -F wd_record_branch_resume_if_committed >/dev/null \
+            || wd_record_branch_resume_if_committed "$task_id" "$task_status"
         normalize_status_file "$task_status"
         printf 'BLOCKED\n'
         return 0

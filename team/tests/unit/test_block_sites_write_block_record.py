@@ -305,6 +305,7 @@ def _prep_body(agent: str, effort: str) -> str:
             "get_assigned_agent_from_readme",
             "role_is_valid_agent",
             "get_model_override_from_readme",
+            "read_dispatch_readme_fields",
         ],
         _LIB / "wake_readme_meta.sh",
     ) + textwrap.dedent(

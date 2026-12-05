@@ -35,7 +35,8 @@
 #       the operator's shell history.
 #
 #       Runs inside create.sh's process and reads its state: the
-#       dashboard_send_armed_keys and dashboard_typed_line functions and the
+#       dashboard_send_armed_keys, dashboard_pane_arm_report and
+#       dashboard_typed_line functions and the
 #       SESSION_NAME, KANBAN_ROOT, PANE_ARMED_DIR and
 #       PGAI_DASHBOARD_PANE_SIGNAL variables (the last from
 #       lib/pane_readiness.sh).
@@ -90,23 +91,32 @@ dashboard_init_operator_shell() {
     local tmux_target="${SESSION_NAME}:${pane_target}"
     local shell_env="${KANBAN_ROOT}/shell-env"
 
+    # Paths are shell-quoted (printf %q) so a root holding a space stays
+    # one word; the bash -c script is single-quoted, a quote inside it
+    # written '\''.
+    local q_root q_env squote="'"
+    q_root="$(printf '%q' "$KANBAN_ROOT")"
+    q_env="$(printf '%q' "$shell_env")"
+
     # 1. First command: login shell, cwd the kanban root.
-    local shell_init="cd ${KANBAN_ROOT}"
+    local shell_init="cd ${q_root}"
     if [[ -f "$shell_env" ]]; then
-        shell_init="source ${shell_env} && ${shell_init}"
+        shell_init="source ${q_env} && ${shell_init}"
     fi
-    dashboard_send_armed_keys "${pane_target}" "bash -l -c '${shell_init}; exec bash -l'" --defer-marker
+    shell_init="${shell_init}; exec bash -l"
+    shell_init="${shell_init//${squote}/${squote}\\${squote}${squote}}"
+    dashboard_send_armed_keys "${pane_target}" "bash -l -c '${shell_init}'" --defer-marker
 
     # 2. Re-arm the trap in the resident shell and touch its armed marker,
     #    on one typed line (see "WHY THE RE-ARM" above).
-    tmux send-keys -t "$tmux_target" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; : > $(printf '%q' "${PANE_ARMED_DIR}/${pane_target}")")" Enter
+    tmux send-keys -t "$tmux_target" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; $(dashboard_pane_arm_report "$PANE_ARMED_DIR" "$pane_target")")" Enter
 
     # 3. Guarded ~/.bashrc source (see "WHY BASHRC IS TYPED" above).
     tmux send-keys -t "$tmux_target" "$(dashboard_typed_line '[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"')" Enter
 
     # 4. shell-env after bashrc, so a clobbering ~/.bashrc never wins.
     if [[ -f "$shell_env" ]]; then
-        tmux send-keys -t "$tmux_target" "$(dashboard_typed_line "source ${KANBAN_ROOT}/shell-env")" Enter
+        tmux send-keys -t "$tmux_target" "$(dashboard_typed_line "source ${q_env}")" Enter
     fi
 
     # 5. Clear the screen and scrollback last, leaving only the prompt

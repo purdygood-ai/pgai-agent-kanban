@@ -22,13 +22,18 @@ Covered:
      deferral row the bash protocol writes; the bash wrapper defers the same
      HALT the same way. A repair HALT is held while the verb runs (the bash
      side reads it as a live repair) and removed after; a dead repair's HALT
-     is cleared first. Backups use the bash layout.
+     is cleared first. An operator halt during a repair keeps the HALT on
+     both sides, and an operator halt over a chain HALT is never cleared by
+     a decision, before or after it. Backups use the bash layout.
   4. Ledger: a verb's pair is class any, a runaway's and an inbox entry that
      leaves its task BLOCKED are class human; a chain-HALT clear closes
      ``halt:project`` class any even though ops.write.unhalt closes it class
      human.
   5. Inbox: the entry is written once; running the same outcome again writes
      nothing. A verb that cannot be carried out parks its question instead.
+     Reverting the firing with overwatch-revert.sh removes only the entry it
+     wrote -- earlier and later entries and answers stay -- and refuses,
+     unless forced, once that entry has been answered.
   6. Decision events: a release-state.md holding earlier events still parses
      through block_stage_deferral and the lane verdict's reader after the
      executor appends; task_history counts the executor's own verbs so a
@@ -67,6 +72,7 @@ import pytest
 
 from pgai_agent_kanban.metrics.blocked_ledger import block_intervals, ledger_path_for_project
 from pgai_agent_kanban.ops import verdict
+from pgai_agent_kanban.ops import write as ops_write
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.locks import acquire_lock, repo_lock_path
 from pgai_agent_kanban.overwatch import decide as dc
@@ -521,6 +527,67 @@ def test_a_dead_repairs_halt_is_cleared_before_the_verb_runs(box):
     assert "stale-repair-halt-removed" in box.actions
 
 
+def test_an_operator_halt_during_a_repair_keeps_the_halt_on_both_sides(box, tmp_path):
+    ctx = OpsContext(kanban_root=box.root)
+    envelope = hf.run_halt_first(box.root, _PROJECT, lambda: ops_write.halt(ctx, _PROJECT), op="reset-to-backlog")
+    assert envelope.ran and envelope.value == ops_write.HALT_RECORDED
+    assert box.halt.is_file()
+    assert classify_halt(box.halt, kanban_root=box.root).origin == "operator"
+    # The repair's creator is gone now; its marker still in the HALT never makes it a dead repair's.
+    assert hf.repair_halt_state(box.halt) == "other"
+    assert not hf.clear_dead_repair_halt(box.root, _PROJECT, box.halt) and box.halt.is_file()
+
+    box.halt.unlink()
+    script = (
+        "set -uo pipefail\nsource scripts/lib/overwatch_protocol.sh\n"
+        f"fixture_fix() {{ bash scripts/halt.sh --project {_PROJECT}; }}\n"
+        'overwatch_halt_first_fix fixture_fix\necho "RC=$?"\n'
+    )
+    bash = run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(box.root), "OVERWATCH_PROJECT": _PROJECT})
+    assert "RC=0" in bash.stdout and "stop is recorded" in bash.stdout, bash.stdout + bash.stderr
+    assert "kept: the operator halted the project during the repair" in bash.stderr
+    assert box.halt.is_file() and classify_halt(box.halt, kanban_root=box.root).origin == "operator"
+
+
+def test_an_operator_halt_over_a_chain_halt_is_never_cleared_by_a_decision(box):
+    box.halt.write_text(
+        "# HALT created by the zero-progress cap\n"
+        + "\n".join(provenance_lines(WRITER_ZERO_PROGRESS_CAP, f"{_TASK} reached the zero-progress cap"))
+        + "\n",
+        encoding="utf-8",
+    )
+    checks = (CauseCheck("task-reset", True, f"{_TASK} reads BACKLOG"),)
+    decided_on_chain = dc.DecisionInput(
+        subject=dc.SUBJECT_HALT,
+        project=_PROJECT,
+        halt=classify_halt(box.halt, kanban_root=box.root),
+        cause_checks=checks,
+        now=_NOW,
+        kanban_root=str(box.root),
+    )
+    outcome = dc.decide(decided_on_chain)
+    assert (outcome.kind, outcome.name) == (dc.OUTCOME_VERB, dc.VERB_CLEAR_CHAIN_HALT)
+
+    # The operator halts between the decision and its execution: the clear re-reads and leaves it.
+    assert ops_write.halt(OpsContext(kanban_root=box.root), _PROJECT) == ops_write.HALT_RECORDED
+    held = box.halt.read_bytes()
+    dx.execute(outcome, decided_on_chain, kanban_root=box.root, now=_NOW)
+    assert box.halt.read_bytes() == held
+
+    # The next decision reads the HALT as the operator's and decides nothing to clear.
+    later = dc.DecisionInput(
+        subject=dc.SUBJECT_HALT,
+        project=_PROJECT,
+        halt=classify_halt(box.halt, kanban_root=box.root),
+        cause_checks=checks,
+        now=_NOW,
+        kanban_root=str(box.root),
+    )
+    assert dc.decide(later).name != dc.VERB_CLEAR_CHAIN_HALT
+    dx.execute(dc.decide(later), later, kanban_root=box.root, now=_NOW)
+    assert box.halt.read_bytes() == held
+
+
 def test_a_backup_lands_where_the_bash_backup_puts_it(box, tmp_path):
     script = f"source scripts/lib/overwatch_protocol.sh\noverwatch_backup_file '{box.status}'\n"
     env = {"KANBAN_ROOT": str(box.root), "OVERWATCH_PROJECT": _PROJECT, "OVERWATCH_FIRING_TIMESTAMP": "bash-firing"}
@@ -709,6 +776,52 @@ def test_running_the_same_inbox_outcome_again_writes_nothing_more(box):
     assert box.tree() == before
 
 
+def _revert(box: Sandbox, tmp_path: pathlib.Path, *flags: str):
+    script = f"bash scripts/overwatch-revert.sh --project {_PROJECT} {' '.join(flags)} {_FIRING}"
+    return run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(box.root)}, timeout=120)
+
+
+def test_reverting_an_inbox_decision_removes_only_its_entry(box, tmp_path):
+    ctx = OpsContext(kanban_root=box.root)
+    earlier = inbox.write_entry(ctx, _PROJECT, source="rc:v9.9.8", question="Q0?", meanwhile="m", how_to_answer="h")
+    _outcome, result = _decide_and_execute(box, _block_first(box, "missing_readme"))
+    assert result.status == dx.STATUS_INBOX and result.inbox_created
+    later = inbox.write_entry(ctx, _PROJECT, source="rc:v9.9.9", question="Q2?", meanwhile="m", how_to_answer="h")
+    inbox.answer_entry(ctx, _PROJECT, earlier.entry_id, "keep going")
+
+    revert = _revert(box, tmp_path)
+
+    assert revert.returncode == 0, revert.stdout + revert.stderr
+    assert f"Inbox entry removed: {result.inbox_entry}" in revert.stdout
+    kept = {e.entry_id: e for e in inbox.read_inbox(ctx, _PROJECT).open}
+    assert set(kept) == {earlier.entry_id, later.entry_id}
+    assert kept[earlier.entry_id].answer == "keep going"
+    assert box.field("Needs Human") == "yes", "the task's status.md is restored as before"
+
+
+def test_an_inbox_decision_whose_entry_was_answered_since_is_refused_unless_forced(box, tmp_path):
+    ctx = OpsContext(kanban_root=box.root)
+    _outcome, result = _decide_and_execute(box, _block_first(box, "missing_readme"))
+    inbox.answer_entry(ctx, _PROJECT, result.inbox_entry, "done by hand")
+    before = box.tree()
+
+    refused = _revert(box, tmp_path)
+
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert "error:   overwatch_revert.changed_since_firing" in refused.stderr
+    assert f"operator-inbox.md (entry {result.inbox_entry} was answered or closed since the firing)" in refused.stderr
+    # The refusal's own records -- its action-log row and the refusal ledger -- are all it writes.
+    after = box.tree()
+    for record in (f"projects/{_PROJECT}/overwatch/actions.log", f"projects/{_PROJECT}/refusal-ledger.md"):
+        after.pop(record, None)
+        before.pop(record, None)
+    assert after == before, "a refused revert restores nothing"
+
+    forced = _revert(box, tmp_path, "--force")
+    assert forced.returncode == 0, forced.stdout + forced.stderr
+    assert not inbox.read_inbox(ctx, _PROJECT).open
+
+
 # ---------------------------------------------------------------------------
 # 6. Decision events stay readable; the executor's own feed the budgets
 # ---------------------------------------------------------------------------
@@ -801,6 +914,8 @@ def test_a_verb_block_triage_off_keeps_unrun_asks_once_and_writes_nothing_else(b
     assert "verb reset-to-backlog" in entry.question and "did not run" in entry.question
     assert "block_triage is false" in entry.question and f"{_TASK} is still BLOCKED" in entry.question
     assert "--state BACKLOG --needs-human no" in entry.how_to_answer and "<" not in entry.how_to_answer
+    assert "--state WONT-DO --needs-human no --summary" in entry.how_to_answer
+    assert "--state WONT-DO --needs-human yes" not in entry.how_to_answer
     assert box.status.read_bytes() == before
     assert not first.decision_event and count_decision_events(box.release_state) == 0
 

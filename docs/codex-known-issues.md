@@ -16,15 +16,20 @@ lane, know these rough edges:
 - **Authentication switching.** Hot-switching between API-key and OAuth
   authentication requires operator attention. Verify the lane authenticates
   (run one small task and watch the wake log) before leaving it unattended.
-- **Pricing coverage.** Cost reporting reads model prices from
-  `token_pricing.json`. If the Codex models you run are not listed there,
-  their cost reports as zero. Add rows for your models before relying on
+- **Pricing coverage.** A Codex record carries no cost of its own, so
+  cost reporting prices it from `token_pricing.json`. If a Codex model you
+  run is not listed there, its cost reports as zero and the cost report's
+  warning block names the model. Add rows for your models before relying on
   cost data.
 
 **Recommendation:** exercise the Codex lane on a managed project first, and
 do not run the self-build unattended on Codex. Switch providers with
-`scripts/switch-provider.sh`; the `wake-claude` / `wake-codex` prefix in the
-wake logs is ground truth for which lane is live.
+`scripts/switch-provider.sh`. Ordinary wake log lines read `wake(<agent>):`
+and do not name the provider; only the inactive-provider exit and the two
+HALT exits (`HALT` and `HALT_OVERWATCH`) carry the `wake-claude(<agent>):` /
+`wake-codex(<agent>):` prefix. To see which lane is live, read
+`[providers] active` in `kanban.cfg`, or the `Active provider:` line
+`show-queues.sh` prints first.
 
 Hardening the Codex lane to supported status is roadmap work — see
 [ROADMAP.md](../ROADMAP.md).

@@ -38,7 +38,7 @@ Syntax rules:
 
 - **Section header** — `[project:NAME]` alone on its line, where `NAME` matches `^[a-z0-9][a-z0-9-]*$` (`PROJECTS_CFG_NAME_RE` in `scripts/lib/projects_cfg.sh`) and corresponds to a directory under `$KANBAN_ROOT/projects/<NAME>/`. A section with any other name, or with text after its `]`, registers no project; other section name patterns are rejected with a clear error pointing at the offending line.
 - **Fields** — one `key=value` pair per line, under the section that owns them. Keys are lowercase with underscores. Whitespace around the `=` is not required but is tolerated.
-- **Comments** — lines beginning with `#` are ignored. Blank lines are ignored.
+- **Comments** — lines beginning with `#` are ignored. Blank lines are ignored. An inline comment after a value (whitespace, then `#` or `;`: `enabled = false  # parked`) is stripped. An empty value followed by a comment (`key = # note`) reads as empty: a value that is `#` or `;`, then whitespace, then text is a comment with nothing before it. A value that begins with `#` or `;` not followed by whitespace (`dashboard_color=#378ADD`) is kept.
 - **Empty sections are valid** — a `[project:foo]` header with no fields registers the project at default values.
 - **Duplicate section names** — last definition wins.
 
@@ -61,7 +61,7 @@ The following fields are recognized under each `[project:NAME]` section:
 Validation rules:
 
 - **`priority`** — optional plain integer. An absent or non-integer value (`priority=abc`) reads as `999`, so the project sorts last; projects with equal priority keep their order in the file. The wake loop (`projects_cfg_list`) and the Python registry (`GET /projects`, the dashboards) order projects identically.
-- **`enabled`** — accepts `true` or `false`. Any other value is rejected.
+- **`enabled`** — accepts `true` or `false` (any case). Any other value leaves the project disabled and prints a warning naming the value.
 - **`dashboard_color`** — must be `#RRGGBB` (six hex digits with a leading `#`). The forms `0xRRGGBB` and short `#RGB` are rejected.
 - **`dashboard_max_rows`** — positive integer in the range `5`–`100`. Values outside that range are clamped to the nearest endpoint with a warning. Non-integer values are rejected.
 

@@ -8,7 +8,9 @@
 #      - medium: every-2-minutes with sub-minute stagger collapsed to minute granularity
 #      - large:  every-minute schedule, 8+ core hosts
 #   2. Loads the corresponding template from team/templates/install/pseudocron-{tier}.cfg.example.
-#   3. Copies the template directly to pseudocron.cfg in the kanban root (idempotent: skip if identical).
+#   3. Copies the template to pseudocron.cfg in the kanban root (idempotent: skip if identical).
+#      Over an existing pseudocron.cfg with an explicit --wake-tier, the template is
+#      merged in instead (see NOTE on a tier change).
 #      Templates use ROOT-RELATIVE commands; no placeholder substitution is needed.
 #      pseudocron.py sets cwd=kanban_root at runtime so relative paths resolve correctly.
 #   4. Writes pseudocron.env to the kanban root from the example, if absent.
@@ -22,6 +24,16 @@
 #   Running this script twice with the same --wake-tier produces the same files as
 #   running it once.  When the resolved content is identical to what is on disk,
 #   the write is skipped silently.
+#
+# NOTE on a tier change:
+#   With an explicit --wake-tier over an existing, different pseudocron.cfg, the
+#   file is backed up to $HOME/.pseudocron.cfg.before-install-<timestamp>.bak and
+#   rewritten from the tier template by pgai_agent_kanban.lib.pseudocron_merge:
+#   the wake lines become the new tier's, an opt-in line the operator enabled
+#   stays enabled in its place, and the operator's own jobs and comments are
+#   kept after the template under one "Operator lines kept" comment.  Kanban
+#   jobs of the old tier are dropped, and each dropped line is listed with the
+#   backup path.
 #
 # NOTE on pseudocron.env:
 #   pseudocron.env is written only if it does not already exist.  An existing
@@ -143,8 +155,11 @@ Files written to the kanban root:
                    needed. pseudocron.py sets cwd to the kanban root at runtime so
                    relative paths (e.g. "scripts/wake-batch.sh") resolve correctly.
                    Skipped silently if the file already exists with identical content.
-                   Backed up and overwritten when content differs (with --wake-tier explicit),
-                   unless --keep-existing is given.
+                   With --wake-tier explicit and different content (and no
+                   --keep-existing): backed up, then rewritten from the template
+                   keeping the operator's lines -- an opt-in line they enabled stays
+                   enabled, their own jobs and comments follow the template -- and
+                   each old-tier line dropped is listed with the backup path.
   pseudocron.env   Pre-filled environment variable file consumed by pseudocron.py.
                    Written from team/scripts/pseudocron.env.example only if absent.
                    Existing pseudocron.env is NEVER overwritten (operator customizations).
@@ -155,7 +170,7 @@ Idempotency:
 
 Environment:
   PGAI_AGENT_KANBAN_ROOT_PATH    Kanban root — canonical name
-                                  Default (fresh install): \$HOME/pgai_agent_kanban
+                                  When unset, read from this install's shell-env
 USAGE
 )"
 
@@ -235,6 +250,10 @@ if [[ ! -f "$_SAFE_OVERWRITE_LIB" ]]; then
 fi
 # shellcheck source=team/scripts/lib/safe_overwrite.sh
 source "$_SAFE_OVERWRITE_LIB"
+# shellcheck source=lib/pp_run_ops.sh
+source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
+# shellcheck source=lib/atomic_write.sh
+source "${_SCRIPT_DIR}/lib/atomic_write.sh"
 
 # ---------------------------------------------------------------------------
 # Resolve kanban root
@@ -261,7 +280,7 @@ info "Kanban root: $KANBAN_ROOT_ABS"
 #   3. TTY present and no --yes → prompt the operator interactively.
 # ---------------------------------------------------------------------------
 _preflight_tty_ok=false
-if exec 3<>/dev/tty 2>/dev/null; then
+if { exec 3<>/dev/tty; } 2>/dev/null; then
     exec 3>&-
     _preflight_tty_ok=true
 fi
@@ -313,6 +332,33 @@ fi
 PSEUDOCRON_CFG="${KANBAN_ROOT_ABS}/pseudocron.cfg"
 PSEUDOCRON_ENV="${KANBAN_ROOT_ABS}/pseudocron.env"
 
+# _merge_tier_template <output>
+# Write the selected tier template merged over the existing pseudocron.cfg to
+# <output> (pgai_agent_kanban.lib.pseudocron_merge; the other shipped tier
+# templates are read for their comments and scripts).
+_merge_tier_template() {
+  local -a _others=()
+  local _tier
+  for _tier in small medium large; do
+    [[ "$_tier" == "$SELECTED_TIER" ]] && continue
+    [[ -f "${_TEMPLATES_DIR}/pseudocron-${_tier}.cfg.example" ]] \
+      && _others+=(--other-template "${_TEMPLATES_DIR}/pseudocron-${_tier}.cfg.example")
+  done
+  pp_run_ops pgai_agent_kanban.lib.pseudocron_merge merge \
+    --current "$PSEUDOCRON_CFG" --template "$TIER_TEMPLATE" "${_others[@]}" > "$1"
+}
+
+# _list_dropped_lines <before> <after> <backup>
+# List each job line of <before> that <after> no longer carries, naming <backup>.
+_list_dropped_lines() {
+  local -a _dropped=()
+  mapfile -t _dropped < <(pp_run_ops pgai_agent_kanban.lib.pseudocron_merge dropped "$1" "$2")
+  if [[ ${#_dropped[@]} -gt 0 ]]; then
+    info "Removed ${#_dropped[@]} line(s) the ${SELECTED_TIER} template does not carry (each is in the backup $3):"
+    printf '  - %s\n' "${_dropped[@]}"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Dry-run: print the planned actions and exit.
 # ---------------------------------------------------------------------------
@@ -328,6 +374,16 @@ if [[ "$DRY_RUN" == "true" ]]; then
       info "      Status: content is already identical — would be a no-op."
     elif [[ "$KEEP_EXISTING" == "true" ]]; then
       info "      Status: content differs — would be kept as-is (--keep-existing)."
+    elif [[ -n "$WAKE_TIER_ARG" ]]; then
+      _dry_merged="$(pgai_mktemp install-pseudocron-merge)" || die "Cannot create a scratch file for the merge."
+      _merge_tier_template "$_dry_merged" || die "Failed to merge the ${SELECTED_TIER} template over $PSEUDOCRON_CFG."
+      if cmp -s "$_dry_merged" "$PSEUDOCRON_CFG"; then
+        info "      Status: already matches the ${SELECTED_TIER} template merged over it — would be a no-op."
+      else
+        info "      Status: content differs — would be backed up and rewritten from the template,"
+        info "      keeping enabled opt-in lines and the operator's own lines."
+        _list_dropped_lines "$PSEUDOCRON_CFG" "$_dry_merged" "\$HOME/.pseudocron.cfg.before-install-<timestamp>.bak"
+      fi
     else
       info "      Status: content differs — would be backed up and overwritten."
     fi
@@ -345,7 +401,12 @@ if [[ "$DRY_RUN" == "true" ]]; then
   echo ""
   info "=== pseudocron.cfg content (tier: $SELECTED_TIER) ==="
   echo ""
-  cat "$TIER_TEMPLATE"
+  if [[ -n "${_dry_merged:-}" ]]; then
+    cat "$_dry_merged"
+    rm -f -- "$_dry_merged"
+  else
+    cat "$TIER_TEMPLATE"
+  fi
   echo ""
   info "=== end dry run ==="
   echo ""
@@ -358,9 +419,10 @@ fi
 #
 # With --keep-existing, an existing file is never written (the upgrade hook's
 # mode: a hand-tuned schedule survives every upgrade).  Otherwise:
-# When --wake-tier is explicitly supplied by the operator, treat this as an
-# unconditional-overwrite intent (mirrors install-crontab.sh --tier behavior):
-# back up the existing file and write the new one without prompting.
+# When --wake-tier is explicitly supplied by the operator, apply the tier
+# without prompting (mirrors install-crontab.sh --tier behavior): back up the
+# existing file and merge the template in, keeping the operator's lines (see
+# NOTE on a tier change).
 # When --wake-tier is NOT supplied (interactive default-small case), route
 # through safe_overwrite_file which will prompt the operator before overwriting
 # a changed file.
@@ -376,16 +438,23 @@ if [[ "$KEEP_EXISTING" == "true" && -f "$PSEUDOCRON_CFG" ]]; then
     info "To replace it (a backup is made): ${_SCRIPT_DIR}/$(basename "$0") --wake-tier=${SELECTED_TIER} --yes"
   fi
 elif [[ -n "$WAKE_TIER_ARG" && -f "$PSEUDOCRON_CFG" ]]; then
-  # Explicit tier + file exists: force-overwrite with backup (skip prompt).
-  if cmp -s "$TIER_TEMPLATE" "$PSEUDOCRON_CFG"; then
+  # Explicit tier + file exists: merge the template in with a backup (skip prompt).
+  _merged="$(pgai_mktemp install-pseudocron-merge)" || die "Cannot create a scratch file for the merge."
+  _merge_tier_template "$_merged" \
+    || die "Failed to merge the ${SELECTED_TIER} template over $PSEUDOCRON_CFG; it is unchanged."
+  if cmp -s "$_merged" "$PSEUDOCRON_CFG"; then
     info "pseudocron.cfg already up to date (identical content) — skipping write."
   else
     _bak="${HOME}/.pseudocron.cfg.before-install-$(date +%Y%m%d-%H%M%S).bak"
     cp "$PSEUDOCRON_CFG" "$_bak" || die "Failed to back up existing pseudocron.cfg to $_bak"
-    cp "$TIER_TEMPLATE" "$PSEUDOCRON_CFG" || die "Failed to write pseudocron.cfg"
+    pgai_atomic_write "$PSEUDOCRON_CFG" cat "$_merged" || die "Failed to write pseudocron.cfg; the backup is $_bak"
     ok "pseudocron.cfg updated (tier: $SELECTED_TIER, backup: $_bak)."
+    info "Enabled opt-in lines and the operator's own lines are kept."
+    _list_dropped_lines "$_bak" "$PSEUDOCRON_CFG" "$_bak"
     unset _bak
   fi
+  rm -f -- "$_merged"
+  unset _merged
 else
   # No explicit tier (default small) or file does not exist yet:
   # let safe_overwrite_file prompt the operator if content differs.

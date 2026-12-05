@@ -33,11 +33,17 @@ this order::
                       ``none`` when the site gave none.
     resume            ``branch`` to re-dispatch onto the existing feature
                       branch, ``fresh`` to start a new one.
-    requeues          how many times triage, or the wake after a per-task
-                      timeout that left commits on the feature branch, has
-                      returned the task to its owner over the whole life of
-                      this record, across every re-block and block epoch;
-                      both compare it with ``[overwatch] requeue_budget``.
+    requeues          how many times the task has been returned to its
+                      owner over the whole life of this record, across
+                      every re-block and block epoch: by triage, by the
+                      decision executor's ``reset-to-backlog``, by the wake
+                      after a per-task timeout that left commits on the
+                      feature branch, or by a transient-error retry (the
+                      wake's auto-retry or OVERWATCH's
+                      ``check-transient-api-error``). Triage and the
+                      per-task-timeout requeue compare it with
+                      ``[overwatch] requeue_budget``; the runaway detector
+                      reads a block after a rise as a retry, not a repeat.
     requeue_reasons   the reason_code of each of those requeues, oldest
                       first, ``, ``-joined; ``none`` before the first.
 
@@ -71,7 +77,10 @@ Lifecycle
   record survives the task's return to BACKLOG. So does the wake's budget
   stop (``requeue_after_budget_stop``, a watchdog kill at the batch or
   project clock rather than the task's own limit): every path but DONE and
-  WONT-DO keeps ``requeues`` and ``requeue_reasons``.
+  WONT-DO keeps ``requeues`` and ``requeue_reasons``. Given a requeue
+  reason code (the wake's transient-error auto-retry passes
+  ``transient_api_error``), ``promote_blocked_to_backlog`` also records the
+  return as a requeue through ``update_block_record``.
 * ``render_block_record`` / ``strip_block_record`` are the text-level forms
   of a block write and a removal, for a writer that commits status.md in
   one atomic write with other sections: the status-writer tool

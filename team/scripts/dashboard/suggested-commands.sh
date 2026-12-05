@@ -34,6 +34,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -94,8 +95,8 @@ _row "scripts/show.sh --project <proj> --key <key>" \
   "Print a task's or intake item's content (read-only)."
 _row "scripts/close.sh --project <proj> --key <key>" \
   "Close an item by key -- e.g. approve a pending HUMAN-APPROVE gate."
-_row "scripts/wontdo.sh --project <proj> --key <key>" \
-  "Retire a task or intake item as WONT-DO."
+_row "scripts/wontdo.sh --project <proj> --key <key> --note '<reason>'" \
+  "Retire a task as WONT-DO; --note records why in its status.md (## Close Note)."
 _row "scripts/reset.sh --project <proj> --key <key>" \
   "Return a task or intake item to a re-pickable state."
 _row "scripts/intake.sh <file>" \
@@ -106,8 +107,8 @@ _row "scripts/halt.sh / scripts/unhalt.sh --project <proj>" \
   "Pause / resume this project's wake loop."
 _row "scripts/halt-after.sh --project <proj> [--until vX.Y.Z]" \
   "Soft halt: drain in-flight work, then stop."
-_row "PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project <proj> --image all (alias: cold-build-now.sh)" \
-  "Run the cold-build DEEP-VERIFY tier on demand (operator-only; --image picks the images)."
+_row "PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project <proj> -- --image all (alias: cold-build-now.sh)" \
+  "Run the project's deep-verify hook on demand; words after -- go to the hook (the kanban's own: --image picks the images, operator-only)."
 _row "scripts/show-test-report.sh --project <proj> --key <rc-version>" \
   "Print a TESTER verification report (read-only)."
 _row "scripts/dashboard/agent-metrics.sh --all [--project <proj>]" \

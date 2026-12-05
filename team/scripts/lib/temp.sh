@@ -29,6 +29,16 @@
 # optional kanban.cfg path. Given one, tier 2 reads that file's [paths] and
 # nothing else (no ROOT_PATH lookup, no self-locate) -- load_config in
 # config_loader.sh resolves the cfg it was handed this way.
+# Test scratch root: when PGAI_TEST_TEMP_PARENT is set and not blank (the
+# unit-test runner names its per-run scratch root there), an answer the
+# configured tiers give -- or the fallback substituted for an override naming
+# '/' -- that names the default root (_PGAI_TEMP_FALLBACK_ROOT) is replaced by
+# $PGAI_TEST_TEMP_PARENT/pgai_kanban_tmp. A fixture kanban root with no
+# [paths], or tmp_root = /tmp, therefore resolves under the scratch root and
+# never reaches the live one. Any other root (one below the default root
+# included) and a tier-1 override are returned unchanged; a
+# PGAI_TEST_TEMP_PARENT naming '/' is ignored. Both forms (pgai_temp_dir and
+# pgai_configured_temp_root) apply it.
 #
 # This is the bash twin of the Python resolver
 # pgai_agent_kanban.lib.temp_root.resolve_temp_root, kept in bash (not a
@@ -56,7 +66,25 @@
 #                        When called with no argument (or with an empty argument),
 #                        falls back to PP_TEMP_DIR (exported by pp_load_config)
 #                        and then to the install-wide root.  When called with a
-#                        project name, computes <root>/tmp.<name>.
+#                        project name, computes <root>/projects/<name>.
+#                        A subtree it creates under <root>/projects/ gets an
+#                        owner marker (below).
+#   pgai_project_temp_mark_owner <dir>
+#                      — write <dir>/.kanban-root naming this shell's kanban
+#                        root, unless a marker is already there.
+#   pgai_temp_foreign_owner <path>
+#                      — say whether an owner marker at or above <path>
+#                        names another kanban root.
+#
+# Owner marker
+# ------------
+# Several installs may share one temp root. Each project subtree
+# <root>/projects/<name>/ records the install that made it in the file
+# .kanban-root (_PGAI_PROJECT_OWNER_MARKER): one line, the canonical kanban
+# root path. It is written once, when the subtree is created, and never
+# rewritten; cleanup removes a subtree only when its marker names its own
+# root. The Python twin of the name is
+# pgai_agent_kanban.lib.temp_root.PROJECT_OWNER_MARKER.
 #
 # Install-wide (no project context) functions
 # -------------------------------------------
@@ -86,8 +114,14 @@
 _PGAI_TEMP_SH_LOADED=1
 
 # Capture the directory of this file at source time so pgai_temp_dir() can
-# locate ini_parser.sh without relying on BASH_SOURCE inside a function call.
-_PGAI_TEMP_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# locate ini_parser.sh without relying on BASH_SOURCE inside a function call:
+# BASH_SOURCE[0] by parameter expansion finds the path helpers
+# (path_builtins.sh), which then give that directory as an absolute path.
+_PGAI_TEMP_SH_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_TEMP_SH_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_TEMP_SH_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PGAI_TEMP_SH_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_TEMP_SH_DIR "${BASH_SOURCE[0]}"
 
 # The per-key defaults of kanban.cfg [paths] tmp_root / tmp_subdir, and the
 # tier-3 last-resort root they join to. Stated once here; every resolver
@@ -95,6 +129,42 @@ _PGAI_TEMP_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _PGAI_TEMP_DEFAULT_PARENT="/tmp"
 _PGAI_TEMP_DEFAULT_SUBDIR="pgai_kanban_tmp"
 _PGAI_TEMP_FALLBACK_ROOT="${_PGAI_TEMP_DEFAULT_PARENT}/${_PGAI_TEMP_DEFAULT_SUBDIR}"
+
+# The file in a project subtree naming the kanban root that created it
+# (header, "Owner marker").
+_PGAI_PROJECT_OWNER_MARKER=".kanban-root"
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_under_test_parent <dir>
+# Internal: echo $PGAI_TEST_TEMP_PARENT/pgai_kanban_tmp when that variable is
+# set (whitespace-trimmed, trailing slashes dropped; blank reads as unset, a
+# value naming '/' is ignored) and <dir> names the default root
+# _PGAI_TEMP_FALLBACK_ROOT; otherwise echo <dir> exactly as given. The
+# comparison is lexical (realpath -m -s: no symlink is followed, nothing has
+# to exist), so '/tmp//pgai_kanban_tmp/' names the default root too. Only the
+# root itself matches, never a path below it, so the answer under a scratch
+# root inside the default root is not rebased twice. The Python twin is
+# temp_root._under_test_temp_parent.
+# ---------------------------------------------------------------------------
+_pgai_temp_under_test_parent() {
+    local _dir="${1:-}" _parent _canon
+    _parent="$(_pgai_temp_trim "${PGAI_TEST_TEMP_PARENT:-}")"
+    if [[ -z "$_parent" ]] || _pgai_temp_root_names_filesystem_root "$_parent"; then
+        printf '%s' "$_dir"
+        return 0
+    fi
+    while [[ "$_parent" == */ ]]; do _parent="${_parent%/}"; done
+    if ! _canon="$(realpath -m -s -- "$_dir" 2>/dev/null)" || [[ -z "$_canon" ]]; then
+        _canon="$_dir"
+        while [[ "$_canon" == *//* ]]; do _canon="${_canon//\/\//\/}"; done
+        [[ "$_canon" != "/" ]] && _canon="${_canon%/}"
+    fi
+    if [[ "$_canon" == "$_PGAI_TEMP_FALLBACK_ROOT" ]]; then
+        printf '%s/%s' "$_parent" "$_PGAI_TEMP_DEFAULT_SUBDIR"
+    else
+        printf '%s' "$_dir"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # _pgai_temp_root_names_filesystem_root <path>
@@ -213,6 +283,12 @@ _pgai_temp_dir_from_config() {
         dir="$_PGAI_TEMP_FALLBACK_ROOT"
     fi
 
+    # Test scratch root (header): only when the variable is present, so a
+    # production call pays no extra subshell.
+    if [[ -n "${PGAI_TEST_TEMP_PARENT:-}" ]]; then
+        dir="$(_pgai_temp_under_test_parent "$dir")"
+    fi
+
     printf '%s' "$dir"
 }
 
@@ -261,6 +337,8 @@ _pgai_temp_self_located_pair() {
 #   3. Hard fallback _PGAI_TEMP_FALLBACK_ROOT (config unreadable / absent).
 # With a kanban_cfg argument, tier 2 reads that file alone (see
 # _pgai_temp_dir_from_config's explicit-config form); tier 1 still wins.
+# With PGAI_TEST_TEMP_PARENT set, an answer from tiers 2-3 naming the
+# default root is rebased under it (file header); a tier-1 override never is.
 # Never returns empty or a value that canonicalises to '/' -- the tier-1
 # override is held to the same invariant as the configured tiers.
 # ---------------------------------------------------------------------------
@@ -274,9 +352,14 @@ pgai_temp_dir() {
     fi
 
     # Safety invariant: resolver must never return empty or a value that
-    # canonicalises to the filesystem root.
+    # canonicalises to the filesystem root. The fallback substituted here is
+    # not the override itself, so it is rebased under a test scratch root
+    # like any configured answer (the configured tiers already were).
     if _pgai_temp_root_names_filesystem_root "$dir"; then
         dir="$_PGAI_TEMP_FALLBACK_ROOT"
+        if [[ -n "${PGAI_TEST_TEMP_PARENT:-}" ]]; then
+            dir="$(_pgai_temp_under_test_parent "$dir")"
+        fi
     fi
 
     mkdir -p "$dir"
@@ -288,17 +371,16 @@ pgai_temp_dir() {
 # Echo the framework temp root exactly as kanban.cfg (or its self-locate /
 # hard-coded fallback) configures it — deliberately IGNORING any
 # PGAI_AGENT_KANBAN_TEMP_DIR override present in the current environment.
-# With a kanban_cfg argument, only that file's [paths] is read.
+# With a kanban_cfg argument, only that file's [paths] is read. Rebased
+# under PGAI_TEST_TEMP_PARENT exactly as pgai_temp_dir's configured answer
+# is (file header), so with no override the two forms always agree.
 #
 # Use this, never pgai_temp_dir, when the question is "did the framework
 # itself produce this root" rather than "what root should THIS invocation
 # use". team/scripts/lib/git_boundary_guard.sh's fixture-local exemption is
-# the first caller: it must tell the framework's own per-project scratch
-# layout (pgai_project_temp_dir's <root>/projects/<name>) apart from a
-# configured PGAI_AGENT_KANBAN_TEMP_DIR that merely happens to share that
-# two-component shape — a value inferred from the configured root's own
-# text can never prove the root came from the framework, only a value the
-# framework produces by a path the configured override cannot move can.
+# a caller: the framework's own temp root stays fixture-local whatever
+# narrower PGAI_AGENT_KANBAN_TEMP_DIR the caller sets, so it needs the root
+# the override cannot move.
 #
 # Never returns empty or a value that canonicalises to '/' -- the same
 # safety invariant pgai_temp_dir enforces on its own final answer, tested
@@ -601,25 +683,99 @@ pgai_project_temp_dir() {
     local project_name="${1:-}"
     local dir
 
+    local projects_dir
+    projects_dir="$(pgai_temp_dir)/projects"
     if [[ -n "$project_name" ]]; then
         # Explicit project name: resolve as <framework_root>/projects/<project_name>
         # Each project owns its own namespace so cleanup of one project cannot
         # reach another.
-        local root
-        root="$(pgai_temp_dir)"
-        dir="${root}/projects/${project_name}"
+        dir="${projects_dir}/${project_name}"
     elif [[ -n "${PP_TEMP_DIR:-}" ]]; then
         # pp_load_config has been called; use the pre-resolved absolute path.
         dir="${PP_TEMP_DIR}"
     else
         # No project context — fall back to the install-wide temp root.
-        dir="$(pgai_temp_dir)"
+        dir="${projects_dir%/projects}"
         echo "$dir"
         return 0
     fi
 
     mkdir -p "$dir"
+    # A subtree directly under <root>/projects/ records its owner; a
+    # project.cfg temp_dir pointing anywhere else is left unmarked.
+    if [[ "$dir" == "${projects_dir}/"* && "${dir#"${projects_dir}/"}" != */* ]]; then
+        pgai_project_temp_mark_owner "$dir"
+    fi
     echo "$dir"
+}
+
+# ---------------------------------------------------------------------------
+# _pgai_temp_owner_root
+# Internal: echo the canonical path of the kanban root this shell works for
+# -- PGAI_AGENT_KANBAN_ROOT_PATH (whitespace-trimmed), else the install this
+# temp.sh sits in when it holds a kanban.cfg -- or nothing when neither
+# names an existing directory.
+# ---------------------------------------------------------------------------
+_pgai_temp_owner_root() {
+    local root
+    root="$(_pgai_temp_trim "${PGAI_AGENT_KANBAN_ROOT_PATH:-}")"
+    if [[ -z "$root" ]]; then
+        root="${_PGAI_TEMP_SH_DIR}/../.."
+        [[ -r "${root}/kanban.cfg" ]] || return 0
+    fi
+    realpath -e -- "$root" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# pgai_project_temp_mark_owner <dir>
+# Write <dir>/.kanban-root holding the canonical kanban root of this shell
+# (_pgai_temp_owner_root), so a cleanup run of another install sharing the
+# temp root leaves the subtree alone. A marker already there -- this
+# install's or another's -- is never rewritten: the file is created with
+# noclobber, so of two installs racing to create one subtree the first
+# wins. Writes nothing when no kanban root is known or <dir> is not a
+# directory. Never fails: the subtree is usable without its marker, which
+# cleanup then keeps and reports.
+# ---------------------------------------------------------------------------
+pgai_project_temp_mark_owner() {
+    local dir="${1:-}" marker root
+    [[ -n "$dir" && -d "$dir" ]] || return 0
+    marker="${dir%/}/${_PGAI_PROJECT_OWNER_MARKER}"
+    [[ -e "$marker" || -L "$marker" ]] && return 0
+    root="$(_pgai_temp_owner_root)"
+    [[ -n "$root" ]] || return 0
+    ( set -C; printf '%s\n' "$root" > "$marker" ) 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# pgai_temp_foreign_owner <path>
+# Look for an owner marker in <path> and each directory above it; the
+# nearest one decides. When it names a kanban root other than this shell's
+# (_pgai_temp_owner_root) -- or this shell has none, or the marker names
+# none -- print "<directory holding the marker><TAB><root it names>" and
+# return 0. Return 1, printing nothing, when no marker is found or the
+# nearest names this shell's root. Reads only.
+# ---------------------------------------------------------------------------
+pgai_temp_foreign_owner() {
+    local dir own named=""
+    dir="$(realpath -m -- "${1:-}" 2>/dev/null)" || return 1
+    [[ -n "$dir" ]] || return 1
+    while :; do
+        if [[ -f "${dir}/${_PGAI_PROJECT_OWNER_MARKER}" ]]; then
+            IFS= read -r named < "${dir}/${_PGAI_PROJECT_OWNER_MARKER}" 2>/dev/null || true
+            named="$(_pgai_temp_trim "$named")"
+            own="$(_pgai_temp_owner_root)"
+            if [[ -n "$named" && -n "$own" && "$(realpath -m -- "$named")" == "$own" ]]; then
+                return 1
+            fi
+            printf '%s\t%s\n' "$dir" "${named:-(no kanban root named)}"
+            return 0
+        fi
+        [[ "$dir" == "/" ]] && return 1
+        dir="${dir%/*}"
+        [[ -n "$dir" ]] || dir="/"
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -1354,15 +1510,17 @@ wake_tmp_litter_take_snapshot() {
 #   - Appends a `## Temp Litter` section to status.md: one `created ...`
 #     line per entry and a `remedy:` line carrying the runnable `rm -f`
 #     command. Each name shown on a `created ...` line is flattened by
-#     overwatch_flatten_field (overwatch_protocol.sh) -- a tab, CR or LF
-#     in it collapses to a space -- so no name can split its line or start
-#     one with `## `
+#     overwatch_flatten_field (overwatch_protocol.sh) -- every whitespace
+#     run in it collapses to one space and the ends are trimmed -- so no
+#     name can split its line or start one with `## `; the remedy names
+#     each entry's real path
 #   - Calls log_func_name with a one-line summary, the task ID and names
 #     flattened the same way, that also carries the remedy command
 #   - Appends one info entry to <kanban_root>/projects/<project_name>/overwatch/actions.log,
 #     built by overwatch_action_record (overwatch_protocol.sh): one line of
-#     six tab-separated fields, a tab, CR or LF in the task ID or an entry
-#     name flattened to a space
+#     six tab-separated fields, the entry names (in the reason) flattened
+#     the same way and the task ID stored by that builder's target rule
+#     (kept as given unless it holds a tab, CR or LF)
 #
 # Allowlist (entries created during the session are NOT flagged):
 #   systemd-*   — systemd runtime artifacts

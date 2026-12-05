@@ -12,7 +12,8 @@ kanban root (tests/integration/wake_entrypoint_acceptance_harness.py) with
 two document-workflow projects (git_mode=none: no dev tree or git
 repository needed):
 
-  alpha -- ``enabled=false`` (or a variant spelling), one BACKLOG writer task
+  alpha -- ``enabled=false`` (or a variant spelling, a trailing inline
+           comment included), one BACKLOG writer task
   beta  -- no ``enabled`` key, one BACKLOG writer task
 
 The provider CLI is the PATH-shadowing stub from
@@ -120,7 +121,9 @@ def _state(root: pathlib.Path, project: str) -> str:
     return m.group(1) if m else ""
 
 
-@pytest.mark.parametrize("enabled_line", ["enabled=false", "enabled=False", "enabled= false "])
+@pytest.mark.parametrize(
+    "enabled_line", ["enabled=false", "enabled=False", "enabled= false ", "enabled = false   # parked until the audit"]
+)
 def test_wake_dispatches_for_the_enabled_project_only(tmp_path: pathlib.Path, enabled_line: str) -> None:
     root = _build_root(tmp_path, enabled_line)
 
@@ -136,16 +139,17 @@ def test_wake_dispatches_for_the_enabled_project_only(tmp_path: pathlib.Path, en
     assert not list((root / "locks").glob("*alpha*")), "no lock may be taken for a disabled project"
 
 
-def test_unrecognised_enabled_value_warns_once_and_stays_enabled(tmp_path: pathlib.Path) -> None:
-    root = _build_root(tmp_path, "enabled=no")
+def test_unrecognised_enabled_value_warns_once_and_leaves_the_project_disabled(tmp_path: pathlib.Path) -> None:
+    root = _build_root(tmp_path, "enabled = maybe   # unsure")
 
     result, dispatched = _wake(tmp_path, root, "writer")
 
     out = result.combined
     assert result.returncode == 0, out
-    assert sorted(dispatched) == ["alpha", "beta"], f"dispatch ledger {dispatched}\n{out}"
-    assert out.count("WARNING: enabled for 'alpha' is 'no'") == 1, out
-    assert "disabled in projects.cfg" not in out, out
+    assert dispatched == ["beta"], f"dispatch ledger {dispatched}\n{out}"
+    assert out.count("WARNING: enabled for 'alpha' is 'maybe'") == 1, out
+    assert out.count(_SKIP_LINE) == 1, out
+    assert _state(root, "alpha") == "BACKLOG", out
 
 
 def test_daily_overwatch_wake_skips_the_disabled_project(tmp_path: pathlib.Path) -> None:

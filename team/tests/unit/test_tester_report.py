@@ -609,10 +609,65 @@ def test_summary_is_the_summary_section_text() -> None:
     assert _parse("## Findings\n").summary is None
 
 
+@pytest.mark.parametrize(
+    "section, expected",
+    [
+        ("## Integration Tests\nstandard; 69 not run\n", {"level": "standard", "not_run": 69}),
+        ("## Integration Tests\n\nfull; 0 not run\n", {"level": "full", "not_run": 0}),
+        ("## Integration Tests\n**off**; unknown not run\n", {"level": "off", "not_run": None}),
+        ("## Integration Tests: FULL; 0 not run\n", {"level": "full", "not_run": 0}),
+        (
+            "## Integration Tests\n**Level:** Standard; 69 slow-tier tests not run\n",
+            {"level": "standard", "not_run": 69},
+        ),
+        (
+            "## Integration Tests\n<!-- <level>; <N|unknown> not run -->\nstandard\n",
+            {"level": "standard", "not_run": None},
+        ),
+        ("## Integration Tests\n<level>; <N|unknown> not run\n", None),
+        ("## Integration Tests\noff | standard | full; N not run\n", None),
+        ("## Integration Tests\nfast; 3 not run\n", None),
+        ("```\n## Integration Tests\nfull; 0 not run\n```\n", None),
+        ("## Summary\nstandard; 69 not run\n", None),
+    ],
+)
+def test_integration_tests_is_read_from_its_own_section(section: str, expected) -> None:
+    assert _parse(section).integration_tests == expected
+
+
+def test_integration_tests_keeps_its_value_line_as_written_in_raw() -> None:
+    report = _parse("## Integration Tests\n<!-- level; N not run -->\n**standard; 69 not run**\n")
+
+    assert report.raw == {"integration_tests": "**standard; 69 not run**"}
+    assert report.integration_record() == "standard 69"
+    assert _parse("## Findings\n").integration_record() == "none"
+
+
+@pytest.mark.parametrize(
+    "report, expected",
+    [
+        ("## Integration Tests\nstandard; 69 not run\n", "standard 69\n"),
+        ("## Integration Tests\noff; unknown not run\n", "off unknown\n"),
+        ("## Recommendation\nPASS\n", "none\n"),
+    ],
+)
+def test_cli_integration_tests_prints_the_field_as_a_level_record(
+    report: str, expected: str, tmp_path: pathlib.Path
+) -> None:
+    env = _env(tmp_path, pythonpath=str(_TEAM_DIR))
+    result = _run([sys.executable, "-m", _MODULE, "-", "--integration-tests"], tmp_path, env, stdin=report)
+    both = _run([sys.executable, "-m", _MODULE, "-", "--integration-tests", "--json"], tmp_path, env, stdin=report)
+
+    assert (result.returncode, result.stdout) == (0, expected), _diagnostic(result)
+    assert both.returncode == 2 and "not allowed with" in both.stderr, _diagnostic(both)
+
+
 def test_report_template_placeholders_read_as_no_value() -> None:
     report = parse_report(_TEMPLATE)
 
     assert report.recommendation is None
+    assert report.integration_tests is None
+    assert report.integration_record() == "none"
     assert report.findings, "the template's example findings are findings"
     for finding in report.findings:
         assert (finding.category, finding.fix_effort, finding.systemic_risk, finding.filed_as) == (

@@ -41,10 +41,10 @@ Design:
     dev tree for unwind-rc.sh/cancel-rc.sh to operate on).
   - unwind-rc.sh and cm/cancel-rc.sh are invoked as REAL subprocesses
     against a temp kanban root, mirroring test_overwatch_resolution_stage.py's
-    own technique: the live-install layout (scripts/ copied wholesale,
-    pgai_agent_kanban/cm/*.py copied into place) is reproduced under
-    tmp_path so both scripts' own `source ../lib/*.sh` and
-    `$KANBAN_ROOT/pgai_agent_kanban/cm/*.py` shell-outs resolve exactly as
+    own technique: the live-install layout (scripts/ and the whole
+    pgai_agent_kanban package copied wholesale) is reproduced under
+    tmp_path so both scripts' own `source ../lib/*.sh` and their
+    `$KANBAN_ROOT/pgai_agent_kanban` module runs resolve exactly as
     they do in a real install.
 """
 
@@ -64,7 +64,6 @@ from pgai_agent_kanban.overwatch.resolution_stage import (
     run_resolution_stage,
 )
 from tests.fixtures.binary_guard import require_binary
-from tests.fixtures.section_reader_modules import copy_section_reader_modules
 from tests.integration.helpers import run_entrypoint
 
 
@@ -74,7 +73,6 @@ def _require_git() -> None:
 
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
-_KANBAN_PY_CM_DIR = _TEAM_DIR / "pgai_agent_kanban" / "cm"
 
 
 # ---------------------------------------------------------------------------
@@ -189,11 +187,12 @@ def _build_kanban_root(
 ) -> pathlib.Path:
     """Build the fixture kanban root.
 
-    *full_tree* is False by default (the pre-existing, minimal shape this
-    file's original three test classes rely on: scripts/ plus the copied
-    pgai_agent_kanban/cm/*.py helpers cancel-rc.sh shells out to — nothing
-    else). Passing full_tree=True additionally copies pgai_agent_kanban/,
-    workflows/, pm-agent/, and config/ wholesale (the same set
+    *full_tree* is False by default (the minimal shape this file's
+    original three test classes rely on: scripts/ plus the whole
+    pgai_agent_kanban package, as a live install has it, which cancel-rc.sh
+    and unwind-rc.sh run under python3 -P — nothing else). Passing
+    full_tree=True additionally copies workflows/, pm-agent/, and config/
+    wholesale (the same set
     test_overwatch_wake_driven_fixtures.py's own builder copies) and seeds
     the per-agent queue files, projects.cfg registration, and [wake]
     kanban.cfg section a real wake/PM firing needs — used only by the
@@ -251,24 +250,17 @@ def _build_kanban_root(
         (queues_dir / "bug_backlog.md").write_text("# Bug Backlog\n\n", encoding="utf-8")
         (queues_dir / "priority_backlog.md").write_text("# Priority Backlog\n\n", encoding="utf-8")
 
-    cm_py_dir = root / "pgai_agent_kanban" / "cm"
-    cm_py_dir.mkdir(parents=True, exist_ok=True)
-    for py_file in _KANBAN_PY_CM_DIR.glob("*.py"):
-        (cm_py_dir / py_file.name).write_text(py_file.read_text(encoding="utf-8"), encoding="utf-8")
-    copy_section_reader_modules(cm_py_dir.parent)
+    # The whole package, as install.sh lays it down: the scripts run it with
+    # python3 -P, so nothing outside the sandbox root fills a gap.
+    shutil.copytree(
+        _TEAM_DIR / "pgai_agent_kanban",
+        root / "pgai_agent_kanban",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
 
     shutil.copytree(_TEAM_DIR / "scripts", root / "scripts")
 
     if full_tree:
-        # A real wake/PM firing needs the whole package tree, not just cm/ —
-        # same reasoning test_overwatch_lane_b_ship.py's own builder
-        # documents for its own full-copy requirement.
-        shutil.rmtree(root / "pgai_agent_kanban")
-        shutil.copytree(
-            _TEAM_DIR / "pgai_agent_kanban",
-            root / "pgai_agent_kanban",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
         shutil.copytree(_TEAM_DIR / "workflows", root / "workflows")
         shutil.copytree(_TEAM_DIR / "pm-agent", root / "pm-agent")
         shutil.copytree(_TEAM_DIR / "config", root / "config")

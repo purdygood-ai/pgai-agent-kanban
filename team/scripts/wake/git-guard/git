@@ -11,7 +11,12 @@
 # --git-dir, --no-pager, ...) to find the subcommand, so a call shaped
 # like `git -C <path> fetch` is covered exactly like a bare `git fetch`.
 #
-# Behavior contract:
+# A guard against mistakes, not a security boundary: see the library's
+# header for what it does not see.
+#
+# Behavior contract ("fetch/pull/push" below stands for every remote verb
+# the library lists -- ls-remote, send-pack, remote update, submodule
+# update and the rest -- and for an alias of any of them):
 #   - fetch/pull/push under a non-CM, determinable role: refused, however
 #     many git global options precede the verb. The refusal prints the
 #     dual-channel error/message/remedy block (see

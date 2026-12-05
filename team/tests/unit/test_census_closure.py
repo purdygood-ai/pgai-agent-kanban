@@ -24,19 +24,24 @@ These tests exercise:
   (e) Sweep mid-run negative: one sibling is WORKING → sweep logs the census
       attempt and does NOT close the item.
 
+  (f) Paths are compared resolved: under a real root R and a symlink L -> R,
+      a task citing the item through either spelling is its sibling,
+      whichever spelling the census is given; an item no task cites stays
+      running, with one log line saying so.
+
 All fixtures are tmp_path-based; no real project state is read or mutated.
 close_intake_on_finalize_report and sweep_running_intake_census are exercised
 via bash subprocess using a controlled environment that stubs python3
 -m pgai_agent_kanban.ops close_item and the log() function so assertions can
 observe invocations and log lines.
 
-The census Python snippet is also tested directly: its source is read out of
-the heredoc in close_intake_on_finalize_report at test time and executed as
-shipped, so no copy of the census logic lives in this file and a change to the
-shipped heredoc changes what these tests observe.  That level includes an empty
-## Inputs followed by a section citing the requirements path, which must not
-count the task.  Both levels of testing are intentional:
-  - Python-level tests: fast, no bash dep, confirm the shipped census logic
+The census itself is also tested directly: _intake_sibling_census is cut out
+of the shipped wake_lifecycle.sh at test time and run as shipped (it calls
+pgai_agent_kanban.lib.intake_census), so no copy of the census logic lives in
+this file.  That level includes an empty ## Inputs followed by a section
+citing the requirements path, which must not count the task.  Both levels of
+testing are intentional:
+  - Census-level tests: confirm the shipped census logic
   - Bash-level tests: confirm the shell function's guard/log/dispatch wiring
 
 Naming: function names describe behavior under test, never bug IDs or task IDs
@@ -47,7 +52,10 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import textwrap
+
+import pytest
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +370,61 @@ def test_census_empty_inputs_does_not_count_task_citing_path_in_later_section(
     )
 
 
+def _linked_root(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A real root R and a symlink L -> R, each holding requirements/ and tasks/."""
+    real = tmp_path / "real-root"
+    (real / "tasks").mkdir(parents=True)
+    link = tmp_path / "link-root"
+    link.symlink_to(real, target_is_directory=True)
+    return real, link
+
+
+@pytest.mark.parametrize("cited_via", ["real", "link"])
+@pytest.mark.parametrize("census_via", ["real", "link"])
+def test_census_compares_paths_after_resolving_a_symlinked_root(
+    tmp_path: pathlib.Path, cited_via: str, census_via: str
+) -> None:
+    real, link = _linked_root(tmp_path)
+    _write_requirements(real, "v1.0.0-linked.md")
+    roots = {"real": real, "link": link}
+    cited = roots[cited_via] / "requirements" / "v1.0.0-linked.md"
+    req_path = str(roots[census_via] / "requirements" / "v1.0.0-linked.md")
+    task_dir = _write_task(real / "tasks", "TESTER-001-verify", "WORKING", str(cited))
+
+    assert _run_census(roots[census_via] / "tasks", req_path).startswith("skip:1 sibling(s), 1 non-terminal")
+
+    (task_dir / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    assert _run_census(roots[census_via] / "tasks", req_path) == "ok:1"
+
+
+def test_census_reads_a_doubled_slash_and_dot_segment_as_the_same_path(tmp_path: pathlib.Path) -> None:
+    req_file = _write_requirements(tmp_path, "v1.0.0-spelled.md")
+    spelled = f"{tmp_path}//requirements/./v1.0.0-spelled.md"
+    _write_task(tmp_path / "tasks", "TESTER-001-verify", "WORKING", f"`{spelled}` (the requirements)")
+
+    assert _run_census(tmp_path / "tasks", str(req_file)).startswith("skip:1")
+
+
+def test_census_command_reads_through_the_light_section_reader(tmp_path: pathlib.Path) -> None:
+    """The census command imports no writer modules (tempfile, inspect, dataclasses) and answers as before."""
+    req_file = _write_requirements(tmp_path, "v1.0.0-light.md")
+    _write_task(tmp_path / "tasks", "TESTER-001-verify", "WORKING", str(req_file))
+    _write_task(tmp_path / "tasks", "CODER-001-build", "DONE", str(req_file))
+
+    census = ("-m", "pgai_agent_kanban.lib.intake_census", "sibling-census", str(tmp_path / "tasks"), str(req_file))
+    proc = subprocess.run(
+        ["python3", "-X", "importtime", *census],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(_TEAM_DIR),
+    )
+
+    assert (proc.returncode, proc.stdout) == (0, "skip:2 sibling(s), 1 non-terminal: TESTER-001-verify:WORKING\n")
+    imported = {line.rsplit("|", 1)[-1].strip() for line in proc.stderr.splitlines() if "|" in line}
+    assert not {"tempfile", "inspect", "dataclasses"} & imported, sorted(imported)
+
+
 # ===========================================================================
 # Bash-level integration tests (close_intake_on_finalize_report wiring)
 #
@@ -376,6 +439,8 @@ def _build_stub_python3(tmp_path: pathlib.Path) -> pathlib.Path:
     """Write a stub python3 wrapper under tmp_path/bin/ that intercepts close_item.
 
     The stub:
+    - Records every invocation's arguments, one line each, to
+      tmp_path/python3_calls.txt (absent when Python never started)
     - Detects 'python3 -m pgai_agent_kanban.ops close_item ...' invocations
     - Records the invocation to a sentinel file: tmp_path/close_item_calls.txt
     - Exits 0 (success) so the shell function proceeds normally
@@ -387,6 +452,7 @@ def _build_stub_python3(tmp_path: pathlib.Path) -> pathlib.Path:
     bin_dir = tmp_path / "stub_bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     sentinel = tmp_path / "close_item_calls.txt"
+    calls = tmp_path / "python3_calls.txt"
     stub = bin_dir / "python3"
     stub.write_text(
         textwrap.dedent(f"""\
@@ -394,6 +460,7 @@ def _build_stub_python3(tmp_path: pathlib.Path) -> pathlib.Path:
             # Stub python3: intercepts 'python3 -m pgai_agent_kanban.ops close_item'
             # Records call arguments; delegates everything else to the real python3.
             SENTINEL="{sentinel}"
+            echo "$*" >> "{calls}"
             args=("$@")
             if [[ "${{args[0]}}" == "-m" && \
                   "${{args[1]}}" == "pgai_agent_kanban.ops" && \
@@ -402,8 +469,8 @@ def _build_stub_python3(tmp_path: pathlib.Path) -> pathlib.Path:
                 echo "${{args[*]}}" >> "$SENTINEL"
                 exit 0
             fi
-            # Fall through to real python3 for everything else (census heredoc, etc.)
-            exec /usr/bin/python3 "$@"
+            # Fall through to the test's own python3 (3.12+) for everything else
+            exec {sys.executable} "$@"
         """),
         encoding="utf-8",
     )
@@ -984,6 +1051,38 @@ def test_sweep_closes_stranded_item_when_all_siblings_terminal(
     assert "v1.0.0-stranded" in calls, f"close_item must be called with the requirements key; sentinel: {calls!r}"
 
 
+def test_sweep_keeps_an_item_no_task_cites_running(tmp_path: pathlib.Path) -> None:
+    project_root = tmp_path / "project"
+    req_dir = project_root / "requirements"
+    req_file = _write_requirements_running(req_dir, "v1.0.0-uncited.md")
+    tasks_root = project_root / "tasks"
+    other = _write_requirements_running(req_dir.parent / "elsewhere", "v1.0.0-other.md")
+    _write_task(tasks_root, "TESTER-001-other", "DONE", str(other))
+
+    stdout, stderr, rc, sentinel = _run_sweep_census(tmp_path, project_root, tasks_root, req_dir)
+
+    assert rc == 0, stdout + stderr
+    assert not sentinel.exists(), f"an item no task cites must stay running\n{stdout}"
+    assert stdout.count(f"no task cites {req_file}") == 1, stdout
+
+
+@pytest.mark.parametrize("swept_via", ["real", "link"])
+def test_sweep_through_a_symlinked_root_waits_for_the_citing_task(tmp_path: pathlib.Path, swept_via: str) -> None:
+    real, link = _linked_root(tmp_path)
+    req_file = _write_requirements_running(real / "requirements", "v1.0.0-linked.md")
+    cited_via = link if swept_via == "real" else real
+    task_dir = _write_task(real / "tasks", "TESTER-001-verify", "WORKING", str(cited_via / "requirements" / req_file.name))
+    root = real if swept_via == "real" else link
+
+    stdout, stderr, rc, sentinel = _run_sweep_census(tmp_path, root, root / "tasks", root / "requirements")
+    assert rc == 0 and not sentinel.exists(), f"a WORKING citing task keeps the item running\n{stdout}"
+
+    (task_dir / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    stdout, stderr, rc, sentinel = _run_sweep_census(tmp_path, root, root / "tasks", root / "requirements")
+    assert rc == 0 and sentinel.exists(), stdout + stderr
+    assert "v1.0.0-linked" in sentinel.read_text(encoding="utf-8")
+
+
 def test_sweep_stranded_item_log_mentions_running_intake(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1066,7 +1165,7 @@ def test_sweep_logs_census_attempt_when_sibling_is_working(
 def test_sweep_no_running_items_logs_none_found(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Guard 2: sweep logs when no running intake items exist (one-glob cost).
+    """Guard 2: sweep logs when no running intake items exist (one grep, no Python).
 
     When the requirements directory contains no files with ## Status: running,
     the sweep must log that no running items were found and return 0 without
@@ -1461,3 +1560,132 @@ def test_sweep_log_contract_non_report_type_emits_census_line(
         "(no silent early returns).\n"
         f"stdout: {stdout!r}"
     )
+
+
+# ===========================================================================
+# One-program prefilter
+#
+# The sweep lists the documents that could read as running with one grep over
+# requirements/*.md and starts Python (read_md_field, the plugin load, the
+# census) only for those.  The recording python3 stub notes every start.
+# ===========================================================================
+
+# Statuses and bodies a requirements directory holds when nothing is running.
+_IDLE_STATUS_BODIES = (
+    "done",
+    "open",
+    "bundled",
+    "WONT-DO",
+    "done\n\nRun the sweep after the census closes the item.",
+)
+
+
+def _write_idle_corpus(req_dir: pathlib.Path, count: int) -> None:
+    """Write *count* requirements documents, none of whose ## Status reads running."""
+    req_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        status = _IDLE_STATUS_BODIES[i % len(_IDLE_STATUS_BODIES)]
+        (req_dir / f"v1.{i:03d}.0-idle.md").write_text(
+            f"# Requirements\n\n## Status\n{status}\n\n## Workflow Type\ntesting-only\n", encoding="utf-8"
+        )
+
+
+def _python_calls(tmp_path: pathlib.Path) -> list[str]:
+    calls = tmp_path / "python3_calls.txt"
+    return calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+
+def test_sweep_over_200_documents_none_running_starts_no_python(tmp_path: pathlib.Path) -> None:
+    project_root = tmp_path / "project"
+    req_dir = project_root / "requirements"
+    _write_idle_corpus(req_dir, 200)
+    (project_root / "tasks").mkdir(parents=True)
+
+    stdout, stderr, rc, sentinel = _run_sweep_census_with_type_dispatch(
+        tmp_path, project_root, project_root / "tasks", req_dir
+    )
+
+    assert rc == 0, stdout + stderr
+    assert _python_calls(tmp_path) == [], f"the census started Python with nothing running: {_python_calls(tmp_path)}"
+    assert not sentinel.exists(), stdout
+    census_lines = [ln for ln in stdout.splitlines() if "sweep-census:" in ln]
+    assert len(census_lines) == 1 and census_lines[0].endswith(
+        "sweep-census: project cfg-less-proj: no running intake items"
+    ), stdout
+
+
+def test_sweep_over_200_documents_closes_the_one_running_report_item(tmp_path: pathlib.Path) -> None:
+    project_root = tmp_path / "project"
+    req_dir = project_root / "requirements"
+    _write_idle_corpus(req_dir, 199)
+    req_file = _write_requirements_with_workflow_type(req_dir, "v1.100.5-running.md", "running", "testing-only")
+    tasks_root = project_root / "tasks"
+    _write_task(tasks_root, "TESTER-001-verify", "DONE", str(req_file))
+
+    stdout, stderr, rc, sentinel = _run_sweep_census_with_type_dispatch(tmp_path, project_root, tasks_root, req_dir)
+
+    assert rc == 0, stdout + stderr
+    assert sentinel.exists(), stdout + stderr
+    assert sentinel.read_text(encoding="utf-8").split()[2:] == [
+        "close_item",
+        str(project_root),
+        "v1.100.5-running",
+        "done",
+    ]
+    census_lines = [ln for ln in stdout.splitlines() if "sweep-census:" in ln or "intake item" in ln]
+    assert [ln.split("] ", 1)[-1] for ln in census_lines] == [
+        f"sweep-census: project cfg-less-proj: running intake item {req_file}; attempting completion census",
+        f"sweep-census: requirements file identified: {req_file}",
+        "sweep-census: closing intake item 'v1.100.5-running' "
+        "(finalize=report terminal ticket complete; parity with CM Step 16b)",
+        "sweep-census: intake item 'v1.100.5-running' closed done",
+    ], stdout
+    others = [call for call in _python_calls(tmp_path) if "-idle.md" in call]
+    assert others == [], f"Python started for a document that is not running: {others}"
+
+
+@pytest.mark.parametrize(
+    "status_text",
+    [
+        "## Status: Running\n",
+        "##   STATUS   \n\n\n   RUNNING and more\n",
+        "## Status\r\nrunning\r\n",
+        "## Status\n running\n",
+        "## Status\n　running\n",
+        "## Status\nRUNNİNG\n",
+        "## status:\trunning  \n",
+    ],
+    ids=["inline", "spaced-upper", "crlf", "nbsp", "ideographic-space", "dotted-capital-i", "inline-tab"],
+)
+def test_sweep_prefilter_keeps_every_document_the_reader_reads_as_running(
+    tmp_path: pathlib.Path, status_text: str
+) -> None:
+    project_root = tmp_path / "project"
+    req_dir = project_root / "requirements"
+    _write_idle_corpus(req_dir, 3)
+    req_file = req_dir / "v1.0.0-odd.md"
+    req_file.write_bytes(f"# Requirements\n\n{status_text}\n## Source Branch\nmain\n".encode())
+    tasks_root = project_root / "tasks"
+    _write_task(tasks_root, "TESTER-001-verify", "DONE", str(req_file))
+
+    stdout, stderr, rc, sentinel = _run_sweep_census(tmp_path, project_root, tasks_root, req_dir)
+
+    assert rc == 0, stdout + stderr
+    assert f"running intake item {req_file}; attempting completion census" in stdout, stdout + stderr
+    assert sentinel.exists() and "v1.0.0-odd" in sentinel.read_text(encoding="utf-8"), stdout + stderr
+
+
+def test_sweep_reads_but_keeps_a_document_that_only_mentions_running(tmp_path: pathlib.Path) -> None:
+    project_root = tmp_path / "project"
+    req_dir = project_root / "requirements"
+    req_dir.mkdir(parents=True)
+    req_file = req_dir / "v1.0.0-prose.md"
+    req_file.write_text("# Requirements\n\n## Status\ndone\n\n## Goal\nrunning tasks stay put\n", encoding="utf-8")
+    (project_root / "tasks").mkdir(parents=True)
+
+    stdout, stderr, rc, sentinel = _run_sweep_census(tmp_path, project_root, project_root / "tasks", req_dir)
+
+    assert rc == 0, stdout + stderr
+    assert not sentinel.exists(), stdout
+    assert "sweep-census: project cert-sweep-proj: no running intake items" in stdout, stdout
+    assert any(str(req_file) in call for call in _python_calls(tmp_path)), "the over-selected file was not read"

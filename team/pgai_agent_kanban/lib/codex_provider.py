@@ -4,7 +4,8 @@ codex_provider.py — the Python half of the Codex wake provider.
 
 ``team/scripts/lib/provider_codex.sh`` runs the ``codex`` CLI and calls this
 module for everything that reads or rewrites what the CLI produced: the
-model-preflight scan, the configured-model read, and the usage parse.
+model-preflight scan, the configured-model read, the usage parse, and the
+session id a call's line in the session ids file names.
 
 Usage:
     python3 -m pgai_agent_kanban.lib.codex_provider capture-stdin [--prefix TEXT]
@@ -12,6 +13,7 @@ Usage:
     python3 -m pgai_agent_kanban.lib.codex_provider config-model CONFIG_FILE
     python3 -m pgai_agent_kanban.lib.codex_provider parse-jsonl JSONL_FILE RESULT_TEXT_FILE
     python3 -m pgai_agent_kanban.lib.codex_provider stamp-model USAGE_JSON MODEL
+    python3 -m pgai_agent_kanban.lib.codex_provider record-session SESSIONS_FILE STARTED [JSONL_FILE]
 
 Verbs:
   capture-stdin    Copy stdin, byte for byte, into a new file in the kanban
@@ -19,28 +21,44 @@ Verbs:
                    named ``<prefix>XXXXXXXX`` (default prefix
                    ``pf_jsonl_``), and print its path. The file is kept.
                    Exit 0; exit 1 when the file cannot be created.
-  preflight-error  Scan a preflight's JSONL output for a rejection. Print
-                   the error message and exit 0 when the first JSON event is
-                   ``{"type":"error"}``, or when the CLI exited non-zero with
-                   no output; print nothing and exit 1 when the model was
-                   accepted. An empty, blank-only or unreadable JSONL_FILE
-                   reads as no output. Output that is not UTF-8, or whose
-                   first JSON line is not an object, exits 1 with one stderr
-                   line.
+  preflight-error  Scan a preflight's whole JSONL output for a rejection.
+                   Print the message and exit 0 when an ``error`` or
+                   ``turn.failed`` event comes before any ``turn.completed``
+                   event, or when the CLI exited non-zero with neither a
+                   failure event nor a completed turn (no output, plain
+                   text only, or progress events only); print nothing and
+                   exit 1 when the model was accepted. An empty, blank-only
+                   or unreadable JSONL_FILE reads as no output. Output that
+                   is not UTF-8 exits 1 with one stderr line.
   config-model     Print the ``model = ...`` value of a codex TOML config,
                    or ``unknown`` when the file is missing, unreadable or
                    has no such key. Exit 0.
   parse-jsonl      Write the agent's text from a ``codex exec --json``
                    stream to RESULT_TEXT_FILE and print the flat usage
                    record as one line of JSON (see
-                   ``pgai_agent_kanban.lib.provider_usage``). Exit 0. When
-                   JSONL_FILE cannot be read, RESULT_TEXT_FILE is emptied, a
-                   ``{"captured":false,...}`` record is printed, and the
-                   exit is 1. A malformed usage block exits 1 with one
-                   stderr line and nothing on stdout.
+                   ``pgai_agent_kanban.lib.provider_usage``), its
+                   ``session_id`` the stream's ``thread.started`` thread id
+                   when it names one. Exit 0. Every other outcome prints a
+                   ``{"captured":false,"reason":...}`` record and exits 1:
+                   a stream with no ``turn.completed`` event (one stderr
+                   line; the record keeps the ``session_id``), a malformed
+                   usage block (one stderr line; the record names the
+                   stream's thread id as ``session_id`` when it has one),
+                   and a JSONL_FILE that cannot be read (RESULT_TEXT_FILE
+                   is emptied).
   stamp-model      Print USAGE_JSON with ``canonical_model_id`` set to
                    MODEL, as one line of JSON. Exit 0; exit 1 when
                    USAGE_JSON is not a JSON object.
+  record-session   Put the session id a finished call's stream named (the
+                   ``thread.started`` thread id, the usage record's
+                   ``session_id``) on the call's line of the session ids
+                   file SESSIONS_FILE: the line written with an empty id
+                   and start time STARTED. A stream that names none, an
+                   unreadable or omitted JSONL_FILE, writes ``unknown``
+                   (``dispatch_prompt.fill_session_id``). Prints the id
+                   written and exits 0. Exit 1 with one stderr line when
+                   SESSIONS_FILE cannot be read or written or has no such
+                   line.
 
 ``--help`` (on its own or after a verb) prints usage and exits 0.
 
@@ -72,7 +90,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.lib import provider_usage  # noqa: E402
+from pgai_agent_kanban.lib import dispatch_prompt, provider_usage  # noqa: E402
 from pgai_agent_kanban.lib.subcommand_cli import subcommand_main  # noqa: E402
 from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
 
@@ -90,6 +108,9 @@ DEFAULT_CAPTURE_PREFIX = "pf_jsonl_"
 # ``model = "x"``, ``model = 'x'`` or ``model = x`` at the start of a line;
 # the value stops at a quote, a ``#`` comment or the end of the line.
 _MODEL_LINE_RE = re.compile(r'^\s*model\s*=\s*["\']?([^"\'#\n\r]+)["\']?', re.M)
+
+#: How much of a plain-text preflight error the failure message quotes.
+_PLAIN_TEXT_LIMIT = 200
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -120,19 +141,33 @@ def copy_stream_to_temp_file(stream: BinaryIO, prefix: str = DEFAULT_CAPTURE_PRE
 def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | None) -> str | None:
     """Return why a codex model preflight failed, or None when it passed.
 
-    Reads the JSONL a ``codex exec --json`` preflight wrote to *jsonl_path*
-    and looks at the first line that is non-blank and valid JSON:
+    Reads the whole JSONL stream a ``codex exec --json`` preflight wrote to
+    *jsonl_path*, in order, until it reaches a verdict. Every stream opens
+    with ``thread.started`` and ``turn.started``, so no single position
+    decides:
 
-    * an event with ``"type": "error"`` -- the model was refused:
-      ``model '<model>' rejected by codex: <message>`` (the event's
-      ``message``, or ``unknown error`` when it has none);
-    * any other event -- the model was accepted.
+    * an ``error`` or ``turn.failed`` event before any ``turn.completed``
+      -- the model was refused: ``model '<model>' rejected by codex:
+      <message>``, the message of the first such event (an ``error``
+      event's ``message``, a ``turn.failed`` event's ``error.message``, or
+      ``unknown error`` when it carries none);
+    * a ``turn.completed`` event first -- the model was accepted.
 
-    When no line decides it and the file holds no non-blank line (empty,
-    only newlines or whitespace, missing, unreadable, or *jsonl_path*
-    empty) while *cli_exit* is non-zero, the CLI itself is suspect:
-    ``codex exited <cli_exit> with no output; check CLI installation``.
-    Otherwise None.
+    With neither, a zero *cli_exit* is a pass. A non-zero one means the CLI
+    itself is suspect:
+
+    * the file holds no non-blank line that is not a JSON event (empty,
+      only newlines or whitespace, missing, unreadable, *jsonl_path* empty,
+      or progress events only):
+      ``codex exited <cli_exit> with no output; check CLI installation``
+      (``with no output reporting an error`` when progress events came);
+    * it holds plain text (``Error: Not logged in.``):
+      ``codex exited <cli_exit> with no JSON output: "<text>"; check CLI
+      installation or log in`` -- or, when that text names *model*,
+      ``model '<model>' rejected by codex: <text>``. *<text>* is the
+      non-blank lines joined by single spaces, cut to 200 characters.
+
+    A line that parses as JSON but is not an object reads as plain text.
 
     Args:
         model:      The model name the message quotes.
@@ -141,7 +176,6 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
 
     Raises:
         ValueError: The file is not valid UTF-8.
-        AttributeError: The first JSON line is not an object.
     """
     try:
         text = pathlib.Path(jsonl_path).read_text(encoding="utf-8") if jsonl_path else ""
@@ -149,6 +183,8 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
     except OSError:
         lines = []
 
+    plain_text: list[str] = []
+    saw_event = False
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -156,15 +192,60 @@ def preflight_error_message(model: str, cli_exit: int, jsonl_path: PathLike | No
         try:
             event = json.loads(raw)
         except json.JSONDecodeError:
+            event = None
+        if not isinstance(event, dict):
+            plain_text.append(raw)
             continue
-        if event.get("type") == "error":
-            return f"model '{model}' rejected by codex: {event.get('message', 'unknown error')}"
-        # Any non-error event means the model was accepted.
-        break
+        saw_event = True
+        kind = event.get("type")
+        if kind == "turn.completed":
+            return None
+        if kind in _FAILURE_EVENTS:
+            return f"model '{model}' rejected by codex: {_event_message(event)}"
 
-    if cli_exit != 0 and not any(line.strip() for line in lines):
-        return f"codex exited {cli_exit} with no output; check CLI installation"
-    return None
+    if cli_exit == 0:
+        return None
+    if not plain_text:
+        detail = "no output reporting an error" if saw_event else "no output"
+        return f"codex exited {cli_exit} with {detail}; check CLI installation"
+    quoted = " ".join(plain_text)[:_PLAIN_TEXT_LIMIT]
+    if _text_names_model(quoted, model):
+        return f"model '{model}' rejected by codex: {quoted}"
+    return f'codex exited {cli_exit} with no JSON output: "{quoted}"; check CLI installation or log in'
+
+
+# Stream events that end a preflight turn without a completed turn.
+_FAILURE_EVENTS = ("error", "turn.failed")
+
+
+def _event_message(event: dict) -> str:
+    """The message a failure event carries, or ``unknown error``.
+
+    An ``error`` event carries it as ``message``; a ``turn.failed`` event
+    as ``error.message`` (or a bare ``error`` string).
+    """
+    message = event.get("message")
+    if isinstance(message, str) and message.strip():
+        return message
+    error = event.get("error")
+    if isinstance(error, dict):
+        error = error.get("message")
+    if isinstance(error, str) and error.strip():
+        return error
+    return "unknown error"
+
+
+def _text_names_model(text: str, model: str) -> bool:
+    """True when *text* names *model* as a whole word, case-insensitively.
+
+    ``gpt-5`` is not named by ``gpt-5.3`` or ``gpt-5-mini``; a sentence's
+    closing dot after the name still counts. An empty or ``unknown`` model
+    is never named.
+    """
+    if not model or model == "unknown":
+        return False
+    pattern = rf"(?<![\w.-]){re.escape(model)}(?![\w-]|\.\w)"
+    return re.search(pattern, text, re.IGNORECASE) is not None
 
 
 def read_config_model(config_path: PathLike) -> str:
@@ -226,9 +307,15 @@ def _cmd_parse_jsonl(args: argparse.Namespace) -> int:
             f"{provider_usage.WARNING_PREFIX}: cannot parse usage in {args.jsonl_file}: {exc}",
             file=sys.stderr,
         )
+        # The call still has its session: the merge names it on the entry.
+        record = {"captured": False, "reason": f"cannot parse the codex usage block: {exc}"}
+        thread_id = provider_usage.codex_thread_id(args.jsonl_file)
+        if thread_id is not None:
+            record["session_id"] = thread_id
+        print(provider_usage.compact_json(record))
         return 1
     print(provider_usage.compact_json(record))
-    return 0
+    return 0 if record.get("captured") is not False else 1
 
 
 def _cmd_stamp_model(args: argparse.Namespace) -> int:
@@ -240,6 +327,25 @@ def _cmd_stamp_model(args: argparse.Namespace) -> int:
         print(f"codex_provider: cannot stamp canonical_model_id: {exc}", file=sys.stderr)
         return 1
     print(provider_usage.compact_json(provider_usage.stamp_canonical_model_id(record, args.model)))
+    return 0
+
+
+def _cmd_record_session(args: argparse.Namespace) -> int:
+    thread_id = provider_usage.codex_thread_id(args.jsonl_file) if args.jsonl_file else None
+    session_id = thread_id or dispatch_prompt.UNKNOWN_SESSION_ID
+    try:
+        filled = dispatch_prompt.fill_session_id(args.sessions_file, args.started, session_id)
+    except OSError as exc:
+        print(f"codex_provider: cannot record session {session_id} in {args.sessions_file}: {exc}", file=sys.stderr)
+        return 1
+    if not filled:
+        print(
+            f"codex_provider: {args.sessions_file} has no line with an empty id started at {args.started}; "
+            f"session {session_id} not recorded",
+            file=sys.stderr,
+        )
+        return 1
+    print(session_id)
     return 0
 
 
@@ -289,7 +395,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parse = verbs.add_parser(
         "parse-jsonl",
         help="Write the agent text and print the usage record of a codex JSONL stream.",
-        description="Write the agent's text to RESULT_TEXT_FILE and print the flat usage record as JSON.",
+        description=(
+            "Write the agent's text to RESULT_TEXT_FILE and print the flat usage record as JSON, its session_id "
+            "the stream's thread.started thread id. A stream with no turn.completed event, a malformed usage "
+            "block or an unreadable file prints a captured:false record instead (keeping the session_id when "
+            "the stream names one) and exits 1."
+        ),
     )
     parse.add_argument("jsonl_file", help="The captured 'codex exec --json' stream.")
     parse.add_argument("result_text_file", help="Where the agent's text is written.")
@@ -303,6 +414,25 @@ def _build_parser() -> argparse.ArgumentParser:
     stamp.add_argument("usage_json", help="The usage record, as JSON text.")
     stamp.add_argument("model", help="The model id to record.")
     stamp.set_defaults(func=_cmd_stamp_model)
+
+    record = verbs.add_parser(
+        "record-session",
+        help="Put a finished call's session id on its line of the session ids file.",
+        description=(
+            "Put the thread.started thread id of JSONL_FILE (or 'unknown' when it names none) on the line of "
+            "SESSIONS_FILE written with an empty id and start time STARTED, and print it. Exit 1, naming the "
+            "file on stderr, when SESSIONS_FILE cannot be read or written or has no such line."
+        ),
+    )
+    record.add_argument("sessions_file", help="The session ids file, <task dir>/logs/dispatch-sessions.txt.")
+    record.add_argument("started", help="The call's start time, as its line records it.")
+    record.add_argument(
+        "jsonl_file",
+        nargs="?",
+        default="",
+        help="The call's captured 'codex exec --json' stream (empty or omitted records 'unknown').",
+    )
+    record.set_defaults(func=_cmd_record_session)
 
     return parser
 

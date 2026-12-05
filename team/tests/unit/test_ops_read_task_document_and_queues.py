@@ -246,10 +246,10 @@ def test_get_queues_returns_counters_working_task_listing_and_queue_lines(ctx: O
     [
         ("HALT", "", False, {"flag": "yes", "text": "HALT"}),
         ("HALT-AFTER", "rc\n", False, {"flag": "no", "text": "HALT-AFTER rc"}),
-        ("HALT-AFTER", "rc\n", True, {"flag": "no", "text": "HALT-AFTER rc"}),
+        ("HALT-AFTER", "rc\n", True, {"flag": "yes", "text": "HALT, HALT-AFTER rc"}),
         (None, "", True, {"flag": "yes", "text": "HALT"}),
     ],
-    ids=["project-halted", "draining", "draining-wins-over-global", "global-halt"],
+    ids=["project-halted", "draining", "global-halt-halts-a-draining-project", "global-halt"],
 )
 def test_get_queues_halt_pair_follows_the_dashboard_rules(
     ctx: OpsContext, board: pathlib.Path, project_file, body: str, root_halt: bool, expected: dict

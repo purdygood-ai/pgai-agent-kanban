@@ -32,14 +32,15 @@ Document briefs are operator-authored. They are not bundled from `bugs/` or `pri
 
 ### Where to drop the brief
 
-Place the filled-in brief at one of these paths:
+Place the filled-in brief directly in `requirements/`; discovery reads no subfolder of it:
 
 ```
-projects/<name>/requirements/<vX.Y.Z>-<slug>.md            # regular queue
-projects/<name>/requirements/priority/<vX.Y.Z>-<slug>.md   # priority queue
+projects/<name>/requirements/<vX.Y.Z>-<slug>.md
 ```
 
 The filename must contain a parseable version (`vX.Y.Z`) for the picking rule to consider it. Use the same `pp_last_released_version`-aware semver convention described in `Priority Queue Mechanics` above — the brief's version must be greater than the last released version or it will be treated as stale and skipped.
+
+**The file name's version is the target version**, for a brief and for any other requirements file. Leave `## Target Version` as that version, empty, or the template's `vX.Y.Z` placeholder and the name's version is used; write `auto` or `next-patch` only to ask for the next free patch. A section naming a different version is refused (`requirements.target_version_mismatch`, naming both): `intake.sh` exits 2 and writes nothing, and discovery queues nothing for such a file already in `requirements/`. Fix the section or rename the file.
 
 Use `team/templates/project/document/document-brief-template.md` as the starting point. Copy it, fill in every required section, delete the HTML comment block, save it under the path above.
 
@@ -89,7 +90,7 @@ PM materializes the pipeline:
 each task lands in artifacts/<project-name>/v<N>/ per the document workflow output layout
 ```
 
-Priority briefs (placed under `projects/<name>/requirements/priority/`) are picked up ahead of regular briefs by the PM wake order described in `PM Wake Order` below.
+Priority items (placed under `projects/<name>/priority/`) are bundled by discovery STEP 2, ahead of the regular briefs STEP 3 queues; a `requirements/priority/` folder is not scanned.
 
 ### What the chain produces
 
@@ -105,7 +106,7 @@ No git tag is produced. No RC branch is opened. The `document` workflow runs thr
 
 ### Edit-and-resubmit
 
-If a brief was already materialized and the operator needs to revise it, bump the filename's version (`v0.5.0` → `v0.5.1`), drop the revised brief, and let the next discovery iteration pick it up. Editing the original file in place will not re-trigger materialization — the discovery pipeline keys off filename version, not file modification time, for the regular and priority queues.
+If a brief was already materialized and the operator needs to revise it, bump the brief's version in its filename and its `## Target Version` (`v0.5.0` → `v0.5.1`), drop the revised brief, and let the next discovery iteration pick it up. Editing the original file in place will not re-trigger materialization — on a semver project the discovery pipeline keys off `## Target Version`, not file modification time.
 
 ## HALT Flags — operator commands
 
@@ -126,18 +127,32 @@ The rule behind the split: a verdict about one project parks one lane, and only 
 
 These two commands are the operator's own fleet-wide manual pause — every project, every agent, stopped at once:
 
-- To pause the whole kanban: `touch ${PGAI_AGENT_KANBAN_ROOT_PATH}/HALT`
-- To resume the whole kanban: `rm ${PGAI_AGENT_KANBAN_ROOT_PATH}/HALT`
+- To pause the whole kanban: `"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/halt-global.sh"`
+- To resume the whole kanban: `"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unhalt-global.sh"`
 
 To park a single project and leave its siblings running, use the project-scoped file instead — see "Per-Project HALT Workflow" below.
 
 The operator is the only role that removes a `HALT` file, at either scope. CM never removes one. Removal is the operator's signal that the underlying issue is resolved and the chain may resume.
 
+### The stop file — stop between tasks
+
+Lighter than `HALT`: while the stop file exists, every running wake batch, for every agent and every project, stops at its next task boundary, the in-flight task finishes, and no new batch dispatches. No wake removes it.
+
+- To stop dispatch: `touch "$PGAI_AGENT_KANBAN_ROOT_PATH/STOP"`
+- To resume: `rm "$PGAI_AGENT_KANBAN_ROOT_PATH/STOP"`
+
+| Set | Paths the wake reads |
+|---|---|
+| Neither `[wake] stop_file` nor `STOP_FILE` | `<kanban root>/STOP`, the default, and the old place `<temp root>/wakeup/stop` |
+| `[wake] stop_file` in `kanban.cfg`, or `STOP_FILE` in the environment, which wins | That path only |
+
+A stop file at the old place stops dispatch the same way, and the log line naming it adds `old location; move it to <kanban root>/STOP`. Move a stop file you keep there to `<kanban root>/STOP`: the old place is read only while neither setting is given, and the operating system's `/tmp` cleaner can remove it. The temp purge never removes the configured stop file or `<temp root>/wakeup/stop`.
+
 ## When the chain halts
 
 A halted chain is the autonomous system's signal that operator judgment is required. The operator removes the `HALT` file when the underlying issue is resolved. This section is the playbook for an autonomous halt — the HALT CM's release writes when an integrity check fails.
 
-**Most release problems do not halt.** A weak release ships with its status in its notes, verification that did not run is retried, and a mechanical failure that damaged nothing is resolved. Under the default ship posture, `always`, each leaves a record instead of a HALT:
+**Most release problems do not halt.** A weak release ships with its status in its notes, verification that did not run is retried, and a mechanical failure that damaged nothing is resolved. Under the ship posture the shipped `kanban.cfg` sets, `always`, each leaves a record instead of a HALT:
 
 | Stop | What happens instead | What it leaves |
 |---|---|---|
@@ -145,7 +160,7 @@ A halted chain is the autonomous system's signal that operator judgment is requi
 | An unrecognized TESTER state, or TESTER values no matrix row matches | Ships `KNOWN-BUGS` | A bug quoting the state or values |
 | Triggers 2, 3 and 8 | Ship, recording the stop they passed ("Ship posture" below) | An `## Auto-Ship Event` in `release-state.md` and one line under the notes' `## Known Issues` |
 | Trigger 5 (squash conflict) | The squash is backed out, the RC cancelled and its cargo rebundled (`release.sh` exits 5) | One inbox entry naming every conflicting path |
-| Trigger 6 (push refused after the tag) | The release ships locally (exit 0); the push-lag check, `scripts/cm/push-watchdog.sh`, pushes main and the tag once the remote accepts, then deletes the RC branch the event lists as still on the remote — only `<branch_prefix>rc/<Version>` for the event's own version, on the configured remote | A `## Push Lag Event` in `release-state.md` |
+| Trigger 6 (push refused after the tag) | The release ships locally (exit 0); `scripts/cm/push-watchdog.sh`, when run, pushes main and the tag once the remote accepts (the scheduled push-lag check does so itself only under `push_to_remote = true`), then deletes the RC branch the event lists as still on the remote — only `<branch_prefix>rc/<Version>` for the event's own version, on the configured remote | A `## Push Lag Event` in `release-state.md` |
 | Trigger 7 (tag already on the remote) | The release stops before cutting the tag (`release.sh` exits 6) and changes nothing locally | One inbox entry naming the tag |
 
 Every row but the third holds under either posture. Triggers 2, 3 and 8 still halt on a lane whose posture resolves to `matrix`; "Ship posture" below says when that happens and how `--force` passes triggers 2 and 3 there. A squash conflict still halts when the cancel is not allowed (an approval gate, the retry ceiling) or fails, and its inbox entry says why. Every exit code is in `scripts/cm/release.sh --help`.
@@ -158,7 +173,7 @@ ls $PGAI_AGENT_KANBAN_ROOT_PATH/projects/*/HALT 2>/dev/null
 
 ### CM HALT triggers
 
-The stops that remain are integrity invariants: going on would publish a tree that is not the one verified, or label it wrongly. Each writes one operator inbox entry carrying its error key, reason and remedy, after its other writes. None is passed by `--force`. `team/roles/CM.md`, "The triggers," is the authority for trigger numbering.
+The stops that remain are integrity invariants: going on would publish a tree that is not the one verified, or label it wrongly. Each writes one operator inbox entry carrying its error key, reason and remedy, after its other writes; so does every other release HALT, once per stop. None is passed by `--force`. `team/roles/CM.md`, "The triggers," is the authority for trigger numbering.
 
 | Stop | Error key | HALT file |
 |---|---|---|
@@ -173,7 +188,7 @@ The stops that remain are integrity invariants: going on would publish a tree th
 
 A stop without a HALT file exits 1 before the tag and returns main to its pre-release commit. The lane keeps running, the CM release task records the stop, and the inbox entry says to fix the cause and run the release again.
 
-A few stops still write a HALT with no inbox entry of their own: the release-notes status stamp failing (trigger 9), an existing tag pointing at the wrong commit (trigger 5b), a hook declared required that resolves nowhere ("Release Lifecycle Hooks" below), a stale worktree blocking the RC-branch delete, and a failed `release-state.md` write. The HALT file's header carries their reason and remedy.
+A few stops that halt are not in the table: the release-notes status stamp failing (trigger 9), an existing tag pointing at the wrong commit (trigger 5b), a hook declared required that resolves nowhere ("Release Lifecycle Hooks" below), a stale worktree blocking the RC-branch delete, and a failed `release-state.md` write. Each halts through `cm_halt`, which writes one inbox entry for every HALT, so each leaves an inbox entry too; the HALT file's header carries the same reason and remedy.
 
 Inbox entries are read and closed with `inbox.sh` ("The operator inbox" below).
 
@@ -227,11 +242,11 @@ The HALT file has a deliberately simple lifecycle:
 
 | Step | Actor | Action |
 |---|---|---|
-| 1. Create | Operator or CM | CM writes `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT` with a comment header documenting timestamp, what stopped, and what to do about it. The operator may `touch` that same project file to park one lane, or `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` for a fleet-wide manual pause. |
+| 1. Create | Operator or CM | CM writes `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT` with a comment header documenting timestamp, what stopped, and what to do about it. The operator sets that same project file with `scripts/halt.sh --project <name>` to park one lane, or `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` with `scripts/halt-global.sh` for a fleet-wide manual pause. |
 | 2. Observe | Chain wake scripts | At each cron firing, before task selection, the wake script checks for the file. If present, exits cleanly with status 0 and logs the halt condition. |
 | 3. Investigate | Operator | Reads the HALT file header, the stop's inbox entry, the most recent BLOCKED CM task's `status.md`, and the project's `release-state.md` HALT Event log. |
 | 4. Resolve | Operator | Runs the remedy the HALT header and inbox entry name (fix the hook, remove the stray paths from the RC branch, fold or revert the commit that landed on main mid-RC, and so on). |
-| 5. Remove | Operator | `scripts/unhalt.sh --project <name>` for an autonomous halt; `rm "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT"` for the operator's own fleet-wide manual pause. The chain resumes at the next wake firing. |
+| 5. Remove | Operator | `scripts/unhalt.sh --project <name>` for an autonomous halt; `scripts/unhalt-global.sh` for the operator's own fleet-wide manual pause. The chain resumes at the next wake firing. |
 
 CM never removes a `HALT` file. A HALT you wrote is removed only by you. A chain HALT may also be cleared by OVERWATCH once its cause is resolved — see "When OVERWATCH resolves a halt for you" below.
 
@@ -248,80 +263,75 @@ When CM creates the HALT file at `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/H
 # Resolution: Operator review required. See CM task status.md for full reason.
 ```
 
-This makes the file self-documenting: `cat` on the project's HALT file is enough to know who created it, what stopped, and where to look next. The `# halt-writer:` line marks the HALT as the chain's. Manual operator halts (from `touch`) have no header, at either scope, and are read as yours; an empty HALT written by a HALT-AFTER promotion is told apart by `logs/sentinel-writes.log`.
+This makes the file self-documenting: `cat` on the project's HALT file is enough to know who created it, what stopped, and where to look next. The `# halt-writer:` line marks the HALT as the chain's. An operator halt has no header, at either scope, and is read as yours: `halt.sh` and `halt-global.sh` create an empty file, and `halt.sh` over a chain HALT appends an operator mark that makes it yours; an empty HALT written by a HALT-AFTER promotion is told apart by `logs/sentinel-writes.log`.
 
 CM never overwrites an existing HALT file. If a project is already halted when a second trigger fires, the earlier reason stands and the newer one is reported in the release log only — so a HALT file that does not match the failure you just watched happen is the older halt, still uncleared.
 
 ## Ship posture — shipping through a ship-policy stop
 
-A project's ship posture decides what CM does when the ship-policy matrix would stop on a weak release. Under the default, `always`, three stops ship the release instead and record what they would have stopped on:
+A project's ship posture decides what CM does when the ship-policy matrix would stop on a weak release. Under `always`, the value the shipped `kanban.cfg` sets, three stops ship the release instead and record what they would have stopped on:
 
 - **Trigger 2** (systemic risk high, not clear to ship) and **trigger 3** (serious concerns plus a large fix) ship with release-notes Status `NON-FUNCTIONAL`.
 - **Trigger 8** (the last three releases all `NON-FUNCTIONAL`) files one bug naming the pattern and ships.
 
 Under `matrix`, those three halt. Nothing else depends on the posture: a TESTER report problem halts under neither, and the integrity stops halt under both ("When the chain halts" above). TESTER rates exactly as before; only CM's response to the rating changes.
 
-`always` is the default because a weak release that ships with its status in the notes tells a returning operator which version to install, while a halted lane only idles until someone runs `--force`. A lane that publishes to origin gets `always` only by confirming it in a second key (the remote-lane guard, below); without it, it runs under `matrix`. **To opt a lane back into stopping, set `ship_posture = matrix`** in its `project.cfg` ("Setting it" below).
+The shipped `kanban.cfg` sets `always`: a weak release that ships with its status in the notes tells a returning operator which version to install, while a halted lane only idles until someone runs `--force`. `ship_posture` has no built-in value: a project whose value is absent from both cfg files, or unrecognized, runs under `matrix` and leaves one question in its operator inbox ("What resolves, and in what order" below). **To opt a lane back into stopping, set `ship_posture = matrix`** in its `project.cfg` ("Setting it" below).
 
 Do not confuse it with the deferral posture in "Deferral campaigns" below: `why.sh`'s `== posture ==` section reports only the deferral keys and never shows the ship posture.
 
-### The two keys
+### The key
 
 **`[release]` — ship posture:**
 
 | Key | Default | Accepted | Effect |
 |---|---|---|---|
-| `ship_posture` | `always` | `matrix` or `always` | `always` ships through triggers 2, 3 and 8 and records each stop it passed. `matrix` halts on them. |
-| `ship_posture_confirm_remote` | `false` | `true` or `false` | The remote-lane guard. On a project that pushes to origin, `always` takes effect only when this is also `true`. Not consulted on a `push_to_remote = false` project. |
+| `ship_posture` | none: absent resolves to `matrix` with one operator inbox entry | `matrix` or `always` | `always` ships through triggers 2, 3 and 8 and records each stop it passed. `matrix` halts on them. |
 
-Both keys live under `[release]`, in a project's own `project.cfg` or in `kanban.cfg`. `kanban.cfg_example` ships `ship_posture = always` active and the confirm key commented out; `project.cfg_example` ships both commented out. Values are matched exactly, so `Always` or `True` is not an accepted spelling.
+The key lives under `[release]`, in a project's own `project.cfg` or in `kanban.cfg`. Its value takes effect as set, whether or not the project pushes to origin. `kanban.cfg_example` ships `ship_posture = always` active; `project.cfg_example` ships it commented out. Values are matched exactly, so `Always` is not an accepted spelling.
 
-**Upgrading.** The upgrade migration rewrites an existing `kanban.cfg` line `ship_posture = matrix` to `always` and prints the line that reverts it. It never writes a `project.cfg`, so a project that sets its own value keeps it. `docs/operator-commands.md` lists the migration.
+**The retired confirm key.** `ship_posture_confirm_remote` is retired and no longer read; its value changes nothing. A cfg file that still carries it draws one informational line on stderr, never a refusal:
+
+```
+project_paths.sh: pp_ship_posture: NOTE: [release] ship_posture_confirm_remote in /home/you/pgai_agent_kanban/projects/my-app/project.cfg is retired and no longer read; [release] ship_posture alone sets the ship posture of project 'my-app'. Delete the line from /home/you/pgai_agent_kanban/projects/my-app/project.cfg.
+```
+
+**Upgrading.** The upgrade migration, `migrations/migrate_v3.5.6_to_v3.5.7.sh`, keeps every registered project's posture. It writes `ship_posture = always` into an existing `kanban.cfg` that lacks the key, and writes the posture a project ran under before the upgrade into that project's own `project.cfg` only when it would otherwise resolve to another — typically `matrix` for a lane that pushes to origin. It prints each file it writes with the edit that reverts it, leaves retired `ship_posture_confirm_remote` lines in place, and previews with `--dry-run`. `docs/operator-commands.md` lists the migration.
 
 ### What resolves, and in what order
 
-Each key resolves on its own, through the same chain `max_rc_retries` uses. The first non-blank value wins:
+The key resolves through the same chain `max_rc_retries` uses. The first non-blank value wins:
 
 1. The project's own `project.cfg` `[release]` section (or a legacy `PROJECT.cfg`).
 2. `kanban.cfg` `[release]`.
-3. The default: `always` for `ship_posture`, `false` for `ship_posture_confirm_remote`.
 
-A blank value counts as absent and falls through to the next tier. An unrecognized value does not fall through: it wins its tier, then resolves to `matrix`.
+There is no third tier. A blank value counts as absent and falls through; absent or blank in both files resolves to `matrix`. An unrecognized value does not fall through: it wins its tier, then resolves to `matrix`.
 
-**An unrecognized value is a warning, never a refusal.** A typo such as `alwasy` resolves to `matrix` and prints one warning line on stderr naming the file and the raw value; the caller carries on under `matrix`. From the bash resolver it reads:
+**An unset or unrecognized value is a warning, never a refusal.** Either resolves to `matrix` and prints one warning line on stderr naming the file to edit and the accepted values; the caller carries on under `matrix`. From the bash resolver, an absent key reads:
+
+```
+project_paths.sh: pp_ship_posture: WARNING: [release] ship_posture is not set for project 'my-app' (absent from /home/you/pgai_agent_kanban/projects/my-app/project.cfg and /home/you/pgai_agent_kanban/kanban.cfg; accepted: matrix|always); resolving to 'matrix'. Set ship_posture under [release] in /home/you/pgai_agent_kanban/projects/my-app/project.cfg, or in /home/you/pgai_agent_kanban/kanban.cfg for every project.
+```
+
+and a typo such as `alwasy` reads:
 
 ```
 project_paths.sh: pp_ship_posture: WARNING: unrecognized value 'alwasy' for project 'my-app' in /home/you/pgai_agent_kanban/projects/my-app/project.cfg [release] ship_posture (accepted: matrix|always); resolving to 'matrix'.
 ```
 
-The Python resolver behind `kanban-status.sh` and `GET /status` prints the same text after its own prefix, `resolution_matrix: resolve_ship_posture: `. A typo can therefore only ever leave a lane on the stricter posture.
+The Python resolver behind `kanban-status.sh` and `GET /status` prints the same text after its own prefix, `resolution_matrix: resolve_ship_posture: `. A missing or mistyped value can therefore only ever leave a lane on the stricter posture.
 
-### The remote-lane guard
-
-A lane that publishes to origin never slips into `always` by accident. When the project's `[project] push_to_remote` is anything but the literal `false` — and absent means `true` — `always` takes effect only if `ship_posture_confirm_remote` resolves to exactly `true`, whether `always` came from a cfg file or from the default. Anything short of that resolves the posture to `matrix`: with one warning line when a cfg file set `always`, silently when `always` is only the default. Like the typo fallback, this is not a HALT: the release simply runs under `matrix`.
-
-The full resolution:
-
-| `ship_posture` resolves to | `push_to_remote` | `ship_posture_confirm_remote` | Resolved posture |
-|---|---|---|---|
-| `matrix` | any | not consulted | `matrix` |
-| an unrecognized value | any | not consulted | `matrix`, with the unrecognized-value warning |
-| `always`, absent, or blank | `false` | not consulted | `always` |
-| `always`, absent, or blank | `true` or absent | `true` | `always` |
-| `always` | `true` or absent | absent, blank, `false`, or anything else | `matrix`, with the remote-lane warning |
-| absent or blank | `true` or absent | absent, blank, `false`, or anything else | `matrix`, silently |
-
-The remote-lane warning names the file to edit — the one already carrying a non-`true` confirm value, or else the one that set `always`:
+**Each case also leaves one operator inbox entry** in the project's inbox, asking:
 
 ```
-project_paths.sh: pp_ship_posture: WARNING: ship_posture 'always' for project 'my-app' in /home/you/pgai_agent_kanban/projects/my-app/project.cfg is not confirmed for a push_to_remote = true lane ([release] ship_posture_confirm_remote is absent from /home/you/pgai_agent_kanban/projects/my-app/project.cfg and /home/you/pgai_agent_kanban/kanban.cfg); resolving to 'matrix'. Set ship_posture_confirm_remote = true under [release] in /home/you/pgai_agent_kanban/projects/my-app/project.cfg to confirm.
+Project 'my-app' has no valid [release] ship_posture, so its releases run under 'matrix'. Which posture should it run under: matrix or always?
 ```
 
-Set the confirm key in the project's own `project.cfg`. A `true` in `kanban.cfg` confirms `always` for every remote lane that inherits it.
+The entry names the file to edit, the accepted values, and the `inbox.sh` command that closes it once the key is set. While it is open, later resolutions add no second entry. `cm/release.sh --decide-only` prints the warning but writes no entry. An inbox write that fails prints one more warning line naming why, and the posture is still `matrix`.
 
 ### Setting it
 
-Edit the project's `project.cfg`. Nothing needs restarting: every reader resolves the posture afresh, and a release reads it once, at the start of its ship-policy step. A local-only lane needs no line at all to run under `always`. To make a lane stop on triggers 2, 3 and 8:
+Edit the project's `project.cfg`. Nothing needs restarting: every reader resolves the posture afresh, and a release reads it once, at the start of its ship-policy step. A project with no line of its own inherits `kanban.cfg`'s value. To make a lane stop on triggers 2, 3 and 8:
 
 ```
 # Example: projects/my-app/project.cfg on a lane that halts on every ship-policy stop
@@ -331,20 +341,19 @@ ship_posture = matrix
 
 Setting `ship_posture = matrix` in `kanban.cfg` does the same for every project that does not set its own value.
 
-For a lane that pushes to origin, where you have decided to accept `always`:
+To run one lane under `always` while `kanban.cfg` says `matrix`:
 
 ```
-# Example: projects/my-app/project.cfg on a lane that pushes to origin
+# Example: projects/my-app/project.cfg on a lane that ships through ship-policy stops
 [release]
 ship_posture = always
-ship_posture_confirm_remote = true
 ```
 
-To return a lane to `always`, delete its `ship_posture = matrix` line. Nothing persists from the time a lane spent under either posture except the records each auto-ship left.
+To return a lane to the kanban-wide value, delete its own `ship_posture` line. Nothing persists from the time a lane spent under either posture except the records each auto-ship left.
 
 ### Seeing the resolved value
 
-Three surfaces show the posture after the guard has been applied, so they show what a release would actually use:
+Three surfaces show the resolved posture, the one a release would actually use:
 
 - **`scripts/kanban-status.sh --project my-app`** ends with a `Ship posture:` line. Any resolver warning goes to stderr and the exit code stays 0.
 
@@ -439,7 +448,7 @@ grep -n "overwatch_resolve" "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/projec
 
 A commented line in both files is the shipped state and resolves to `false`.
 
-**If the grep finds no line at all for a project**, that `project.cfg` predates the key and has not been seeded yet. Upgrading seeds it: `upgrade.sh` runs the migration automatically, as part of its post-stamp migration step, for any upgrade whose version range covers v2.23.0. To seed an install without upgrading it, run the migration directly:
+**If the grep finds no line at all for a project**, that `project.cfg` predates the key and has not been seeded yet. Upgrading seeds it: `upgrade.sh` runs the migration automatically, in its migration step just before it stamps `VERSION`, for any upgrade whose version range covers v2.23.0. To seed an install without upgrading it, run the migration directly:
 
 ```bash
 bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/migrations/run-migrations.sh" \
@@ -483,7 +492,7 @@ One last thing worth knowing: entries are live until you delete them — an entr
 
 ### Runaway stops
 
-The runaway detector stops a project that is repeating itself, and it is the only path by which OVERWATCH stops one. It keeps four counters per project and trips when the events inside a counter's window exceed its threshold. With the shipped defaults that is 6 releases in an hour, 3 RCs opened and cancelled in a day, the 4th counted block of one task with the same reason code within seven days, or 21 inbox entries in a day (the detector's own not counted). A block that follows an OVERWATCH triage requeue is a retry on a requeue ladder and is not counted, so at the defaults a ladder that ends within its `requeue_budget` reaches its row's decision rather than a runaway stop; once the budget is spent, every further block counts. Only that project stops.
+The runaway detector stops a project that is repeating itself, and it is the only path by which OVERWATCH stops one. It keeps four counters per project and trips when the events inside a counter's window exceed its threshold. With the shipped defaults that is 6 releases in an hour, 3 RCs opened and cancelled in a day, the 4th counted block of one task with the same reason code within seven days, or 21 inbox entries in a day (the detector's own not counted). A block that follows a requeue (an OVERWATCH triage requeue or `reset-to-backlog`, or a transient-error retry) is a retry on a requeue ladder and is not counted, so at the defaults a ladder that ends within its `requeue_budget` reaches its row's decision rather than a runaway stop, and a provider outage ends in the operator inbox; once the budget is spent, every further block counts. Only that project stops.
 
 A trip writes `projects/<name>/HALT`, never over an existing HALT, whose body names the counter, its threshold, window and count, and its last 10 events; then one inbox entry saying how to resume. OVERWATCH never clears this HALT. To resume:
 
@@ -511,18 +520,19 @@ Each entry names the stop, what was decided, why it did not run and the commands
 
 ### The `[overwatch]` keys
 
-Each key is read from the project's `project.cfg [overwatch]` first, then `kanban.cfg [overwatch]`, then the default. The exception is `leaked_listener_min_age_seconds`, read from `kanban.cfg` only. `kanban.cfg_example` carries each key's full comment.
+Each key is read from the project's `project.cfg [overwatch]` first, then `kanban.cfg [overwatch]`, then the default. The exceptions are `leaked_listener_min_age_seconds` and `verb_timeout_seconds`, read from `kanban.cfg` only. `kanban.cfg_example` carries each key's full comment.
 
 | Key | Accepted | Default | Effect |
 |---|---|---|---|
 | `runaway_releases_per_hour` | a non-negative whole number | `5` | Releases shipped on one project within one hour |
 | `runaway_rc_cycles_per_day` | a non-negative whole number | `2` | RCs opened and then cancelled on one project within one day |
-| `runaway_reason_repeats` | a non-negative whole number | `3` | Blocks of one task with the same reason code within seven days, not counting a block that follows a triage requeue; once `requeue_budget` is spent, every block counts |
+| `runaway_reason_repeats` | a non-negative whole number | `3` | Blocks of one task with the same reason code within seven days, not counting a block that follows a requeue (triage, `reset-to-backlog` or a transient-error retry); once `requeue_budget` is spent, every block counts |
 | `runaway_inbox_entries_per_day` | a non-negative whole number | `20` | Inbox entries written on one project within one day, the detector's own not counted |
-| `halt_after_auto_resume` | `true` \| `false` | `false` | `true` lets OVERWATCH clear a project HALT written by a HALT-AFTER promotion whose drain completed, leaving the inbox entry "stopped after rc:vX.Y.Z as armed; resume with unhalt". `false` leaves the HALT for you |
+| `halt_after_auto_resume` | `true` \| `false` | `false` | `true` lets OVERWATCH clear a project HALT written by a HALT-AFTER promotion whose drain completed, leaving the inbox entry "stopped after rc:vX.Y.Z as armed; the chain was resumed, nothing to do". `false` leaves the HALT for you |
 | `block_triage` | `true` \| `false` | `true` | `false` keeps OVERWATCH to records, diagnoses and inbox entries: no verb changes a task's state, queue line or README |
 | `requeue_budget` | a non-negative whole number | `3` | How many times one task may be returned to its owner over its Block Record's life; once spent, the block goes to its classifier row's decision instead |
 | `leaked_listener_min_age_seconds` | a non-negative whole number of seconds | `3600` | How old a fixture listener under the temp root must be before the leaked-listener check stops it |
+| `verb_timeout_seconds` | a positive whole number of seconds | `3600` | The longest one operator verb script the resolution stage runs (`cancel-rc.sh`, `unwind-rc.sh`, `cm/release.sh`) may take. Past it the script's process group is stopped and the verb is recorded as failed (`overwatch.verb-timeout`). Any other value is warned about and the default used |
 
 `0` turns a runaway counter off, and blank keeps the default. A runaway threshold that is not a whole number is refused. In `kanban.cfg` it is refused at config validation: every agent wake fails its config load and exits 1 with `config_loader.overwatch.invalid_runaway_threshold`, naming the key, the value and the file, with a `sed` remedy that fixes it. In a `project.cfg` the detector checks nothing for that project until it is fixed, and the decision wake leaves an inbox entry naming the key and the fix. A `true`/`false` key refuses any other spelling (`yes`, `on`) rather than guessing. To see what a project resolves to:
 
@@ -579,7 +589,7 @@ grep -F 'decision-executor' "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/overwa
 
 Two live surfaces read the same two files, so they cannot disagree with each other.
 
-`why.sh` keeps the `HALTED` verdict and exit code `5` throughout — nothing can be dequeued either way — and only the cause and remedy change. While a lane is executing, the line reads `OVERWATCH resolving (lane A, attempt 1) for v1.4.0` and the remedy tells you to wait. Otherwise it reports the last Decision event, but only while that event's own version still matches the project's current `Active RC`, so a decision about a since-shipped RC is never presented as an explanation of a later halt.
+`why.sh` keeps the `HALTED` verdict and exit code `5` throughout — nothing can be dequeued either way — and only the cause and remedy change. While a lane is executing, the line reads `OVERWATCH resolving (lane A, attempt 1) for v1.4.0` and the remedy tells you to wait. Otherwise it reports the last Decision event, but only while that event is about this HALT — written no earlier than the HALT file now present, and then either a lane's event whose own version still matches the project's current `Active RC` (or any version, when that field cannot be read), or a decision-wake event on `halt:<name>` — so a decision about a since-shipped RC, a task or an earlier HALT is never presented as an explanation of a later halt. A HALT with no such event is named by its file and its first non-blank line.
 
 The dashboard's attention window shows the same two states, per project: a cyan `resolving` entry while a lane runs, or a `decision` entry summarising the last decision — the latter only while the project's HALT is still present and the versions still match. An in-progress resolution always wins over a recorded one, and neither is rendered in the red reserved for needs-human blocks, because neither is waiting on you yet. A question waiting on you shows in the same window's `OPERATOR INBOX` block.
 
@@ -587,11 +597,11 @@ If a project's `overwatch/resolving.md` marker is present but nothing is running
 
 ## The operator inbox
 
-Each project has one inbox, `projects/<name>/operator-inbox.md`: the questions only a human can answer, parked while the chain carries on. OVERWATCH writes them, `wake-batch.sh` writes one for a registry fault it refuses, any agent may write one through the inbox module, and a bug or priority set to `needs-operator` gets one (see "The bug lifecycle" below). Each entry says when it was asked, its source (a task ID, `rc:vX.Y.Z`, the project, `wake-batch`, or a bug or priority key), the question, what was done meanwhile, and how to answer.
+Each project has one inbox, `projects/<name>/operator-inbox.md`: the questions only a human can answer, parked while the chain carries on. OVERWATCH writes them, `wake-batch.sh` writes one for a registry fault it refuses, any agent may write one through the inbox module, and a bug or priority set to `needs-operator` gets one (see "The bug lifecycle" below). Each entry says when it was asked, its source (what it is about: a task ID, `rc:vX.Y.Z`, a bug or priority key, or one of the named writers; the full list is in `docs/overwatch.md`, "The operator inbox"), the question, what was done meanwhile, and how to answer.
 
 You see open entries in three places: the attention window's `OPERATOR INBOX` block, `metrics-report.sh --inbox` (one `<project>: <N> open` line per project; add `--project <name>` for one), and `inbox_open` in `metrics-report.sh --day` JSON.
 
-**Recording an answer does not act on it**, with one exception: when the entry's source is a bug or priority at `needs-operator`, answering sets that item back to `open`. Otherwise nothing reads the `Answer` field. Do what the entry's `How to answer` says, then record the answer and close the entry so the open count stays true:
+**Answering an entry about a bug or priority updates the item:** the answer is appended to the item's `## Operator Answers` section, where the planner reads it, and an item at `needs-operator` returns to `open`. An answer on any other entry changes nothing else. Do what the entry's `How to answer` says, then record the answer and close the entry so the open count stays true:
 
 ```bash
 # 1. Read the open questions (closed ones follow under Done).
@@ -692,14 +702,14 @@ The architectural shape is documented in `ARCHITECTURE.md` under "Multi-Project 
 
 ### Halt one project
 
-The flag file lives at `$KANBAN_ROOT/projects/<name>/HALT`. Create it to halt; delete it to resume.
+The flag file lives at `$KANBAN_ROOT/projects/<name>/HALT`. Set it with `scripts/halt.sh`; clear it with `scripts/unhalt.sh`.
 
 ```bash
 # Halt the named project (replace <name> with the actual project name).
-touch "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/halt.sh" --project <name>
 
 # Resume.
-rm "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unhalt.sh" --project <name>
 ```
 
 Substitute the real project name in place of `<name>`. The project name is the directory name under `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/`, and it matches the `project_name` key in that project's `project.cfg [project]` section. To list registered projects:
@@ -708,7 +718,7 @@ Substitute the real project name in place of `<name>`. The project name is the d
 ls "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/"
 ```
 
-The HALT file's contents are ignored — only its presence matters. `touch` is sufficient; an empty file does the job.
+Only the file's presence stops the project; `halt.sh` creates it empty. Over a HALT the chain wrote, `halt.sh` appends an operator mark instead, so OVERWATCH never clears or removes it; a `touch` adds no mark. A repair's own HALT that you set, touch or edit while the repair runs is kept when it ends ([overwatch.md](overwatch.md), "HALT flags").
 
 ### Verify the halt
 
@@ -724,13 +734,13 @@ KANBAN_ROOT="$PGAI_AGENT_KANBAN_ROOT_PATH" \
 
 Substitute the real project name for `<name>`. The command prints `halted` or `running`.
 
-**Wake log.** The next wake firing emits one log line per project as it iterates the registry. Halted projects produce a `per-project HALT present, skipping` line; running projects produce a `beginning chain` line. The log lives in the single shared wake log with a per-project prefix, so grep the project name to filter:
+**Wake log.** The first firing of each chain role after you set the HALT starts the project's batch once, and that batch logs `per-project HALT present, skipping`. Later firings start no batch for the project while its halt marker is current, and their firing line names it: `project <name> skipped: HALT present at <path>` ("Cron and Wake Cadence", "Pre-checks"). Running projects produce a `beginning chain` line. The log lives in the single shared wake log with a per-project prefix, so grep the project name to filter:
 
 ```bash
-grep "<name>" "$PGAI_LOGS_DIR/cron-pm.log" | tail -20
+grep "<name>" "$PGAI_AGENT_KANBAN_ROOT_PATH/logs/cron-pm.log" | tail -20
 ```
 
-The wake script also tags each line with the agent that fired (`pm`, `coder`, `writer`, etc.), so check the log for the agent you expect to run against the project. If no wake has fired since you touched the HALT file, wait one cron tick or invoke `team/scripts/wake/claude.sh --agent=<agent>` manually to see the next iteration's decision.
+The wake script also tags each line with the agent that fired (`pm`, `coder`, `writer`, etc.), so check the log for the agent you expect to run against the project. If no wake has fired since you set the HALT, wait one cron tick or run the installed shim, `<root>/scripts/wake/claude.sh --agent=<agent>`, to see the next iteration's decision. The root need not be exported first: the shim reads it from `<root>/shell-env`, and when that file is missing or does not export it the shim refuses with `wake_entry.kanban_root_unset` and starts nothing.
 
 ### Global HALT versus per-project HALT
 
@@ -776,7 +786,9 @@ touch HALT-AFTER              # empty file defaults to the rc token
 echo writer > HALT-AFTER      # halt after WRITER queue idles
 ```
 
-Valid tokens are `rc`, `pm`, `coder`, `writer`, `tester`, and `cm`. See the SOP-side "HALT-AFTER (soft halt)" section for full drain semantics.
+Valid tokens are `rc`, `rc:vX.Y.Z` (halt once that version has shipped), `pm`, `coder`, `writer`, `tester`, and `cm`. See the SOP-side "HALT-AFTER (soft halt)" section for full drain semantics.
+
+At the kanban root a sentinel is judged on every enabled project. A root `rc:vX.Y.Z` is judged per project by the project-scope rule: it converts only once every project's `## Last Released` is at or past that version and none has an RC open. Each evaluation logs every project still waiting, with the version it waits for; a project whose version line never reaches the version holds the sentinel until you change it. A bare `rc` at the root waits only for every project's RC to close.
 
 ### Operator resume
 
@@ -791,7 +803,7 @@ rm "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT"
 rm "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT"
 ```
 
-The operator does not interact with `HALT-AFTER` at resume time — it was removed by the auto-promotion step. Only `HALT` remains, and removing `HALT` lets the next wake firing enter the chain again. The chain itself never removes `HALT-AFTER`; promotion creates `HALT`, and the operator clears it. With `[overwatch] halt_after_auto_resume = true`, OVERWATCH clears a project-scoped promotion `HALT` itself and leaves an inbox entry saying how to resume; a promotion at the kanban root is always yours. See "When the chain halts" for the full operator response procedure.
+The operator does not interact with `HALT-AFTER` at resume time — auto-promotion removed it when it created `HALT`. Only `HALT` remains, and removing `HALT` lets the next wake firing enter the chain again. When a `HALT` is already in place at the sentinel's scope, promotion changes nothing: `HALT-AFTER` stays armed and converts on the first evaluation after that `HALT` is cleared. With `[overwatch] halt_after_auto_resume = true`, OVERWATCH clears a project-scoped promotion `HALT` itself and leaves an inbox entry saying how to resume; a promotion at the kanban root is always yours. See "When the chain halts" for the full operator response procedure.
 
 ## Why is this lane not moving?
 
@@ -800,7 +812,8 @@ you open a log, a task folder, or the dashboard. With no arguments it reports
 the project `$PGAI_PROJECT_NAME` names when that is set, and walks every
 registered project only when neither `--project` nor `$PGAI_PROJECT_NAME` is
 given. Either way it prints one verdict line per project, carrying the verdict
-word, the cause, and a runnable remedy in the same sentence.
+word, the cause, and the remedy in the same sentence: a command printed
+runnable where there is something to run, `none needed` where there is not.
 
 ```bash
 scripts/why.sh                               # $PGAI_PROJECT_NAME's line if set, else every project's
@@ -824,10 +837,13 @@ and putting it down again does not read as healthy just because something is
 technically running.
 
 Three verdicts want you: `BLOCKED` (a task named an obstacle and stopped),
-`HALTED` (a `HALT` file is holding the whole project) and `STUCK-LOCK` (work is
+`HALTED` (a project or fleet-wide `HALT` file, the operator stop file or a provider usage-limit pause is holding the whole project) and `STUCK-LOCK` (work is
 queued, but the project's lock is stale or carries no provenance record, so
-nothing can pick the work up). `BLOCKED` and `HALTED` name the file or task to
-open next in the remedy half of the line. `STUCK-LOCK`'s remedy half is a
+nothing can pick the work up). `BLOCKED` names the task to open next, and its
+remedy half is the `task-status.sh` command that returns the task to `BACKLOG`
+once its obstacle is resolved; OVERWATCH's block triage may also requeue a
+block it classifies as recoverable. `HALTED` names each stop and the unhalt or
+`rm -f` command that clears it. `STUCK-LOCK`'s remedy half is a
 command: run the `release-locks.sh --release` command the line prints, exactly
 as printed — it already carries `--force` when the release needs it. If the
 lock wedges again, look at how its holder exits. `IDLE` and a healthy
@@ -836,10 +852,11 @@ lock wedges again, look at how its holder exits. `IDLE` and a healthy
 ### The second question
 
 When the verdict is right but the cause is one layer down, add `--details` to a
-single project. That pane answers five separate questions — who holds a lock,
+single project. That pane answers six separate questions — who holds a lock,
 what the queue tails look like against the tasks' real states, what the
-dashboard's queue pane says, what standing posture is in force, and what the
-project's most recent discovery or gate refusal was.
+dashboard's queue pane says, what standing posture is in force, what the
+project's most recent discovery or gate refusal was, and when the install last
+used docker.
 
 The refusal section is the one to read carefully, because two of its answers
 look alike and are not. Every dual-channel refusal in the framework records
@@ -880,8 +897,8 @@ at, and the chain spends it there on its own.
 ### What resolves, and in what order
 
 Three `[release]` keys carry the posture. Their accepted values and defaults
-belong to the configuration key reference — [HOW_TO.md](../HOW_TO.md) section
-1.9 — and the rule they serve belongs to `team/SOP-core.md`. What you need at
+belong to the configuration key reference — `HOW_TO.md` (in the repository
+checkout) section 1.9 — and the rule they serve belongs to `team/SOP-core.md`. What you need at
 the keyboard is what each one decides and where you may set it:
 
 | Key | Decides | Settable in |
@@ -966,7 +983,8 @@ decision into the wake log:
 | `deferring N bug(s) at or below level=low` | Those N were held back this tick. |
 | `piggybacking N deferred bugs (trigger: BUG-XXXX high)` | A bug above the level opened an RC, so the held-back ones rode along on it. |
 | `N bug(s) remain deferred at level=low; requirements queue not empty, hygiene sweep withheld` | Everything unhandled is deferred, but the chain still has requirements work to do. |
-| `hygiene sweep -- bug queue and requirements queue both empty; bundling N deferred bug(s)` | Nothing else was left to do, so the litter was bundled. |
+| `N bug(s) remain deferred at level=low; priority item <file> is waiting to be bundled first, hygiene sweep withheld` | Everything unhandled is deferred and the requirements queue is empty, but a priority item waits; the priority step bundles it on the same pass. Priority ingest off (`[versioning] max_priorities_per_run = 0`) never withholds the sweep. |
+| `hygiene sweep -- bug queue and requirements queue both empty; bundling N deferred bug(s)` | Nothing else was left to do — no requirement and no priority item waiting — so the litter was bundled. |
 | `deferral bound deferred_max_count=M exceeded -- N bug(s) deferred` | More than `deferred_max_count` bugs are deferred. |
 | `deferral bound deferred_max_age_days=D exceeded -- oldest deferred bug BUG-XXXX-<slug> dated YYYY-MM-DD is N day(s) old` | The oldest deferred bug has waited longer than `deferred_max_age_days`. |
 | `deferral bound exceeded; bundling N deferred bug(s) held at level=low` | A bound fired, so the deferred bugs were bundled with requirements still queued. |
@@ -1067,8 +1085,8 @@ To end a campaign before its target, run `scripts/undefer.sh --project my-app`.
 
 ### What you see while it is in force
 
-**The status bar** carries a `BUGS DEFERRED` segment whenever the posture is on
-and at least one open bug is actually being held:
+**A per-project drill bar** carries a `BUGS DEFERRED` segment whenever that
+project's posture is on and at least one of its open bugs is actually being held:
 
 ```
 ✋ BUGS DEFERRED 4 (<=low) until v2.14.0
@@ -1078,10 +1096,11 @@ The count is deferred open bugs, the level is the resolved
 `deferred_bug_level`, and the `until` suffix appears only while a campaign file
 is in force. A zero count renders nothing — the bar says "bugs are waiting" or
 says nothing, never "zero bugs are waiting." Under `NO_COLOR` or a dumb
-terminal the text is identical minus the glyph. The global bar resolves the
-framework-wide posture and sums the count across every registered project; a
-per-project drill bar resolves that project's own posture and counts only its
-own bugs.
+terminal the text is identical minus the glyph. The install-wide bar shows
+`DEFER` segments instead: `DEFER GLOBAL` for a `kanban.cfg` or root campaign
+deferral, counting every project that inherits it, then one `DEFER <project>`
+per project whose own settings defer its bugs, each shown even at
+`(0 waiting)`.
 
 **Each deferred bug card** in the BUGS column carries the same `✋` glyph as a
 suffix after its id — `BUG-NNNN ✋`, a single space, no glyph before the id —
@@ -1106,110 +1125,405 @@ tick. Run `scripts/why.sh --project my-app --details` to get the full
 dual-channel refusal, fix the named file, and the surfaces heal on the next
 render.
 
+## Project deep-verify hooks
+
+Deep-verify is the tier for checks that are code. They cost no model tokens,
+run when you ask or once a week, keep a ledger per project, and file their own
+bugs. Nothing is built in: `scripts/deep-verify.sh` runs the project's own
+**deep-verify hook** at the commit under test, reads which checks failed from
+its output, records the verdict in the project's ledger, and files one bug per
+failed check. What the hook checks is the project's business.
+
+The tier never runs during RC verification. You run it from your shell, or the
+weekly schedule does. Every flag and exit code is in
+`docs/operator-commands.md`, "deep-verify, cold-build-now".
+
+### Where a hook lives
+
+The hook is found the way the release lifecycle hooks are ("Release Lifecycle
+Hooks" below), through the same library. The first tier that yields a path
+wins:
+
+| Tier | Source label | Location | Use it when |
+|---|---|---|---|
+| (a) | `cfg` | `project.cfg [hooks] deep_verify_hook`: absolute, or relative to the dev tree | The check script already exists somewhere, in or out of the repository. |
+| (b) | `kanban-side` | `$KANBAN_ROOT/projects/<name>/hooks/deep-verify.sh` | The hook belongs to this install, not to the project: an operator's own checks. |
+| (c) | `in-repo` | `<dev tree>/.pgai/hooks/deep-verify.sh` | The hook should travel and be reviewed with the project's code. Run only when `project.cfg [hooks] allow_in_repo_hooks = true`; otherwise it is reported as found and not allowed, and never run. |
+
+Which of a project's files belong in its repository's `.pgai/` folder and
+which in its project folder is stated once, in "What lives where: the
+repository's `.pgai/` folder and the project folder" below.
+
+Every run prints the resolution line first. When the hook resolved at tier (a)
+or (b), one `also found, not used` line follows it for each copy of the same
+hook name at a lower tier, kanban-side first, then in-repo; a hidden copy is
+only named, never run. An in-repo copy that is not allowed gets no such line:
+the resolution line's found-and-not-allowed note names it.
+
+```
+deep-verify hook: $HOME/pgai_agent_kanban/projects/my-app/hooks/deep-verify.sh (source: kanban-side)
+deep-verify hook: also found, not used: $HOME/src/my-app/.pgai/hooks/deep-verify.sh (source: in-repo)
+```
+
+```
+deep-verify hook: none configured
+```
+
+A project with no hook is a stated fact, not a refusal: the run prints
+`none configured`, runs nothing, records nothing, files nothing and exits 0.
+There is no `_required` key. A kanban-side or `cfg` hook that is not executable
+is skipped with a warning that names the `chmod +x` fix; an in-repo hook that
+is not executable is refused, exit 1.
+
+### What a hook receives
+
+- **Working directory:** the commit under test — `PGAI_DEV_TREE_PATH` when you
+  set it, else the project's dev tree.
+- **Arguments:** every word after a bare `--` on the `deep-verify.sh` command
+  line, unchanged (see "Hook arguments" below).
+- **Seven variables:**
+
+| Variable | Value |
+|---|---|
+| `PGAI_PROJECT_NAME` | The project name as registered in `projects.cfg`. |
+| `PGAI_PROJECT_ROOT` | `$KANBAN_ROOT/projects/<name>/`. |
+| `PGAI_DEV_TREE_PATH` | The commit under test; the same as the working directory. |
+| `PGAI_KANBAN_ROOT` | The kanban install root. |
+| `PGAI_DEEP_VERIFY_VERSION` | The tree's version: its `VERSION` file, else `git describe`, else `unknown`. |
+| `PGAI_DEEP_VERIFY_COMMIT` | The short commit id of the tree's `HEAD`, or `unknown`. |
+| `PGAI_DEEP_VERIFY_LOG_DIR` | A new, empty folder for this run, `$KANBAN_ROOT/projects/<name>/logs/deep-verify/<UTC stamp>/`. Keep logs and scratch files here. |
+
+The hook runs as the leader of its own process group. Its output is shown live,
+each line prefixed `[hook deep-verify] `, and saved to `output.log` in the
+run's log folder, beside `result.json`.
+
+### The three result lines
+
+The hook reports by printing lines on standard output, each starting at the
+line's first character. Everything else it prints is ordinary output.
+
+```
+DEEP-VERIFY-FAIL <check name> :: <reason> :: <log path>
+DEEP-VERIFY-PARTIAL <reason>
+DEEP-VERIFY-NOTE <text>
+```
+
+- `DEEP-VERIFY-FAIL` — one failed check. The hook names its own checks; a name
+  holds no `::`. The log path may be empty.
+- `DEEP-VERIFY-PARTIAL` — this run left part of the hook's checks out: an
+  option or an authorization it needs was not given, or the host lacks
+  something the check needs. A partial is never a failure and never files a bug.
+- `DEEP-VERIFY-NOTE` — one line of detail kept in the ledger record.
+
+### The four verdicts
+
+| Verdict | When | `deep-verify.sh` exits |
+|---|---|---|
+| `passed` | Exit 0, no fail line, no partial line. | 0 |
+| `failed` | One or more fail lines, whatever the exit code; or a non-zero exit with no fail line, which counts as one failed check named `hook` whose reason is the exit code and the last non-empty output line. | 1 |
+| `partial` | No failed check, and at least one partial line. | 0 |
+| `timed-out` | The time limit passed. Counts as one failed check named `hook`. | 1 |
+
+### What a failed check becomes
+
+Each failed check is one bug in the project's `bugs/` folder, severity medium,
+naming the check, its reason, the hook's path and source tier, the hook
+arguments, the commit and the log path. While an open, running or
+needs-operator bug already names the same check, the run cites that bug and
+files nothing; once it is closed, the next failure of that check files a new
+one. A check that passes files nothing and closes nothing — the bug is closed
+the usual way ("The bug lifecycle" above). Filing writes only the `bugs/`
+folder, never `release-state.md`, a task, a queue or a HALT file, so a run
+while an RC is open leaves that RC alone.
+
+Every run that ran a hook appends one record to
+`$KANBAN_ROOT/projects/<name>/deep-verify-ledger.md`: time, version, commit,
+verdict, the hook's path and source, the hook arguments, the failed check
+names, each partial reason and each note line. Read it with
+`scripts/deep-verify-status.sh --project my-app` or `GET /deep-verify-status`.
+The pre-release freshness check answers fresh only for a `passed` record of the
+exact version inside its window (the section below).
+
+### The time limit
+
+`project.cfg [hooks] deep_verify_hook_timeout_seconds`, default `3600`. The
+value is a positive whole number of seconds; anything else prints a warning and
+takes the default, so a hook never runs unbounded. Past the limit the hook's
+whole process group is stopped — SIGTERM, then SIGKILL after 5 seconds — and
+the verdict is `timed-out`.
+
+### Hook arguments
+
+Everything after a bare `--` goes to the hook unchanged:
+
+```bash
+scripts/deep-verify.sh --project my-app -- --quick 'two words'
+```
+
+`--image` and `--operator-approved` are hook options, never options of
+`deep-verify.sh`. Given before the `--` they are refused before anything runs,
+and the printed remedy is the same command with them moved after the `--`.
+
+A scheduled run passes the hook the words of
+`project.cfg [hooks] deep_verify_scheduled_args` (default empty), split as
+POSIX shell words, ahead of any words after `--`. A value that is not shell
+words — an unbalanced quote — refuses the scheduled run, naming the line.
+
+### Running it
+
+By hand, at any time, outside any RC:
+
+```bash
+# Run the hook once and record the result
+scripts/deep-verify.sh --project my-app
+
+# Print the resolution line and the command it would run; run and record nothing
+scripts/deep-verify.sh --project my-app --dry-run
+```
+
+The REST twin is `POST /operations/deep-verify` with `project`, `scheduled`,
+`dry_run` and `args`, the hook arguments as a list of strings
+([operator-api.md](operator-api.md)).
+
+Weekly, through `--scheduled`. It resolves the hook first, so a project with
+no hook costs one line. It then checks `[release] deep_verify` (`weekly` or
+`off`) and `deep_verify_offhours_window` (default `03:00-03:59` UTC); a run
+that is not due starts nothing. Without `--project` it fans out over every
+active project, so give each project its arguments in its own
+`deep_verify_scheduled_args` rather than after a `--` on the shared line,
+which every project's hook would receive:
+
+```cron
+# Sundays at 03:15, every active project
+15 3 * * 0 $KANBAN_ROOT/scripts/deep-verify.sh --scheduled >> $KANBAN_ROOT/logs/cron-deep-verify.log 2>&1
+```
+
+"The per-project switch" below covers the two `[release]` keys, and
+`docs/operator-commands.md` has the pseudocron form.
+
+### What a hook must never do
+
+- **Call a model.** The tier exists because its checks cost no tokens. A check
+  that needs judgement belongs to TESTER, not here.
+- **Touch the live kanban root.** Write only under `PGAI_DEEP_VERIFY_LOG_DIR`
+  and scratch folders of your own. Never edit a task, queue, bug, ledger or
+  config file there, and never run a kanban verb that changes state: recording
+  and filing are `deep-verify.sh`'s job.
+- **Wait for a person.** Never prompt or read standard input. A scheduled run
+  has nobody to answer, and the time limit ends a hook that waits.
+
+### The kanban's own hook
+
+The kanban ships a hook for its own source tree,
+`team/scripts/harness/deep-verify-hook.sh`, and its repository carries the
+connection to it: `.pgai/hooks/deep-verify.sh` runs that checkout's harness with
+every argument passed through. For a project whose dev tree is the kanban's
+source, set `allow_in_repo_hooks = true` under `[hooks]` in that project's
+`project.cfg`; no kanban-side hook file is needed. A `deep-verify.sh` in the
+project folder's `hooks/` wins over the repository's, and the `also found, not
+used` line names the copy it hides.
+
+Every run of the hook has two parts:
+
+- **The setup matrix**, first, on every run: `setup-matrix-check.sh
+  --deep-verify` installs the kanban in each setup a user's machine can have
+  and reports one check per setup, `setup-matrix/<cell>` (see "The matrix
+  pattern" below). It starts no container and needs no authorization.
+  `--cell NAME` (repeatable) runs only those cells; `--no-matrix` leaves the
+  matrix out. Either makes the run `partial`.
+- **The cold-build lane**, then: the container checks, which run only with the
+  container tier's authorization and an image selection.
+
+```bash
+# The matrix alone (no --image and no authorization: the lane is partial)
+scripts/deep-verify.sh --project <name>
+
+# One cell
+scripts/deep-verify.sh --project <name> -- --cell plain
+
+# The matrix and the lane, every declared image
+PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project <name> -- --image all
+```
+
+The flags and exit codes are in `docs/operator-commands.md`, "deep-verify,
+cold-build-now" and "setup-matrix-check". What the lane prints, and what each
+result asks of you, is in "Deep-verify — the cold-build lane you drive
+yourself" below.
+
+### Writing one
+
+The worked hook below is for an imaginary project, `acme`, whose `make install`
+puts a command-line tool, `acme`, under a prefix. It has three checks: a clean
+install of the committed tree into a scratch folder, the installed tool's
+`--version`, and one sample run compared with a saved output. Each failure
+prints one `DEEP-VERIFY-FAIL` line. A failed install stops the hook, because
+the other two checks need it.
+
+```bash
+#!/usr/bin/env bash
+# deep-verify hook for "acme", an imaginary project whose make install puts a
+# command-line tool, acme, under PREFIX. Runs in the commit under test.
+set -u
+logs="${PGAI_DEEP_VERIFY_LOG_DIR:-$(mktemp -d)}"
+src="$logs/src" prefix="$logs/prefix" status=0
+fail() { echo "DEEP-VERIFY-FAIL $1 :: $2 :: $3"; status=1; }
+
+# 1. A clean install of the committed tree into a scratch folder.
+if ! { mkdir -p "$src" && git archive HEAD | tar -x -C "$src" &&
+    make -C "$src" install PREFIX="$prefix"; } >"$logs/install.log" 2>&1; then
+    fail clean-install "make install into a scratch folder failed" "$logs/install.log"
+    exit 1
+fi
+
+# 2. The installed tool reports its version.
+"$prefix/bin/acme" --version >"$logs/version.log" 2>&1 ||
+    fail version "acme --version exited non-zero" "$logs/version.log"
+
+# 3. One sample run matches its saved output.
+"$prefix/bin/acme" convert samples/input.txt >"$logs/sample.out" 2>&1
+diff -u samples/expected.txt "$logs/sample.out" >"$logs/sample.diff" ||
+    fail sample-run "output differs from samples/expected.txt" "$logs/sample.diff"
+
+exit "$status"
+```
+
+To give a project a hook, copy `projects/<name>/hooks/deep-verify.sh.example`
+to `deep-verify.sh` in the same folder, replace the three checks with calls to
+the project's own check scripts, and make it executable (`chmod +x`). Run it
+with `--dry-run` first to see the resolution line.
+
+### The matrix pattern
+
+When the same thing must work in several setups — compilers, interpreter
+versions, container images — run one short probe list in each setup and report
+**one check per setup**, so a failure names the setup. A setup the host cannot
+provide is a partial line, not a failure. Added to the worked hook before its
+last line:
+
+```bash
+# The probe list: install, --version and the sample run, pass or fail.
+probe() {
+    make -C "$src" clean install PREFIX="$1" &&
+        "$1/bin/acme" --version &&
+        "$1/bin/acme" convert samples/input.txt | diff -q samples/expected.txt -
+}
+
+for cc in gcc clang; do
+    if ! command -v "$cc" >/dev/null; then
+        echo "DEEP-VERIFY-PARTIAL $cc not installed on this host"
+    elif ! CC="$cc" probe "$logs/$cc" >"$logs/$cc.log" 2>&1; then
+        fail "matrix/$cc" "the probe list failed with CC=$cc" "$logs/$cc.log"
+    fi
+done
+```
+
+A failure files one bug for `matrix/clang`, say, and the log names which probe
+broke. The kanban's own example is `team/scripts/harness/setup-matrix-check.sh`:
+one throwaway install per setup (a space in every path, two installs side by
+side, no terminal, an old `python3` first on `PATH`, and more), the same probe
+list in each, and one check per setup, `setup-matrix/<cell>`. Its cells, and
+how to add one, are in `docs/operator-commands.md`, "setup-matrix-check". The
+cold-build lane follows the same pattern, one check per engine and image flavor
+pair, `cold-build/<engine>/<flavor>`.
+
 ## Deep-verify — the cold-build lane you drive yourself
 
 The cold-build lane rebuilds every shipped container image from scratch, under
 every container engine on the host. It is the only check in the system that can
-see whether the artefact you ship actually builds on a stranger's machine, and
-it costs roughly thirteen minutes of wall clock per sweep.
+see whether the artefact you ship actually builds on a stranger's machine.
 
-**It does not run during RC verification.** TESTER starts no container engine and
-runs no container build; an RC runs the fast suites only. The lane lives in its
-own tier, DEEP-VERIFY, and it is reached by a weekly scheduled job, by a
-promotion-time check, or by you at a keyboard — never as a side effect of opening
-or verifying an RC. An operator waiting for an RC to confirm the images still
-build will wait forever.
-
-The tier's rules are documented once and are not repeated here: its shape, the
-ledger contract, what each verdict is worth, the freshness doctrine and the
-no-silent-skips rule are in `docs/cm-release-reference.md` under "The DEEP-VERIFY
-tier in full." Every flag on all three verbs is in `docs/operator-commands.md`,
-and the promotion walkthrough is in [promotion-playbook.md](promotion-playbook.md).
-This section is the sequence of actions between them: how to find out whether a
-fresh green exists, what to run when it does not, and what to do with each answer.
+It runs inside the kanban's own deep-verify hook, after the setup matrix, so
+everything in "Project deep-verify hooks" above applies: the in-repository
+hook that connects a project to it, the result lines, the verdicts and the
+bugs. **It does not run during RC
+verification** — TESTER starts no container engine — so an operator waiting for
+an RC to confirm the images still build will wait forever. The tier's ledger
+contract and freshness doctrine are in `docs/cm-release-reference.md`, "The
+DEEP-VERIFY tier in full", and the promotion walkthrough is
+[promotion-playbook.md](promotion-playbook.md). This section is the sequence of
+actions between them.
 
 ### Is there a fresh green?
 
 Ask the check rather than reading the ledger yourself. It is read-only — it
-writes nothing and never starts the lane on your behalf:
+writes nothing and never starts the hook on your behalf:
 
 ```bash
 scripts/deep-verify-freshness-check.sh --project my-app --version v2.14.0
 ```
 
-Exit 0 means the most recent record is `built`, for exactly the version named,
-and inside the freshness window. Exit 1 means it is not, and the message names
-which condition failed. The refusal table further down maps each one to its
-remedy.
+Exit 0 means the most recent record is `passed` (or an older `built` record),
+for exactly the version named, and inside the freshness window,
+`kanban.cfg [release] deep_verify_freshness_window_days` (default 7). Exit 1
+means it is not, and the message names which condition failed. The refusal
+table further down maps each one to its remedy.
 
-Two surfaces report the same fact without being asked. Every TESTER report
-carries a mandatory `## Deep-Verify Freshness` line naming when the lane last
-ran, against what tree state, and with what result — including "never run" and
-"the last result was red." The scheduled dispatch narrates each project it
-skipped and why, naming the next due time when the reason is simply that a week
-has not passed. Neither is permitted to imply a green lane that did not run, so
-for a project that ships images, a report saying nothing about the lane is a
-report to distrust. A project that ships no Dockerfiles is the one exception:
-the lane has no subject there, and the report owes no line.
+Every TESTER report also carries a `## Deep-Verify Freshness` line naming when
+the lane last ran, against what tree state, and with what result — including
+"never run" and "the last result was red." A project that ships no Dockerfiles
+is the one exception: the lane has no subject there, and the report owes no
+line.
 
 ### Running it
 
-The lane is the container tier, which is operator-only: run it from your own
-shell with `PGAI_CONTAINER_TIER=1` (or `--operator-approved`) and an image
-selection.
+The lane is the operator-only container tier: run it from your own shell with
+an image selection and the authorization, `PGAI_CONTAINER_TIER=1` (or
+`--operator-approved`), both after the `--`. What that authorization guards is
+described once, in `docker.md` in the repository checkout ("The container tier
+is operator-only").
 
 ```bash
 # Run the lane now for one project, outside any RC, every declared image
-PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project my-app --image all
+PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project my-app -- --image all
 
 # The same run, under its narrow name
 PGAI_CONTAINER_TIER=1 scripts/cold-build-now.sh --project my-app --image all
 ```
 
-Budget thirteen minutes. The run appends exactly one record to the project's
-ledger at `$KANBAN_ROOT/projects/<name>/deep-verify-ledger.md`, and that record
-is what every later reader consults — the freshness check, the TESTER report, and
-the next scheduled run's own self-gate.
+`cold-build-now.sh` takes the container options itself and passes them to
+`deep-verify.sh` after the `--`. Each run appends one record to the project's
+ledger, and that record is what every later reader consults.
 
-A call without the authorization, or from inside an agent wake, is not an error:
-it prints one `SKIPPED` line naming the command to run instead and exits 0,
-with no lane run and no record written, so the ledger keeps its last real result.
-A call with no `--image` and no `kanban.cfg [release] container_images` default
-lists the available images and also exits 0 having built nothing. Every run and
-every skip leaves a line in `logs/docker-use.log`, and
-`scripts/why.sh --project my-app --details` shows the latest one. The flags,
-exit codes and log format are in `docs/operator-commands.md`, "deep-verify,
-cold-build-now."
+A run without the authorization, or from inside an agent wake, builds nothing:
+the hook prints `DEEP-VERIFY-PARTIAL container tier not authorized` and the run
+records `partial`, or `failed` when a setup-matrix cell failed. Because the
+freshness check reads the most recent record, it then refuses until an
+authorized run passes. With no `--image` and no
+`kanban.cfg [release] container_images` default, the hook prints
+`DEEP-VERIFY-PARTIAL no image selected` and the run records `partial`, or
+`failed` when a setup-matrix cell failed. Every run and every skip leaves a
+line in `logs/docker-use.log`, and `scripts/why.sh --project my-app --details`
+shows the latest one.
 
-The weekly dispatch is a different invocation and belongs in cron rather than in
-your hands:
+For the weekly run, set the selection in the project's `project.cfg` and put
+the authorization in the cron line you own:
 
-```bash
-PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --scheduled --image all
+```ini
+[hooks]
+deep_verify_scheduled_args = --image all
 ```
 
-It takes no project. It fans out over every active registered project and
-self-gates on each one's ledger age and off-hours window before anything
-expensive happens, so a project that is not due costs a narration line and
-nothing else. The ready-to-paste cron and pseudocron entries are in
-`docs/operator-commands.md`, "deep-verify, cold-build-now."
+```cron
+15 3 * * 0 PGAI_CONTAINER_TIER=1 $KANBAN_ROOT/scripts/deep-verify.sh --scheduled >> $KANBAN_ROOT/logs/cron-deep-verify.log 2>&1
+```
 
-### What each verdict asks of you
+### What each result asks of you
 
-A run ends in exactly one of three verdicts, and they do not share a response.
-
-| Verdict | What it establishes | What you do |
+| Result | What it establishes | What you do |
 |---|---|---|
-| `built` | The images built cold, on this host, against this tree state. Recorded only when at least one pair built, or no pair was narrate-skipped. | Nothing. The record now speaks for that version until it ages out. If the run still exited 1, a non-build cold test failed: `detail` names it, and the run filed a bug naming the test's file and test id, or cited the open one already naming it. Do not file a second; the loop fixes the test, and the `built` record still satisfies the pre-release check. |
-| `failed-to-build` | The build environment was working and the build still failed — a defect in the tree. | Nothing by hand. The run already filed a bug naming the failing engine/flavor pair, or the failing image-build test when no step line was captured; do not file a second. Let the loop fix it, re-run the lane against the fixed tree, and do not promote over it. |
-| `could-not-attempt` | Nothing was learned about whether the images build. No container engine on the host, or an unreachable registry — including a run where no pair built, every pair it reached was narrate-skipped, and only the engine-free cold tests ran. | Fix the host, then re-run the lane; this record does not satisfy the pre-release check. File no bug against the build — no agent in the loop can install a container engine on your box. If the run exited 1, an engine-free cold test failed: `detail` names it beside the skip reasons, and the run filed a bug naming the test, or cited the open one already naming it. Do not file a second. |
+| `passed` | Every setup-matrix cell passed, every selected engine and flavor pair built cold on this host, against this tree, and the cold tests passed. One note line per pair. | Nothing. The record speaks for that version until it ages out. |
+| `failed`, check `setup-matrix/<cell>` | The kanban failed a probe in that setup; the line names the first failing probe and the cell log. | Nothing by hand: the run filed a bug for the check, or cited the live one. To reproduce it, run `setup-matrix-check.sh --cell <cell> --keep` from a checkout. |
+| `failed`, check `cold-build/<engine>/<flavor>` | The engine worked and the build still failed — a defect in the tree. | Nothing by hand: the run filed a bug for the check, or cited the live one. Let the loop fix it, re-run against the fixed tree, and do not promote over it. |
+| `failed`, check `cold-test/<test id>` | A cold test failed. | The same: the bug is filed or cited; do not file a second. |
+| `partial`, `container tier not authorized` or `no image selected` | Nothing was built. | Re-run with the authorization and `-- --image all`. |
+| `partial`, `matrix: …` | `--cell` ran only some cells, or `--no-matrix` left the matrix out. | Nothing, if that was the intent; a full run leaves out both options. |
+| `partial`, a reason of the host | An engine was absent, a registry unreachable or pytest missing, so nothing was learned about those pairs. | Fix the host and re-run. No bug is filed against the build — no agent can install a container engine on your box. |
+| `timed-out` | The lane ran past `[hooks] deep_verify_hook_timeout_seconds`. | Find why it overran, or raise the limit, and re-run. The run filed a bug for the check `hook`. |
 
-The discrimination between the second and third is made by the run, not by you,
-and it is already in the record's `verdict` field. Read it; do not re-derive it.
-The trap worth naming is that `could-not-attempt` is **not** a weak red — it can
-never satisfy a promotion no matter how recent it is, and it never earns a bug
-against the build. The one bug it can carry is for a failing engine-free test,
-which the run files itself.
+A `partial` is not a weak red: it can never satisfy promotion, however recent.
+Records written by the older lane-only runs keep their verdict words as
+written — `built`, `failed-to-build`, `could-not-attempt` — and an old `built`
+record still counts as fresh.
 
 ### The per-project switch
 
@@ -1222,12 +1536,12 @@ refused. Each resolves per project, highest first: the project's own
 `deep_verify = off` in `kanban.cfg` turns the schedule off for every project
 that does not set its own value, and a project's `project.cfg` can turn it back
 on or off for that project alone. Accepted values and defaults are the
-configuration key reference's — [HOW_TO.md](../HOW_TO.md) section 1.9.
+configuration key reference's — `HOW_TO.md` section 1.9.
 
-The default is opt-out rather than opt-in, deliberately: a lane that runs only
-when somebody remembers to enable it is a lane that stops running. Set the
-cadence off for a project that ships no container images, or one whose operator
-has decided the weekly cost is not worth paying.
+The default is opt-out rather than opt-in, deliberately: a check that runs only
+when somebody remembers to enable it is a check that stops running. Set the
+cadence off for a project with no hook worth a weekly run, or one whose
+operator has decided the weekly cost is not worth paying.
 
 This kanban's own project is the worked example of the second case. It ships
 three Dockerfiles, and `$KANBAN_ROOT/projects/pgai-agent-kanban/project.cfg`
@@ -1239,8 +1553,8 @@ max_rc_retries = 1
 deep_verify = off
 ```
 
-That setting costs nothing on a scheduled tick — no lane, no container engine, no
-ledger write, one narration line, exit 0. It also has one consequence that is
+That setting costs nothing on a scheduled tick — no hook, no container engine,
+no ledger write, one narration line, exit 0. It also has one consequence that is
 easy to miss and expensive to discover at the wrong moment: **turning the
 schedule off does not turn the pre-release check off.** Nothing will have run to
 satisfy that check, so a public tag for this project needs an explicit on-demand
@@ -1256,17 +1570,830 @@ printed. What each one asks for:
 
 | Refusal key | What it found | Remedy |
 |---|---|---|
-| `freshness_gate.no_record` | The tier has never run for this project. Silence is not a pass. | Run the lane, then re-run the check. |
-| `freshness_gate.failed_to_build` | The last record is a tree defect. | Let the loop fix the build, re-run the lane against the fixed tree, re-run the check. Do not promote over it. |
-| `freshness_gate.could_not_attempt` | The last record learned nothing about whether the images build. An exit-1 record can still name a failing engine-free cold test; that run already filed its bug. | Re-run the lane on a host with a working container engine and reachable registries. |
-| `freshness_gate.stale_record` | Green, but for a different version, or past the window, or both. The message names which. | Re-run the lane against the tree being promoted. |
-| `freshness_gate.ledger_unreadable` | The ledger exists but its most recent record does not parse. | Repair or remove the malformed record by hand, then re-run the lane. |
+| `freshness_gate.no_record` | The tier has never run for this project. Silence is not a pass. | Run the hook, then re-run the check. |
+| `freshness_gate.hook_failed` | The last run failed one or more checks, each already filed as a bug. | Let the loop fix the failed checks, re-run the hook against the fixed tree, re-run the check. Do not promote over it. |
+| `freshness_gate.hook_partial` | The last run left part of its checks out. | Re-run the hook with what the partial reasons say it was missing. |
+| `freshness_gate.hook_timed_out` | The last run was stopped at its time limit. | Find why it overran, or raise `deep_verify_hook_timeout_seconds`, and re-run. |
+| `freshness_gate.failed_to_build` | The last record is an older lane-only record of a tree defect. | Let the loop fix the build, re-run the hook against the fixed tree, re-run the check. |
+| `freshness_gate.could_not_attempt` | The last record is an older lane-only record that learned nothing about whether the images build. | Re-run the hook on a host with a working container engine and reachable registries. |
+| `freshness_gate.stale_record` | Green, but for a different version, or past the window, or both. The message names which. | Re-run the hook against the tree being promoted. |
+| `freshness_gate.ledger_unreadable` | The ledger exists but its most recent record does not parse. | Repair or remove the malformed record by hand, then re-run the hook. |
 | `freshness_gate.unregistered_project` | The `--project` name is not in `projects.cfg`. | Correct the name. |
 
 A malformed ledger refuses rather than reporting never-run, so a parse failure
 can never be mistaken for a clean slate. The full walkthrough for each refusal,
 with the worked error-contract output, is step 0 of
 [promotion-playbook.md](promotion-playbook.md).
+
+## Code graph
+
+The code graph is an index of a checkout's definitions and of the calls,
+imports and `source` lines that join them. Its verb, `code-graph.sh`, has
+fifteen subcommands. The everyday ones answer without a tree scan: `search`
+and `where` find where a symbol is defined, `callers` and `callees` what calls
+it and what it calls, `file` what one file defines, and `tests-for` the tests
+that reach it. Given a change, `impact` names what it touches: the changed
+symbols, their callers and the tests that cover them. It also measures how
+much of the checkout it can read, and refuses to answer where an empty answer
+would mislead.
+
+Two prepared answers sit on top: the repo map, the root's most-referenced
+definitions, and the context pack, what the graph knows about named symbols
+and files. PM prompts carry the map and CODER prompts the pack; see "The repo
+map and the context pack". Each build also records where the project's
+Markdown docs name a definition or a file, and the file paths they name that
+no file has; see "Doc links". WRITER and TESTER prompts carry the docs that
+mention what the RC changed; see "The doc list".
+
+You query it with `scripts/code-graph.sh`
+or its read-only REST routes. Every CODER, WRITER, TESTER and PM dispatch
+builds or refreshes the graph of its checkout and tells the agent what it
+offers. The verb's subcommands, output, exit codes, cache path and rebuild
+steps are in [operator-commands.md](operator-commands.md), "code-graph".
+
+Use `search` when you know only part of a name: `search 'rect area'` lists
+every definition whose name or qualified name contains both words, best
+first. Use `where` when you know the exact name; it answers for that name
+alone. A `search` that matches nothing answers as a `where` miss does, so
+`not indexed` means the same from either.
+
+### What it indexes
+
+A build reads the root's files from `git ls-files -co --exclude-standard`
+(tracked files, plus untracked ones not ignored). Outside a git work tree it
+walks the root instead, skipping `.git`, `__pycache__`, `node_modules` and
+virtual environments. Symlinks are skipped. A file in no programming language
+the registry knows (Markdown, JSON, YAML, text) is not source and is not
+counted. Markdown docs are read separately, for their mentions; see "Doc
+links".
+
+**Submodules and nested repositories are not read.** `git ls-files` lists a
+submodule, or a git repository nested untracked in the checkout, as one entry,
+so the graph reads none of its files. `status` names each on a `not read:
+<dir> (submodule)` or `<dir> (nested repository)` line, and while one is
+listed, a `where`, `callers` or `tests-for` answer carries an `incomplete:`
+line naming it, since a file there could define or call the subject. A walk
+outside git reads into a nested repository like any other directory.
+
+- **Python**, read with the standard library's `ast`: modules, classes,
+  methods and functions, with qualified names like `pkg.mod.Class.method`.
+  Edges: `imports`, and `calls` for every callee that is a name or an
+  attribute, plus decorators and class bases. A function named `test_*`, or a
+  module under a `test`/`tests` directory or named `test_*`/`*_test`, is a
+  `test` node with a `tests` edge to each name it mentions. A file `ast`
+  cannot parse is `unparsed` and counts as not indexed: it lowers the Python
+  coverage (whose reason lists up to three distinct parser messages), an
+  answer it could affect carries `incomplete:`, `min_coverage_pct` can rule
+  the graph out, and `file <path>` gives the parser's message.
+- **Bash**, read with `tree-sitter` and the `tree-sitter-bash` grammar:
+  functions, `calls` (each command's first word), `sources` (`source` and
+  `.`), and `invokes` (`bash <path>`, `sh <path>`, `./<path>`,
+  `python3 -m <module>`). Error regions the parser recovered from make the
+  file `error-nodes(N)` and never stop a build. When `tree_sitter` or `tree_sitter_bash` will not
+  import — missing, or present but failing with any `ImportError` — a pattern
+  extractor reads bash instead and records the same nodes and edges. `status` then shows `bash: patterns`. The pinned versions are in
+  `requirements.txt`.
+- **C, Go, Java, JavaScript, Rust and TypeScript**, read with tree-sitter's
+  language pack and one tag query per language: functions, classes and
+  methods, a method qualified by its type (`src/tally.rs::Tally.record`), with
+  `calls` and `imports` edges. Error regions make the file `error-nodes(N)`. A
+  call into another file stays a bare-name reference, which `callers` and
+  `tests-for` match against a definition of that name in the same language.
+  These need the optional language pack; see "The optional language pack".
+- **Any other language** a project's own extractor reads; see "Project-side
+  extractors".
+
+**Node kinds:** `file`, `module`, `script`, `function`, `method`, `class`,
+`test`, `external`. An `external` node is a name an extractor saw called but
+never saw defined. **Edge kinds:** `defines`, `calls`, `imports`, `sources`,
+`invokes`, `tests`. After every file is read, the builder joins a reference in
+one file to its definition in another: a Python imported name (followed
+through a package's own re-export, up to four modules deep), a bash call to
+a function defined elsewhere, and a `source` or invoked path whose file name
+is unique in the root. A call the source does not spell out by name, such as
+`handlers[key]()`, is not an edge.
+
+### The three states
+
+Every build takes a census first: per language, the files an extractor read
+(covered) and the files none could (uncovered). The *main language* is the one
+with the most code lines. The first rule that holds decides the state:
+
+| Rule | State |
+|---|---|
+| An `enabled` or `min_coverage_pct` value is not one its key accepts | `unavailable` |
+| `enabled = false` | `unavailable` |
+| No file of the main language was read | `unavailable` |
+| Covered source files are below `min_coverage_pct` of all source files | `unavailable` |
+| Some source file is uncovered | `partial` |
+| Every source file was read, or there is none | `available` |
+
+What each state means for an agent reading an answer:
+
+- **`available`** — an answer covers the whole root. `no indexed file calls
+  greet` means no file in the root calls it by name.
+- **`partial`** — answers about covered files hold. Where a file the graph does
+  not read could add a hit, the answer carries an `incomplete:` line naming the
+  language. A symbol defined only in an uncovered file answers `not indexed`
+  (exit 4). An agent treats `incomplete:` and `not indexed` as a cue to scan the
+  tree. **"Not indexed" is never "no callers".**
+- **`unavailable`** — every question exits 3 and prints the reason. A
+  `refresh` or `rebuild` builds no graph: it removes any earlier graph of that
+  root and its `roots/index.tsv` line, and writes `roots/<hash>/verdict.json`
+  with the root, commit, time, state and census. The agent scans the tree.
+
+`status` prints the state with the reason and the figures that decided it. It
+reports a missing graph without building one.
+
+### What a dispatch tells the agent
+
+Before a CODER, WRITER, TESTER or PM prompt goes out, the wake builds or
+refreshes the graph of the dispatch's checkout root. For CODER and WRITER that
+is the task worktree, for TESTER its detached worktree, and for PM the
+project's dev tree. The result goes on a line of its own beside the prompt's
+working-directory line. CM, PO and OVERWATCH prompts carry nothing about the
+graph. How the prompt reaches the agent is "How a dispatch delivers its
+prompt".
+
+An `available` or `partial` graph gets the full paragraph (example values):
+
+```
+Code graph: available — every source language is indexed: python, bash.
+Root: /srv/checkout
+Verb: /home/op/pgai_agent_kanban/scripts/code-graph.sh --project my-app --root /srv/checkout SUBCOMMAND (search TEXT, where SYMBOL, callers SYMBOL, callees SYMBOL, file PATH, tests-for SYMBOL, docs-for SYMBOL or --file PATH, refresh)
+coverage: python 100% bash 100%
+Rule: ask the graph first (`search`, `where`, `callers`, `callees`, `file`, `tests-for`); scan the tree only when this paragraph says `unavailable`, an answer says `not indexed`, or an answer for a bash function or a file path is empty, and say so in `## Summary`; run `refresh` after your own edits before relying on an answer.
+```
+
+The first line carries the state's reason. The verb's usage names
+`docs-for SYMBOL or --file PATH` only when the graph's docs are indexed ("Doc links");
+otherwise it goes from `tests-for SYMBOL` straight to `refresh`. For a
+`partial` graph the coverage line ends `(N files not indexed)`. An
+`unavailable` graph gets one sentence, with no verb and no rule, and the
+agent reads the tree as it would without a graph:
+
+```
+Code graph: unavailable (<reason>), so read and search the tree as usual.
+```
+
+A dispatch with no checkout root, such as a workflow with no git or a project
+with no dev tree, builds nothing. Its sentence gives the reason
+`this dispatch has no checkout root`.
+
+Each dispatch logs one line to the wake log:
+
+```
+task <TASK-ID>: codegraph: <state> root=<path> build=<seconds>s
+```
+
+`<state>` is `available`, `partial` or `unavailable (<reason>)`. The graph
+never fails a dispatch: a failed build, a refused root and an invalid
+`[codegraph]` value each give `unavailable` with their reason. If the graph
+module cannot run at all, the prompt goes out unchanged and the line reads
+`codegraph: unavailable (the graph call failed with exit status N: ...)`.
+
+For a CODER or WRITER dispatch whose project's targeted test command holds
+`{tests_for_changes}`, the line after the graph paragraph carries the
+resolved command, and the wake log gets one `targeted tests:` line; see
+"Project test runners", "`{tests_for_changes}`".
+
+A PM prompt also carries the repo map, and a CODER prompt the context pack,
+after those lines; see the next section. A WRITER or TESTER prompt carries
+the doc list after them; see "The doc list".
+
+### The repo map and the context pack
+
+Both read the ranks, signatures and doc lines the build stored, so neither
+opens a source file. Each has a line budget that is a hard cut on everything
+it prints, its coverage line included, never a target.
+
+**The repo map** lists the root's definitions (never `external` names),
+highest rank first, cut at the budget and grouped by file. The rank is
+a PageRank-style score over the `calls`, `imports`, `sources` and `invokes`
+edges, computed once by every build and refresh and stored with the graph.
+The same graph always gives the same map. Each line is `kind qualified_name
+file:line`, with the signature when the graph has one.
+
+**The context pack** covers the symbols and files it is given. For each
+definition they reach, it shows the definition line and signature, the doc
+line, and the direct callers, callees and tests. When the graph's docs are
+indexed and a doc mentions the definition, a `docs:` line after `tests:`
+names each mention as `doc:line`, by path then line, at most ten and then
+`and N more`; an entry no doc mentions has no `docs:` line. A name the graph
+does not hold is listed on the `not indexed:` line, never dropped. Over the
+budget, the lowest-ranked definitions are left out whole, and a `docs:` line
+counts like any other.
+
+Signatures and doc lines come from the Python extractor (the `def` or `class`
+line and the docstring's first line) and the bash extractors (the first line
+of the comment directly above a function, as its doc line). Other languages
+record neither. Output formats are in
+[operator-commands.md](operator-commands.md), "map and pack".
+
+**In a dispatch.** When the graph is `available` or `partial`, a PM prompt
+carries the dev tree's repo map after the graph paragraph. A CODER prompt
+carries the context pack of what its task README names in `## Inputs` and
+`## Required Output`: each file path under the worktree, and each backticked
+name the graph defines. A README that names none of these, or none that is
+indexed, gets no pack. No other role gets either. Each block starts with a
+heading line, and its budget (`map_budget_lines`, `pack_budget_lines`) counts
+every line of the block, the heading included. For example, a map block under
+a budget of 8:
+
+```
+Repo map: the most-referenced definitions by rank, grouped by file, at most 8 lines.
+function shapes.geometry.area shapes/geometry.py:4 def area(width, height)
+class shapes.geometry.Rectangle shapes/geometry.py:14 class Rectangle
+function shapes.geometry.perimeter shapes/geometry.py:9 def perimeter(width, height)
+function lib/common.sh::log_info lib/common.sh:4
+function lib/common.sh::greet lib/common.sh:8
+function shapes.report.main shapes/report.py:11 def main()
+coverage: python 100% bash 100%
+```
+
+A pack block starts `Context pack: the definitions this ticket names, with
+their callers, callees and tests, at most N lines.` Each dispatch logs one
+line for each block it could carry (example values):
+
+```
+task <TASK-ID>: repo map: added 37 of 200 lines (budget from default) root=<path>
+task <TASK-ID>: context pack: added 42 of 150 lines for 2 files and 1 symbol (budget from default) root=<path>
+task <TASK-ID>: context pack: not added (the ticket names no file under the root and no symbol the graph defines) root=<path>
+```
+
+Neither ever fails a dispatch. When one cannot be read, the prompt goes out
+without it and the line says `not added` with the reason.
+
+**Switching either off for one project.** Set its budget to `0` in that
+project's `project.cfg`. This example switches off both:
+
+```ini
+[codegraph]
+map_budget_lines = 0
+pack_budget_lines = 0
+```
+
+`0` switches off only the dispatched block: the log line reads `repo map: off
+(map_budget_lines = 0 in <file>)` or `context pack: off (...)`. The graph
+paragraph is unchanged. `code-graph.sh map` and `pack` and their REST routes
+still answer, using the built-in default (200 or 150) when no
+`--budget-lines` is given. To switch either back on, remove the line or set a
+positive budget.
+
+### Doc links
+
+Every build, `refresh` and `rebuild` reads the project's doc files after the
+source and records where each one names a definition or a file the graph
+holds, and each file path it names that no file has. The graph keeps a doc's
+path, hash and line count and each mention's line and token, never the doc's
+text. `scripts/code-graph.sh docs-for` lists them, for a symbol, a file, a
+change, or every unresolved path; its output and exit codes are in
+[operator-commands.md](operator-commands.md), "docs-for". To see which paths
+your docs name that are gone:
+
+```bash
+scripts/code-graph.sh --project my-app docs-for --unresolved
+```
+
+**A report that gates nothing.** An unresolved path, a doc pass that fails,
+and `doc_links = false` never fail a build, a dispatch, a merge or a release,
+and never change the graph's state, coverage, ranks or any other answer. A
+doc pass that fails leaves `status` reading `docs: not indexed (<reason>)`;
+the next `refresh` runs it again.
+
+**Doc files.** A doc file is a file in the build's own listing (see "What it
+indexes") whose root-relative path matches a `doc_paths` pattern and no
+`doc_exclude` pattern. Patterns are comma-separated and shell-style, matched
+case-sensitively against the whole root-relative path, with `*` matching
+across `/`. The defaults are `doc_paths = *.md`, every Markdown file at any
+depth, and `doc_exclude = CHANGELOG.md, release-notes/*`. A doc file over 1 MB
+is skipped unread and counted as `skipped` in `status --json`. Doc files are
+not source: they never count toward coverage, the census, files seen, sizes
+or the state.
+
+**What is matched.** Only code text, the inside of a code span or a fenced
+block. Each token there, a run of letters, digits and `_ . / -` with a
+leading `./` and a trailing `.` removed, is a mention when it names exactly
+one thing in the graph, by one of:
+
+- a definition's qualified name, such as `inventory.stock.restock`;
+- a file's root-relative path (`team/scripts/code-graph.sh`), a trailing
+  part of it that starts at a directory boundary and holds a `/`
+  (`scripts/code-graph.sh`), or its base name with the extension
+  (`code-graph.sh`), when only one file matches; the mention is of the file's own node, such as its `module` or
+  `script` node;
+- a definition's bare name of four or more characters that only one
+  definition bears, such as `restock`.
+
+A token that names two or more things, across all three, is not recorded.
+A token that holds a `/`, ends in an extension some indexed file has, and
+that no file in the listing equals or ends with at a directory boundary is
+an **unresolved** path: `src/gone.rs` when no file's path is `src/gone.rs`
+or ends in `/src/gone.rs`.
+
+**What is not matched.**
+
+- Prose: a name outside backticks or a fence is never read.
+- Formats other than Markdown: every doc file is read by Markdown's code-span
+  and fence rules, so point `doc_paths` at Markdown.
+- A token starting with `/` or `~`, a token written right after `$` (a shell
+  variable such as `$KANBAN_ROOT/scripts/wake-now.sh`), a bare name under four
+  characters, and a bare name or base name more than one definition or file
+  shares.
+- Flags, config keys and REST routes: they are not definitions, so naming one
+  records nothing, unless the same token also names one definition by the
+  rules above.
+- A path whose extension no indexed source file has, such as
+  `manual/setup.md`: it is never unresolved, so links between docs are not
+  checked.
+- Docs outside the checkout root, and files the build's listing leaves out.
+- Missing mentions: `docs-for` lists the mentions there are, never a doc that
+  should name something and does not.
+
+**Switching doc links off for one project.** Set `doc_links = false` in that
+project's `project.cfg`:
+
+```ini
+[codegraph]
+doc_links = false
+```
+
+The next build or `refresh` skips the doc pass and leaves the doc tables
+empty. `status` prints `docs: off`, and `docs-for` exits 3. The graph and
+every other answer are unchanged. To switch back, remove the line or set
+`true`, then `refresh`.
+
+To leave some docs out instead, list them in `doc_exclude`. A project's value
+replaces the default rather than adding to it, so keep the default patterns
+(example directory):
+
+```ini
+[codegraph]
+doc_exclude = CHANGELOG.md, release-notes/*, docs/archive/*
+```
+
+### The doc list
+
+A WRITER or TESTER prompt carries the docs that mention what the RC changed,
+after the graph paragraph and any targeted-test line. No other role gets it.
+Example values:
+
+```
+Docs that mention this RC's changes:
+manual/stocking.md: 3 restock, 5 inventory.stock.restock
+manual/guide.md: 16 restock
+unresolved manual/paths.md:3 scripts/gone.sh
+docs: 6 files, 10 mentions, 1 unresolved
+```
+
+- **What it lists.** The `docs-for --for-changes` answer
+  ([operator-commands.md](operator-commands.md), "docs-for"): one line per
+  doc naming each mention's line and token, the doc with the most mentions
+  first and ties by path; then one `unresolved` line per path a doc names
+  that the change deleted or renamed away; then the docs line `status`
+  prints.
+- **Its base.** The change runs from the merge base of the worktree's `HEAD`
+  with the project's prefixed main branch (`ai_main` under the `ai_` prefix)
+  to `HEAD` and its working tree. It holds every commit on the RC branch and
+  none made on the main branch after the RC branched. `docs-for
+  --for-changes` without `--base` reads from a different default base
+  ("impact" in operator-commands.md).
+- **When it is added.** Only when the graph is `available` or `partial`, its
+  docs are indexed, and at least one doc mentions what changed. An RC with
+  no change yet, a change no doc mentions, `doc_links = false`, docs not
+  indexed and an unavailable graph each add nothing, and the prompt is as it
+  would be without the list.
+- **Its budget.** `doc_list_budget_lines` (default `60`, see
+  "Configuration") counts every line, the heading included. A list over it
+  drops whole doc lines from the end, fewest mentions first, then unresolved
+  lines, keeps the docs line, and ends with one line naming how many were cut
+  and the question that lists them all (example value):
+
+  ```
+  cut: 3 docs past doc_list_budget_lines = 6; docs-for --for-changes --base <commit> lists every one
+  ```
+
+  `<commit>` is the full merge-base commit. A budget of 2 drops the docs line
+  too; at 1 a list that does not fit adds nothing.
+
+Each WRITER and TESTER dispatch with an `available` or `partial` graph logs
+one line (example values):
+
+```
+task <TASK-ID>: doc list: added 5 lines root=<path>
+task <TASK-ID>: doc list: off (doc_list_budget_lines = 0 in <file>) root=<path>
+task <TASK-ID>: doc list: not added (no file changed since the merge base 1a2b3c4d5e6f of HEAD with ai_main) root=<path>
+```
+
+A budget that is not a whole number logs its warning first and uses `60`.
+The list is read from the graph as built, so it builds nothing, and its read
+is not counted among the task's graph queries. It never fails a dispatch:
+when it cannot be read the prompt goes out without it and the line says
+`not added` with the reason; when the module cannot run at all the line
+reads `doc list: not added (the doc list call failed with exit status N:
+...)`.
+
+**Switching it off for one project.** Set its budget to `0` in that
+project's `project.cfg`:
+
+```ini
+[codegraph]
+doc_list_budget_lines = 0
+```
+
+The project's WRITER and TESTER prompts then carry no doc list, and the log
+line reads `doc list: off (...)`. The doc pass still runs: the graph
+paragraph still names `docs-for SYMBOL or --file PATH`, and `docs-for` and its REST route
+still answer. To switch it back on, remove the line or set a positive
+budget. `doc_links = false` also keeps the list out, but skips the doc pass
+as well ("Doc links").
+
+### The build time box
+
+`dispatch_build_seconds` in `kanban.cfg [codegraph]` (default `60`) is the
+longest a dispatch, or the RC prebuild below, waits for a build. Past that
+limit the build is stopped, the root's previous graph stays whole, and the
+dispatch goes ahead with the state `unavailable (build exceeded N s)`.
+
+A refresh reads only the files that changed. A root with no graph gets a cold
+build instead, and a task worktree has none until its first dispatch builds
+one. When a cold build outgrows the box:
+
+- **Raise `dispatch_build_seconds`** in `kanban.cfg`. Task worktrees need
+  this, because each task's build is cold.
+- **Build the root by hand**, with no time box:
+  `scripts/code-graph.sh --project my-app rebuild` for the dev tree, or add
+  `--root <path>` for another checkout. Later dispatches of that root only
+  refresh it.
+
+### The RC prebuild
+
+`cm/open-rc.sh` opens the RC and puts the dev tree back on the main branch,
+the commit the RC branch was cut from. It then builds or refreshes the dev
+tree's graph under the same time box. PM dispatches and the dashboard's
+code-graph rows read that root, so they pay for a refresh, not a cold build.
+open-rc prints one line:
+
+```
+[cm-open-rc] codegraph: <state> root=<path> build=<seconds>s
+```
+
+A failed or over-time build changes neither the exit status nor
+`release-state.md`, and the RC stays open.
+
+### Health
+
+OVERWATCH's hourly sweep checks every project's dev-tree graph, repairs it
+with `refresh` or `rebuild` within the build time box, removes caches whose
+root no longer exists, and records the result. **Nothing is required of
+you:** there is nothing to set up and nothing to run. The probes, repairs
+and inbox entry are in [overwatch.md](overwatch.md), "The code-graph health
+check".
+
+The dashboard's `CODE GRAPH` rows and `GET /agent-metrics` show the last
+check as a Health field (ages are examples):
+
+| Health | Meaning |
+|---|---|
+| `healthy, checked 14m ago` | Every probe passed at the last check, 14 minutes ago; nothing was repaired. |
+| `repaired, checked 14m ago` | A `refresh` or `rebuild` ran and every probe then passed. |
+| `degraded (<reason>)` | A probe still fails after the repairs; the reason names it. An operator-inbox entry with source `code-graph-health` gives the fix, and the check closes it once the graph is healthy again. Agents carry on, scanning the tree. |
+| `n/a` | The graph does not apply: `enabled = false`, or unavailable by a coverage rule ("The three states"). Nothing is probed. |
+| `not checked` | No check has run for this project yet. |
+
+A run that found another build of the root under way shows
+`build in progress`; the next sweep decides. `code-graph.sh status` prints
+the same verdict on its `health:` line, with the UTC time of the check.
+
+### Removing root caches
+
+Each checkout root's cache is a directory under
+`projects/<name>/codegraph/roots/`. A built root's directory holds
+`graph.sqlite` and the root has a line in `roots/index.tsv`. An unavailable
+build leaves only `verdict.json` in the directory, with no `graph.sqlite` and
+no `roots/index.tsv` line ([operator-commands.md](operator-commands.md),
+"Where the cache lives").
+
+- **Teardown.** When a task worktree is torn down, its cache directory and any
+  index line are removed too, a `verdict.json`-only cache included. A removal
+  that fails prints one warning and does not change the teardown's result.
+- **Cleanup sweep.** `cleanup.sh` Step 6b removes each cache whose recorded
+  root no longer exists, whether `roots/index.tsv` or the cache's own
+  `verdict.json` records it. It keeps every cache whose root still exists,
+  including the dev tree's. It logs the count as
+  `code-graph root caches removed: N (root no longer exists)` and as
+  `root_caches_removed` in the run summary. With `--dry-run` it names each
+  cache it would remove and removes none.
+
+### Turning the graph off for one project
+
+Set `enabled = false` in that project's `project.cfg`:
+
+```ini
+[codegraph]
+enabled = false
+```
+
+The project's graph is then `unavailable`: a build removes any earlier graph
+of the root and writes only `roots/<hash>/verdict.json`, and every question
+exits 3. Each of the
+project's dispatch prompts gets only this sentence (example path):
+
+```
+Code graph: unavailable ([codegraph] enabled = false in /home/op/pgai_agent_kanban/projects/my-app/project.cfg: the code graph is turned off for this project), so read and search the tree as usual.
+```
+
+To offer the graph again, set `enabled = auto` or remove the line. The next
+dispatch builds the graph again.
+
+### Configuration
+
+**`[codegraph]`** — `enabled`, `min_coverage_pct`, `map_budget_lines`,
+`pack_budget_lines`, `doc_list_budget_lines`, `doc_links`, `doc_paths` and
+`doc_exclude` are read from the project's `project.cfg` first, then
+`kanban.cfg`, then the default. `dispatch_build_seconds` is read from
+`kanban.cfg` only. All nine are optional.
+
+| Key | Default | Accepted | Effect |
+|---|---|---|---|
+| `enabled` | `auto` | `auto` \| `true` \| `false`, any case | `auto` and `true` apply the state rules above; `false` makes the graph unavailable for the project. |
+| `min_coverage_pct` | `80` | a number from 0 to 100; a fraction and a trailing `%` are accepted | The least share of source files the graph must read to be offered. `0` turns the floor off; `100` makes any unread source file unavailable. |
+| `dispatch_build_seconds` | `60` | a positive whole number of seconds | The build time box above. Any other value uses the default, with one warning naming the key. |
+| `map_budget_lines` | `200` | a non-negative whole number | The most lines of the repo map a PM prompt carries, and the default budget of `code-graph.sh map` when positive. `0` switches the dispatched map off. |
+| `pack_budget_lines` | `150` | a non-negative whole number | The most lines of the context pack a CODER prompt carries, and the default budget of `code-graph.sh pack` when positive. `0` switches the dispatched pack off. |
+| `doc_list_budget_lines` | `60` | a non-negative whole number | The most lines of the doc list a WRITER or TESTER prompt carries. `0` switches the dispatched doc list off. See "The doc list". |
+| `doc_links` | `true` | `true` \| `false`, any case | Whether a build reads the doc files and records their mentions; `false` skips the doc pass. See "Doc links". |
+| `doc_paths` | `*.md` | comma-separated shell-style patterns | Which files are doc files, matched against the root-relative path. |
+| `doc_exclude` | `CHANGELOG.md, release-notes/*` | comma-separated shell-style patterns | The files `doc_paths` names that are not read as docs. |
+
+A value `enabled` or `min_coverage_pct` does not accept makes the graph
+unavailable for that project. The reason names the file and the fix, and
+nothing else stops: wakes and releases carry on. A budget that is not a
+whole number uses its default, with one warning naming the key and the
+file; the graph is still offered. So does a doc-link value the key does not
+accept: a `doc_links` other than `true` or `false`, or a pattern list with a
+blank entry or an unclosed `[`. `kanban.cfg_example` and
+`project.cfg_example` carry each key's full comment.
+
+### The optional language pack
+
+`requirements-codegraph-languages.txt`, at the repository root, holds
+`tree-sitter-language-pack`, the pre-compiled tree-sitter grammars the code
+graph needs to read C, Go, Java, JavaScript, Rust and TypeScript. It is
+optional and kept out of `requirements.txt`, and `install.sh` never installs
+it. When the module is absent, `install.sh` prints one informational line
+naming the file. The container images under `docker/` install it at build
+time; each grammar is still downloaded on first use.
+
+**Platform floor.** Wheels exist for Linux with glibc 2.34 or newer, macOS 15
+and Windows. There is no musl wheel (Alpine and similar). Install it into the
+kanban's Python environment with binaries only, then refresh each project's
+graph:
+
+```bash
+pip install --only-binary=:all: -r requirements-codegraph-languages.txt
+scripts/code-graph.sh --project my-app refresh
+```
+
+A refresh re-reads every file whose extractor changed, so the new languages
+enter the graph without a rebuild. On a host below the floor,
+`--only-binary=:all:` makes pip exit at once with its no-matching-distribution
+error instead of building every grammar from source, which takes a long time.
+
+The pack downloads a grammar into its own cache the first time a build needs
+it, so that first build can need network access. Until a grammar loads, the
+files it reads count as not indexed, and a refresh tries them again. `status`
+gives the reason on its state line and on that language's line, and `refresh`
+prints it too when it leaves the graph `unavailable`. The language line reads
+(example values):
+
+```text
+go: no extractor (go grammar could not be loaded: DownloadError: ...), 0 of 5 files indexed (0%), ...
+```
+
+**On a host that builds offline**, fetch the grammars ahead of the first build
+by running the pack's own download call once, in the kanban's Python
+environment, while the host has network access (example languages):
+
+```bash
+python3 -c "import tree_sitter_language_pack as p; p.download(['go', 'rust'])"
+```
+
+`p.download_all()` fetches every grammar and `print(p.cache_dir())` shows where
+they go; `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` moves that cache.
+
+**Without the pack**, Python and bash are unaffected. Files in the six
+languages are uncovered, and the state rules above apply to them like any
+other uncovered file. `status` names the reason on each one's line
+(example values):
+
+```text
+rust: no extractor (language pack not installed), 0 of 6 files indexed (0%), ...
+```
+
+`extractors` lists the same languages under `uncovered:`
+([operator-commands.md](operator-commands.md), "code-graph").
+
+### Adding a grammar query
+
+A language the pack has a grammar for needs no new code: one tag query file,
+plus table entries when the language has none.
+
+1. Write `team/pgai_agent_kanban/codegraph/extractors/queries/<language>.scm`.
+   The file's stem names the pack grammar it reads with (`c.scm` reads with
+   `c`) and the language the census counts. Each pattern captures one node
+   under a kind capture, and the identifier that node names under `@name`.
+   The five kind captures:
+
+   | Capture | Records |
+   |---|---|
+   | `@definition.function` | a `function` node |
+   | `@definition.class` | a `class` node |
+   | `@definition.method` | a `method` node |
+   | `@reference.call` | a `calls` edge to the name |
+   | `@reference.import` | an `imports` edge to the name, quotes and angle brackets stripped |
+
+   A definition pattern may also capture `@container`: the type it belongs to
+   when the grammar names that type outside the definition, such as a Go
+   method's receiver. The name is then `<path>::<Type>.<method>`. Other
+   captures are ignored. The six shipped queries are worked examples.
+2. Map its extensions. The new extractor claims every extension
+   `EXTENSION_LANGUAGES` and every interpreter `INTERPRETER_LANGUAGES` maps to
+   the language, both in `pgai_agent_kanban.codegraph.extractors.base`; add
+   the entries when the language has none. A query whose language claims
+   nothing, or whose claim another extractor holds, registers nothing. An
+   extension that reads with a different grammar of the pack (`.tsx` reads
+   with `tsx`) also goes in `GRAMMAR_DIALECTS` in
+   `pgai_agent_kanban.codegraph.extractors.generic_treesitter`.
+   Comment lines are counted out of code lines as step 4 of "Adding an
+   extractor" below says.
+3. Add a fixture and its golden answers: a tiny generic repository under
+   `team/tests/fixtures/codegraph/<language>/` (a few files, a known call
+   chain, one test file, no project name), and
+   `team/tests/fixtures/codegraph/golden/<language>.json` holding the
+   expected `where`, `callers`, `callees` and `tests-for` answers. The golden
+   test, `tests/unit/test_codegraph_generic_treesitter.py`, picks up the new
+   pair with no edit and checks that the fixture builds `available` and
+   answers as recorded. Its cases skip when the pack is not installed.
+4. Run `scripts/code-graph.sh --project my-app refresh`.
+
+### Adding an extractor
+
+An extractor reads one language. It lives in its own module under
+`team/pgai_agent_kanban/codegraph/extractors/`, subclasses `Extractor` from
+`pgai_agent_kanban.codegraph.extractors.base`, and implements one method:
+
+```
+extract(path, data) -> ExtractResult(nodes, edges, diagnostics, confidence)
+```
+
+`path` is relative to the checkout root and `data` is the file's bytes. An
+extractor never reads the filesystem and never raises. What it cannot read
+becomes diagnostics and a lower confidence (`error-nodes(N)` or `unparsed`).
+
+1. Set the class attributes. `name` is recorded on every file the extractor
+   reads. `language` is the name the census and the coverage line use.
+   `extensions` and `interpreters` are the file extensions and `#!`
+   interpreters it claims.
+2. Register the instance at the bottom of the module:
+   `EXTRACTOR = REGISTRY.register(MyExtractor())`. The registry maps each file
+   to one extractor, by extension first, then by `#!` line. It refuses a
+   second claim on an extension or interpreter another extractor holds. The
+   exception is a `fallback = True` extractor, which yields its claims to a
+   non-fallback one (that is how tree-sitter bash takes over from the
+   patterns).
+3. Add the module to `EXTRACTOR_MODULES` in that same base module, with the
+   top-level names of any libraries outside the standard library it needs. If
+   one of those will not import — it is missing, or it raises an `ImportError`
+   while importing, whether or not the error names it — the module registers
+   nothing and its language stays uncovered, or stays with its fallback. An
+   import error from anything the module does not declare is a bug and
+   propagates.
+4. A new language must also be in `EXTENSION_LANGUAGES` or
+   `INTERPRETER_LANGUAGES` there to be counted as source. It counts
+   comment lines out of its code lines only when its comment syntax is in the
+   builder's `_LINE_COMMENTS` table.
+5. Run `scripts/code-graph.sh --project my-app refresh`. A refresh re-reads every file
+   whose extractor changed, so the newly claimed files enter the graph without a
+   rebuild.
+
+```python
+# Example: team/pgai_agent_kanban/codegraph/extractors/lua_functions.py
+import re
+
+from pgai_agent_kanban.codegraph.extractors.base import REGISTRY, Extractor, ExtractResult, line_count
+from pgai_agent_kanban.codegraph.model import Edge, EdgeKind, Node, NodeKind
+
+_FUNCTION_RE = re.compile(rb"^\s*(?:local\s+)?function\s+([A-Za-z_][\w.:]*)", re.MULTILINE)
+
+
+class LuaFunctionsExtractor(Extractor):
+    """Lua function definitions, one node each."""
+
+    name = "lua_functions"
+    language = "lua"
+    extensions = (".lua",)
+    interpreters = ("lua",)
+
+    def extract(self, path: str, data: bytes) -> ExtractResult:
+        script = Node(NodeKind.SCRIPT, path, path, path, 1, line_count(data), self.language)
+        nodes, edges = [script], []
+        for match in _FUNCTION_RE.finditer(data):
+            line = data.count(b"\n", 0, match.start()) + 1
+            name = match.group(1).decode()
+            qualified = f"{path}::{name}"
+            nodes.append(Node(NodeKind.FUNCTION, name, qualified, path, line, line, self.language))
+            edges.append(Edge(path, qualified, EdgeKind.DEFINES, line, True, path))
+        return ExtractResult(nodes=nodes, edges=edges)
+
+
+EXTRACTOR = REGISTRY.register(LuaFunctionsExtractor())
+```
+
+The builder joins references across files for Python and bash only. Another
+language's edges are stored as its extractor returns them.
+
+### Project-side extractors
+
+A project can have the graph read a language no shipped extractor reads
+without changing the kanban, by keeping its own extractors in:
+
+```
+$KANBAN_ROOT/projects/my-app/codegraph/extractors/
+```
+
+Each `*.py` file there is one plugin module, loaded in file-name order; a name
+starting with `_` or `.` is skipped. **This directory is not cache.** It is the
+operator's: worktree teardown, the cleanup sweep and root-cache removal delete
+only under `codegraph/roots/` and never touch it.
+
+**The interface** is a shipped extractor's ("Adding an extractor" above): an
+`Extractor` subclass with `name`, `language`, the `extensions` and
+`interpreters` it claims, and `extract(path, data)` returning an
+`ExtractResult` whose nodes and edges all name `path`. Instead of registering
+itself, the module sets `EXTRACTOR` to one instance, or `EXTRACTORS` to a
+sequence of them. The loader puts `Extractor`, `ExtractResult`, `Node`,
+`Edge`, `NodeKind`, `EdgeKind`, `Confidence`, `CLEAN`, `UNPARSED` and
+`line_count` in the module's namespace before it runs, so it imports nothing
+from the kanban.
+
+```python
+# Example: $KANBAN_ROOT/projects/my-app/codegraph/extractors/foo_lines.py
+# Extractor, ExtractResult, Node, Edge, NodeKind, EdgeKind and line_count are provided by the loader.
+import re
+
+_DEF = re.compile(r"^\s*def\s+(\w+)\s*$")
+
+
+class FooLines(Extractor):
+    """Function definitions in .foo files, one node each."""
+
+    name = "foo_lines"
+    language = "foo"
+    extensions = (".foo",)
+
+    def extract(self, path: str, data: bytes) -> ExtractResult:
+        nodes = [Node(NodeKind.FILE, path, path, path, 1, line_count(data), self.language)]
+        edges = []
+        for number, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            if match := _DEF.match(line):
+                qualified = f"{path}::{match[1]}"
+                nodes.append(Node(NodeKind.FUNCTION, match[1], qualified, path, number, number, self.language))
+                edges.append(Edge(path, qualified, EdgeKind.DEFINES, number, True, path))
+        return ExtractResult(nodes, edges)
+
+
+EXTRACTOR = FooLines()
+```
+
+**Loading.** Every build loads the plugins afresh, after every shipped
+extractor, into a registry made for that project alone; no other project's
+build or answer sees them. A plugin claims only what the shipped extractors do
+not. A claim on an extension or interpreter a shipped extractor holds is
+refused, as is a name already in use or a claim an earlier plugin holds. With
+the language pack absent the generic extractor holds no claims, so a plugin
+may claim its extensions. Run `refresh` after adding a plugin. After changing
+one that has already read files, run `rebuild`: a refresh re-reads a file only
+when its content or its extractor's name changed.
+
+**A failure never stops a build.** A plugin module that fails to import, or
+sets neither `EXTRACTOR` nor `EXTRACTORS`, registers nothing, and neither does
+an extractor the loader refuses; their files are read as if the plugin were
+absent. An extractor whose `extract` raises, or returns something that is not
+an `ExtractResult` for that file, leaves the file `unparsed` and uncovered,
+and the next refresh tries it again. Those uncovered files count like any
+other under "The three states", so the state and exit code are what that
+coverage gives: when they leave the main language unread the graph is
+`unavailable`, no graph is written, and `refresh`, `rebuild` and `status` all
+exit 3. Each failed module is reported once per build, however many files
+failed, on one line of `status`, `refresh` and `rebuild`, for example:
+
+```text
+plugin failed: bar_raises (extract): RuntimeError: the bar reader is not finished (reading data/first.bar; 2 files left uncovered)
+```
+
+`extractors` lists each plugin module that fails to load or register the same
+way.
 
 ## Release State File — migration and rationale
 
@@ -1282,7 +2409,7 @@ Multiple bug classes traced back to the old design where `release-state.md` trie
 
 - Preserves `## Active RC` if non-`none` (operators in the middle of an in-flight RC do not lose it).
 - Drops `Last Released At` and `Last Released By Task` if present in the old file (these fields are no longer part of the schema).
-- Preserves `## Last Released` if present; otherwise leaves it absent so the next `team/scripts/cm/release.sh` Step 15 writes it on the first successful release.
+- Preserves `## Last Released` if present; otherwise leaves it absent so the next `team/scripts/cm/release.sh` Step 12 writes it on the first successful release.
 - Writes the canonical schema (`## Active RC`, `## RC Opened At`, `## RC Opened By Task`, `## Last Released`).
 
 Every `release-state.md` file is project-scoped, at `$KANBAN_ROOT/projects/<project-name>/release-state.md`. No manual file editing is required during upgrade.
@@ -1361,15 +2488,15 @@ The PM bug scanner (`team/pm-agent/lib/bug_scanner.py`) refuses to treat a `## S
 
 ## Environment: Source-Then-Fail-Loud
 
-Every kanban entry point resolves `PGAI_AGENT_KANBAN_ROOT_PATH` the same way, through a single shared prelude (`team/scripts/lib/env_bootstrap.sh` on the bash side, `pgai_agent_kanban/env.py` on the Python side). The prelude runs before any command-specific logic. Operators do not need to source `shell-env` manually on a standard install — but when they do, their exports still win.
+A kanban bash entry point resolves `PGAI_AGENT_KANBAN_ROOT_PATH` in one order, stated once in the header of the shared prelude, `team/scripts/lib/env_bootstrap.sh` (installed as `scripts/lib/env_bootstrap.sh`), and followed by the Python resolver, `pgai_agent_kanban/env.py`. In short: a root the caller names — a `--kanban-root` argument or a root variable — wins; else the root the `shell-env` of the install the script sits in exports; else it fails loud, unless the caller asked for `--help`. Most entry points do this through the prelude; the provider wake shims under `scripts/wake/` do it in `team/scripts/lib/wake_entry.sh`. The Python side never reads `shell-env`: it takes the root its caller passes, else the root variables. Resolution runs before any command-specific logic. `install.sh` writes a `shell-env` exporting the root it installed to, so on a standard install operators need not source or export anything — but when they do, their exports still win.
 
 The contract is five points, in the order they take effect:
 
-1. **The prelude sources `shell-env` automatically.** Every entry-point script under `scripts/` (top-level, `scripts/cm/`, `scripts/dashboard/`) sources the prelude as its first act after the shebang. If `PGAI_AGENT_KANBAN_ROOT_PATH` is not already set, the prelude derives a candidate root from the calling script's own location, walks upward past the `scripts/`, `cm/`, and `dashboard/` layers, and sources `<candidate>/shell-env` when the file exists. That is where the root env (and PATH, virtualenv, provider env) is normally exported. From a fresh unsourced shell on a standard install, `scripts/api-server.sh status`, `scripts/show.sh`, and any `scripts/cm/*.sh` or `scripts/dashboard/*.sh` script just work — the prelude handled the sourcing.
+1. **The prelude sources `shell-env` automatically.** Every entry-point script under `scripts/` (top-level, `scripts/cm/`, `scripts/dashboard/`, `scripts/cleanup/`, `scripts/migrations/`, `scripts/migrate/`) sources the prelude before it first reads the root, with the one exception under `scripts/cleanup/` named at the end of this point. If no `--kanban-root` was given and neither root variable is set, the prelude derives a candidate root from the calling script's own location, walks upward past one `cm/`, `dashboard/`, `cleanup/`, `migrations/` or `migrate/` layer (only when its parent is `scripts/`) and then past `scripts/`, and sources `<candidate>/shell-env` when the file exists. That is where the root env (and PATH, virtualenv, provider env) is normally exported. The wake shims in `scripts/wake/` are not on that list: they source `lib/wake_entry.sh`, whose resolution is the second consequence below. From a fresh unsourced shell on a standard install, `scripts/api-server.sh status`, `scripts/show.sh`, and any `scripts/cm/*.sh` or `scripts/dashboard/*.sh` script just work — the prelude handled the sourcing. Under `scripts/cleanup/`, `cleanup.sh`, `cleanup_logs.sh` and `purge-old-files.sh` source the prelude first; `test-stale-artifact-branches.sh` sources it only when no `--kanban-root` is given, and `test-cleanup.sh` sources it after reading its arguments, for the wake locks it checks. All five answer `--help` with no root. The two that take `--kanban-root`, `purge-old-files.sh` and `test-stale-artifact-branches.sh`, take the root from that flag alone; `cleanup.sh` and `cleanup_logs.sh` refuse it as an unknown argument and take the root from the environment or `shell-env`.
 
-2. **The prelude then sources `claude-env`, always after `shell-env`.** `claude-env` carries runtime tuning the installed provider CLI binary reads — a concern `shell-env`, `secrets`, and `kanban.cfg` do not own; see the four-concerns law in [HOW_TO.md](../HOW_TO.md) section 1.2 for which file a given value belongs in and what each misplacement costs. The order is fixed and not incidental: `shell-env` is what establishes the root and the virtualenv `claude-env` resolves against, and a name set in both files resolves to whatever `claude-env` sets, because it sources later. The file is optional — an absent `claude-env` is a clean no-op, with no error, no warning, no output, and no change to the calling script's exit status. A `claude-env` that exists is syntax-checked with `bash -n` *before* it is sourced; a file that fails the check is not sourced at all, and the prelude refuses through the shared dual-channel error contract, naming the file's path and the `bash -n` command to run. That refusal is BLOCK-WORTHY by the [blocking-site census](blocking-site-census.md): `source` executes a script's earlier statements as it parses along, so sourcing a broken file half-configures the environment of a firing that may have no human present to notice. The refusal names the file's path and never a value the file sets.
+2. **The prelude then sources `claude-env`, always after `shell-env`.** `claude-env` carries runtime tuning the installed provider CLI binary reads — a concern `shell-env`, `secrets`, and `kanban.cfg` do not own; see the four-concerns law in `HOW_TO.md` section 1.2 for which file a given value belongs in and what each misplacement costs. The order is fixed and not incidental: `shell-env` is what establishes the root and the virtualenv `claude-env` resolves against, and a name set in both files resolves to whatever `claude-env` sets, because it sources later. The file is optional — an absent `claude-env` is a clean no-op, with no error, no warning, no output, and no change to the calling script's exit status. A `claude-env` that exists is syntax-checked with `bash -n` *before* it is sourced; a file that fails the check is not sourced at all, and the prelude refuses through the shared dual-channel error contract, naming the file's path and the `bash -n` command to run. That refusal is BLOCK-WORTHY by the [blocking-site census](blocking-site-census.md): `source` executes a script's earlier statements as it parses along, so sourcing a broken file half-configures the environment of a firing that may have no human present to notice. The refusal names the file's path and never a value the file sets.
 
-3. **Fail-loud when `shell-env` is missing or broken.** If the prelude runs, sources what it can, and still finds `PGAI_AGENT_KANBAN_ROOT_PATH` unset, it exits 1 with a diagnostic naming the exact path it tried:
+3. **Fail-loud when `shell-env` is missing or broken.** If the prelude runs, sources what it can, and still has no root, it stops the calling script with exit 1 and a dual-channel block (`env_bootstrap.kanban_root_unset`) whose message names the exact path it tried and whose remedy re-runs the same command with the root set. The one exception is a caller that asked for `--help` or `-h`: the prelude then leaves the root unset and the script prints its usage. The message begins:
 
     ```
     PGAI_AGENT_KANBAN_ROOT_PATH not set — shell-env missing or broken at <candidate>/shell-env
@@ -1384,25 +2511,25 @@ derives its root from the script's own location and never derives
 across trees, so a dev-tree invocation has no live shell-env to find.
 This is the two-repo boundary applied to the upgrader itself.
 
-4. **Operator-set env always wins.** If `PGAI_AGENT_KANBAN_ROOT_PATH` is already exported in the caller's shell when the entry point runs, the prelude honors that value verbatim and returns without touching `shell-env`. This is the no-masking guarantee — the operator's explicit env outranks anything the file would have said. `PGAI_AGENT_KANBAN_ROOT_PATH=/custom/root scripts/show.sh …` uses `/custom/root` even when `shell-env` on disk says otherwise. Sourcing the prelude twice is harmless: the second call sees the export and returns immediately.
+4. **Operator-set env always wins.** If a root variable is already exported in the caller's shell when the entry point runs, the prelude honors it verbatim: it sources that root's `shell-env` and `claude-env`, then puts both root variables back as the caller had them; a `--kanban-root` argument outranks even that. This is the no-masking guarantee — the operator's explicit env outranks anything the file would have said, while the PATH or virtualenv the file sets still applies. `PGAI_AGENT_KANBAN_ROOT_PATH=/custom/root scripts/show.sh …` uses `/custom/root` and sources `/custom/root/shell-env` even when that file exports another root. Sourcing the prelude twice in one shell is harmless: the second call sees the root it already settled on and sources nothing again.
 
-5. **Manual `source shell-env` still works.** Operators who prefer the classic workflow — source `shell-env` once at the start of a shell session, then run commands — lose nothing. Because the prelude honors an already-set env (point 4), sourcing `shell-env` yourself sets the export before any prelude runs, and every subsequent invocation short-circuits at the idempotency guard. Sourcing manually and letting the prelude do it produce identical results.
+5. **Manual `source shell-env` still works.** Operators who prefer the classic workflow — source `shell-env` once at the start of a shell session, then run commands — lose nothing. Because the prelude honors an already-set env (point 4), sourcing `shell-env` yourself sets the export before any prelude runs, and each script you then run honors that root and sources its `shell-env` once: the prelude's idempotency guard keys on `_PGAI_ENV_BOOTSTRAP_ROOT`, a shell variable it never exports, so every new process starts without it. Sourcing manually and letting the prelude do it produce identical results.
 
-The Python side follows the same contract via `pgai_agent_kanban/env.py`: it reads the env, absolutizes with `realpath`, and fails loud with the same message grammar if unset. Python entry points (the API app factory, the changelog writer, the lint CLIs) all route through this one resolver, so the `bash → prelude → shell-env → uvicorn → Python` chain preserves the operator's env end-to-end.
+The Python side follows the same contract via `pgai_agent_kanban/env.py`, except that it never reads `shell-env`: it takes the root its caller passes (a `--kanban-root` value, for example), else the root variables in the prelude's order, and raises an error with the same message grammar when neither is set; `resolve_kanban_root` also absolutizes the result. A few callers that can still do their job without a root narrate the missing root and carry on instead of raising, and none of them guesses one. Python entry points (the API app factory, the changelog writer, the lint CLIs) all route through this one resolver, so the `bash → prelude → shell-env → uvicorn → Python` chain preserves the operator's env end-to-end.
 
 Three consequences worth stating plainly:
 
-- **No conventional default remains.** The historical `:-$HOME/pgai_agent_kanban` fallback has been deleted from every entry point. The prelude is the guard. Non-standard installs that used to self-mask now surface the misconfiguration through the fail-loud message.
-- **The wake family still self-bootstraps.** Cron-driven wake scripts have always established their own environment via `wake_common.sh`; that path is preserved and either delegates to the prelude or is verified equivalent. Cron behavior does not change.
-- **The wake path sources `shell-env` and `claude-env` itself, in that order.** A wake firing pre-exports the root before it calls the prelude, which trips the prelude's own idempotency guard (point 4) and short-circuits before either file is reached — so `wake_bootstrap.sh` re-sources both directly, applying the same `bash -n`-before-`source` check to `claude-env` that the prelude applies. That is what makes "sourced on every entry path" true of a cron or pseudocron firing, which has no interactive shell to inherit provider tuning from.
+- **No fixed default path exists.** No bash entry point and no Python module falls back to a path under `HOME`, or any other fixed location, when no root is named; the resolvers are the guard. An install that names no root surfaces the misconfiguration through the fail-loud message instead of acting on another install.
+- **The wake shims resolve the root in `lib/wake_entry.sh`.** `scripts/wake/claude.sh` and `scripts/wake/codex.sh` honor an exported root first; `wake-batch.sh`, which the shipped crontab runs, exports it through the prelude. Run directly with the root unexported, a shim reads `PGAI_AGENT_KANBAN_ROOT_PATH` from the `shell-env` of the install it sits in (`<root>/scripts/wake/claude.sh` reads `<root>/shell-env`). With no such file, or one that does not export the root, it refuses with `wake_entry.kanban_root_unset`, exits 1 and starts nothing; neither the working directory nor `HOME` is consulted.
+- **The wake path sources `shell-env` and `claude-env` itself, in that order.** A wake firing sets the prelude's guard variable, `_PGAI_ENV_BOOTSTRAP_ROOT`, to the root itself before it sources the prelude, so the prelude treats the root as settled and sources neither file — and `wake_bootstrap.sh` sources both directly, applying the same `bash -n`-before-`source` check to `claude-env` that the prelude applies. That is what makes "sourced on every entry path" true of a cron or pseudocron firing, which has no interactive shell to inherit provider tuning from.
 
 For the shell-side reference, see `team/scripts/lib/env_bootstrap.sh`. For the Python-side reference, see `pgai_agent_kanban/env.py`. (These supersede the earlier convention of bare root-relative env references, which failed loud in cross-tree contexts.)
 
 ## Configuration File System
 
-The framework has six configuration files across two formats: four operator-owned files at the kanban root, plus the project registry and each project's own identity file. Together they are the complete operator-visible configuration surface; no other file needs to be edited to tune framework behavior.
+The framework has six configuration files across two formats: four operator-owned files at the kanban root, plus the project registry and each project's own identity file. They are the files an operator edits to tune framework behavior. A few more files are read when present; "Settings files and the order they win" below lists every file a wake or an operator script reads a setting from.
 
-**Which file a given value belongs in is not a matter of taste.** Four of them sit at the kanban root, each owning exactly one concern — `kanban.cfg` kanban behaviour, `shell-env` the shell environment the kanban needs to run, `claude-env` tuning the provider CLI binary itself reads, `secrets` credentials. A provider-tuning value that lands in `secrets`, or a credential that lands in `claude-env`, defeats the separation all four exist to preserve — the tuning becomes unreviewable behind a file nobody may share, and the credential loses the `600` mode and the never-commit rule that were the whole point of `secrets`. That rule, and what each of the four misplacements costs, is stated once in [HOW_TO.md](../HOW_TO.md) section 1.2, "The four-concerns law." It is deliberately not restated here: one statement of a boundary cannot drift from itself. Read it there before editing any of the four.
+**Which file a given value belongs in is not a matter of taste.** Four of them sit at the kanban root, each owning exactly one concern — `kanban.cfg` kanban behaviour, `shell-env` the shell environment the kanban needs to run, `claude-env` tuning the provider CLI binary itself reads, `secrets` credentials. A provider-tuning value that lands in `secrets`, or a credential that lands in `claude-env`, defeats the separation all four exist to preserve — the tuning becomes unreviewable behind a file nobody may share, and the credential loses the `600` mode and the never-commit rule that were the whole point of `secrets`. That rule, and what each of the four misplacements costs, is stated once in `HOW_TO.md` section 1.2, "The four-concerns law." It is deliberately not restated here: one statement of a boundary cannot drift from itself. Read it there before editing any of the four.
 
 ### The config files
 
@@ -1417,9 +2544,33 @@ The framework has six configuration files across two formats: four operator-owne
 
 The three bash files are sourced because the wake layer needs `export` semantics and one of them holds credentials. The three INI files are data files — they are parsed, not executed, which prevents the command-injection class of errors.
 
-Two older bash files, `env` and `bashrc`, are legacy compatibility only: no template ships for either and no installer creates them, but a number of standalone scripts still source them when present so that installs old enough to have them keep working. Nothing new belongs in either — route the value to one of the four above.
+`install.sh` auto-seeds `kanban.cfg` and `claude-env` from their templates on a fresh install, and writes `shell-env` from `shell-env_example` with only its root export active, set to the installed root; `secrets` is deliberately opt-in, copied from `secrets_example` by hand, because tokens are personal. All four root files are create-if-absent and protected thereafter: once the file exists, neither install nor upgrade replaces it, while the `*_example` template beside it is refreshed on every upgrade — so the template always shows the current shipped guidance and your edits stay as you left them. The one exception is a migration: an upgrade whose version range covers one may add or change individual keys in `kanban.cfg` and in a project's `project.cfg`, and it prints a line for each file it changes. `scripts/migrations/README.md` names each migration and what it writes. `HOW_TO.md` section 1.6 covers the `claude-env` case in full, including the background-wait ceiling and its operator override.
 
-`install.sh` auto-seeds `kanban.cfg` and `claude-env` from their templates on a fresh install; `shell-env` and `secrets` are deliberately opt-in, copied from `shell-env_example` and `secrets_example` by hand, because PATH layouts and tokens are personal. All four root files are create-if-absent and protected thereafter: once the file exists, neither install nor upgrade overwrites it, while the `*_example` template beside it is refreshed on every upgrade — so the template always shows the current shipped guidance and your edits stay as you left them. [HOW_TO.md](../HOW_TO.md) section 1.6 covers the `claude-env` case in full, including the background-wait ceiling and its operator override.
+### Settings files and the order they win
+
+This is every file a wake or an operator script reads a setting from. A cron-run wake (`scripts/lib/wake_bootstrap.sh`) reads them in this order:
+
+| Order | File | Read as | Meant for |
+|---|---|---|---|
+| 1 | the crontab's variable lines | inherited environment | the root, PATH, and a per-schedule override such as `PGAI_KANBAN_PM_MODE` |
+| 2 | `<root>/shell-env` | sourced | the shell environment: root export, PATH, virtualenv |
+| 3 | `<root>/claude-env` | sourced, after a `bash -n` check | tuning the provider CLI binary reads |
+| 4 | `<root>/secrets` | sourced | credentials only; read after `kanban.cfg` `[providers] ai_auth_mode`, so it can branch on `AI_AUTH_MODE` |
+| 5 | `~/.config/pgai-kanban.cfg` | sourced, when it exists | a per-user override that reaches every install this user runs; rarely needed |
+| 6 | `<root>/kanban.cfg` | parsed | kanban behaviour — the normal place for any setting it has a key for |
+| 7 | `projects/<name>/project.cfg` | parsed, per project | per-project identity and the keys a project sets for itself |
+
+**Which wins.** A sourced file runs as bash, so its assignment replaces any made before it, a crontab variable included, unless it guards the assignment with `${VAR:-...}` as the `shell-env` root export does. `kanban.cfg` never replaces a variable: a key an environment variable can also set takes the variable when it is set and non-empty. For a setting both can carry, the winner, highest first, is: `~/.config/pgai-kanban.cfg`, `secrets`, `claude-env`, `shell-env`, the crontab environment, `kanban.cfg`, the built-in default. A `project.cfg` key wins over the same `[section]` key in `kanban.cfg` for its own project; the `Inherits:` line on each key in `project.cfg_example` names its full chain.
+
+**The home-directory file.** A wake that sources `~/.config/pgai-kanban.cfg` logs one line naming it, beginning `settings: sourced the user config`. The PM agent's Python config reader (`pm-agent/lib/config.py`) also reads it, as `KEY=value` data rather than code, for its directory keys (`PGAI_*_DIR`) and `PGAI_CLEANUP_RETENTION_DAYS`; there `<root>/config.cfg`, when present, wins over it, and the environment wins over both.
+
+**Operator scripts.** Run from a shell, the operator scripts read the same files with three differences:
+
+- The prelude sources the resolved root's `shell-env` and `claude-env` however the root was named — `--kanban-root`, an exported root variable, or the script's own install ("Environment: Source-Then-Fail-Loud" above).
+- They do not source `secrets`.
+- Many of them — `pm-agent.sh`, `po-agent.sh`, `ship-rc.sh`, the release scripts under `cm/`, the test runners — source `<root>/bashrc` and then `<root>/env` when present, after `shell-env` and before `~/.config/pgai-kanban.cfg`.
+
+A cron-run wake never sources `bashrc` or `env`; a script the wake's agent runs does, in its own process. Neither file has a template and no installer creates one: they are read so older installs keep working. Put nothing new in either — route the value to one of the four root files above.
 
 ### Getting started
 
@@ -1442,12 +2593,10 @@ $EDITOR "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/project.cfg"
 
 ### Migration from legacy config file names
 
-If upgrading from an older install with legacy config files, `install.sh` handles migration automatically:
+Neither `install.sh` nor `upgrade.sh` converts a legacy config file:
 
-- `config.cfg` (bash format) is migrated to `kanban.cfg` (INI format) inline by `install.sh`
-- `PROJECT.cfg` (bash format, uppercase) per project is migrated to `project.cfg` (INI format, lowercase)
-
-The migration is idempotent — running it multiple times is safe. No manual file edits are required.
+- `config.cfg` (bash format) is not migrated. `install.sh` copies `kanban.cfg_example` to `kanban.cfg` only when `kanban.cfg` is absent, and never reads `config.cfg`. Move each setting into its `kanban.cfg` key by hand; only the PM agent's config reader still reads `<root>/config.cfg`, for its directory keys (see "The home-directory file" above).
+- `PROJECT.cfg` (bash format, uppercase) is not renamed either. A project that has no `project.cfg` still has its `PROJECT.cfg` read in its place.
 
 ### INI format
 
@@ -1503,6 +2652,9 @@ Example with 5 projects and defaults (`min_proj=3, max_proj=8, max_col=34`):
 | `max_tasks_per_wake` | `5` | Tasks processed per agent wake; lower it to `1` when you want one task per wake for traceability |
 | `lock_wait_seconds` | `120` | Seconds a wake retries, with backoff, for a project repo lock another wake chain holds before it defers — only when no other project remains in the batch, and in the end-of-iteration retry pass; while others remain it defers at once. `0` = a single attempt. See "Repo lock and contention" |
 | `lock_starvation_firings` | `3` | Consecutive firings a role may end deferred on repo-lock contention with a BACKLOG task before the wake logs a starvation warning and PM wakes skip discovery; `0` turns the guard off. See "Repo lock and contention" |
+| `idle_full_pass_minutes` | `10` | The longest a firing may skip a project whose inputs have not changed since a clean idle pass; `0` turns the idle stamp and the halt marker off. See "Cron and Wake Cadence", "The `[wake]` keys" |
+| `remote_timeout_seconds` | `30` | Bound, in seconds, on each remote contact the wake's own passes make; `0` = no bound. See "The `[wake]` keys" |
+| `fetch_every_pass` | `false` | `true` fetches on every PM pass; `false` fetches only before a release version is minted. See "The `[wake]` keys" |
 | `stop_on_blocked` | `false` | What a task that ends `BLOCKED` stops. `false`: the batch continues and only its dependants wait — a task whose `## Prerequisites` names it stays `WAITING` while the batch dispatches the next independent task; other projects are never affected. `true` restores the stop-the-batch behaviour: nothing more is dispatched for that project this firing. The upgrade migration rewrites an existing `kanban.cfg` line `stop_on_blocked = true` to `false` and prints the line that reverts it |
 
 **`[paths]` — directory layout:**
@@ -1520,12 +2672,14 @@ Leave the per-project path keys (`requirements_dir`, `priority_dir`, `archive_di
 | `retention_days` | `30` | Days `cleanup.sh` keeps log files and briefs. Task folders are never deleted; see "Cleanup Script" and "Archive — finished work out of the live project" |
 | `trivial_log_bytes` | `1700` | Size below which a wake batch log counts as trivial and is purged once it is older than `trivial_log_hours`; see "Log retention (two-tier model)" |
 | `trivial_log_hours` | `6` | Age in hours a trivial log must pass before it is purged |
+| `task_retention_days` | `7` | Age in days past which Step 2 counts a terminal task folder in its report; no task folder is deleted at any age |
+| `scratch_max_days` | `7` | Age in days past which the temp purge removes agent scratch from a project's temp subtree; `0` keeps it at any age |
 
 An environment variable set in the calling shell wins over each key. An older `kanban.cfg` may carry the log retention as `[paths] cleanup_retention_days`. That spelling is deprecated: `cleanup.sh` reads it only when `[cleanup] retention_days` is absent, and warns about it. Move the value to `[cleanup] retention_days` and delete the `[paths]` line. The full resolution order is "Configuration" under "Cleanup Script".
 
-The template with every key, its inline comment, and its shipped value is `kanban.cfg_example`: at the repository root in a checkout, and beside `kanban.cfg` at the kanban root in an install, where every upgrade refreshes it. The accepted key set and each key's default are declared by the Key Registry in `team/scripts/lib/config_loader.sh`; where the template and the registry disagree, the registry is what the loader applies. [HOW_TO.md](../HOW_TO.md) section 1.9 is the per-key reference.
+The template with every key, its inline comment, and its shipped value is `kanban.cfg_example`: at the repository root in a checkout, and beside `kanban.cfg` at the kanban root in an install, where every upgrade refreshes it. The accepted key set and each key's default are declared by the Key Registry in `team/scripts/lib/config_loader.sh`; where the template and the registry disagree, the registry is what the loader applies. `HOW_TO.md` section 1.9 is the per-key reference.
 
-The `[release]` section also carries the ship posture, `ship_posture` and `ship_posture_confirm_remote`, which a project's own `project.cfg` overrides. Their values, resolution, and the remote-lane guard are in "Ship posture — shipping through a ship-policy stop" above.
+The `[release]` section also carries the ship posture key, `ship_posture`, which a project's own `project.cfg` overrides. Its values, its resolution, and what an unset value does are in "Ship posture — shipping through a ship-policy stop" above. The kanban-wide `scripted_cm` key, which no `project.cfg` overrides, is in "CM by script: `[release] scripted_cm`" below.
 
 ### Model override variables
 
@@ -1534,7 +2688,7 @@ The model a task runs on is resolved from `kanban.cfg` at wake startup, or from 
 Per-agent model overrides live under the per-provider sections `[models.claude]` and `[models.codex]`. The framework resolves the active provider from `[providers] active`, reads the matching `[models.<active_provider>]` section, and exports each role key in it as `PGAI_<ROLE>_MODEL` for the wake script to consume.
 
 As shipped in `kanban.cfg_example` (a fresh install's `kanban.cfg` is a copy;
-an upgrade never rewrites an existing one):
+no upgrade writes the model keys of an existing one):
 
 ```ini
 [models.claude]
@@ -1564,7 +2718,7 @@ currently lists before setting or keeping one; they change over time.
 
 1. **`## Model Override` in the task README** — pins that one task to one model. PM writes the field from a requirements document's `## Model Overrides` hints; see `team/roles/PM.md` "Model overrides".
 2. **`PGAI_<ROLE>_MODEL`**, populated from the active provider's section — the role's own key when it is set, otherwise that section's `default` key.
-3. **The provider CLI's built-in default** — reached only when the role key and the section `default` are both empty. The wake logs a warning naming the role when it takes this path, because at that point nothing in the configuration chose the model.
+3. **The provider CLI's built-in default** — reached only when the role key and the section `default` are both empty. The wake logs a `no model configured` line naming the active provider's `[models.<provider>]` section when it takes this path, because at that point nothing in the configuration chose the model.
 
 Whichever tier wins is the model that performs the work, not merely the one that dispatches it. The wake stamps that value into the task's `status.md` `## Model`, and `artifacts/tokens.json` records which model actually produced the tokens; when the two disagree the wake narrates a warning naming both, so a substitution cannot pass unnoticed.
 
@@ -1578,12 +2732,12 @@ There is no fallback to a flat `[models]` section. A pre-existing flat `[models]
 
 The prohibition is not cosmetic. An explicit model in a subagent definition outranks the model of the session that invoked it, so a wrapper carrying one would quietly beat all three tiers above — including a per-task `## Model Override` — while the configuration, the wake log, and `status.md` all went on reporting the value the operator set. Model selection is a configuration concern; the wrappers stay out of it.
 
-**Editing a wrapper in the repository changes nothing about what runs.** The deployed copies refresh only on an install or upgrade run that explicitly asks for them:
+**Editing a wrapper in the repository changes nothing about what runs.** The deployed copies refresh only on an install or upgrade run that explicitly asks for them, or on `install-agents.sh`, which deploys the installed version's files with no install or upgrade ("Redeploying agent files" under "Provider Switch"):
 
 | Lane | Deployed to | Refreshed by |
 |---|---|---|
-| Claude | `~/.claude/agents/` | `install.sh --add-claude-agents` |
-| Codex | `~/.codex/agents/` | `install.sh --add-codex-agents` |
+| Claude | `~/.claude/agents/` | `install.sh --add-claude-agents`, or `install-agents.sh --provider claude` |
+| Codex | `~/.codex/agents/` | `install.sh --add-codex-agents`, or `install-agents.sh --provider codex` |
 
 Without the flag, the installer writes nothing under that provider's agents directory — no files, no directory creation, no prompts. Pass both flags to refresh both lanes. So after changing a wrapper, or after taking an upgrade whose release changed one, run the install with the flag for every lane you actually use; until you do, the copy already on disk keeps serving every wake. Existing copies are backed up before being overwritten — see "Role-file handling (multi-provider)" under "Defensive install.sh Behavior" below.
 
@@ -1595,7 +2749,7 @@ A project's CODER and WRITER tickets get their test-runner acceptance criteria f
 
 | Key | Default | Effect |
 |-----|---------|--------|
-| `targeted_test_command` | `""` | The command that runs only named test files. `{files}` marks where the files go (at the end when the command has none). Join several runners with `&&`, each with its own `{files}`. When set, each ticket gets the criterion that this command, run on the test files the ticket adds or changes, exits 0, plus a constraint to run only those tests; a plan criterion naming a full run of the runner is rewritten to the targeted run |
+| `targeted_test_command` | `""` | The command that runs only named test files. `{files}` marks where the files go (at the end when the command has none). Join several runners with `&&`, each with its own `{files}`. When set, each ticket gets the criterion that this command, run on the test files the ticket adds or changes, exits 0, plus a constraint to run only those tests; a plan criterion naming a full run of the runner is rewritten to the targeted run. It may also hold `{tests_for_changes}`, which the wake fills at dispatch (below) |
 | `pre_merge_command` | `""` | The whole-tree check a ticket runs once before it merges. When set, each ticket's acceptance criteria end with "`<command>` exits 0 before merging." |
 
 An unset or empty key adds nothing: no criterion, no constraint, no rewrite. The kanban's own project sets both:
@@ -1608,9 +2762,158 @@ pre_merge_command = bash team/scripts/run-unit-tests.sh --pre-merge
 
 An upgrade adds whichever of those two lines is missing, and only to the project whose dev tree is the kanban's own source tree (the migration helpers table in `docs/operator-commands.md`); set the keys by hand for any other project. `project.cfg_example` carries both keys with their inline comments, and "Targeted-test policy" in `team/pm-agent/README.md` states the full rewrite rules.
 
+The same section holds a third key the materializer does not read: `integration_tests` (`off`, `standard` or `full`; default `standard`), the project's integration test level. `run-gated-suites.sh` and the TESTER follow it; `docs/cm-release-reference.md`, "The integration test level in full", describes what each level runs and how it is recorded.
+
+#### `{tests_for_changes}`
+
+Put `{tests_for_changes}` in `targeted_test_command` to have an agent run the tests covering its task's changes first. Adoption is per project and optional; a project whose command does not hold the placeholder sees no change: no resolution, no log line, the prompt as before. For example, for a project whose `tests/` directories hold only files pytest collects (the form `project.cfg_example` and the resolver's `--help` show):
+
+```ini
+[testing]
+targeted_test_command = pytest {tests_for_changes} {files}
+```
+
+**Resolution.** At each CODER and WRITER dispatch, right after the code-graph step, the wake replaces every `{tests_for_changes}` with the list `code-graph.sh impact --tests-only` prints for the task worktree: the test files covering its changes since impact's default base (the merge base with the RC branch, else the main branch), each path relative to the worktree and shell-quoted, joined by spaces. Other roles' dispatches get no line. The resolved command reaches the agent as one line after the graph paragraph (example values):
+
+```
+Targeted test command for this task, with {tests_for_changes} resolved to the 2 test files covering its changes: <command>
+```
+
+The task README and ticket criteria keep the template; nothing is rewritten on disk. `{files}` is left for the agent to fill. The resolution's own graph question is not counted under the task's `codegraph_queries`.
+
+**What the list can hold.** The graph counts every indexed file under a `tests/` directory as a test file, not only test modules, so the list can hold integration tests, fixtures (shell scripts among them) and conftest.py beside unit tests. It is not filtered: the command's runner must accept every such path. A runner that takes only its own test roots refuses the whole run on the first other path and needs the list filtered to its own paths first; `run-unit-tests.sh --files`, which takes only `tests/unit/` and `pgai_agent_kanban/api/tests/`, cannot take it as written.
+
+**Empty list.** When no test covers the changes, nothing has changed, or the graph cannot answer (unavailable, not built, a refused root, or any failure), the placeholder and the blanks before it are removed and the command runs as otherwise written. The prompt line then reads `with {tests_for_changes} removed (no covering tests)`, `(no changes)` or `(graph unavailable)`, and `(the resolution call failed)` when the resolver itself cannot run. A task's first dispatch is on a fresh worktree with no changes, so it always gets the removed form; the list matters on a later dispatch whose feature branch already carries work. The resolution never fails a dispatch.
+
+**Log.** Each such dispatch writes one line to the wake log (example values):
+
+```
+task <TASK-ID>: targeted tests: resolved {tests_for_changes} to 2 covering test files: tests/unit/test_a.py, tests/unit/test_b.py root=<path>
+task <TASK-ID>: targeted tests: removed {tests_for_changes}: no changes (<reason>) root=<path>
+```
+
+A resolved line names the first three files and counts the rest (`and N more`).
+
+## Long commands: waiting inside the prompt cache
+
+`scripts/run-detached.sh` starts a long command — the gated suites, a
+`--pre-merge` run, a long targeted run — detached, and waits on it in calls
+that each return within the wait bound. It is available to every role and every
+project. Its forms, flags, output bounds and exit codes are in
+[operator-commands.md](operator-commands.md), "run-detached.sh".
+
+### Why a wait stays under five minutes
+
+A role agent's prompt cache lives five minutes. A tool call that runs longer
+returns to an expired cache, and the agent's next turn writes its whole context
+to the cache again, at the write price. A call that returns inside the five
+minutes and is followed by another wait only reads the cache, which is far
+cheaper and keeps the cache alive. So a long command is waited on in short
+calls: each `wait` returns as soon as the job ends, or when the wait bound is
+reached — 110 seconds by default.
+
+### The wait bound: `[testing] detached_wait_seconds`
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `detached_wait_seconds` | `110` | Seconds one `run-detached.sh wait` (or `start --wait`) waits when no `--seconds` is given. A whole number from 1 to 3600 |
+
+The bound comes from `--seconds`, then this `kanban.cfg` key, then 110. The key
+is kanban-wide; a `project.cfg` `[testing]` section holds different keys.
+Unlike the other `[testing]` keys, which refuse a bad value, an invalid value
+prints one warning line and uses 110; an absent or blank key uses 110 and
+prints nothing.
+
+The default returns inside the CLI's default 120-second tool timeout, so no
+call needs a tool timeout of its own. **A bound above 110 s needs a tool
+timeout of at least the bound plus 60 s**, and a call that waits five minutes or
+more returns to an expired cache. For a targeted or pre-merge run that may pass
+two minutes, the CODER and WRITER role files give `--seconds 240` with a
+300-second tool timeout: about half the waits the default needs, each still
+inside the five minutes.
+
+The TESTER's certification run can outlast one tool call, so it uses the
+start-and-wait form of `run-gated-suites.sh` with the longest bound (TESTER role
+file, Step 5a), run from the dev tree root:
+
+```bash
+bash team/scripts/run-gated-suites.sh --start --coverage --out-dir "$PGAI_AGENT_KANBAN_TEMP_DIR/tester"
+bash team/scripts/run-gated-suites.sh --wait
+```
+
+Repeat `--wait` until the state line no longer reads `running`. While the run
+goes on, each wait prints the state line and the newest output line and exits
+0; once it has ended, the wait prints the run's last 60 lines and exits with
+the run's exit code, and `unit.exit` and `integration.exit` are in the
+`--out-dir` directory. `--wait --seconds S` sets the bound by the same rule as
+above; `--stop` abandons the run. `run-gated-suites.sh --help`, "Start and
+wait", has the rest; [tester-verification-reference.md](tester-verification-reference.md),
+"Running the gated suites", reads the verdict from the `.exit` files.
+
+### The two documented lines
+
+These lines run the kanban's own long runners, and are the pattern for any
+project's. Run them from the root of the dev tree or task worktree; the command
+runs in the caller's current directory.
+
+```bash
+bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name gated --wait -- bash team/scripts/run-gated-suites.sh
+bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name pre-merge --wait -- bash team/scripts/run-unit-tests.sh --pre-merge
+```
+
+Each is followed by `wait <name>` (`wait gated`, `wait pre-merge`), repeated
+until the state line no longer reads `running`. The final wait prints the
+runner's own closing summary, each line cut at 500 characters:
+
+- `run-gated-suites.sh`: each failed suite's "Last 20 lines" block, the
+  "Integration tests: level …" line and the "Gated suites: … -> exit N"
+  line. The `.exit` and `integration.level` files it writes are the same
+  as from a direct run.
+- `--pre-merge`: its summary block and its `Pre-merge checks PASSED` or
+  `Pre-merge checks FAILED` line.
+
+The job's exit status, on the `finished` state line and as the final wait's
+exit code, is the runner's own.
+
+### The job directory
+
+Each job keeps its files in
+`$PGAI_AGENT_KANBAN_TEMP_DIR/projects/<project>/detached/<task>/<name>/`, where
+`$PGAI_AGENT_KANBAN_TEMP_DIR` is the framework temp root (default
+`/tmp/pgai_kanban_tmp`), `<project>` is `$PGAI_PROJECT_NAME`, and `<task>` is
+`$PGAI_TASK_ID`, or `no-task-<uid>` when that is unset. With no project name
+set, the `projects/<project>/` level is left out.
+
+| File | Holds |
+|------|-------|
+| `command` | the command line, shell-quoted |
+| `pgid` | the job's process group id and its leader's `/proc` start time |
+| `supervisor` | the supervisor's pid and `/proc` start time |
+| `started` | epoch seconds when the job started |
+| `output.log` | the command's stdout and stderr together; the state line names it |
+| `exit` | written when the command ends: its exit status, or 128 plus the signal number |
+| `stopped` | epoch seconds, written by `stop` before it signals the job |
+
+A recorded pid counts as alive only while its `/proc` start time still matches,
+so a reused pid is never taken for the job. A new `start` with the same name
+replaces the directory of a finished, stopped or lost job. The temp purge keeps
+a job directory while its supervisor or job group leader is alive, and removes
+it one day after its `exit` file (with no `exit`, one day after `started`) once
+neither is; see [disk-hygiene.md](disk-hygiene.md), "The temp purge".
+
+### What stops a job
+
+A job keeps the dispatch's `PGAI_AGENT_RUN_ID`, so the end-of-run reap stops
+it when the dispatch ends, normally or killed. A job started outside a dispatch
+(no `PGAI_AGENT_RUN_ID`, as from an operator shell) is stopped by its own
+supervisor once it has run `[wake] max_task_seconds` (default 5400; `0` means
+no deadline): SIGTERM to its group, SIGKILL after 10 s, then anything still
+carrying the job's `PGAI_DETACHED_RUN` value, as `stop` does. `stop` ends a job
+at any time.
+
 ## Cleanup Script
 
-The cleanup script at `scripts/cleanup/cleanup.sh` performs automated housekeeping: it deletes old logs, deletes leftover task-liveness records under `locks/task-liveness/`, rotates debug logs, moves old briefs aside, and purges the framework temp directory. It is designed for cron invocation and requires no LLM involvement.
+The cleanup script at `scripts/cleanup/cleanup.sh` performs automated housekeeping: it deletes old logs, deletes leftover task-liveness records under `locks/task-liveness/`, removes the bookkeeping of projects `projects.cfg` no longer registers, rotates debug logs and deletes aged debug-log archives, moves old briefs aside, purges the framework temp directory, and removes code-graph caches whose checkout is gone. It is designed for cron invocation and requires no LLM involvement.
 
 **It never deletes a task folder.** Finished tasks, bugs, priorities and shipped requirements leave the live project only through the archive, which moves them and can restore them — see "Archive — finished work out of the live project" below.
 
@@ -1626,9 +2929,13 @@ A full run performs these steps in order for one project, except where a step sa
 
 2b. **Delete leftover task-liveness records** — deletes each `locks/task-liveness/<task>.record` whose task folder exists in no registered project's tasks directory, because the task was archived or deleted. A record whose task folder still exists anywhere is kept, and so is one whose agent is still alive or whose record cannot be read. When the project list or any project's tasks directory cannot be resolved, the step logs a warning and deletes nothing. A dry run logs each record it would delete and deletes none. Step 2b is kanban-wide, not per project: in a run over every project the first pass does the work.
 
-4. **Rotate debug logs** — moves each `logs/debug/<agent>.log`, kanban-wide and per project, last written on an earlier UTC day to `logs/debug/archive/<YYYYMMDD>-<agent>.log` beside it, and starts a fresh file.
+2c. **Remove unregistered projects' bookkeeping** — removes the locks, records and stamps under `locks/` that name a project not in `projects.cfg`, and that project's temp subtree once nothing in it changed for a day, but only when the subtree's owner marker, `.kanban-root`, names this kanban root; a subtree another install's marker names, or one with no marker, is kept and reported with one line. A lock another process holds is kept. Kanban-wide, like Step 2b. What it removes and what it never touches are in [disk-hygiene.md](disk-hygiene.md), "Unregistered projects".
+
+4. **Rotate debug logs** — moves each `logs/debug/<agent>.log`, kanban-wide and per project, last written on an earlier UTC day to `logs/debug/archive/<YYYYMMDD>-<agent>.log` beside it, and starts a fresh file. It then deletes the archived debug logs (`logs/*/archive/`, kanban-wide and per project) older than the log retention period, and the kanban-wide `logs/cleanup-*.log` and `logs/purge-*.log` past the same age. A dry run lists each file it would delete; the summary log's `archived_logs_deleted` line gives the count.
 5. **Archive old briefs** — moves brief files in `PGAI_BRIEFS_DIR` older than the log retention period into `PGAI_ARCHIVE_DIR/briefs/` (default `projects/<project>/tasks/archive/briefs/`).
-6. **Purge the framework temp dir** — removes the kanban-owned contents of `PGAI_AGENT_KANBAN_TEMP_DIR`, keeping the root itself and the worktree of every task still `WORKING`. The purge is skipped while any wake lock is held.
+6. **Purge the framework temp dir** — sweeps `PGAI_AGENT_KANBAN_TEMP_DIR` per project and by age. Each registered project's temp subtree is swept unless that project's chain lock is held, which skips that subtree alone; the install-wide entries are swept only when no lock under `locks/` is held. A listed temp name goes once older than its age rule, agent scratch in a project subtree once older than `[cleanup] scratch_max_days`; a `WORKING`, `BLOCKED` or `TESTING` task's worktree, a live detached job, the stop file and unlisted install-wide names stay. One summary line names what was removed and each skip. The rules, the name list and the skip-streak inbox entry are in [disk-hygiene.md](disk-hygiene.md), "The temp purge".
+
+6b. **Remove orphaned code-graph caches** — removes each cache under `projects/<project>/codegraph/roots/` whose recorded root path no longer exists, and logs the count. A cache whose root exists is kept. See "Code graph", "Removing root caches".
 
 Cleanup does not touch requirements. Shipped requirements leave the live project through the archive, which also empties any `projects/<project>/tasks/archive/requirements/` directory left by older installs into `archive/<project>/requirements/` — see "The old in-project requirements archive" below. The briefs archive under `tasks/archive/briefs/` is not part of that move and stays where it is.
 
@@ -1640,13 +2947,14 @@ With no `--project`, and `PGAI_PROJECT_NAME` unset or empty, the script runs onc
 - A failing project does not stop the remaining ones.
 - The exit status is `0` when every pass succeeded, otherwise the exit status of the first pass that failed.
 - With no project registered, the script logs one line saying there is nothing to clean and exits `0`.
-- `--trivial-only` and `--temp-only` repeat per project too. Their purges are framework-wide, so the first pass does the work and later passes find nothing left to remove.
+- `--trivial-only` and `--temp-only` repeat per project too. The trivial-log purge is kanban-wide, so the first pass does the work and later passes find nothing left to remove.
+- The temp purge (Step 6, or `--temp-only`) sweeps every project's subtree and the install-wide entries once per run, in the first pass; later passes log that the sweep already ran.
 
 This is what the bare weekly cron line does. A crontab installed before this behavior shipped carries that bare line and needs no change.
 
 ### Log retention (two-tier model)
 
-Cron-driven wake scripts fire on a stagger across every agent, every minute of every hour. The majority of those firings find no work to do — the agent logs "starting / no pending tasks / done" and exits. These trivial logs are typically under 1700 bytes and lose their diagnostic value within a few hours. Real agent work (subagent transcripts, debug output, error traces) produces logs an order of magnitude larger, and remains useful for days.
+Cron-driven wake scripts fire on a stagger across every agent, every minute of every hour. The majority of those firings find no work to do. A firing whose pre-checks skip every project ("Cron and Wake Cadence") writes only its firing line to the cron log and leaves no batch log; a batch that runs and finds nothing logs "starting / no pending tasks / done" and exits. These trivial logs are typically under 1700 bytes and lose their diagnostic value within a few hours. Real agent work (subagent transcripts, debug output, error traces) produces logs an order of magnitude larger, and remains useful for days.
 
 To avoid drowning substantive logs in trivial chatter — and to keep file-descriptor and inotify pressure bounded — the cleanup script applies two different retention rules:
 
@@ -1657,7 +2965,7 @@ To avoid drowning substantive logs in trivial chatter — and to keep file-descr
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `PGAI_CLEANUP_RETENTION_DAYS` | `30` | Tier-2 retention for substantive logs (Step 1), and the age at which Step 5 moves a brief to the briefs archive. |
+| `PGAI_CLEANUP_RETENTION_DAYS` | `30` | Tier-2 retention for substantive logs (Step 1), the age at which Step 4 deletes an archived debug log, and the age at which Step 5 moves a brief to the briefs archive. |
 | `PGAI_CLEANUP_TASK_RETENTION_DAYS` | `7` | Age past which Step 2 counts a terminal task folder in its report. No task folder is deleted at any age. |
 | `PGAI_CLEANUP_TRIVIAL_LOG_BYTES` | `1700` | Tier-1 size threshold. A log smaller than this is a candidate for aggressive purge. |
 | `PGAI_CLEANUP_TRIVIAL_LOG_HOURS` | `6` | Tier-1 age threshold. A log younger than this is preserved even if small, so the operator can still inspect a freshly-fired agent. |
@@ -1670,7 +2978,7 @@ The defaults are tuned for the observed log-size distribution. Raise `PGAI_CLEAN
 # Trivial-tier sweep only — fast, safe to run on a tight schedule.
 scripts/cleanup/cleanup.sh --trivial-only
 
-# Full sweep — Steps 0, 1, 2, 2b, 4, 5 and 6 (requires each project's release-state.md).
+# Full sweep — Steps 0, 1, 2, 2b, 4, 5, 6 and 6b.
 scripts/cleanup/cleanup.sh
 ```
 
@@ -1683,11 +2991,17 @@ scripts/cleanup/cleanup.sh
 scripts/cleanup/cleanup.sh --temp-only
 ```
 
-`--temp-only` runs the temp-dir purge step and exits. Like `--trivial-only`, it skips the release-state preflight and the archive-directory setup, so it is safe to run on systems without an active RC. Use this for targeted recovery when `/tmp` (or the configured temp dir) needs reclaiming without touching anything else.
+`--temp-only` runs Step 6 alone and exits: the same sweep, with the same decisions, as a full run's Step 6. Like `--trivial-only`, it skips the release-state preflight and the archive-directory setup, so it is safe to run on systems without an active RC. Use this for targeted recovery when `/tmp` (or the configured temp dir) needs reclaiming without touching anything else.
+
+**Preview the first sweep after an upgrade.** On a long-running install the first sweep clears everything aged that earlier runs left, which can be many gigabytes:
+
+```bash
+scripts/cleanup/cleanup.sh --temp-only --dry-run
+```
 
 #### What is never auto-deleted
 
-The trivial purge is scoped narrowly on purpose, and nothing in the script deletes kanban state beyond the leftover task-liveness records Step 2b removes:
+The trivial purge is scoped narrowly on purpose, and nothing in the script deletes kanban state beyond the leftover task-liveness records Step 2b removes and the bookkeeping of projects no longer in `projects.cfg` that Step 2c removes:
 
 - **`actions.log`** — the framework's audit trail. Excluded both by path scope (it lives outside `logs/agents/`) and by an explicit `-not -name actions.log` safety guard in case a future layout change places one inside the swept tree.
 - **Per-task logs in `projects/*/tasks/<TASK-ID>/logs/`** — these are the audit trail of what each task did. No cleanup step reaches them.
@@ -1710,15 +3024,17 @@ Two entries: a fast trivial-only sweep that runs often, and a full sweep that ru
 0 4 * * 0 $HOME/pgai_agent_kanban/scripts/cleanup/cleanup.sh >> $HOME/pgai_agent_kanban/logs/cron-cleanup.log 2>&1
 ```
 
+The daily log cleanup, `scripts/cleanup/cleanup_logs.sh`, also runs the temp purge (`cleanup.sh --temp-only`), so a sweep skipped because a lock was held is tried again the next day; the crontab tier templates install it at 04:30. Seven skipped install-wide sweeps in a row write one operator inbox entry ([disk-hygiene.md](disk-hygiene.md), "The temp purge").
+
 These lines assume the default kanban root, `$HOME/pgai_agent_kanban`. `scripts/install-crontab.sh` installs both from the tier template it selects (`templates/install/crontab-{small,medium,large}.example`) with your actual root substituted: the weekly line active, the trivial-only line commented out so you opt in deliberately. Stagger the start times so the two entries cannot collide on the same minute.
 
 The two-tier model avoids drowning substantive agent logs in trivial chatter while keeping file-descriptor and inotify pressure bounded.
 
 #### logs/debug/ is a write-only sink
 
-**logs/debug/ is a write-only sink.** Agents write diagnostic output to `logs/debug/` but must never read from it. Reading from this directory is not part of any agent's procedure. If an agent finds itself reading `logs/debug/`, it is off-procedure and should stop, backtrack to the last known-good step, and resume from there.
+**logs/debug/ is a write-only sink.** Agents write diagnostic output to their project's `projects/<name>/logs/debug/` (the kanban-wide `logs/debug/` only for a wake that has no project) but must never read from it. Reading from this directory is not part of any agent's procedure. If an agent finds itself reading `logs/debug/`, it is off-procedure and should stop, backtrack to the last known-good step, and resume from there.
 
-Debug logs (under logs/debug/) are write-only sinks for human observability. No agent reads from logs/debug/ during normal operation. Agents must not include log content in their task analysis.
+Debug logs (under each project's `logs/debug/`) are write-only sinks for human observability; the dashboard's debug-logs window streams them. No agent reads from them during normal operation. Agents must not include log content in their task analysis.
 
 ### Running the script
 
@@ -1737,15 +3053,17 @@ The script writes a summary log to `PGAI_LOGS_DIR/cleanup-YYYYMMDD-HHMMSS.log` o
 
 ### Configuration
 
-The cleanup script reads three keys from the `[cleanup]` section of the `kanban.cfg` at the root it runs against, once per run, before the per-project passes start, so every pass uses the same values. Each resolves highest first: the environment variable, the `[cleanup]` key, the default. A blank value reads as absent.
+The cleanup script reads five keys from the `[cleanup]` section of the `kanban.cfg` at the root it runs against, once per run, before the per-project passes start, so every pass uses the same values. Each resolves highest first: the environment variable, the `[cleanup]` key, the default. A blank value reads as absent.
 
 | `[cleanup]` key | Environment variable | Default |
 |---|---|---|
 | `retention_days` | `PGAI_CLEANUP_RETENTION_DAYS` | `30` |
 | `trivial_log_bytes` | `PGAI_CLEANUP_TRIVIAL_LOG_BYTES` | `1700` |
 | `trivial_log_hours` | `PGAI_CLEANUP_TRIVIAL_LOG_HOURS` | `6` |
+| `task_retention_days` | `PGAI_CLEANUP_TASK_RETENTION_DAYS` | `7` |
+| `scratch_max_days` | `PGAI_CLEANUP_SCRATCH_MAX_DAYS` | `7` (`0` keeps agent scratch) |
 
-Log retention has one more tier, between the `[cleanup]` key and the default: the deprecated `[paths] cleanup_retention_days`, used only when `[cleanup] retention_days` is absent or blank. Whenever that line is present and the environment does not set the value, the run prints one warning naming it and the edit that retires it. `PGAI_CLEANUP_TASK_RETENTION_DAYS` has no `kanban.cfg` key; it is set in the environment or left at its default of `7`.
+Log retention has one more tier, between the `[cleanup]` key and the default: the deprecated `[paths] cleanup_retention_days`, used only when `[cleanup] retention_days` is absent or blank. Whenever that line is present and the environment does not set the value, the run prints one warning naming it and the edit that retires it. `[cleanup] task_retention_days` is the `kanban.cfg` key behind `PGAI_CLEANUP_TASK_RETENTION_DAYS`; it resolves like the others, environment first, default `7`.
 
 ## Archive — finished work out of the live project
 
@@ -1858,13 +3176,13 @@ Two example rows, an archive move and the restore of the same bug (placeholders 
 
 ### When it runs
 
-**After every successful release.** The last step of release finalize (Step 16c) archives the released project — that project only — once the tag is cut, the RC branch is gone, and `release-state.md` reads Active RC `none` with the new Last Released. If any of those does not hold, the step archives nothing and says so. See `docs/cm-release-reference.md`, "The post-release archive in full."
+**After every successful release.** The last step of release finalize (Step 16c) archives the released project — that project only — once the tag is cut, the RC branch is gone, and `release-state.md` reads Active RC `none` with a Last Released at or above the released version. If any of those does not hold, the step archives nothing and says so. See `docs/cm-release-reference.md`, "The post-release archive in full."
 
 **Never on a cancelled RC.** `cm/cancel-rc.sh` and `unwind-rc.sh` do not run it.
 
 **Runs under CM's own wake chain.** The archive works under the project's repo lock, the same lock every wake chain holds for its whole run on that project. CM ships from inside its own wake chain, so Step 16c finds the lock already held by that chain. It recognizes the hold as its own and archives under it, without taking or releasing the lock. A release run from a shell outside any wake finds the lock free, takes it, and archives. In a fleet where CM ships autonomously, the post-release step archives after every release.
 
-**Skipped when another writer holds the repo lock.** The skip happens only when the lock is held by a process outside the release's own wake chain. In practice that means the release was run from a shell while a wake chain, an operator's `scripts/archive.sh` run, or a `POST /operations/archive` call held the lock. When it skips, nothing moves: the archive logs `archive.repo_lock_busy` naming the holder, Step 16c prints a WARNING, and the release continues and completes normally. The archive runs again after the next release, or on demand (next section).
+**Skipped when another writer holds the repo lock.** The skip happens whenever the lock's recorded holder pid is not the archive's own process or one of its ancestors. In practice that means the release was run from a shell while a wake chain, an operator's `scripts/archive.sh` run, or a `POST /operations/archive` call held the lock, or the release was started outside its own chain's process tree (through `scripts/run-detached.sh`, for example), which the check cannot tell from another holder. When it skips, nothing moves: the archive logs `archive.repo_lock_busy` naming the holder, Step 16c prints a WARNING, and the release continues and completes normally. The archive runs again after the next release, or on demand (next section).
 
 On-demand runs never treat a wake chain's hold as their own. `scripts/archive.sh` and `POST /operations/archive` skip (exit 3, `archive.repo_lock_busy`) whenever any other process holds the lock, so run them when no wake chain is working the project.
 
@@ -1925,7 +3243,7 @@ These readers look an item up in the archive when its ID is not live. A live ite
 | Reader | What it does with an archived item |
 |---|---|
 | Wake prerequisite gate | Treats an archived prerequisite task as `DONE` (only finished tasks are archived), so a waiting task is still promoted. A lookup fault leaves the prerequisite unsatisfied. |
-| `verify-rc-state.sh` | Counts archived prerequisites as resolved, not as dangling references. |
+| `verify-rc-state.sh` | Counts archived prerequisite tasks as resolved, not as dangling references. Counts each BUG-/PRIORITY- item a requirements bundle lists as resolved when its file is in the live `bugs/` or `priority/` folder or, failing that, in the archive (`<kanban root>/archive/<project>/bugs` or `.../priority`, reported as `[OK] Bundle ref archived`); only an item found in neither is reported as an error. |
 | `show.sh`, `GET /show` | Emits the archived document unchanged; stderr carries `archived: <KEY> is not in the live project; read from the archive: <path>`. |
 | `why.sh --details` | Shows a queue entry's archived state, marked `(archived)`, in the text, report and JSON forms. |
 | `restamp-fixed-in.sh` | Stamps an archived bug in place in the archive; its output line ends in `(archived)`. |
@@ -1987,23 +3305,23 @@ $KANBAN_ROOT/scripts/dashboard/create.sh --kanban-root /path/to/kanban
 $KANBAN_ROOT/scripts/dashboard/create.sh --session my-session
 ```
 
-If a session named `pgai-kanban-dashboard` already exists, the script attaches to it rather than creating a new one.
+If a session named `pgai-kanban-dashboard` already exists, the script attaches to it rather than creating a new one -- provided that session's build finished. A session whose build stopped part-way (or is still running) is not attached to: the script exits 1 naming the `kill.sh --session` and `create.sh` commands that rebuild it. A session another install built is not attached to either: the script exits 1 naming a session name for this install ([dashboard.md](dashboard.md), "Two installs on one host").
 
 ### Window layout
 
-The board's shape is declared once, in `team/config/dashboard_windows.census` — the machine-readable single source of truth the session builder reads and the window documentation is generated from. This page deliberately keeps no second copy of that list. A hand-maintained window table drifts the first time a window is added or renumbered — which is exactly what happened to the four-window table that used to sit here.
+The board's shape is declared once, in `team/config/dashboard_windows.census` — the machine-readable single source of truth the session builder reads and the window documentation is generated from. This page deliberately keeps no second copy of that list. A hand-maintained window table drifts the first time a window is added or renumbered.
 
 The generated window tour, and a paragraph on what each window is for, are in [`dashboard.md`](dashboard.md). Per-pane detail — which script populates each region of each window, and the command that reproduces that region outside tmux — is in `DASHBOARD-PANES.md`, which ships in the repository checkout rather than into an installed root.
 
 Three orientation facts are worth carrying here, because they are the ones an operator needs before reading anything else:
 
-- **Window 0 (`main`) is where the session drops you.** Framework version, clock and HALT state across the top; per-project progress in the middle; a live tail of the agent logs below; a per-project queues column pinned to the right quarter. If you watch one window while a release runs, watch this one.
-- **Window 3 (`attention`) answers "is anything waiting on me?"** A single pane listing tasks sitting in BLOCKED, each with the reason it recorded and its `## Next Recommended Step`. An empty pane is the healthy state.
+- **Window 0 (`main`) is where the session drops you.** Framework version, clock and HALT state across the top; a live tail of the agent logs in the middle; per-project progress below it; a per-project queues column pinned to the right quarter. If you watch one window while a release runs, watch this one.
+- **Window 3 (`attention`) answers "is anything waiting on me?"** A single pane that opens with tasks sitting in BLOCKED, each with the reason it recorded and its `## Next Recommended Step`, followed by transient-error retries, stale WORKING tasks, quarantine alerts, active halts, stale requirements, needs-operator items, open operator-inbox questions, pending approvals and OVERWATCH's latest actions. Headings with nothing under them are the healthy state; [`dashboard.md`](dashboard.md), window 3, lists every block.
 - **Window 1 (`operator`) is the board plus somewhere to type.** The board — BUGS, PRIORITIES, REQUIREMENTS and one AGENTS column of every role's tasks, or window 2's eight columns under `[dashboard] operator_board_agents = split` — with a command-line shell under it, a tall workbench shell on the far right for an assistant CLI or other long-running tool, and window 2's legend bar across the bottom. Both shells have the kanban environment already sourced, and the window opens on the command line. Run `scripts/dashboard/suggested-commands.sh` from the command line for a reminder of the common commands. This is the window to live in when your only terminal is an attach — over ssh, or inside a container.
 
 Navigate with `Ctrl-b` followed by the window number for windows 0 through 9, and `Ctrl-b '` then the number for windows 10 and above.
 
-Every interval-based pane refreshes on a visibility-aware cadence rather than a flat interval: it renders at `PGAI_DASHBOARD_REFRESH_SECONDS` (default 5 seconds) while it is visible — its window is the active one and a client is attached — and renders nothing while hidden, which includes every pane of a detached session. It repaints immediately the moment its window becomes visible again. Log panes pause while hidden and catch up when shown; the status bar is the one surface that keeps refreshing whichever window you are on. See "Refresh cadence" in [`dashboard.md`](dashboard.md) for the full behavior and the named constants that govern it.
+Every interval-based pane refreshes on a visibility-aware cadence rather than a flat interval: it renders at `PGAI_DASHBOARD_REFRESH_SECONDS` (default 5 seconds) while it is visible — its window is the active one and a client is attached — and renders nothing while hidden, which includes every pane of a detached session. It repaints immediately the moment its window becomes visible again. Log panes pause while hidden and catch up when shown; the status bar is the one surface that stays current whichever window you are on (see "The bottom status line" in [`dashboard.md`](dashboard.md)). See "Refresh cadence" in [`dashboard.md`](dashboard.md) for the full behavior and the named constants that govern it.
 
 ### Status bar
 
@@ -2013,8 +3331,8 @@ Every window carries the same two-line tmux status bar. The top line is tmux's o
 2. On a per-project drill window only, that project's version and workflow type.
 3. The PM mode indicator.
 4. One segment per active halt scope — `HALT GLOBAL` for the kanban-root sentinel, or the project's own name for a per-project one, and the draining `HALT-AFTER` form when a soft halt is armed. Every active scope renders; none suppresses another.
-5. `APPROVAL(n)` when human-approval gates are pending, then `BUGS DEFERRED n` when a low-severity bug deferral is in force. Both are omitted when the count is zero.
-6. The date and time, always last.
+5. `APPROVAL(n)` when human-approval gates are pending, omitted when the count is zero, then one `DEFER GLOBAL` / `DEFER <project>` segment per bug deferral in force — GLOBAL first, then projects alphabetically — shown even at `(0 waiting)`. A per-project drill bar shows that project's `BUGS DEFERRED n` segment instead, omitted when `n` is zero.
+6. The date and time, always last. When the session's tmux supports the `T:` format modifier, tmux draws them, so the bar shows the tmux server's local time; otherwise they are the time of the last render.
 
 Glyphs (`📝`, `🛑`, `⚠️`, `✋`, `📅`) are rendered only on a color-capable terminal; under `NO_COLOR` or `TERM=dumb` the same segments render as plain text.
 
@@ -2049,10 +3367,10 @@ Color output is automatically suppressed when `NO_COLOR` is set or `TERM=dumb`.
 
 ```bash
 # Pause every project (no new tasks will be pulled anywhere)
-touch $PGAI_AGENT_KANBAN_ROOT_PATH/HALT
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/halt-global.sh"
 
 # Resume
-rm $PGAI_AGENT_KANBAN_ROOT_PATH/HALT
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unhalt-global.sh"
 ```
 
 The status bar on every window shows the current HALT state.
@@ -2215,35 +3533,40 @@ Installs whose `projects.cfg` predates the redesign — entries with only `name:
 
 ### Refresh loops: `cadence-loop.sh`, not `watch`
 
-Every interval-based pane in `team/scripts/dashboard/create.sh` — including the visibility-pane loops that used to be hand-rolled `bash -c 'while true; do clear; ...; sleep N; done'` — is dispatched through `team/scripts/dashboard/cadence-loop.sh`, not `watch -c -n N -- ...`. Maintainers editing dashboard scripts must preserve this pattern. Do not "simplify" a pane command back to a bare `watch -c` invocation.
+Every interval-based pane in `team/scripts/dashboard/create.sh`, the visibility-pane loops included, is dispatched through `team/scripts/dashboard/cadence-loop.sh` — never `watch -c -n N -- ...` and never a hand-rolled `bash -c 'while true; do clear; ...; sleep N; done'` loop. Maintainers editing dashboard scripts must preserve this pattern. Do not "simplify" a pane command to a bare `watch -c` invocation.
 
 The reason is twofold:
 
 1. **Truecolor.** procps-ng `watch(1)`, even with `-c` / `--color`, only preserves basic 16-color ANSI sequences (`\033[3Xm` and `\033[9Xm`). It silently strips 24-bit truecolor sequences of the form `\033[38;2;R;G;Bm`. The dashboard's per-project tag glyph (`■`) is rendered with truecolor so the operator can configure any hex value in `projects.cfg`'s `display_color` field, including arbitrary brand colors that do not map cleanly to a 16-color palette. Under `watch -c`, those truecolor escapes never reach tmux and every project tag glyph collapses to the default terminal color (white), defeating the visual purpose of the unified visibility window. The basic 8-color status indicators (yellow `running`, green `done`, red `blocked`) keep working under `watch -c`, which is exactly what made the regression hard to spot — status colors render, project colors do not.
-2. **Visibility-aware cadence.** `watch` ticks at one flat interval regardless of whether its pane's window is the one the operator is looking at. `cadence-loop.sh` renders at the configured interval only while its pane is visible — its window is the session's active window and at least one client is attached. A hidden pane, including every pane of a detached session, renders once on arrival and nothing after that: the loop only re-checks visibility (one tmux query, no render) every `PGAI_DASHBOARD_HIDDEN_MULTIPLIER` times its interval, and the activation hook wakes it to render at once when its window becomes visible. Under `--stream`, the log panes' never-returning renderer is paused while hidden and resumed when visible — see "Refresh cadence" in `docs/dashboard.md` for the full behavior. `watch` cannot express any of this.
+2. **Visibility-aware cadence.** `watch` ticks at one flat interval regardless of whether its pane's window is the one the operator is looking at. `cadence-loop.sh` renders only while its pane is visible, and then at most once per configured interval — its window is the session's active window and at least one client is attached. A hidden pane, including every pane of a detached session, renders once on arrival and nothing after that: the loop only re-checks visibility (one tmux query, no render) every `PGAI_DASHBOARD_HIDDEN_MULTIPLIER` times its interval, and the activation hook wakes it to render at once when its window becomes visible. Under `--stream`, the log panes' never-returning renderer is paused while hidden and resumed when visible — see "Refresh cadence" in `docs/dashboard.md` for the full behavior. `watch` cannot express any of this.
 
-`cadence-loop.sh`'s render step (`team/scripts/dashboard/lib/cadence.sh` `dashboard_cadence_render_once`) is the direct descendant of the old hand-rolled visibility-pane loop body: cursor-home, per-line clear-to-end-of-line, clear-below — the same ANSI-preserving flicker-free redraw, now shared by every pane instead of duplicated per visibility column. Pane exit kills the shell running the loop, so there are no orphaned processes. The active-window interval (driven by `PGAI_DASHBOARD_REFRESH_SECONDS`, or a pane-specific fixed value such as the git/metadata windows' 10s) is passed to `cadence-loop.sh --interval`; the hidden re-check multiplier and the stagger-jitter bound are named constants in `team/scripts/lib/dashboard_constants.sh` (`PGAI_DASHBOARD_HIDDEN_MULTIPLIER`, `PGAI_DASHBOARD_JITTER_MAX_SECONDS`), never per-pane magic numbers. This pattern must be used for every interval-based pane, project-colored or not — an in-script `IMPORTANT — why cadence-loop.sh, not watch` comment block at the top of the visibility-pane command definitions calls this out at the point of edit.
+`cadence-loop.sh`'s render step (`team/scripts/dashboard/lib/cadence.sh` `dashboard_cadence_render_once`) captures the renderer's whole output, then paints it in one write: cursor-home, each line followed by clear-to-end-of-line, then clear-below — an ANSI-preserving, flicker-free redraw shared by every pane. The three terminal strings are resolved with `tput` once per loop, never once per printed line. A visible tick renders only when the pane's `--redraw` class says one is due: `change` and `change+slow` panes skip the render, writing nothing, when nothing in their input sets changed (and, for `change+slow`, no slow tick is due), while `periodic` panes render on every tick. A full repaint, the activation signal, a resize and a failed render each force a render; "Refresh cadence" in `docs/dashboard.md` has the classes, input sets, safety nets and failure footer. Under `[dashboard] redraw_on_change = false` every pane renders on every visible tick and is painted line by line as the renderer prints, with one `tput` call per line, and none of the redraw classes or safety nets run. The same switch also restores the previous status bar (re-rendered and set on every interval, its clock in the text) and main-window gathering (each of window 0's header, queues and progress panes gathers its own data). Pane exit kills the shell running the loop, so there are no orphaned processes. The active-window interval (driven by `PGAI_DASHBOARD_REFRESH_SECONDS`, or a pane-specific fixed value such as the git/metadata windows' 10s) is passed to `cadence-loop.sh --interval`; the hidden re-check multiplier and the stagger-jitter bound are named constants in `team/scripts/lib/dashboard_constants.sh` (`PGAI_DASHBOARD_HIDDEN_MULTIPLIER`, `PGAI_DASHBOARD_JITTER_MAX_SECONDS`), never per-pane magic numbers. This pattern must be used for every interval-based pane, project-colored or not — an in-script `IMPORTANT — why cadence-loop.sh, not watch` comment block at the top of the visibility-pane command definitions calls this out at the point of edit.
 
 ### Metadata window
 
 The metadata window (rendered by `team/scripts/dashboard/metadata.sh`) shows kanban-wide state at the top and one block per registered project below it. The kanban-wide section reports the installed version, PM mode, and HALT state. Each per-project block reports:
 
-- `workflow:` — the project's `workflow_type` from `project.cfg [project]`
+- `workflow:` — the project's `workflow_type` from `project.cfg [project]`, or `release` when `project.cfg` has no `workflow_type`
 - `active RC:` — the current release-candidate version from `release-state.md`, or `none`
 - `last released:` — the newest released tag for the project
 - `max minor:` — the `max_minor` ceiling from `project.cfg [versioning]`
 - `max major:` — the `max_major` ceiling from `project.cfg [versioning]`
 - `max patch:` — the `max_patch` ceiling from `project.cfg [versioning]`
+- `code` — a table of code lines, files and graph coverage, one row per language, from the project's code-graph cache
+- `tests` — a table of test lines, test files and test functions, from the same cache
+- `graph` — a table of the graph's state, nodes and edges, files indexed over seen, and the age of the last build or refresh
 
 Each `max ...` line shows the ceiling in effect: the configured number, the default (`21` patch, `13` minor, `0` major) when the key is absent, `none` when the cap is lifted, or `invalid` for a malformed value.
 
 The three `max ...` lines mirror the discovery-time version ceilings documented under [Version Ceilings](#version-ceilings); the metadata window is the at-a-glance view of which ceilings each project currently has. Layout and spacing match across the three lines so a value change is immediately visible.
 
+A project with no code-graph cache prints `size: not built` in place of the `code`, `tests` and `graph` tables. The window only reads the cache; it never builds a graph. The table layouts are in `DASHBOARD-PANES.md`.
+
 ### Dashboard configuration
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `PGAI_DASHBOARD_REFRESH_SECONDS` | 5 | Active-window auto-refresh interval for every interval-based pane; a hidden pane (another window active, or no client attached) renders nothing and only re-checks visibility every `PGAI_DASHBOARD_HIDDEN_MULTIPLIER` times this interval (see `team/scripts/lib/dashboard_constants.sh`) |
+| `PGAI_DASHBOARD_REFRESH_SECONDS` | 5 | Active-window tick for every interval-based pane: a visible pane renders on a tick when its redraw class says one is due (see "Refresh cadence" in `docs/dashboard.md`); a hidden pane (another window active, or no client attached) renders nothing and only re-checks visibility every `PGAI_DASHBOARD_HIDDEN_MULTIPLIER` times this interval (see `team/scripts/lib/dashboard_constants.sh`) |
 | `PGAI_DASHBOARD_SESSION_NAME` | `pgai-kanban-dashboard` | Tmux session name |
 
 Set these in your `env` file or export them before launching the dashboard.
@@ -2272,37 +3595,113 @@ The per-task `tokens.json` files under `projects/<name>/tasks/<task-id>/artifact
 
 ### Per-task `tokens.json` schema (the source of truth)
 
-Each agent invocation writes one `tokens.json` to its task's `artifacts/` directory. The schema is the input the metrics aggregator reads; getting it right is what unblocks every rollup downstream.
+Each task has one `tokens.json` in its `artifacts/` directory. Every provider call the wake makes for the task merges into it, and so does a CM script the wake runs in place of one ("CM by script: `[release] scripted_cm`"): the top-level keys are totals over every call, and the `dispatches` list holds one entry per call. The metrics aggregator and every cost reader read this file.
+
+An example file after one Claude call (values illustrative; the part objects are compacted here, the file itself is indented JSON):
 
 ```json
 {
-  "model": "claude-opus-4-7",
   "provider": "claude",
   "agent": "coder",
   "rc_version": "v0.24.12",
-  "input_tokens": 234,
-  "output_tokens": 1856,
-  "cache_creation_input_tokens": 12567,
-  "cache_read_input_tokens": 87654,
   "invocations": 1,
-  "elapsed_seconds": 245,
-  "timestamp": "2026-05-17T21:08:12Z"
+  "elapsed_seconds": 1260,
+  "timestamp": "2026-05-17T21:08:12Z",
+  "total_cost_usd": 2.4612,
+  "model_usage": {
+    "claude-opus-5-5": {
+      "input_tokens": 322,
+      "output_tokens": 18240,
+      "cache_creation_input_tokens": 98448,
+      "cache_read_input_tokens": 2105400,
+      "cost_usd": 2.4612
+    }
+  },
+  "effort": "high",
+  "dispatches": [
+    {
+      "session_id": "6f1c2a9e-0d4b-4c1e-9a77-3b5e8f210c44",
+      "provider": "claude",
+      "exit_code": 0,
+      "killed": false,
+      "elapsed_seconds": 1260,
+      "cost_source": "cli",
+      "wrapper":      {"turns": 3,  "input": 12,  "output": 40,    "cache_read": 900,     "cache_write_5m": 0, "cache_write_1h": 2048,  "cost_usd": 0.0241},
+      "role_agent":   {"turns": 41, "input": 310, "output": 18200, "cache_read": 2104500, "cache_write_5m": 0, "cache_write_1h": 96400, "cost_usd": 2.4371},
+      "other_agents": {"turns": 0,  "input": 0,   "output": 0,     "cache_read": 0,       "cache_write_5m": 0, "cache_write_1h": 0,     "cost_usd": 0}
+    }
+  ]
 }
 ```
 
+**Totals.** The top-level keys come in one of two shapes, set by what the provider reported:
+
+- **Per-model** — a Claude response with a cost and a per-model split: `total_cost_usd`, and `model_usage`, a map from model ID to its `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `cost_usd`. Each figure is summed over calls.
+- **Flat** — any other response (a Codex call, an older Claude CLI): `model` and the same four token counts at the top level, summed. There is no cost key.
+
+Both shapes carry `provider`, `agent` and `timestamp` (UTC) from the latest call, `rc_version`, `invocations` (the number of calls merged) and `elapsed_seconds` (summed). `effort`, the reasoning effort in force, is present only once a call has supplied one. A file written before `dispatches` existed keeps its totals, and its next merge starts the list.
+
+**`dispatches`.** One entry per provider call, oldest first. Each merge appends one entry and copies the earlier ones unchanged.
+
+| Field | Value |
+|---|---|
+| `session_id` | The call's session id: the `--session-id` a Claude call ran under, or the `thread.started` thread id of a Codex call. `null` when none is known. |
+| `provider` | `claude` or `codex`; `script` for a CM script the wake ran in place of a provider call. |
+| `exit_code` | The provider's exit status; `137` for a call SIGKILL ended; `null` when not known. |
+| `killed` | `true` when a signal ended the call. |
+| `elapsed_seconds` | This call's wall time. |
+| `cost_source` | Where the call's cost came from, one of the four values below. |
+| `wrapper`, `role_agent`, `other_agents` | Each `turns`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h` and `cost_usd`: the session reader's figures for the call ("The session reader", below). A captured Codex call has no reader report: `role_agent` carries the call's `input` (as Codex reports it, cache reads included), `output` and `cache_read` and its `cost_usd` priced from `token_pricing.json` with only `input` less `cache_read` charged at the input rate, `wrapper` and `other_agents` carry zeros, and `turns`, `cache_write_5m` and `cache_write_1h` are `null` in every part; when the table has no row for the model, every `cost_usd` is `null`. Every figure is `null` for any other call without a reader report — a failed or killed call, or a Claude call whose session records are missing. |
+
+`cost_source` takes one of four values:
+
+- `cli` — the cost the CLI's own response reported.
+- `session-record` — the response gave no cost, and the cost is the `cost-state` total in the CLI's session record.
+- `estimated` — priced from `token_pricing.json`: the session record had no `cost-state` line, a failed call's usage carried a cost of its own, or a captured Codex call was priced from its own token counts.
+- `none` — there is no cost for the call.
+
+**`captured` and `reason`.** A failed call — output that did not parse, or a killed call — merges like any other. `captured: false` and `reason` then lead the file and describe only the latest call: the next captured merge drops them, and they never zero a total or remove an entry. When the failed call printed no usage but its session records hold some, the call's tokens and cost are summed from the session reader's report (the whole session under the call's model), and `reason` ends `; usage recovered from the session record`.
+
+**Kills.** A call the watchdog ends with SIGTERM merges through its own capture, with `killed: true`. When SIGKILL left no capture at all, the wake waits a bounded grace period for the provider's process group to exit, then merges one entry for each call in the session ids file ("The session ids file") that no entry names yet: `killed: true`, `exit_code: 137`, the usage from the session records when they exist, otherwise `captured: false` at zero cost.
+
+**How the file is written.** Every merge writes a temp file and renames it into place, so a reader, or a merge interrupted before the rename, sees the previous file whole. An existing file that cannot be read, is not JSON, or is not a JSON object is never overwritten: it is renamed to `tokens.json.unreadable-<n>` (the first free `n` from 1), named in one warning line in the batch log, and the new file holds only the new call.
+
 Two fields carry the record's contract:
 
-**`model` must be the canonical model ID** — `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`, and so on. A shortname alias (`opus`, `sonnet`, `haiku`) in this field makes every downstream tool keyed by canonical ID silently drop the record. The token-capture helper canonicalizes before write and rejects unmapped shortnames with a loud warning. Files that already carry a shortname are tolerated at read time (see "Read-time canonicalization" below), but every new write is expected to be canonical.
+**`model` must be the canonical model ID** — `claude-sonnet-5-5`, `claude-opus-5-5`, `gpt-6.1-sol`, and so on; the per-model shape's `model_usage` keys are the IDs the CLI reports. A shortname alias (`opus`, `sonnet`, `haiku`) in `model` makes every downstream tool keyed by canonical ID silently drop the record. The token-capture helper canonicalizes before write and rejects unmapped shortnames with a loud warning. Files that already carry a shortname are tolerated at read time (see "Read-time canonicalization" below), but every new write is expected to be canonical.
 
 **`rc_version` must be the RC the task belongs to** — `v0.24.12` for any task that ran under the rc/v0.24.12 branch. The aggregator uses this field to attribute tokens to RCs without walking task READMEs. Tasks that have no RC association (rare; usually utility scripts) may omit the field, and the aggregator attributes them to no RC.
 
-The remaining fields (`provider`, `agent`, the four token counts, `invocations`, `elapsed_seconds`, `timestamp`) are recorded as shown in the example above.
+### The session reader
+
+`pgai_agent_kanban.lib.claude_session_usage` reads one Claude CLI session's own records and reports its turns, tokens, cache writes and cost, split into three parts. After every Claude call the wake runs it for the call's session id, and its parts fill that call's `dispatches` entry. Its command line is in [operator-commands.md](operator-commands.md), "claude_session_usage".
+
+**What it reads.** The CLI keeps a transcript of every session under `$CLAUDE_CONFIG_DIR/projects`, default `$HOME/.claude/projects`:
+
+```text
+projects/<project dir>/<session id>.jsonl                      the wrapper
+projects/<project dir>/<session id>/subagents/agent-*.jsonl    each subagent, beside an agent-*.meta.json
+```
+
+- `wrapper` — the session's own record.
+- `role_agent` — every subagent record whose `.meta.json` `agentType` is the dispatched role, in any case. A wrapper restart gives more than one.
+- `other_agents` — every other subagent record: helpers of another type, or a record with no readable `.meta.json`.
+
+**Per-part figures.** Each part reports `turns`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h` and `cost_usd`:
+
+- `turns` counts distinct message ids. The lines of one turn share an id and count once, and an id seen in more than one record counts once, in the first part read: `role_agent`, then `other_agents`, then `wrapper`.
+- `cache_write_5m` and `cache_write_1h` are `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`. A line without `cache_creation` counts all its cache writes as five-minute writes.
+- `cost_usd` is always priced from `token_pricing.json` by each turn's model, never taken from a session-wide total. Five-minute writes use `cache_creation_per_1m`, one-hour writes `cache_creation_1h_per_1m`; a model without the one-hour price is charged 1.6 times its five-minute price. A model the table does not list is priced at 0 and named in `unpriced_models`.
+
+**The total.** `total` sums the parts' turns and tokens. Its `cost_usd` is the `totalCostUSD` of the wrapper's last `cost-state` line, with `cost_source` `cli`; without one it is the priced sum of the parts, with `cost_source` `estimated`. `priced_cost_usd` always carries the priced sum. When a `dispatches` entry takes its cost from the reader, a `cli` total is recorded there as `session-record`.
+
+**Limits.** With no records for the session id it prints one line on stderr and exits 1. The record layout is the CLI's own, not a contract: a missing field reads as zero and an unreadable line is skipped. It reads Claude records only.
 
 ### Per-RC JSON rollup
 
 Written by `team/scripts/lib/metrics_aggregator.py` on RC close (invoked from `team/scripts/cm/release.sh` Step 15a) and on demand by `metrics-report.sh` when a requested file is missing. Path: `projects/<name>/metrics/rc/<version>.json`. The wake driver's finalize stage recomputes the rollup once more (`team/scripts/lib/metrics_rollup_refresh.sh`) whenever a task attributed to that RC writes its `tokens.json` after the rollup already exists — the CM release task that shipped the RC is the standing case, since its own usage is captured only after its session ends — so a shipped RC's rollup counts every task that worked it, that task's tokens and wall time included. The refresh is the same deterministic recompute as the original write; it never rewrites `history.csv`, whose row keeps the figures from RC close, and it never revisits rollups written before a task's `tokens.json` landed under the pre-refresh wake driver.
 
-The rollup carries identity (`rc`, `project`, `workflow_type`), lifecycle (`opened_at`, `closed_at`, `wall_time_minutes`, `outcome`), task counts (`tasks.total`, `tasks.by_agent`), and the full token breakdown:
+The rollup carries identity (`rc`, `project`, `workflow_type`), lifecycle (`opened_at`, `closed_at`, `wall_time_minutes`, `outcome`), task counts (`tasks.total`, `tasks.by_agent`), the full token breakdown and, when the RC's tasks counted at least one code-graph query, a `codegraph_queries` block:
 
 ```json
 {
@@ -2319,7 +3718,7 @@ The rollup carries identity (`rc`, `project`, `workflow_type`), lifecycle (`open
   },
   "tokens": {
     "total":    { "input": ..., "output": ..., "cache_read": ..., "cache_write": ..., "invocations": ... },
-    "by_model": { "claude-opus-4-7": { ... }, "claude-haiku-4-5-20251001": { ... } },
+    "by_model": { "claude-opus-5-5": { ... }, "claude-sonnet-5-5": { ... } },
     "by_agent": { "coder": { ... }, "tester": { ... }, ... }
   },
   "wall": {
@@ -2327,9 +3726,15 @@ The rollup carries identity (`rc`, `project`, `workflow_type`), lifecycle (`open
   },
   "bugs_filed_during_verification": [],
   "operator_interventions": [],
-  "input_files": {}
+  "input_files": {},
+  "codegraph_queries": {
+    "total": 5,
+    "by_subcommand": { "search": 0, "where": 2, "callers": 1, "callees": 0, "file": 1, "tests-for": 0, "impact": 0, "map": 0, "pack": 0, "docs-for": 0, "status": 0, "extractors": 0, "refresh": 1, "rebuild": 0 }
+  }
 }
 ```
+
+`codegraph_queries` sums the code-graph verb runs each task of the RC counted in its `artifacts/codegraph_queries.json`: `total` is every run and `by_subcommand` names all fourteen subcommands: `search`, `where`, `callers`, `callees`, `file`, `tests-for`, `impact`, `map`, `pack`, `docs-for`, `status`, `extractors`, `refresh` and `rebuild`. The key is present only when the RC's tasks counted at least one code-graph query; an RC with none carries no `codegraph_queries` key. The per-day rollup does not carry it.
 
 `wall.by_agent` carries each agent's own wall-clock time, summed from that agent's tasks' `elapsed_seconds` (in the per-task `tokens.json` schema above), alongside a `task_count` of how many of that agent's tasks in this RC actually carried a usable value. It exists because `wall_time_minutes` above is a single RC-level figure every agent shares, which cannot answer "how long does coder's own work typically take" per agent. A task whose `tokens.json` omits `elapsed_seconds`, or carries a non-numeric one, is left out of both the sum and the count rather than folded in as a zero. Downstream averaging divides `seconds` by `task_count` itself; the rollup only carries the raw per-agent sums. Absent from a rollup written before this field existed, `wall.by_agent` reads as a missing key to older readers, which they must treat as "no per-agent wall data available," exactly like any other rollup lacking the field.
 
@@ -2337,20 +3742,23 @@ Aggregation is fully deterministic and idempotent. Running `aggregate_rc()` twic
 
 ### Per-day JSON rollup
 
-Written lazily on demand: `metrics-report.sh --day 2026-05-18` invokes `aggregate_day()` if the file is missing. Path: `projects/<name>/metrics/day/<YYYY-MM-DD>.json`.
+Written lazily on demand: `metrics-report.sh --day 2026-05-18` invokes `aggregate_day()` if the file is missing, older than the newest task `tokens.json` timestamped on that day, or still counts a task whose `tokens.json` has since been re-stamped onto another day. Path: `projects/<name>/metrics/day/<YYYY-MM-DD>.json`.
 
-A per-day rollup sums every per-task `tokens.json` whose timestamp falls within that UTC calendar day, regardless of which RC each task belongs to. It also records which RCs contributed (`rcs_included`):
+A per-day rollup sums every per-task `tokens.json` whose timestamp falls within that UTC calendar day, regardless of which RC each task belongs to. It also records which RCs contributed (`rcs_included`), which RCs shipped that day (`rcs_shipped`: a `release-state/<v>.json` reading `"outcome": "shipped"` with its `closed_at` on the day), and the day's summed task wall time (`wall`: the tasks' `elapsed_seconds` and how many carried one):
 
 ```json
 {
   "date": "2026-05-18",
   "project": "pgai-agent-kanban",
   "rcs_included": ["v0.24.11", "v0.24.12"],
+  "rcs_shipped": ["v0.24.11"],
+  "tasks": { "total": ..., "by_agent": { ... } },
   "tokens": {
     "total":    { "input": ..., "output": ..., "cache_read": ..., "cache_write": ..., "invocations": ... },
     "by_model": { ... },
     "by_agent": { ... }
-  }
+  },
+  "wall": { "seconds": ..., "task_count": ... }
 }
 ```
 
@@ -2380,7 +3788,7 @@ Concurrent RC closes are serialized with an exclusive `fcntl` advisory lock on `
 
 Legacy `tokens.json` files may carry the shortname `model` field (`opus`, `sonnet`, `haiku`) and have no `rc_version`. The aggregator handles both gracefully without rewriting any source file:
 
-- Shortnames are mapped at read time: `opus` -> `claude-opus-4-7`, `sonnet` -> `claude-sonnet-4-6`, `haiku` -> `claude-haiku-4-5-20251001`. Any other unrecognized model string is left as-is with a single stderr warning.
+- Shortnames are mapped at read time: `opus` -> `claude-opus-4-8`, `sonnet` -> `claude-sonnet-4-6`, `haiku` -> `claude-haiku-4-5-20251001`. Each target is the model a recorded shortname stood for, not the current default, and does not follow `[models.<provider>] default`. Any other unrecognized model string is left as-is with a single stderr warning.
 - Missing `rc_version` is resolved by reading `## Release Version` from the task's `README.md`; tasks without that field are excluded from per-RC rollups but still contribute to per-day rollups.
 
 The source files are not modified by the aggregator. Historical fidelity is preserved; canonicalization happens in memory at aggregation time. Current writes are expected to be canonical at the source, so the read-time map is a compatibility shim.
@@ -2393,7 +3801,7 @@ Path: `projects/<name>/metrics/blocked-intervals.jsonl`. This file is the one re
 |---|---|---|
 | `version` | `vX.Y.Z` or `no-rc` | The project's Active RC when the block was raised. `no-rc` is used between releases and is never counted toward an RC's blocked minutes. |
 | `kind` | `block-start`, `block-end`, `block-escalate` | Opens a block or closes it. `block-escalate` marks an open block as one a human must clear, without closing it. |
-| `source` | `task:<TASK-ID>`, `halt:project`, `halt:global` | What blocked. A start and its end pair on `version` and `source`. |
+| `source` | `task:<TASK-ID>`, `halt:project`, `halt:global` | What blocked. A start and its end pair on `version` and `source`. A chain-role `wake-batch.sh` firing that meets the global HALT exits before any batch starts and writes no `halt:global` record; a provider wake script run directly still writes one. |
 | `timestamp` | ISO-8601 | When the event happened. |
 | `class` | `human`, `any` | On a start or an escalate, the block's class. On an end, who resolved it: `human` when a human had to. |
 | `cause` | `chain`, `operator` | Who raised the block. `operator` blocks count toward blocked minutes and are left out of the streaks. |
@@ -2425,7 +3833,7 @@ Top level: `schema_version` (`1`), `project`, `computed_at`, `first_record_at` (
 | `since` | The last block's resolution time. `first_record_at` when there is no block on record. `null` while open. |
 | `last_block` | That block: `time`, `rc`, `task`, `source`, `reason_code`, `class`, `cause`, `escalated`, and `resolution` (`time`, `class`, `reason_code`; `null` while open). `null` when there is no block on record. |
 
-Operator-caused blocks are left out of both streaks. An RC counts as shipped when its `metrics/rc/<version>.json` has `"outcome": "shipped"` (in any letter case) and a `closed_at`. Clean's `rcs` and `hours` are each capped at Hands-off's.
+Operator-caused blocks, and the HALT an OVERWATCH repair holds while it runs (reason code `overwatch_repair`), are left out of both streaks. An RC counts as shipped when its `metrics/rc/<version>.json` has `"outcome": "shipped"` (in any letter case) and a `closed_at`. Clean's `rcs` and `hours` are each capped at Hands-off's.
 
 ### `metrics-report.sh` CLI
 
@@ -2434,7 +3842,7 @@ Operator-caused blocks are left out of both streaks. An RC counts as shipped whe
 | Flag | Argument | Purpose |
 |---|---|---|
 | `--rc` | `vX.Y.Z` | Emit the per-RC rollup JSON. Triggers on-demand aggregation if the file is missing. |
-| `--day` | `YYYY-MM-DD` | Emit the per-day rollup JSON. Triggers on-demand aggregation if the file is missing. |
+| `--day` | `YYYY-MM-DD` | Emit the per-day rollup JSON. Triggers on-demand aggregation if the file is missing or older than the newest `tokens.json` timestamped on that day. |
 | `--csv` | (none) | Emit the full contents of `history.csv`. Combine with `--project` to filter. |
 | `--format` | `jsonl` \| `json` | `jsonl`: emit one JSON object per line (JSON Lines). Without `--rc` or `--day`, streams every per-RC rollup found, sorted by version. `json`, with `--reliability` only: print the project's `reliability.json` as stored. It needs `--project` (or `PGAI_PROJECT_NAME`) and exits 2 when the file is missing or unreadable. |
 | `--tail` | (none) | Live-tail `history.csv` via `tail -f`. Streams each new row as `team/scripts/cm/release.sh` appends it. Stop with Ctrl-C. |
@@ -2516,11 +3924,11 @@ Exit codes: 0 when the sidecar is written or applied. 2 when the run is refused 
 
 ### The `rc-metrics` dashboard window
 
-The left pane of the kanban dashboard's window 7 (`rc-metrics`) renders a live operator view of the same data, refreshed on the standard dashboard interval while its window is active (visibility-aware — see "Refresh cadence" in `docs/dashboard.md`). It runs `team/scripts/dashboard/metrics.sh` under `cadence-loop.sh` so truecolor is preserved.
+The left pane of the kanban dashboard's window 7 (`rc-metrics`) renders a live operator view of the same data, rendered when its data changes and at least every `slow_refresh_seconds` while its window is active (visibility-aware — see "Refresh cadence" in `docs/dashboard.md`). It runs `team/scripts/dashboard/metrics.sh` under `cadence-loop.sh` so truecolor is preserved.
 
 The pane shows three stacked blocks:
 
-- **Today** — per-project summary for the current UTC day: RCs shipped, wall time, total tokens with cache-hit percentage, task count. Sourced from `metrics/day/<today>.json` per project.
+- **Today** — per-project summary for the current UTC day: RCs shipped that day, RCs touched (the RCs the day's tasks belong to), the day's summed task wall time (`(unknown)` when no task carried a duration), total tokens with cache-hit percentage, task count. Computed on each render from the project's per-task `tokens.json` files by `metrics_aggregator.py --day <today> --print`, the same figures as the per-day rollup; the pane writes no file.
 - **Current RC** — per-project open-RC progress: tasks done / total, elapsed wall time, tokens so far. Sourced from `metrics/rc/<active>.json` per project plus the project's `release-state.md` for active-RC discovery.
 - **Reliability** — two lines per project. **Hands-off** gives the releases shipped and the hours elapsed, to the time the pane renders, since the last block a human had to clear. **Clean** gives the same since the last block of any kind, including the ones the system cleared itself, so it is never longer than Hands-off. A block is a task going `BLOCKED` or `Needs Human`, a per-task timeout kill, or a HALT the chain raised. An operator-raised HALT is not a block. Sourced from `metrics/reliability.json` per project. "Reliability (left pane)" in [dashboard.md](dashboard.md) has the line format and the full rules, and `metrics-report.sh --reliability` prints the same lines.
 
@@ -2549,19 +3957,21 @@ These are all reasonable future work, and the schemas above are designed to supp
 
 ## Tracking Token Costs
 
-The kanban captures token usage on every `claude -p` invocation, rolls those counts up per RC and per day, and translates them into dollar estimates with `cost-report.sh`. The output is the operator's source of truth for what the kanban actually costs to run and which provider arrangement makes sense going forward.
+The kanban captures token usage on every provider call the wake makes, Claude or Codex, rolls those counts up per RC and per day, and translates them into dollar estimates with `cost-report.sh`. The output is the operator's source of truth for what the kanban actually costs to run and which provider arrangement makes sense going forward.
 
 ### What is captured
 
 Three layers of data accumulate as the kanban runs:
 
-**Per-task — `projects/<name>/tasks/<task-id>/artifacts/tokens.json`.** Written after each agent invocation. One file per task; multiple `claude -p` calls inside the same task are summed into the single file. Fields include `model`, `provider`, `agent`, `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `invocations`, `elapsed_seconds`, and `timestamp`. This is the raw datum every roll-up derives from.
+**Per-task — `projects/<name>/tasks/<task-id>/artifacts/tokens.json`.** Written after each provider call. One file per task, whose totals sum every call of the task: `total_cost_usd` and the per-model `model_usage` counts, or, in the flat shape, the four token counts under one `model`. A task whose calls ran on both providers is kept in the per-model shape: each flat call's counts become a `model_usage` entry priced from the token table, so the totals still sum every call. It also carries `provider`, `agent`, `rc_version`, `invocations`, `elapsed_seconds` and `timestamp`. The `dispatches` list keeps one entry per call: its session id, exit code, kill flag, `cost_source`, and turns, tokens, cache writes and cost for the wrapper, the role agent and other subagents. "Per-task `tokens.json` schema" above has every field. This is the raw datum every roll-up derives from.
 
 **Per-RC — `projects/<name>/usage/rc/<version>-tokens.json`.** Written by the aggregator (invoked from `team/scripts/cm/release.sh` at ship time, or on demand). Contains a `version`, a `shipped_at` timestamp, a `tasks` array (one entry per task that contributed to the RC, with agent, token counts, and `cost_usd`), and a `totals` block aggregating the whole RC.
 
-**Per-day — `projects/<name>/usage/daily/YYYY-MM-DD.json`.** Written end-of-day or on demand. Contains `date`, `project`, an `rcs_shipped` list, a `totals` block, and a `by_agent` breakdown.
+**Per-day — `projects/<name>/usage/daily/YYYY-MM-DD.json`.** Written end-of-day or on demand. Contains `date`, `project`, an `rcs_shipped` list, a `task_ids` list naming every task it counts, a `totals` block, and a `by_agent` breakdown.
 
-If a roll-up file is missing when a report is requested, `cost-report.sh` invokes `team/pm-agent/aggregate_tokens.py` to build it from the per-task files, then proceeds with the report.
+If a roll-up file the report's scope needs is missing, older than the newest per-task `tokens.json` it is built from, or still counts a task whose record has since moved to another UTC day or release, `cost-report.sh` invokes `team/pm-agent/aggregate_tokens.py` to rebuild it from the per-task files, then proceeds with the report. A rebuilt per-RC roll-up keeps its first `shipped_at`, and the wake's finalize stage refreshes it whenever a task of that RC lands its `tokens.json` after it was written, exactly as it refreshes the metrics rollup.
+
+**A saved roll-up is never rebuilt into less than it holds.** A task it counts whose folder has since been purged is carried into a rebuild from the roll-up's own per-task figures (an RC roll-up's `tasks` entries, a day roll-up's `task_figures`), while every other task is recomputed. One that counts such a task without holding its figures, or that names no tasks and has no `tokens.json` in its scope now, is read as saved, so the retention purge never zeroes a past day or RC. When such a roll-up would otherwise have been rebuilt, `cost-report.sh` prints one `NOTE:` line on stderr naming it and why. The metrics day roll-ups follow the same rule.
 
 ### Cache token economics
 
@@ -2571,24 +3981,24 @@ Anthropic bills four distinct token categories on every Claude API call. Cost da
 
 | Category | tokens.json field | Rate relative to input | Why it exists |
 |---|---|---|---|
-| Input (new) | `input_tokens` | 1.00x (base rate) | Fresh prompt content the model has not seen this session. |
-| Cache writes | `cache_creation_input_tokens` | 1.25x | Tokens added to the prompt cache this turn, so future turns can read them cheaply. |
-| Cache reads | `cache_read_input_tokens` | 0.10x | Tokens served from a previously written cache entry. |
+| Input (new) | `input_tokens` (Claude) | 1.00x (base rate) | Fresh prompt content the model has not seen this session. |
+| Cache writes | `cache_creation_input_tokens` | 1.25x (five-minute writes), 2x (one-hour writes) | Tokens added to the prompt cache this turn, so future turns can read them cheaply. |
+| Cache reads | `cache_read_input_tokens` | 0.10x or less (0.05x for `claude-opus-5-5` and `claude-sonnet-5-5`) | Tokens served from a previously written cache entry. |
 | Output | `output_tokens` | 5.00x (varies by model) | Tokens the model generated. |
 
-The exact dollar amounts live in the kanban's `token_pricing.json` (`scripts/lib/` under the kanban root on an installed kanban, `team/scripts/lib/` in a source checkout) under `providers.<provider>.models.<model>.{input,output,cache_creation,cache_read}_per_1m`. Do not memorize numbers from this document — they will drift. The ratios above are stable (they are how Anthropic structures the pricing) but the absolute rates are not.
+The exact dollar amounts live in the kanban's `token_pricing.json` (`scripts/lib/` under the kanban root on an installed kanban, `team/scripts/lib/` in a source checkout) under `providers.<provider>.models.<model>`: `input_per_1m`, `output_per_1m`, `cache_read_per_1m`, `cache_creation_per_1m` (five-minute cache writes) and `cache_creation_1h_per_1m` (one-hour cache writes; a model without it is priced at 1.6 times `cache_creation_per_1m`). Do not memorize numbers from this document — they will drift. The ratios above are how Anthropic structures the pricing; the cache-read ratio varies by model, and the absolute rates change over time.
 
 **Why cache reads dominate this framework's input volume.** The kanban runs each agent task as a fresh `claude -p` invocation. There is no persistent agent process holding context between tasks; every task pays to load the governance stack (DIRECTIVES, OVERVIEW, SOP, role file, project README, task README, task status) from scratch.
 
-That sounds expensive. It is not, because Anthropic's prompt cache absorbs almost all of it. The governance stack is large and stable; once cached, it returns as `cache_read_input_tokens` at 10% of the normal input rate on subsequent invocations within the cache window. Only the small per-task delta — the actual user prompt, the changed task state — shows up as `input_tokens` at the full rate.
+That sounds expensive. It is not, because Anthropic's prompt cache absorbs almost all of it. The governance stack is large and stable; once cached, it returns as `cache_read_input_tokens` at a tenth of the normal input rate or less on subsequent invocations within the cache window. Only the small per-task delta — the actual user prompt, the changed task state — shows up as `input_tokens` at the full rate.
 
-The net effect is that `cache_read_input_tokens` typically accounts for the large majority of input *volume* across a busy day, but represents only a small fraction of input *cost* because of the 0.10x multiplier. A report that summed only `input_tokens` would under-report real input volume by one to two orders of magnitude. The corrected report shows all four categories with their token counts and per-category dollar costs, so the cache economics are visible rather than buried.
+The net effect is that `cache_read_input_tokens` typically accounts for the large majority of input *volume* across a busy day, but represents only a small fraction of input *cost* because of the cache-read multiplier. A report that summed only `input_tokens` would under-report real input volume by one to two orders of magnitude. The report shows all four categories with their token counts, so the cache economics are visible rather than buried.
 
 **Worked example — a single CODER invocation.** A representative `tokens.json` record from a CODER task:
 
 ```json
 {
-  "model": "opus",
+  "model": "claude-opus-5-5",
   "provider": "claude",
   "agent": "coder",
   "input_tokens": 7,
@@ -2603,18 +4013,18 @@ The net effect is that `cache_read_input_tokens` typically accounts for the larg
 
 Total input *volume* is `7 + 11,603 + 44,108 = 55,718` tokens. Only 7 of those (0.01%) are paid at the full input rate. Cache reads alone are 79% of input volume. This is the typical shape of a CODER invocation in this framework: a small delta against a large cached prefix.
 
-The cost decomposition (using the current `token_pricing.json` rates for `claude-opus-4-7` at the time of writing — verify against the live file before quoting numbers in any decision document) shows the trade-off clearly:
+The cost decomposition (using the `token_pricing.json` rates for `claude-opus-5-5` — verify against the live file before quoting numbers in any decision document) shows the trade-off clearly:
 
 - `7 input × input_per_1m / 1M` — negligible
 - `11,603 cache writes × cache_creation_per_1m / 1M` — the largest single line
 - `44,108 cache reads × cache_read_per_1m / 1M` — material but small
 - `1,200 output × output_per_1m / 1M` — the second-largest line
 
-Across this one invocation, cache *creation* costs more than cache reads — the 1.25x multiplier on the writes outweighs the volume of reads at the 0.10x rate. The arithmetic flips across many invocations that reuse the same cached prefix: write once at 1.25x, read many times at 0.10x, and the read side wins the running total.
+Across this one invocation, cache *creation* costs more than cache reads — the 1.25x multiplier on the writes (a flat record's writes are priced as five-minute writes) outweighs the volume of reads at the 0.05x rate. The arithmetic flips across many invocations that reuse the same cached prefix: write once at 1.25x, read many times at 0.05x, and the read side wins the running total.
 
 That asymmetry is the whole point of the prompt cache. The kanban's task-per-invocation model takes the cache write hit on the first task that loads a given context, then amortizes it across every subsequent task that reads the same prefix back. Day-scope and month-scope cost reports show the amortized picture; single-task or single-invocation analysis shows the per-call picture.
 
-Compare against what this would cost without caching: `55,718 × input_per_1m / 1M`. Real-world numbers will vary with the live rate sheet, but the savings is typically in the 60-70% range for a single invocation and grows from there as the same cached prefix is read by additional tasks in the same cache window.
+Compare against what this would cost without caching: `55,718 × input_per_1m / 1M`. The difference depends on the live rate sheet and on how many tasks read the same cached prefix inside one cache window; work it out from `token_pricing.json` rather than assuming a figure.
 
 ### Running cost-report.sh
 
@@ -2670,7 +4080,7 @@ The script exits 0 on success (warnings on stderr are fine) and 1 on usage or co
 
 The human-readable report is organized as a header, then a sequence of blocks. The blocks are stable; absent data hides a block rather than re-shuffling layout. Read it from top to bottom: each block narrows from raw activity to per-dimension breakdowns to the decision data.
 
-A canonical month-scope report looks like this:
+A month-scope report on the Claude provider looks like this:
 
 ```
 === Token Usage: May 2026 — pgai-agent-kanban ===
@@ -2679,10 +4089,10 @@ RCs shipped:        7
 Total invocations:  342
 
 Token totals:
-  Input (new):              4,128 tokens    $0.06
-  Cache writes:         1,256,400 tokens    $23.56
-  Cache reads:          9,884,200 tokens    $14.83
-  Output:                  487,910 tokens   $36.59
+  Input (new):                        4,128 tokens
+  Cache writes:                   1,256,400 tokens
+  Cache reads:                    9,884,200 tokens
+  Output:                           487,910 tokens
 
 By agent (cost share):
   CODER   $42.18 (56%)  — 14 invocations/day avg
@@ -2690,11 +4100,11 @@ By agent (cost share):
   ...
 
 By model:
-  claude-opus-4-7              $75.04 (100%)
+  claude-sonnet-5-5            $75.04 (100%)
 
 Total cost:         $75.04
 Daily average:      $6.25
-Projected monthly:  $187.62 (extrapolated from observed days)
+Projected monthly:  $187.60 (extrapolated from observed days)
 
 Subscription comparison:
   Anthropic Pro programmatic credit ($20.00):   $168 short
@@ -2704,30 +4114,58 @@ Subscription comparison:
 
 Read it in this order:
 
+**Price-table warning block.** When any cost in scope was computed from `token_pricing.json`, or a record named a model the table has no rates for, the report opens with this block above the header:
+
+```
+*** WARNING: some or all costs in this report were computed from the price table
+*** <kanban root>/scripts/lib/token_pricing.json -- keep its per-model rates current.
+*** No price in that table for: <model>, <model> -- counted at $0.00.
+```
+
+The second line names the table file. The third appears only when some record's model has no entry in the table: each such model is listed, and its records are counted at $0.00. Add the missing entry, re-run, and the cost appears ("Keeping token_pricing.json fresh" below). A report built only from records that carry their own cost has no warning block.
+
 **Header line.** `=== Token Usage: <scope> — <project> ===`. The scope label is whatever you asked for: `May 2026` for `--month`, `Day 2026-05-16` for `--day`, `RC v0.23.22` for `--rc`. The project name comes from `--project` or the default.
 
-**Activity context.** Three lines orient you to how much work this scope represents:
+**Activity context.** Three lines orient you to how much work this scope represents, and a fourth when it counted code-graph queries:
 
 - `Days with activity: N / M` — number of distinct days that produced any token usage, against the days elapsed in the scope. A 12-of-16 ratio means four days were quiet (no agent runs). Only shown for month scope.
 - `RCs shipped: N` — distinct RC versions that closed during the scope. For day scope this becomes `RCs on this day: N`. For RC scope it becomes `RC: vX.Y.Z`.
-- `Total invocations: N` — sum of `invocations` across every `tokens.json` in scope. One invocation is one `claude -p` call. A single task may produce multiple invocations if the agent restarted.
+- `Total invocations: N` — sum of `invocations` across every `tokens.json` in scope. One invocation is one provider call. A single task may produce multiple invocations if the agent restarted.
+- `codegraph_queries: N` — code-graph verb runs made inside the scope's tasks. Shown only when N is above zero; `--csv` never carries it.
 
-**Token totals (the four-category block).** This is the cache-aware breakdown described in the previous subsection. Each line shows a category, its token count, and its dollar cost:
+**Token totals (the four-category block).** This is the cache-aware breakdown described in the previous subsection. Each line shows a category and its token count:
 
-- `Input (new):` — fresh `input_tokens`. Usually tiny in this framework. Multiplied by `input_per_1m`.
-- `Cache writes:` — `cache_creation_input_tokens`. Multiplied by `cache_creation_per_1m` (1.25x input).
-- `Cache reads:` — `cache_read_input_tokens`. Multiplied by `cache_read_per_1m` (0.10x input).
-- `Output:` — `output_tokens`. Multiplied by `output_per_1m`.
+- `Input (new):` — input tokens not served from cache, for every provider. A
+  Claude record's `input_tokens` already excludes cache reads and is counted
+  as it is; a Codex record's `input_tokens` includes them, so its count here
+  is `input_tokens` less `cache_read_input_tokens`. The task's `tokens.json`
+  keeps the provider's own figure; the roll-ups, this report, the dashboard's
+  cost and metrics panes and `GET /costs` all show the uncached count.
+  Usually tiny in this framework.
+- `Cache writes:` — `cache_creation_input_tokens` (always 0 on Codex, which
+  reports no cache writes).
+- `Cache reads:` — `cache_read_input_tokens`.
+- `Output:` — `output_tokens`.
 
-The four dollar amounts sum to `Total cost` further down. If you see token counts but zero dollar amounts, either `token_pricing.json` is missing entries for the recorded models, or the roll-up file pre-dates the per-category cost fields (the report falls back to total-only display in that case — re-run the aggregator to refresh).
+Where the dollars come from depends on the record:
 
-For legacy roll-up files written before the cache-aware aggregator landed, the block degrades gracefully: token counts still appear but dollar columns are omitted, and `Total cost` reflects the aggregator's stored total (which may itself be wrong if the legacy aggregator under-counted cache categories). Re-aggregate any RC or day you care about by deleting its roll-up file and re-running `cost-report.sh`; the missing roll-up triggers a fresh build from the per-task `tokens.json` files.
+- **A Claude record in the per-model shape** carries the cost the Claude CLI reported (`total_cost_usd`). That figure goes into `Total cost` as reported and is not split by category, so a scope holding only such records shows token counts alone, as in the sample above.
+- **A record without a cost of its own** — the flat shape a Codex call writes, or an older Claude CLI's — is priced from `token_pricing.json`: input at `input_per_1m`, cache writes at `cache_creation_per_1m` (the five-minute rate; a flat record does not split its writes, so `cache_creation_1h_per_1m` is not applied), cache reads at `cache_read_per_1m`, output at `output_per_1m`. A model the table does not list is priced at $0 and named in the warning block.
+
+When any cost in scope was priced from the table, each line also shows a dollar amount. Those amounts cover the table-priced records only, so they sum to `Total cost` only when every record in scope was table-priced. For those records, each line's count times its model's rate for that line is the amount shown, Codex included.
+
+A roll-up file without per-category cost fields also shows token counts alone, with `Total cost` taken from the total stored in it. To rebuild an RC or day from the per-task files, delete its roll-up file and re-run `cost-report.sh`; the missing roll-up triggers a fresh build.
 
 **By agent (cost share).** Per-agent dollar amount, percentage of total cost, and average invocations per day. Sorted by cost descending. This answers "which agent is the expensive one this scope." CODER usually dominates because it does the most work per task; significant share from any other agent (especially TESTER or PM running gap-analysis loops) is worth a look. The percentage uses the same `Total cost` figure shown below, so the numbers add up.
 
-**By model.** Cost share per model name. Models appear here under their canonical IDs (`claude-opus-4-7`, `claude-haiku-4-5`, etc.) as captured from the provider's JSON response — not as the short aliases (`opus`, `sonnet`) used in the wake script. A model with `cost_usd=0` and a stderr warning means `token_pricing.json` is missing an entry for it; add the entry, re-run, the number appears. This is also where mixed-model strategies become visible: if some agents run Opus and others run Haiku, both lines show up here with their independent cost shares.
+**By model.** Cost share per model name, under the ID each record carries: the IDs the Claude CLI reported in a per-model record (`claude-sonnet-5-5`, `claude-opus-5-5`), the record's `model` in a flat one (`gpt-6.1-sol`). How a task that used more than one model is split depends on the scope:
 
-**Total cost.** The actual dollar figure for the scope. Always present. Equal to the sum of the four token-total category costs.
+- **A per-release report (`--rc`)** counts each task once, under the first model in its record, with the task's whole cost.
+- **Every other scope** reads the per-day roll-ups, which split a per-model record by model: each model gets its own tokens and its own reported cost.
+
+A table-priced model the table does not list shows $0.00 here and is named in the warning block; add the entry, re-run, the number appears. This is also where mixed-model strategies become visible: if some agents run `claude-opus-5-5` and others `claude-sonnet-5-5`, both lines show up here with their independent cost shares.
+
+**Total cost.** The actual dollar figure for the scope. Always present. The sum of each record's cost: the CLI-reported figure for a per-model Claude record, the table-priced figure for any other.
 
 **Daily average / Projected monthly.** Only on month-scope reports. `Daily average` is `Total cost / days_with_activity`. `Projected monthly` is `daily_average * 30`. The projection is a linear extrapolation that assumes today's burn rate continues unchanged for the rest of the month — a quiet weekend or a heavy release week skews it. Day-scope and RC-scope reports show actual cost only and skip extrapolation.
 
@@ -2735,13 +4173,13 @@ For legacy roll-up files written before the cache-aware aggregator landed, the b
 
 ### Cross-checking the math by hand
 
-When you need to verify the report is computing costs correctly — for example, after editing `token_pricing.json`, after a fix to the aggregator, or as a spot-check before quoting numbers in a provider decision — the math is straightforward enough to redo by hand from a single `tokens.json` record. The recipe is the same one the aggregator uses.
+When you need to verify the report is computing costs correctly — for example, after editing `token_pricing.json`, after a fix to the aggregator, or as a spot-check before quoting numbers in a provider decision — the math is straightforward enough to redo by hand from a single `tokens.json` record without a cost of its own. The recipe is the same one the aggregator uses for such a record; a per-model Claude record carries the CLI's own cost, which the aggregator takes as reported.
 
-**Step 1 — pick a tokens.json record.** Any `projects/<name>/tasks/<task-id>/artifacts/tokens.json` will do. The example below uses a representative record:
+**Step 1 — pick a tokens.json record.** Any `projects/<name>/tasks/<task-id>/artifacts/tokens.json` in the flat shape will do. The example below uses a representative record:
 
 ```json
 {
-  "model": "opus",
+  "model": "claude-opus-5-5",
   "provider": "claude",
   "agent": "coder",
   "input_tokens": 7,
@@ -2754,12 +4192,12 @@ When you need to verify the report is computing costs correctly — for example,
 }
 ```
 
-**Step 2 — resolve the canonical model ID.** The aggregator looks up rates in `token_pricing.json` by canonical model ID, not by short alias. Current records carry the canonical ID directly (e.g. `claude-opus-4-7`). If you are checking an older record with a short alias like `"opus"`, map it to the canonical ID the wake script would have used (Opus → `claude-opus-4-7`, Sonnet → `claude-sonnet-4-6`, Haiku → `claude-haiku-4-5`, subject to the rates currently in the pricing file).
+**Step 2 — find the model's entry.** The aggregator looks up rates in `token_pricing.json` under the record's `model` exactly as written: first in the record's own provider block, then in every other provider's. Current records carry the full model ID (here `claude-opus-5-5`). An older record carrying a short alias such as `"opus"` is priced from the table's entry of that name.
 
-**Step 3 — read the four rates from token_pricing.json.** Look up `providers.claude.models.<model_id>` and copy out the four `*_per_1m` values. Do not hardcode these from memory — open the live file. Example for one model (rates as of this writing; verify before using):
+**Step 3 — read the four rates from token_pricing.json.** Look up `providers.claude.models.<model_id>` and copy out the four `*_per_1m` values. Do not hardcode these from memory — open the live file. For example:
 
 ```bash
-python3 -m json.tool "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/lib/token_pricing.json" | grep -A 1 'claude-opus-4-7'
+python3 -m json.tool "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/lib/token_pricing.json" | grep -A 7 '"claude-opus-5-5"'
 ```
 
 **Step 4 — apply the per-category formula.** Each category cost is `tokens * rate_per_1m / 1_000_000`:
@@ -2772,23 +4210,25 @@ output_cost         = output_tokens                * output_per_1m         / 1_0
 total_cost          = input_cost + cache_create_cost + cache_read_cost + output_cost
 ```
 
-For the sample record above, plugging in the rates listed for `claude-opus-4-7` in the current `token_pricing.json` gives values on the order of:
+For a Codex record, whose `input_tokens` includes its cache reads, `input_cost` uses `input_tokens - cache_read_input_tokens` (never below 0), so each cache read is priced once, at `cache_read_per_1m`.
 
-- `input_cost`: a few hundredths of a cent (7 tokens × the input rate is barely visible)
-- `cache_create_cost`: the largest line (`11,603 × 18.75 / 1M ≈ $0.218` at current rates)
-- `cache_read_cost`: a few cents (`44,108 × 1.50 / 1M ≈ $0.066` at current rates)
-- `output_cost`: a few cents (`1,200 × 75.00 / 1M = $0.090` at current rates)
-- `total_cost`: a few tens of cents
+For the sample record above, plugging in the rates the shipped `token_pricing.json` lists for `claude-opus-5-5` gives:
+
+- `input_cost`: under a hundredth of a cent (`7 × 4.00 / 1M ≈ $0.00003`)
+- `cache_create_cost`: the largest line (`11,603 × 5.00 / 1M ≈ $0.058`)
+- `cache_read_cost`: under a cent (`44,108 × 0.20 / 1M ≈ $0.0088`)
+- `output_cost`: a few cents (`1,200 × 20.00 / 1M = $0.024`)
+- `total_cost`: about nine cents (`≈ $0.091`)
 
 If you re-run the calculation with whatever rates are in the live `token_pricing.json` at the time you read this, you will get the precise number that should appear in any roll-up that includes this task.
 
-**Step 5 — compare against the report.** Find the same task in the relevant per-RC roll-up (`projects/<name>/usage/rc/<version>-tokens.json`, look in the `tasks` array for an entry with this task's agent and timestamp) and read the `cost_usd` field. It should match your hand calculation within rounding (the aggregator rounds to six decimal places). If it differs by more than rounding, suspect either a pricing-file mismatch (the rates the aggregator used differ from the rates you read), a model-name resolution failure (the aggregator could not find the model and silently used 0), or a stale roll-up file that pre-dates a pricing change.
+**Step 5 — compare against the report.** Find the same task in the relevant per-RC roll-up (`projects/<name>/usage/rc/<version>-tokens.json`, look in the `tasks` array for an entry with this task's agent and timestamp) and read the `cost_usd` field. It should match your hand calculation within rounding (the aggregator rounds to six decimal places). If it differs by more than rounding, suspect either a pricing-file mismatch (the rates the aggregator used differ from the rates you read), a model the table does not list (the aggregator used 0, and the report's warning block names the model), or a stale roll-up file that pre-dates a pricing change.
 
 For a coarser check, sum the `cost_usd` of every entry in a single RC's `tasks` array and compare against the RC's `totals.cost_usd`. They should agree. If they do not, the roll-up is internally inconsistent and re-aggregation is the fix: delete the roll-up file, re-run `cost-report.sh --rc <version>`, watch it rebuild from the per-task files.
 
 ### Keeping token_pricing.json fresh
 
-Pricing lives in the kanban's own table: `scripts/lib/token_pricing.json` under the kanban root on an installed kanban, `team/scripts/lib/token_pricing.json` in a source checkout. The aggregator prices every project's tasks from that one file and never reads it from a project's repository; when the file is missing it prints one warning ending `Expected at: <path>`, and every cost it would compute from the table is 0. Dollar amounts are never hardcoded in the scripts — the JSON is the source of truth.
+Pricing lives in the kanban's own table: `scripts/lib/token_pricing.json` under the kanban root on an installed kanban, `team/scripts/lib/token_pricing.json` in a source checkout. The aggregator prices every record without a cost of its own (the flat shape: a Codex call, or an older Claude CLI's) from that one file, for every project, and never reads it from a project's repository; a per-model Claude record keeps the cost the CLI reported. When the file is missing the aggregator prints one warning ending `Expected at: <path>`, and every cost it would compute from the table is 0. Dollar amounts are never hardcoded in the scripts — the JSON is the source of truth.
 
 The subscription comparison block in `cost-report.sh` reads the same table through the same kanban-side lookup: `scripts/lib/token_pricing.json` under the kanban root, else the copy in the tree the running code ships in (`team/scripts/lib/` in a source checkout). A project's `dev_tree_path` is never read, so every project gets the comparison. When no copy exists the report prints `WARNING: token_pricing.json not found; subscription comparison unavailable. Expected at: <kanban root>/scripts/lib/token_pricing.json`, and the rest of the report is unaffected.
 
@@ -2797,16 +4237,16 @@ The file has three top-level keys: `providers` (per-provider, per-model rates ex
 Update the file whenever:
 
 - A provider publishes new list prices for an existing model.
-- A new model is added that the kanban will use (otherwise the model shows `cost_usd=0` in reports and emits a stderr warning on first encounter).
+- A new model is added that the kanban will use (otherwise its table-priced records count at $0, the aggregator prints a stderr warning on first encounter, and the report's warning block names the model).
 - A subscription tier price or programmatic-credit value changes.
 
 The file is plain JSON. Edit the installed copy, validate it parses (`python3 -m json.tool "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/lib/token_pricing.json"`), and the next report uses the new rates. An install or upgrade replaces that copy with the repository's `team/scripts/lib/token_pricing.json`, so make the same change there and commit it with the `updated` field bumped.
 
 ### Linking cost data to provider decisions
 
-The metrics layer exists because real numbers beat guesses for provider decisions. The operator's current option set spans Anthropic Pro/Max programmatic credit, Anthropic API direct (pay-as-you-go), Codex via ChatGPT Plus or Pro, and mixed strategies (subscription for the bulk of usage, API overflow above the credit cap). Per-agent provider selection is also on the table once the provider abstraction lands.
+The metrics layer exists because real numbers beat guesses for provider decisions. The operator's current option set spans Anthropic Pro/Max programmatic credit, Anthropic API direct (pay-as-you-go), Codex via ChatGPT Plus or Pro, and mixed strategies (subscription for the bulk of usage, API overflow above the credit cap). One provider, `[providers] active`, runs every agent; there is no per-agent provider selection.
 
-`cost-report.sh` does not prescribe an answer. It produces the data each option needs to be evaluated against — projected monthly burn, per-agent cost share (relevant if different agents are routed to different providers), and the explicit subscription-versus-API comparison block. Reading those numbers and choosing an arrangement is the operator's call.
+`cost-report.sh` does not prescribe an answer. It produces the data each option needs to be evaluated against — projected monthly burn, per-agent cost share, and the explicit subscription-versus-API comparison block. Reading those numbers and choosing an arrangement is the operator's call.
 
 
 ## RC Abandonment: `scripts/cm/cancel-rc.sh`
@@ -2828,10 +4268,10 @@ Do NOT use `scripts/cm/cancel-rc.sh` for minor gaps. TESTER files bugs for gaps 
 
 ```bash
 # Interactive (prompts for confirmation):
-"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" v0.15.4
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" --project <name> --key v0.15.4
 
 # Non-interactive (--yes skips confirmation prompt):
-"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" v0.15.4 --yes
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" --project <name> --key v0.15.4 --yes
 ```
 
 ### What cancel-rc.sh does
@@ -2841,14 +4281,15 @@ Do NOT use `scripts/cm/cancel-rc.sh` for minor gaps. TESTER files bugs for gaps 
 3. Reads the project's `release-state.md` and verifies `Active RC` matches the requested version.
 4. Lists any pending kanban tasks that reference this RC version (for awareness).
 5. Prompts for confirmation (unless `--yes` is passed).
-6. Deletes `rc/<version>` from origin (if it exists there).
+6. Deletes `rc/<version>` from the project's git remote (`[project] git_remote_name`, `origin` when absent or blank) only when all three hold: the project resolves and its `push_to_remote` is not `false`, `PGAI_AGENT_ROLE` is `cm` or unset, and the branch is present on the remote. Otherwise it prints a line saying why the delete was skipped. The `cancel-rc.sh --help` FOOTPRINT block and `docs/cm-release-reference.md`, "Local-only mode in full", carry the detail.
 7. Deletes `rc/<version>` locally (if it exists).
 8. Clears `Active RC`, `RC Opened At`, and `RC Opened By Task` in the project's `release-state.md` back to `none`.
-9. Prints a summary and lists tasks to manually mark as `WONT-DO`.
+9. Retires every `HUMAN-APPROVE` gate of the version: each gate README gains a `## Retired` section and its State is left as it is, so no later cut of the version counts it (`docs/cm-release-reference.md`, "The approval gate's dashboard surfaces").
+10. Prints a summary and lists tasks to manually mark as `WONT-DO`.
 
 ### What cancel-rc.sh does NOT do
 
-- Does NOT touch `main`.
+- Does NOT push `main` to the remote. It does check out the local `${branch_prefix}main` and, under `push_to_remote = true`, fast-forwards it from the project's git remote.
 - Does NOT delete any git tags.
 - Does NOT automatically mark kanban tasks as `WONT-DO` — you must do that manually after running the script.
 - Does NOT create a new RC — run `"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/open-rc.sh" <new_version>` separately.
@@ -2857,7 +4298,7 @@ Do NOT use `scripts/cm/cancel-rc.sh` for minor gaps. TESTER files bugs for gaps 
 
 `scripts/cm/cancel-rc.sh` is safe to re-run if it fails midway. Each step checks current state before acting:
 
-- If `rc/<version>` is already gone from origin, the remote-delete step is skipped.
+- If `rc/<version>` is already gone from the project's git remote (`[project] git_remote_name`, `origin` when absent or blank), the remote-delete step is skipped.
 - If `rc/<version>` is already gone locally, the local-delete step is skipped.
 - If `Active RC` is already `none`, the `release-state.md` reset is skipped.
 - If all steps are already complete, the script reports "idempotent run" and exits 0.
@@ -2872,10 +4313,11 @@ Do NOT use `scripts/cm/cancel-rc.sh` for minor gaps. TESTER files bugs for gaps 
 
 ```bash
 # Abandon the current RC
-"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" v0.15.4 --yes
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/cm/cancel-rc.sh" --project <name> --key v0.15.4 --yes
 
 # Verify the cleanup
-git ls-remote origin rc/v0.15.4   # should return nothing
+# <remote> is the project's [project] git_remote_name, origin when absent or blank
+git ls-remote <remote> rc/v0.15.4   # should return nothing
 grep -A1 "Active RC" "$KANBAN_ROOT/projects/<project-name>/release-state.md"  # should show "none"
 
 # Open the next RC
@@ -2886,7 +4328,7 @@ grep -A1 "Active RC" "$KANBAN_ROOT/projects/<project-name>/release-state.md"  # 
 
 This section is the operator playbook for unwinding an in-flight release candidate end-to-end with `unwind-rc.sh` and verifying the result with `verify-rc-state.sh`. Both are installed under the kanban root's `scripts/` directory, and every script path in this playbook is relative to the kanban root (`$PGAI_AGENT_KANBAN_ROOT_PATH`). Use it when a TESTER-blocked RC needs to be re-rolled rather than waived, when an RC was opened against the wrong version, or when the chain's state stores have drifted far enough that the next iteration cannot pick up cleanly.
 
-The broader script suite is the successor to `scripts/cm/cancel-rc.sh`. The older script (covered in the section above) deletes branches and resets `release-state.md` only; it leaves task folders, queue caches, requirements files, PM plan markers, and bundled PRIORITY/BUG markers untouched. `unwind-rc.sh` walks all of those state stores in one pass and creates a recoverable backup before it does anything destructive. Reach for the new script when an RC has accumulated real material — task folders, queue activity, materialized plan markers. Reach for the older `scripts/cm/cancel-rc.sh` only when nothing has happened beyond `scripts/cm/open-rc.sh` and you want a minimal undo.
+The broader script suite is the successor to `scripts/cm/cancel-rc.sh`. The older script (covered in the section above) deletes branches, resets `release-state.md` and retires the RC's approval gates only; it leaves every other task folder, queue caches, requirements files, and bundled PRIORITY/BUG markers untouched. `unwind-rc.sh` walks all of those state stores in one pass and creates a recoverable backup before it does anything destructive. Reach for the new script when an RC has accumulated real material — task folders, queue activity, a requirements bundle. Reach for the older `scripts/cm/cancel-rc.sh` only when nothing has happened beyond `scripts/cm/open-rc.sh` and you want a minimal undo.
 
 ### When to cancel versus when to waive
 
@@ -2922,13 +4364,13 @@ The waiver path stays inside the autonomous chain — CM applies it, ships the r
 To halt the entire kanban before cancelling:
 
 ```bash
-touch "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/halt-global.sh"
 ```
 
 To halt only one project:
 
 ```bash
-touch "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/halt.sh" --project <name>
 ```
 
 ### Running unwind-rc.sh
@@ -2945,7 +4387,7 @@ Start with `--dry-run`. It runs every pre-flight check, builds the full inventor
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unwind-rc.sh" --project pgai-agent-kanban --key v0.26.3 --dry-run
 ```
 
-The plan lists, in the order the script will execute them: backup destination, RC branch state (local and remote), task folders that will flip to `WONT-DO`, queue entries that will flip to `[x]`, the requirements file that will be renamed, PM plan markers that will be removed, PRIORITY and BUG backlog entries that will flip back to `[ ]`, the `release-state.md` reset, and any discovery-state cache files that will be removed.
+The plan lists, in the order the script will execute them: backup destination, RC branch state (local and remote), task folders that will flip to `WONT-DO`, queue entries that will flip to `[x]`, the requirements file that will be renamed, PRIORITY and BUG backlog entries that will flip back to `[ ]`, the `release-state.md` reset, and any discovery-state cache files that will be removed.
 
 When the plan matches your intent, run the script for real:
 
@@ -2958,11 +4400,10 @@ The interactive run prints the same plan, then prompts with `Proceed with cancel
 What the script touches, in execution order:
 
 - **Backup.** Before any destructive step, the script copies `tasks/queues/`, `requirements/`, `priority/`, `release-state.md`, and every task folder referencing the cancelled version to `$(pgai_temp_dir)/unwind-rc-<version>-backup-<TIMESTAMP>/`. Restore is one `cp -a` away.
-- **Git unwind.** Checks out `${branch_prefix}main` in the dev tree, deletes the local `rc/<version>` branch (with `-D`, force-delete), deletes the remote `origin/rc/<version>`, and force-deletes any orphan `feature/CLAUDE-*` branches whose task IDs belong to the cancelled RC.
+- **Git unwind.** Checks out `${branch_prefix}main` in the dev tree, deletes the local `rc/<version>` branch (with `-D`, force-delete), deletes `rc/<version>` on the project's git remote (`[project] git_remote_name`, `origin` when absent or blank) under the same three conditions as `cancel-rc.sh` — a resolved project whose `push_to_remote` is not `false`, `PGAI_AGENT_ROLE` `cm` or unset, the branch present on the remote — printing a skip line otherwise, and force-deletes, locally only, the feature branch of each task in the cancelled RC: `${branch_prefix}feature/<task id>`, plus the legacy unprefixed `feature/<task id>` of a `CLAUDE-` task.
 - **Task folders.** For every task folder whose README references the cancelled version, flips `## State` to `WONT-DO` and appends a `## Cancellation Note (TIMESTAMP)` block. Folders already carrying a Cancellation Note are skipped — the step is idempotent on re-run.
 - **Queue caches.** Walks every `*_backlog.md` and flips `[ ]`, `[W]`, `[A]`, and `[B]` markers to `[x]` for any line referencing a cancelled task ID. Existing `[x]` markers are left alone.
 - **Requirements file.** Renames the requirements document that produced the cancelled RC from `<version>-<slug>.md` to `<version>-<slug>.SUPERSEDED-on-cancel-<TIMESTAMP>.md` and sets its `## Status` to `wont-do`. A superseded bundle is closed: it never holds discovery's bundling slot and never counts as queued requirements work, so discovery goes on minting new bundles. Every other line is preserved verbatim so the bundled PRIORITY/BUG list can still be read. A file already superseded by an earlier run is closed the same way; a file with no `## Status` is left alone with a warning.
-- **PM plan markers.** Removes `.materialized.*` files under `tasks/queues/plans/` whose contents reference the cancelled version's plan hash.
 - **Priority backlog.** Reads the `## Bundled Items` section of the superseded requirements file, finds each `PRIORITY-NNNN` entry, flips its `[x]` marker back to `[ ]` in `priority_backlog.md`, and resets each priority file's `## Status` to `open` so discovery re-bundles it on the next iteration.
 - **Bug backlog.** Same logic as priority — `BUG-NNNN` entries flip back to `[ ]` and each bug file's `## Status` resets to `open`.
 - **release-state.md.** Resets `Active RC`, `RC Opened At`, and `RC Opened By Task` to `none`. Historical fields are preserved verbatim.
@@ -2991,7 +4432,7 @@ The checks span six categories:
 - **Marker ↔ state consistency** — `[ ]` lines correspond to `BACKLOG`, `[W]` to `WAITING`, `[A]` to `WORKING`, `[B]` to `BLOCKED`, and `[x]` to `DONE` or `WONT-DO`.
 - **Prerequisites resolution** — every task ID listed in any task README's `## Prerequisites` section resolves to a real task folder.
 - **release-state.md ↔ git branch consistency** — when `Active RC` is `none`, no `rc/*` branches should exist locally (this is a warning, not an error — it may flag operator-staged work).
-- **Bundle invariants** — every PRIORITY/BUG file referenced in a requirements bundle exists on disk, and every PRIORITY/BUG marked `[x]` in its backlog corresponds to a bundled requirements file.
+- **Bundle invariants** — every PRIORITY/BUG file referenced in a requirements bundle exists, live or archived: the project's live `bugs/` or `priority/` folder is looked in first, then its archive (`<kanban root>/archive/<project>/bugs` or `.../priority`), and only a file found in neither is reported as an error; and every PRIORITY/BUG marked `[x]` in its backlog corresponds to a bundled requirements file.
 
 **Both branch topologies are covered.** The branch-consistency check builds the
 RC branch name through the framework's one branch-name resolver, so a project
@@ -3016,7 +4457,7 @@ With state verified clean, the next step is to drop a new requirements document 
 
 The short version for a release re-roll:
 
-- Place the new file at `$KANBAN_ROOT/projects/<name>/requirements/<vX.Y.Z>-<slug>.md` (regular queue) or `requirements/priority/<vX.Y.Z>-<slug>.md` (priority queue).
+- Place the new file at `$KANBAN_ROOT/projects/<name>/requirements/<vX.Y.Z>-<slug>.md`, directly in `requirements/`: discovery reads no subfolder of it. Priority intake is `projects/<name>/priority/`.
 - The filename's version must be greater than `pp_last_released_version` for the project, or it will be skipped as stale.
 - The version may be the same as the cancelled RC's version. The cancelled requirements file has been renamed with `.SUPERSEDED-on-cancel-<TIMESTAMP>.md` and will not collide.
 - The discovery pipeline picks the new file up at Step 3 on the next iteration and queues PM to materialize it.
@@ -3026,16 +4467,16 @@ Bundled PRIORITY and BUG items from the cancelled RC are back in their original 
 Once the new requirements file is in place, remove the HALT flag to resume the chain:
 
 ```bash
-rm "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unhalt-global.sh"
 # or, for a per-project halt:
-rm "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/HALT"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/unhalt.sh" --project <name>
 ```
 
 The next wake firing picks up the new requirements document and the chain proceeds against the re-rolled RC.
 
 ### Common pitfalls
 
-**Forgot to halt.** `unwind-rc.sh` refuses to run without a HALT flag in place. The check exists because the wake scripts will otherwise dispatch new work into a project whose state is being torn down underneath them, and the chain ends up in a much worse position than either a clean cancel or a clean continuation. The error message includes both `touch` commands. Pick the scope you want, create the flag, re-run.
+**Forgot to halt.** `unwind-rc.sh` refuses to run without a HALT flag in place. The check exists because the wake scripts will otherwise dispatch new work into a project whose state is being torn down underneath them, and the chain ends up in a much worse position than either a clean cancel or a clean continuation. The error message names both halt commands, `halt-global.sh` and `halt.sh --project <name>`, and the matching unhalt commands. Pick the scope you want, run it, re-run the unwind.
 
 **Wrong version argument.** The Active-RC-mismatch check refuses by default when `<version>` is not the value in `release-state.md`. The check exists because cancelling the wrong RC is almost always a typo. Re-read the script's error message — it prints both the requested version and the value found in `release-state.md`. Correct the argument and try again. Use `--force` only when you have genuinely intended to bypass this check (for example, when an earlier partial cancellation left `release-state.md` already at `none` but you need to clean up other stores referencing the old version).
 
@@ -3061,17 +4502,61 @@ The historical "uncommitted release-state.md" failure class no longer exists. `r
 
 If CM scripts fail mid-run today, the symptom surface is one of:
 
-- **`Active RC` is set but the RC branch does not exist on origin.** `team/scripts/cm/open-rc.sh` exited between writing the file and creating the branch. Re-run `team/scripts/cm/open-rc.sh <version>` — it is idempotent and will detect the existing `Active RC` value, skip the file write, and complete the branch creation.
-- **The RC branch exists on origin but `Active RC` is `none`.** The file write failed but the branch push succeeded. Re-run `team/scripts/cm/open-rc.sh <version>` — it will detect the existing branch, write the file, and complete.
+- **`Active RC` is set but the RC branch does not exist on origin.** `team/scripts/cm/open-rc.sh` exited between writing the file and creating the branch. Re-run `team/scripts/cm/open-rc.sh <version> <task-id>` with the same task id — it resumes the open, keeping what the interrupted run made and completing the branch creation (`docs/cm-release-reference.md`, "Re-entry, the close marker and the exit codes in full").
+- **The RC branch exists on origin but `Active RC` is `none`.** A failed open's rollback restored the file but could not delete the pushed branch (its `WARNING: could not delete` line names it). Re-running `team/scripts/cm/open-rc.sh <version>` does not resume this: with `Active RC` at `none` the open is not resumable, and the remote branch-exists check refuses it (`cm-open-rc.branch-exists-remote`). Delete that branch from origin, or open a different version.
 - **Neither side completed.** Re-run `team/scripts/cm/open-rc.sh <version>` from a clean state.
 
 If a recovery situation falls outside these patterns, run `team/scripts/cm/cancel-rc.sh <version>` to clear in-flight state and reopen.
+
+## CM by script: `[release] scripted_cm`
+
+When the key is on, the wake runs a CM open-rc or release task's script itself, with no model. It dispatches the CM agent only to diagnose a run whose exit it does not record. When the key is off, which is the default, every CM task goes to the agent. The mechanism is in `docs/cm-release-reference.md`, "The scripted CM path in full": which tasks are scripted, the commands the wake runs, the log, what each exit code leaves, and the diagnosis dispatch.
+
+### The key
+
+| Key | Default | Accepted | Effect |
+|---|---|---|---|
+| `scripted_cm` | `false` | `true` or `false` | `true` runs CM open-rc and release tasks by script. `false` dispatches every CM task to the agent. |
+
+The key is kanban-wide only. It is read from the `[release]` section of `kanban.cfg` and never from a project's `project.cfg`, so a line there has no effect and the key switches every project at once. An absent or empty value reads as `false`. Any other value also reads as `false` and logs one WARNING per wake batch, naming the value, the accepted set and a `sed` line that sets it to `false`. `kanban.cfg_example` ships the key commented out.
+
+### Switching it on
+
+1. Upgrade.
+2. Let one release run with the key off, so the upgraded install ships one release through the agent first.
+3. Set `scripted_cm = true` under `[release]` in `kanban.cfg`. The next wake batch reads it.
+
+Setting it back to `false` returns every CM task to the agent from the next batch.
+
+### What a scripted task records
+
+- **`## Summary`** opens `Agent: CM (scripted by the wake), Model: none`. It then names the command and its exit code, the RC branch or tag, and the log. On a push lane it also names the freshness check's result, any `[cm-release push-result]` lines and any `## Push Lag Event` for the version.
+- **`## Model`** reads `none (scripted)`. Finalize does not compare it with `tokens.json`. After a diagnosis dispatch it names the agent's model.
+- **`## Artifacts`** lists `logs/open-rc.log` or `logs/release.log`, any earlier rotated logs, `logs/progress.log`, and, on a HALT, the project `HALT` file.
+- **`artifacts/tokens.json`** has `provider` `script`, `agent` `cm`, `invocations` 1, `total_cost_usd` 0.0 and an empty `model_usage`. It holds one `dispatches` entry with `provider` `script`, `session_id` `null` and `cost_source` `none` ("Per-task `tokens.json` schema"). `scripts/dashboard/costs.sh`, the per-model cost breakdown (a command, not a dashboard pane: run it from window 1's shell or any terminal at the kanban root), shows the run as provider `script` at no cost, and the token roll-ups count it under CM. A diagnosis dispatch adds a second entry, sets the real `provider` and raises `invocations` to 2.
+
+State, Needs Human, Blockers and the Block Record follow the exit code. A release HALT is `BLOCKED` for the operator and is never retried as a transient error.
+
+### HALT-AFTER falls back to the agent
+
+While a `HALT-AFTER` file is present at the project's scope or at the kanban root, the wake marks no task as scripted. Open-rc and release go to the CM agent exactly as they do with the key off, and the batch log names the `HALT-AFTER` for each task it leaves unmarked. Once no `HALT-AFTER` is pending, they run by script again. A `HALT` stops the batch before any dispatch, as it always does.
+
+### What is dropped with the key on
+
+Two steps of the agent's release operation do not run on the scripted path:
+
+- **Notes augmentation.** The release notes stay as `release.sh` wrote and stamped them.
+- **The origin fetch check and its re-push.** No agent fetches after the push to confirm origin, and none re-runs `finalize-release.sh` on divergence. The Summary's `[cm-release push-result]` lines and any `## Push Lag Event` take its place. `scripts/cm/push-watchdog.sh` pushes once origin accepts and it is run; the scheduled push-lag check pushes on its own only under `push_to_remote = true`.
+
+`team/roles/CM.md` still describes the agent-run operations. They apply whenever the agent runs a task: with the key off, while a `HALT-AFTER` is pending, and for cancel-rc, open-doc and finalize.
 
 ## Release Lifecycle Hooks
 
 `team/scripts/cm/release.sh` and the operator-manual `ship-rc.sh` script both call up to three lifecycle hooks during a release: **pre-squash** (before the RC branch is squashed to main), **pre-tag** (after squash to main, before `git tag`), and **post-tag** (after the tag exists, before the push to origin). Hooks are optional by default; configure them per project when there is release work that must run at one of those seams (version bump, consistency check, notification, asset upload).
 
 Both scripts resolve, print, and enforce hooks through the same shared library (`team/scripts/lib/cm_release_hooks.sh`) — behavior is identical between the autonomous CM path and the manual operator path.
+
+Which of a project's files belong in its repository's `.pgai/` folder and which in its project folder is stated once, in "What lives where: the repository's `.pgai/` folder and the project folder" below.
 
 ### Three-tier resolution precedence
 
@@ -3081,7 +4566,7 @@ For each phase, the release script searches three locations and uses the first o
 |---|---|---|---|
 | (a) | `cfg` | `project.cfg [hooks] cm_release_<phase>_hook` | Explicit deployment config. Absolute path, or relative to `dev_tree_path`. |
 | (b) | `kanban-side` | `$KANBAN_ROOT/projects/<name>/hooks/cm-release-<phase>.sh` | Kanban-side deployment override. Not versioned with the managed repo. |
-| (c) | `in-repo` | `<dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh` | Portable hook that travels with the managed repository. Versioned and reviewed alongside application code. |
+| (c) | `in-repo` | `<dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh` | Portable hook that travels with the managed repository. Versioned and reviewed alongside application code. Searched only when `project.cfg [hooks] allow_in_repo_hooks = true`; otherwise a hook found there is not run and the resolution line says it was found and not allowed. |
 
 The design mirrors the ports-are-topology philosophy: deployment overrides app default. Tier (c) is the project's own default — versioned, reviewed, and immune to project recreation. Tier (b) exists so an operator can wire a temporary override without editing the repo. Tier (a) exists so a hook can live at any explicit path (e.g., a shared script directory).
 
@@ -3095,16 +4580,17 @@ Kanban-side hooks and cfg hooks with an absolute path are read from disk. One th
 
 ### The always-printed hook line
 
-Every release run prints exactly one resolution line per phase, immediately before the phase runs. Absence is never silent again — it is a stated fact in every release log. The two forms:
+Every release run prints one resolution line per phase, before the phase runs; `cm/release.sh` resolves the post-tag hook before it cuts the tag, so a required post-tag hook that cannot resolve stops the release while no tag exists. Absence is never silent — it is a stated fact in every release log. The forms:
 
 ```
 <phase> hook: <resolved absolute path> (source: cfg|kanban-side|in-repo)
+<phase> hook: also found, not used: <path> (source: kanban-side|in-repo)
 <phase> hook: none configured
 ```
 
-`<phase>` is literally one of `pre-squash`, `pre-tag`, `post-tag`. The `(source: …)` suffix names the winning tier. When nothing resolves at any tier and the phase is not required, the release proceeds and the line reads `none configured`.
+`<phase>` is literally one of `pre-squash`, `pre-tag`, `post-tag`. The `(source: …)` suffix names the winning tier; for an in-repo hook it also names the hook's repository path and git blob id. When the hook resolved at tier (a) or (b), one `also found, not used` line follows the resolution line for each copy of the same hook name at a lower tier, kanban-side first, then in-repo; a hidden in-repo copy is named by its repository path and the ref the release reads it from (`<repo path> on <ref>`). A hidden copy is only named: never run, made executable or refused. When tier (c) holds a hook that `allow_in_repo_hooks` does not allow, the resolution line ends with a note saying it was found and not allowed, and that copy gets no `also found, not used` line. When nothing resolves at any tier and the phase is not required, the release proceeds and the line reads `none configured`.
 
-Three lines per release is the honest common case for projects without lifecycle hooks. When reviewing a release log after this feature ships, expect to see three of these lines regardless of configuration.
+A project with no hidden copies prints three lines per release, one per phase, whatever its configuration; each hidden copy adds its one `also found, not used` line.
 
 ### Required-hook enforcement (opt-in, per phase)
 
@@ -3151,11 +4637,11 @@ The key is read from `kanban.cfg` only, never `project.cfg`. If it is absent or 
 
 ### Configuring hooks in project.cfg
 
-`project.cfg_example` carries commented `[hooks]` entries for all three phase-hook keys and all three `*_required` keys. See the file for inline documentation; the common patterns:
+`project.cfg_example` carries `[hooks]` entries for `allow_in_repo_hooks` (commented out), all three phase-hook keys and all three `*_required` keys. See the file for inline documentation; the common patterns:
 
 - **No hook needed.** Leave all six keys commented out (the default). The release prints `none configured` three times and proceeds.
-- **Portable hook that survives project recreation.** Drop an executable script at `<dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh` and commit it to the managed repo with git mode 100755, or commit a symlink there to a committed executable file. The `.pgai/` prefix is the portable in-repo hook location — no `project.cfg` edit is required for the hook to resolve.
-- **Required portable hook (fail-loud on missing wiring).** Same as above, plus set `cm_release_<phase>_hook_required = true` in `project.cfg [hooks]`.
+- **In-repository hook that survives project recreation.** Drop an executable script at `<dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh` and commit it to the managed repo with git mode 100755, or commit a symlink there to a committed executable file. The `.pgai/` prefix is the portable in-repo hook location; set `allow_in_repo_hooks = true` in `project.cfg [hooks]` for the hook to resolve.
+- **Required in-repository hook (fail-loud on missing wiring).** Same as above, plus set `cm_release_<phase>_hook_required = true` in `project.cfg [hooks]`.
 - **Kanban-side override.** Drop the hook at `$KANBAN_ROOT/projects/<name>/hooks/cm-release-<phase>.sh` when the hook should NOT ship with the managed repo (temporary, deployment-specific, or a testing override).
 - **Explicit path.** Set `cm_release_<phase>_hook` in `project.cfg [hooks]` to point at a script anywhere. Absolute paths are used as-is; relative paths resolve against `dev_tree_path`.
 
@@ -3251,9 +4737,9 @@ If the work was genuinely completed, use `DONE`. `WONT-DO` means the work was in
 
 ## Cron and Wake Cadence
 
-Cron drives the chain at a fixed cadence — every 2 minutes per agent by default, with a sub-minute stagger so agents in the same 2-minute window do not collide. In `team/templates/install/crontab.example`, PM fires at :00, CM at :00+21s and TESTER at :00+42s on even minutes; CODER fires at :01 and WRITER at :01+21s on odd minutes. The size-tier templates beside it (`crontab-small.example`, `crontab-medium.example`, `crontab-large.example`) fire each agent every 5 minutes, every 2 minutes and every minute respectively.
+Cron drives the chain at a fixed cadence set by the wake tier, with a sub-minute stagger so agents in the same window do not collide. In `team/templates/install/crontab.example`, a 2-minute schedule, PM fires at :00, CM at :00+21s and TESTER at :00+42s on even minutes; CODER fires at :01 and WRITER at :01+21s on odd minutes. The size-tier templates beside it (`crontab-small.example`, `crontab-medium.example`, `crontab-large.example`) fire each agent every 5 minutes, every 2 minutes and every minute respectively; `install.sh` installs the small tier unless `--wake-tier` names another.
 
-**Batches of one agent never overlap within a project.** Each `wake-batch.sh` firing starts one batch per registered, enabled project, and each batch works that project alone. A batch first claims the single-instance guard for its project and agent: a record at `locks/wake-batch-<agent>-<project>.record` naming the batch's pid. A firing starts a batch for each project that has no running batch of that agent, and skips each project that has one with one log line, changing nothing there:
+**Batches of one agent never overlap within a project.** Each `wake-batch.sh` firing starts at most one batch per registered, enabled project, and each batch works that project alone. A chain-role firing first runs the pre-checks ("Pre-checks: what a firing tests before it starts a batch" below), which skip a halted project or one with nothing changed. A batch first claims the single-instance guard for its project and agent: a record at `locks/wake-batch-<agent>-<project>.record` naming the batch's pid. A firing starts a batch for each remaining project that has no running batch of that agent, and skips each project that has one with one log line, changing nothing there:
 
 ```text
 wake-batch(<agent>): previous firing still running for project <project> (pid <pid>, age <N>s); skipping
@@ -3261,9 +4747,9 @@ wake-batch(<agent>): previous firing still running for project <project> (pid <p
 
 A record whose pid is dead, or has been reused by another process, is taken over at once. Batches for different projects never wait on each other's guard, and neither do different agents. If a project's guard cannot be read or written, its batch logs that to stderr and runs unguarded rather than not at all. The firing waits for every batch it started and exits with the first non-zero status among them, else 0. A provider wake script run directly (`scripts/wake/<provider>.sh`) takes no guard and works every registered project in turn.
 
-The agent is read from the arguments the way the provider wake scripts read them: `--agent=X`, `--agent X` or `-a X` anywhere, the last one winning, else the legacy positional word; `--sleep`/`-s` and `--max-tasks` take their value with them. Three faults are refused rather than run blind:
+The agent is read from the arguments the way the provider wake scripts read them: `--agent=X`, `--agent X` or `-a X` anywhere, the last one winning, else the one legacy positional word wherever it stands; `--sleep`/`-s` and `--max-tasks` take their value with them. Three faults are refused rather than run blind:
 
-- **No agent can be read.** The firing prints the dual-channel refusal `wake_batch.agent_undetermined`, starts no provider wake script and exits 1.
+- **No agent can be read** (two positional words, or an `--agent` with no value, included). The firing prints the dual-channel refusal `wake_batch.agent_undetermined`, starts no provider wake script and exits 1.
 - **`projects.cfg` exists but cannot be read.** The firing prints `wake_batch.registry_unreadable` naming the file, starts nothing, exits 1 and leaves one open operator-inbox entry. A missing `projects.cfg`, or one that registers no enabled project, is not a fault: one `nothing to wake` line, exit 0.
 - **A registered name is not a plain project name** (one the project-name rule accepts: a lowercase letter or digit, then lowercase letters, digits and `-`). The firing logs the name, prints `wake_batch.project_name_not_plain`, starts no batch for it and leaves one open operator-inbox entry. Every other project is still woken, and the exit status is theirs.
 
@@ -3273,7 +4759,7 @@ Within one project only one agent runs at a time: every chain holds the project'
 
 The stagger spreads start times only. Every role's wake for a project takes the same repo lock, so a wake that runs past the next role's slot still holds it when that role fires; "Repo lock and contention" below covers what the later wake does.
 
-**Each tier assumes, per project, that an idle pass releases the repo lock well inside its stagger** — the gap between two agents' start times: 60 s on small, 21 s on medium and 12 s on large. The large tier fires every agent every minute for every project: each firing gives every project its own batch, and one project's lock is contended only by that project's own agents, whatever other projects are doing. An idle pass is a wake with nothing to dispatch for a project. It holds the lock only for its housekeeping on the dev tree and worktrees, then releases it before the WAITING/BLOCKED re-checks and the intake census. Their scans run unlocked. Each queue or status write they make — a WAITING or BLOCKED promotion, an intake-item closure — retakes the repo lock for that one write and releases it at once, logging `project <project>: idle pass: <write> made under the retaken repo lock (held <N.NN>s, exit <N>)`. A write that cannot take the lock is not made, nor is any later write in that pass; the pass ends and the next firing retries, logging `project <project>: idle pass: <write> not written -- repo lock held by <provenance>; ...`. A measured idle pass holds the lock for 1.0 to 1.5 s, and a unit test keeps that hold under 2 s and under half the large tier's 12 s stagger, and each write's hold under the same 2 s. Each release logs its hold as `project <project>: repo lock released (held <N.NN>s)`, so the assumption can be checked on a live host. The large tier is meant for hosts where that assumption holds. Two kinds of pass keep the lock for the whole pass: a PM pass in `automatic` mode, which keeps it through discovery (below), and a pass whose dispatch is held by the blocked-task guard.
+**Each tier assumes, per project, that an idle pass releases the repo lock well inside its stagger** — the gap between two agents' start times: 60 s on small, 21 s on medium and 12 s on large. The large tier fires every agent every minute for every project: each firing gives every project its own batch, and one project's lock is contended only by that project's own agents, whatever other projects are doing. An idle pass is a wake with nothing to dispatch for a project. It holds the lock only for its housekeeping on the dev tree and worktrees, then releases it before the WAITING/BLOCKED re-checks and the intake census. Their scans run unlocked, and a chain that ends in its idle pass does not run them again at its end. A queue with no open entry (every entry a well-formed `[x]` line) is not handed to Python by these scans or the stale-active sweep, and the census starts Python only for a requirements document whose `## Status` reads `running`. Each queue or status write they make — a WAITING or BLOCKED promotion, an intake-item closure — retakes the repo lock for that one write and releases it at once, logging `project <project>: idle pass: <write> made under the retaken repo lock (held <N.NN>s, exit <N>)`. A write that cannot take the lock is not made, nor is any later write in that pass; the pass ends and the next firing retries, logging `project <project>: idle pass: <write> not written -- repo lock held by <provenance>; ...`. A measured idle pass holds the lock for 1.0 to 1.5 s, and a unit test keeps that hold under 2 s and under half the large tier's 12 s stagger, and each write's hold under the same 2 s. Each release logs its hold as `project <project>: repo lock released (held <N.NN>s)`, so the assumption can be checked on a live host. The large tier is meant for hosts where that assumption holds. Two kinds of pass keep the lock for the whole pass: a PM pass in `automatic` mode, which keeps it through discovery (below), and a pass whose dispatch is held by the blocked-task guard.
 
 Each batch runs one main-loop pass over its project: pick the next BACKLOG task, run the agent, repeat until the project's backlog is empty or a stop condition trips. `max_tasks_per_wake` and the `[wake]` runtime caps count per batch, that is per project and agent, so a long queue in one project does not hold back another project's batch. When the loop has no more BACKLOG tasks and PM is operating in `automatic` mode, the autonomous scan (`discovery_run_pipeline`) fires before the batch exits — it inspects bugs, priority requirements, and regular requirements for fresh work and may queue a new PM task. The PM wake keeps the chain's repo lock through the scan and writes what it finds in the same firing; on a busy chain discovery exits in seconds without scanning anything.
 
@@ -3287,18 +4773,20 @@ The post-discovery iteration sits in the PM wake's discovery branch (`wd_run_pm_
 
 The trigger is the discovery library's `DISCOVERY_LAST_STATUS=produced_work` signal. That signal fires whenever Step 3 of the pipeline queued PM. It also fires when Step 1 or Step 2 bundled bugs or priority items into a requirements file, which stops that iteration before Step 3 runs, so the post-discovery iteration **does not trust `produced_work` alone** — it re-checks the safety conditions before re-entering.
 
-### Three safety gates
+### Eight safety gates
 
-Before the post-discovery iteration fires, three explicit gates must all clear. If any gate fails, the wake script logs the reason, skips the iteration, and falls back to the normal cron cadence (the next firing handles the work). The gates are intentionally redundant — the cost of a wrong re-entry during an RC in flight is much higher than the cost of waiting one cron interval.
+Before the post-discovery iteration fires, eight gates must all clear, checked in this order. If any gate fails, the wake script logs the reason, skips the iteration, and falls back to the normal cron cadence (the next firing handles the work). The gates are intentionally redundant — the cost of a wrong re-entry during an RC in flight is much higher than the cost of waiting one cron interval.
 
-1. **HALT re-check.** If `${TEAM_ROOT}/HALT` exists at this point in the firing, skip. The flag may have been created between the start of the autonomous scan and the post-discovery check, and HALT must be honored as soon as it is observed.
-2. **Active RC re-check.** If the project's `release-state.md` shows `## Active RC` other than `none`, skip. An RC is in flight and PM must not decompose new work mid-flight. Discovery's chain-busy guard already exits before any scan while an RC is active, but the post-discovery iteration re-checks as defense in depth — the state could have changed between that guard and this point.
-3. **`process_one_task` natural empty-queue guard.** Even after the first two gates pass, `process_one_task` only runs when a real BACKLOG task is selectable from the project's queue. If none is found, the call is a no-op and the loop exits cleanly without firing an agent.
+1. **Blocked-task guard.** If the guard held the chain's dispatch, skip.
+2. **HALT re-check.** If `${TEAM_ROOT}/HALT` exists at this point in the firing, skip. The flag may have been created between the start of the autonomous scan and the post-discovery check, and HALT must be honored as soon as it is observed.
+3. **Batch and project budgets.** If the batch budget (`max_runtime_seconds`) or the project's own budget (`max_project_seconds`) is spent, skip: discovery's remote contacts take time, and a task launched on a spent budget would be stopped by the watchdog at once. The log names the budget.
+4. **Stop checks.** The checks every dispatch makes run here too — the operator stop file, a project HALT and a provider usage-limit pause — and the log names the one that stopped the iteration.
+5. **Active RC re-check.** If the project's `release-state.md` shows `## Active RC` other than `none`, or cannot be read, skip. An RC is in flight and PM must not decompose new work mid-flight. Discovery's chain-busy guard already exits before any scan while an RC is active, but the post-discovery iteration re-checks as defense in depth — the state could have changed between that guard and this point.
+6. **Repo lock.** The dispatch runs only under the repo lock. PM keeps the chain's lock through discovery, so the dispatch uses the same hold. If the chain holds no lock, or PM no longer owns it when ownership is re-verified at this point, the iteration is skipped and the next PM wake dispatches the task.
+7. **Model preflight, once.** When the chain skipped the model preflight at its start because nothing was dispatchable, it runs here, once, before the dispatch; a chain that ran it at start does not run it again. If it fails, nothing is dispatched and the log says `model-preflight FAILED — skipping task processing for this wake`; the failure is refused dual-channel with one operator-inbox entry, and a usage or rate limit writes only a log line saying the next firing retries.
+8. **`process_one_task` natural empty-queue guard.** Even after the other gates pass, `process_one_task` only runs when a real BACKLOG task is selectable from the project's queue. If none is found, the call is a no-op and the loop exits cleanly without firing an agent.
 
-The dispatch also runs only under the repo lock. PM keeps the chain's lock through discovery, so the dispatch uses the same hold. If PM no longer owns it when ownership is re-verified at this point, the iteration is skipped and the next PM wake dispatches the task.
-
-The three-gate design preserves a key invariant: the post-discovery iteration cannot process a task during an Active RC, cannot run while HALT is set, and cannot fire on a phantom queue entry. Any failure mode falls back to "wait for the next cron tick" — the worst outcome of a gate trip is one cron interval of latency, never incorrect execution.
-
+The gates preserve a key invariant: the post-discovery iteration cannot process a task during an Active RC, cannot run while HALT or a dispatch stop is set, cannot launch on a spent budget or a refused model, and cannot fire on a phantom queue entry. Any failure mode falls back to "wait for the next cron tick" — the worst outcome of a gate trip is one cron interval of latency, never incorrect execution.
 
 ### Operator implications
 
@@ -3307,6 +4795,99 @@ The three-gate design preserves a key invariant: the post-discovery iteration ca
 - Set HALT mid-firing: the post-discovery iteration honors HALT even if the autonomous scan already started, so a late HALT takes effect within seconds rather than across firings.
 - The same gating logic applies to `pm-agent.sh --auto` (the convenience kicker) so the autonomous and immediate paths behave identically.
 - A role with ready work behind a running wake does not need a manual wake. Its own firing waits for the lock (below), and repeated losses trip the starvation guard, which steps PM's discovery aside.
+
+### Pre-checks: what a firing tests before it starts a batch
+
+For a chain role (pm, coder, writer, tester, cm, po), `wake-batch.sh` tests the cheap things first, using shell builtins only. In order:
+
+1. **Global HALT.** Right after the bootstrap, before the provider or the registry is read. If `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` is present, the firing ends with exit 0. It starts no batch and writes no batch log file or guard record, and it does not sleep.
+2. **Stagger.** The firing sleeps the `--sleep` seconds itself, then tests the global HALT again. It starts its batches with `--sleep=0`, so no batch sleeps a second time. A later role in the same minute therefore decides after the earlier roles have written. A provider wake script run directly (`scripts/wake/<provider>.sh --sleep=N`) still sleeps.
+3. **Project HALT.** After the registry read, a project whose `projects/<name>/HALT` exists is skipped while its halt marker is current (below).
+4. **Nothing changed.** A project is skipped while its idle stamp stands (below).
+5. **Single-instance guard.** Each remaining project's batch claims the guard as described above.
+
+A skipped project gets no batch, no batch log file, no guard record and no program. The skips come before the guard, so a project skipped while its previous batch is still running (in the moment before that batch removes its stamp) is named as skipped for nothing changed, not with the "previous firing still running" line. `bug` and `overwatch` firings make none of these tests.
+
+**A manual wake takes the same skips.** `wake.sh` and `wake-now` run through `wake-batch.sh`; `wake-now --agent overwatch` runs the sweep instead, and `wake-now` cannot fire `po`. To force a full pass for an unchanged project, remove its idle stamp (`locks/wake-idle-<agent>-<project>.stamp`) and wake it.
+
+#### The halt marker
+
+`locks/wake-halt-<agent>-<project>.stamp`. The batch that meets a project HALT stamps the blocked-interval ledger as usual, writes the marker after that stamp, and stops at its HALT test. While the marker exists and none of the project's `HALT`, its `release-state.md`, `kanban.cfg` or `projects.cfg` is newer than it, firings start no batch for the project. A change to any of those files starts the batch once more, and that batch stamps and writes the marker again. A project HALT therefore costs one batch per change of those files. The skip leaves the ledger's records as they are: the first batch to meet the HALT stamps its start, and the first batch after it is removed stamps its end.
+
+The first batch that finds no project HALT removes the marker. A batch whose ledger stamp did not land writes no marker, so every firing retries it.
+
+#### The idle stamp
+
+`locks/wake-idle-<agent>-<project>.stamp`. Only a **clean idle pass** writes it. A clean idle pass is a batch that meets every one of these conditions:
+
+- its chain stopped on the empty-queue stop;
+- it dispatched nothing, discovery's own dispatch included;
+- it left no open entry (a malformed line counts as open) in the role's queue;
+- no write was deferred for want of the repo lock, and there was no lock contention;
+- it ended with no provider pause, stop file, budget stop, HALT or `HALT-AFTER` (project or install).
+
+Discovery stopped by an open RC or the version ceiling still counts as clean: both clear only through an input. So does a pass skipped because the project's dev tree is missing, whatever its queue holds: nothing can move until the tree is back or `project.cfg` changes, and putting the tree back ends the skip at the next firing. Every batch removes the stamp before its chain runs, and every other pass leaves none, so a role whose queue holds an open entry is otherwise never skipped.
+
+The stamp's modification time is one second before the pass began. Line 1 is its expiry in epoch seconds, and each further line is one path of the project's input set. The expiry is the earlier of the pass start plus `idle_full_pass_minutes` and the end of any time-bound hold-back the pass met: a `[discovery] settle_seconds` window, or the `[release] deferred_max_age_days` bound. A pass that cannot tell when such a hold-back ends writes no stamp.
+
+The stamp stops standing, and the next firing runs a full pass, when any of these is true:
+
+- the expiry is reached;
+- a listed path is missing or newer than the stamp;
+- the stamp is missing, empty, cut short or unreadable.
+
+The input set covers these files and the folders that hold them; the full list is the header of `team/scripts/lib/wake_idle_stamp.sh`:
+
+- the project's queues, task folders, requirements, bugs and priority entries;
+- its `HALT`, `HALT-AFTER`, `DEFER-LOW-BUGS`, `release-state.md`, `project.cfg` and `operator-inbox.md`;
+- the install's `HALT-AFTER`, `DEFER-LOW-BUGS`, `kanban.cfg`, `projects.cfg`, `VERSION`, `provider-pause/` and `workflows/`;
+- the dev tree's `HEAD`, `packed-refs`, tags and branch heads. A dev tree that is missing or holds no git dir adds none; the stamp is still written, and the batch log says the dev tree contributed no git inputs. A missing dev tree adds its nearest folder on disk instead, so restoring the tree changes an input.
+
+What this means in use:
+
+- **A hand change that leaves both the file's and its folder's modification time unchanged** is picked up when the stamp expires, at most `idle_full_pass_minutes` later.
+- **Some work happens only on a full pass:** the wake's worktree and task-liveness-record clean-ups run, and discovery's rejection count for a misnamed intake file advances. A skipped firing does neither, so each can wait up to `idle_full_pass_minutes`.
+
+#### The firing line
+
+A chain-role firing writes one summary line to its cron log, `logs/cron-<agent>.log`:
+
+```text
+[<ISO-8601 time>] wake-batch(<agent>): <text>
+```
+
+**A firing that starts no batch ends it with `done: completed=0 reason="<reason>"`**, so the schedule band reads the result from it:
+
+| Reason | When | Schedule band |
+|---|---|---|
+| `HALT present at <path>` | The global HALT; or every project the firing would start was skipped for its own HALT, one path per project (`HALT present at <path>, <path>`) | `HALT skip` |
+| `nothing changed since the last idle pass: project <name> (idle stamp <path>)[, ...]` | Every project was skipped and at least one for nothing changed. Projects skipped for their HALT follow as `; project <name> skipped: HALT present at <path>` | `idle (unchanged)` |
+| `nothing to wake`, or the unreadable-registry refusal | As described above | the reason |
+
+**A firing that starts batches writes the line just before the first one, with no `done:`.** The last batch's own `done:` line then stays the last result in the log. Each project the pre-checks skipped is named in registry order:
+
+```text
+[<ISO-8601 time>] wake-batch(<agent>): slept <N>s (--sleep stagger); starting batches; project <name> skipped: nothing changed since the last idle pass (idle stamp <path>)
+```
+
+`slept <N>s (--sleep stagger); ` appears only when the firing slept. A HALT skip reads `; project <name> skipped: HALT present at <path>`.
+
+#### The `[wake]` keys
+
+| Key | Default | Effect |
+|---|---|---|
+| `idle_full_pass_minutes` | `10` | The longest an idle stamp stands: the next firing after that runs a full pass whatever changed. `0` turns off the idle stamp and the halt marker: none is written or read, and every firing starts every batch. |
+| `remote_timeout_seconds` | `30` | The bound on each remote contact the wake's own passes make: the `git fetch` before a release version is minted, and discovery's `ls-remote` calls. A contact still running at the bound is given up, logged once (`remote contact gave up after <N>s: ...`) and treated as a failed contact; the pass ends and the repo lock is released as usual. `0` means no bound. |
+| `fetch_every_pass` | `false` | `false`: the wake's own passes run `git fetch` only when discovery is about to mint a release version. `true`: fetch on every PM pass. Each fetch is still bounded by `remote_timeout_seconds`. Any value but `true` or `false` refuses at load time with `config_loader.wake.not_a_boolean`. |
+
+Each key takes an environment override: `IDLE_FULL_PASS_MINUTES`, `REMOTE_TIMEOUT_SECONDS` or `FETCH_EVERY_PASS`. Neither remote key bounds or changes a CM dispatch's own git commands.
+
+**Set `idle_full_pass_minutes = 0`** when you need every firing to run a full pass:
+
+- you edit inputs by hand in ways that keep modification times, such as `cp -p` over an existing file or `touch -r` after an edit;
+- you are diagnosing the skip itself.
+
+The change takes effect on the next firing, because `kanban.cfg` is in both the stamp's and the marker's input lists. The next batch reads `0` and removes any stamp or marker it finds.
 
 ### Repo lock and contention
 
@@ -3351,7 +4932,7 @@ project <project>: repo lock still held after waiting <S>s (lock_wait_seconds=<N
 `batch budget left=` reads `unbounded` instead of a number of seconds when the wake has no batch runtime clock. The wait has three bounds:
 
 - **Batch budget.** It never runs past the batch's remaining `max_runtime_seconds`.
-- **Stop file.** It stops as soon as the operator stop file appears: `project <project>: not waiting for the repo lock: stop file present at <path>`.
+- **Stop file.** It stops as soon as the operator stop file ("The stop file — stop between tasks" above) appears: `project <project>: not waiting for the repo lock: stop file present at <path>`.
 - **One budget per project per firing.** The end-of-iteration retry waits only for what the first attempt left unused. When nothing is left the wake says so: `project <project>: no repo-lock wait left this firing (waited <W>s of lock_wait_seconds=<N>, batch budget left=<B>s)`.
 
 Any other holder is not waited on: an OVERWATCH repair, `pm-agent.sh --auto`'s `discovery-write:<project>` lock, an operator tool, or a lock with no record. The wake defers at once and logs `project <project>: not waiting for the repo lock: its holder is not a wake chain (<provenance>)`. A refused acquisition — incomplete provenance or an unusable lock directory — also returns at once.
@@ -3380,11 +4961,15 @@ The PM skip removes only PM's discovery from the contention. A holder that is ru
 
 ### When the wake's time budget stops a task
 
-Three `[wake]` ceilings in `kanban.cfg` bound a dispatch: `max_task_seconds` per task, `max_project_seconds` per project and `max_runtime_seconds` per batch. The watchdog is armed with the smallest of the per-task limit and the two remaining budgets. A kill at the full `max_task_seconds` blocks the task as a `per_task_timeout`, unless the agent had already committed work on its feature branch and the task's Block Record `requeues` is below `[overwatch] requeue_budget`: then the wake records the timeout and one requeue on the Block Record, sets its `resume` to `branch` and returns the task to `BACKLOG` with `Needs Human: no`, so the next dispatch continues on that branch. Once the budget is spent, the next such timeout blocks. A kill below it is a **budget stop**: the wake ran out of time, the task did not overrun, so the wake returns the task to `BACKLOG` with `Needs Human: no` and logs:
+Three `[wake]` ceilings in `kanban.cfg` bound a dispatch: `max_task_seconds` per task, `max_project_seconds` per project and `max_runtime_seconds` per batch. The watchdog is armed with the smallest of the per-task limit and the two remaining budgets. A kill after the agent had already written any `## State` other than `WORKING` (`DONE`, `WONT-DO`, `BLOCKED`, `WAITING` or `BACKLOG`) keeps that state, and an agent's own `## Blockers` and Block Record with it, and finalizes as a normal exit. Otherwise, a kill at the full `max_task_seconds` blocks the task as a `per_task_timeout`, unless the agent had already committed work on its feature branch and the task's Block Record `requeues` is below `[overwatch] requeue_budget`: then the wake records the timeout and one requeue on the Block Record, sets its `resume` to `branch` and returns the task to `BACKLOG` with `Needs Human: no`, so the next dispatch continues on that branch. Once the budget is spent, the next such timeout blocks. A kill below it is a **budget stop**: the wake ran out of time, the task did not overrun, so the wake returns the task to `BACKLOG` with `Needs Human: no` and logs, when a per-task bound is in force:
 
 ```text
 task <TASK-ID>: stopped at the wake's remaining time budget (<N>s armed, below max_task_seconds=<M>s) -- returning it to BACKLOG; this is not a per-task timeout
 ```
+
+With `max_task_seconds = 0` (no per-task bound) the parenthesis reads `(<N>s armed, max_task_seconds off)` instead.
+
+Budget stops are bounded. Each one records the feature branch tip in a wake-owned `## Budget Stop` section; a stop at the same tip as the previous one (no new commit) counts as a zero-progress cycle (`[wake] zero_progress_cap`), and once the cap is spent the task is `BLOCKED` with `Needs Human: yes` and a `zero_progress` Block Record whose evidence carries `budget_stops=<n>`. A stop after new commits resets the count.
 
 The commits the stopped agent made are kept. The stop records resume mode `branch`, so the next dispatch attaches the task's worktree to its existing feature branch instead of re-creating the branch from the source branch. Where it records that depends on the task:
 
@@ -3404,19 +4989,352 @@ When the next dispatch attaches the branch this way, the wake logs:
 task <TASK-ID>: ## Resume Mode: branch (a budget stop, a reset or the stale-active sweep kept the feature branch of an earlier dispatch); an existing feature branch is attached unchanged
 ```
 
+### When a session outlives its finished task
+
+A provider session can keep running after its agent has set the task `DONE` or `WONT-DO` — a stray tool call waiting on input that never comes, for example. The wake waits on that session while holding the project's repo lock, so nothing else in the project is dispatched until it ends. `[wake] done_linger_seconds` bounds the wait: default `120`, environment override `DONE_LINGER_SECONDS`, and `0` turns the rule off, so the wake waits as long as the per-task limit allows. The rule applies while the per-task watchdog is armed.
+
+While it waits, the wake watches the task's `## State`. The first time it reads `DONE` or `WONT-DO` with the session still running, it logs:
+
+```text
+task <TASK-ID>: DONE read while its provider session is still running; the wake stops the session if it has not exited 120s after that (done_linger_seconds)
+```
+
+If the session is still running `done_linger_seconds` later, the wake stops the provider's process group the way the per-task watchdog does (SIGTERM, then SIGKILL after `kill_grace_seconds`), records the call's usage, and logs:
+
+```text
+task <TASK-ID>: still running 120s after the task reached DONE (done_linger_seconds=120); sending SIGTERM to provider process group <PGID>; the task keeps its DONE state
+```
+
+**The stop is not a failure.** The task stays in the terminal state the agent wrote and finalizes as a normal exit: no `BLOCKED`, no retry and no zero-progress count. A session that exits by itself within the bound is never signalled, and a task still in `WORKING` is never stopped by this rule.
+
+Until the session ends, `why.sh` (and `GET /verdicts`) reports the lane `RUNNING`, exit `0`, naming the task, how long ago it reached its state and when the wake stops the session:
+
+```text
+<project>: RUNNING — task <TASK-ID> is DONE but its agent session is still running; cause: the task reached DONE 1m ago, but its agent session is still running and holds the lane, so no other task of this project is dispatched until it ends; remedy: none needed — the wake stops that session at <UTC time> (in 45s), [wake] done_linger_seconds after the terminal state, and keeps the task DONE.
+```
+
+## Measuring what a batch or a pane starts
+
+`scripts/measure-starts.sh` runs one wake batch, or one dashboard pane's standalone command, once under `strace -f` and counts what it started: processes, programs by name, and Python starts by module. Use it to see what a batch costs before it does any work, or what one pane redraw costs. Every flag and exit code is in [operator-commands.md](operator-commands.md), "measure-starts.sh".
+
+**`strace` runs on the host.** Install it once with `sudo dnf install -y strace`. The container lanes' images do not carry it, so take counts on the host. Without it the script prints one line naming the install command, runs nothing and exits 3.
+
+**Always use a throwaway root.** `--kanban-root` is the root the measured command runs against, and a batch writes its log, locks and ledgers there. Never point it at a live install.
+
+### A halted batch
+
+A halted batch loads the start-up path and exits at the HALT test: the fixed cost every firing of a role pays per project. Build a root with a global HALT, one project directory and a `kanban.cfg`, then measure a batch of one role for that project:
+
+```bash
+S="$(mktemp -d -p "$PGAI_AGENT_KANBAN_TEMP_DIR" sandbox-XXXXXX)"
+mkdir -p "$S/projects/demo" && touch "$S/HALT"
+cp "$KANBAN_ROOT/kanban.cfg_example" "$S/kanban.cfg"
+$KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --batch coder demo
+```
+
+- `--batch` starts `scripts/wake/claude.sh --agent=ROLE` directly, for that project alone, so the firing pre-checks ("Pre-checks: what a firing tests before it starts a batch" above) do not skip it.
+- A report whose `exit status` is `0` reached the HALT test. Without `kanban.cfg` the batch stops at the config load with status `1`, before the HALT test, and the counts cover less of the start-up path.
+- To compare two trees, measure each against the same root, naming its scripts directory with `--scripts-dir` (a dev tree's `team/scripts`, or an install's `scripts`).
+
+### A pane
+
+`--pane WINDOW.PANE` runs that pane's standalone command once, as listed in the dashboard window census; `DASHBOARD-PANES.md` shows every window, pane and command. `WINDOW` is the tmux window index or its name. A pane renders what its root holds, so the empty root above measures the fixed cost of one redraw:
+
+```bash
+$KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --pane operator.3
+$KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --pane 1.3 --variant split
+$KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --pane 14.0 --project demo
+```
+
+- Windows 1 and 14 have two layouts each. `--variant` picks one (`merged` or `split`, `release` or `document`); without it the first, `merged` or `release`, is used.
+- A drill pane (window 14) whose census command takes a project name renders that project: name it with `--project`. Pane `14.1`, the shared log stream, takes no project and runs without it.
+- A pane the census does not list, a drill pane that takes a project name (`14.0`, for one) without `--project`, and an interactive shell pane (the operator window's cmdline and workbench, the terminal window's shell) are refused with exit 2, and nothing runs. The refusal prints a command that runs.
+
+### Reading the report
+
+The text report names what ran, its own exit status, then the counts. Example output from a halted batch, program list shortened; counts depend on the tree measured:
+
+```text
+target:         batch coder demo
+command:        $HOME/pgai_agent_kanban/scripts/wake/claude.sh --agent=coder
+exit status:    0
+process starts: 55
+programs:       17
+  basename   3
+  mkdir      3
+  python3    2
+python starts:  2
+  --version                       1
+  pgai_agent_kanban.lib.dev_tree  1
+```
+
+- **`exit status`** — the measured command's own status, or `timed out` when `--timeout` (default 300 seconds) ended the run; the counts are then up to that point. The script's own exit is `0` whenever it measured.
+- **`process starts`** — every fork or clone that made a process, whether or not it then ran a program. A command substitution or a pipeline stage counts here even when it runs only shell code. Threads are not counted.
+- **`programs`** — every program started (each successful `execve`), then each by name with its count, most started first.
+- **`python starts`** — every start of `python3`, by the module it ran with `-m`, the script it ran, or `-c` or `--version`.
+
+`--json` prints the same as one JSON object, for a test or a script to read: `target`, `command` (the argv run), `exit_status` (`null` when timed out), `timed_out`, `process_starts`, `programs_total`, `programs` (name to count), `python_starts_total` and `python_starts` (entry to count). Save one before and one after a change to compare them:
+
+```bash
+$KANBAN_ROOT/scripts/measure-starts.sh --kanban-root "$S" --batch coder demo --json > "$S/before.json"
+```
+
+Counts on the same root and tree vary slightly from run to run; run it more than once before reading a small difference as a change.
+
+## How a dispatch delivers its prompt
+
+Each dispatch composes one prompt, the body: the reading list, the task paths,
+the working-directory line, the code-graph paragraph ("What a dispatch tells
+the agent") and any optional blocks. With `kanban.cfg` `[providers]
+prompt_files` on, the default, the wake writes the body to files in the task
+folder and the role agent reads them itself. Neither argv nor the batch log
+carries the body.
+
+### The prompt files
+
+Before every provider call the wake writes the body to the task's `logs/`
+folder:
+
+```text
+<task dir>/logs/dispatch-prompt.md
+<task dir>/logs/dispatch-prompt.2.md
+<task dir>/logs/dispatch-prompt.3.md      ... as many parts as the body needs
+```
+
+The body is split at line ends into parts of at most 40,000 bytes and 1,500
+lines, so the agent reads each part in one call. A single line longer than
+40,000 bytes is split at a UTF-8 character boundary. Joined in order,
+`dispatch-prompt.md` first, the parts are the body byte for byte, and the body
+opens `You are the <role> agent for the kanban task at <task dir>.` Each call's
+files replace the previous call's and leftover parts are removed, so after a
+write that succeeds the folder holds exactly that call's body. To see what an
+agent was told, read those files. A write that fails removes the prompt files
+only as far as the folder allows, so an unwritable `logs/` folder can still
+hold an earlier call's files; what that call delivered is in the batch log's
+argv dump ("When the prompt files cannot be written").
+
+**Claude: the hand-over.** The `claude -p` session, the wrapper, never sees
+the body; it starts the role agent as a subagent. The CLI is started with `--session-id <new id> -p "<hand-over>"`
+and stdin `/dev/null`, and the hand-over is one line naming the parts in order
+and the task's status file (absolute paths in the real text):
+
+```text
+Use the <role> subagent for kanban task <TASK-ID>. Give it exactly this prompt and nothing else: "Read <task dir>/logs/dispatch-prompt.md, then <task dir>/logs/dispatch-prompt.2.md in full, in order, and follow it." Do not read those files or do the task yourself. If the subagent stops on a provider error before <task dir>/status.md shows DONE, BLOCKED or WONT-DO, start it once more with the same prompt. When it returns, reply with its last message only.
+```
+
+When the hand-over or the session id cannot be produced, the batch log gets an
+`ERROR: cannot build the hand-over` line and the call fails without starting
+the CLI.
+
+**Codex** has no wrapper session, so there is no hand-over: the command ends
+with `-` and the CLI reads the joined parts on stdin.
+
+### The session ids file
+
+`<task dir>/logs/dispatch-sessions.txt` has one line per provider call of the
+latest dispatch, the safeguard retry's included:
+
+```text
+<session id><TAB><start time>
+```
+
+How each provider's id gets there:
+
+- **claude** — the wake chooses the id before the call, starts the CLI with
+  `--session-id <id>`, and writes the line with that id just before launch.
+- **codex** — the CLI assigns the id itself, so the wake writes the line with
+  an empty id just before launch. When the call ends it puts the stream's
+  `thread.started` thread id on that line: the same value as the call's
+  `session_id` in `tokens.json`, and the id `codex exec resume <id>` takes.
+  A stream that named no session leaves the id `unknown`, with one batch log
+  line saying so. A call that is still running, or was killed before it
+  ended, keeps the empty id.
+
+An empty id and `unknown` both mean the file does not know that call's
+session; the file's readers take both as no id. The start time is ISO 8601.
+The wake removes the file
+at the start of each dispatch, so it never mixes dispatches. A line that
+cannot be appended gives one `WARNING: could not append` line in the batch log
+and the call goes ahead.
+
+The task's dispatch ledger, `<task dir>/logs/dispatch.jsonl`, carries the same
+ids. Its `dispatched` record has `session_id`, the id the dispatch's first call
+runs under; it is `null` with argv delivery and for Codex, whose id exists only
+once its stream starts. Its `returned` record has `session_ids`, every call's
+id in call order, a safeguard retry's included and a Codex call's thread id
+among them, with `null` for a call without one. Each id is also the
+`session_id` of that call's `tokens.json` `dispatches` entry. Records written
+before these fields existed lack them; OVERWATCH reads only a record's batch
+log and byte span, so it reads both alike. The record format:
+
+```bash
+cd "$PGAI_AGENT_KANBAN_ROOT_PATH" && python3 -m pgai_agent_kanban.lib.dispatch_ledger --help
+```
+
+### What the batch log holds
+
+The argv dump holds the hand-over (Claude) or the `-` (Codex), never the
+body. The wake adds one line per call:
+
+```text
+prompt: <task dir>/logs/dispatch-prompt.md (<N> bytes in <K> parts, sha256 <hex>)
+```
+
+`<N>` and the sha256 are of the whole body. No part of the body is written to
+the batch log, so its size does not grow with the prompt.
+
+### When the prompt files cannot be written
+
+A full filesystem or an unwritable `logs/` folder gives one
+`wake-driver-prompt-files.unwritable` error contract in the batch log, naming
+the folder and the error. Then, for that call only:
+
+- **A body under 120,000 bytes** goes in argv, exactly as with
+  `prompt_files = false`: no hand-over, no session id.
+- **A body of 120,000 bytes or more** is too large for one argument (the
+  kernel takes at most 131,072 bytes), so the call fails the way a provider
+  that cannot start fails. No provider runs, the task is left `WORKING`, and
+  finalize requeues it under the zero-progress rule.
+
+Neither outcome stops the batch; it goes on to its next task. Free the space
+or restore write access; every later call writes its files afresh.
+
+### The documentation-feedback safeguard retry
+
+When a project's `[training]` settings add the documentation-feedback block to
+a role's prompt (`project.cfg_example`, `[training]`), asking for
+`task-notes.md` with feedback on the task's documents, the provider's
+safeguard can stop the call over that block. The wake then calls the provider
+once more with the block removed. It checks after the first call, whatever its
+exit status, and retries only when all four hold:
+
+1. The block was in the prompt.
+2. The provider's own output carries its safeguard stop: an `API Error:` line
+   saying the provider's safeguards flagged the message, or the stop's
+   `[reasoning_extraction]` detail, also when quoted with a leading `> `. Only
+   the batch log after the argv dump is read, never the prompt or the dump,
+   and output with a timeout, network, auth or rate-limit signature (a 401, a
+   429, `overloaded`) never counts.
+3. The task's `status.md` `## State` still reads `WORKING`. A wrapper that
+   recovered the role agent, or an agent that finished and quoted the stop in
+   its reply, has already written `DONE`, `BLOCKED` or `WONT-DO`.
+4. No retry has run in this dispatch.
+
+The retry runs at most once per dispatch; a stop after it gets no third call.
+It draws on the same watchdog budget as the first call ("When the wake's time
+budget stops a task"), not a budget of its own. With prompt files on, the
+retry's files, without the block, replace the first call's, and the retry adds
+its own line to the session ids file. The batch log gets the provider's output
+verbatim, a `skipping trace injection: provider safeguard` line and one
+`wake-driver-invoke-telemetry-safeguard` error contract. The retry's prompt
+does not ask for task notes. No action is needed
+unless it recurs across tasks; then the contract's remedy says what to change.
+Without the block, nothing is checked and no
+retry runs.
+
+This retry is the wake's, and it applies whatever `prompt_files` says. The
+hand-over's "start it once more" is the wrapper's own, separate recovery,
+inside the first call.
+
+### Turning it off: `[providers] prompt_files`
+
+| Value | Effect |
+|---|---|
+| `true` (default; also absent or empty) | Prompt files, the hand-over and the session ids file, as above. |
+| `false` | The body goes in argv as one argument, opening `Use the <role> subagent to process the kanban task at <task dir>.`, and the argv dump copies it into the batch log. Codex gets it as its last argument with stdin `/dev/null`. No prompt files, no `--session-id`, no session ids file, no `prompt:` line. The safeguard retry rule above still applies. |
+| anything else | One `WARNING` per wake batch naming the key and the value, with a `sed` that sets it to `true`; the value reads as `true`. |
+
+Set it to `false` if dispatches misbehave after an upgrade: that brings back
+argv delivery with no other change. The full key comment is in
+[`kanban.cfg_example`](../kanban.cfg_example), `[providers]`.
+
+### The governance stack in the system prompt: `[providers] stack_in_system_prompt`
+
+By default the role agent reads its governance stack itself: the body says
+"Before starting, read the governance stack: <list>. The role file is your
+procedure." and the agent spends its first turns reading those files with tool
+calls. With `stack_in_system_prompt = true` the Claude provider puts the stack
+in the system prompt instead.
+
+| Value | Effect |
+|---|---|
+| `false` (default; also absent or empty) | No stack file and no flag; the role agent reads the stack itself. |
+| `true` | **Claude:** each dispatch writes the stack file `<task dir>/logs/governance-stack.md` ([read-order-manifests.md](read-order-manifests.md), "The stack file") and starts the CLI with `--append-subagent-system-prompt-file <stack file>`, with prompt files or argv alike. The body's sentence becomes "Your governance stack — <list> — is already in your system prompt; do not read those files. The role file is your procedure." **Codex:** ignored. One line per wake batch says so, and the role agent reads the stack itself. |
+| anything else | One `WARNING` per wake batch naming the key and the value, with a `sed` that sets it to `false`; the value reads as `false`. |
+
+With the key `true` the batch log gets one line per dispatch, naming the file
+and never its contents; the argv dump names the path only:
+
+```text
+task <TASK-ID>: governance stack: <task dir>/logs/governance-stack.md (<N> bytes, sha256 <hex>) goes in the subagent system prompt
+```
+
+A stack file that cannot be written logs one `WARNING` naming it and the
+error, and that dispatch goes ahead as with `false`.
+
+**The stack reaches every subagent.** The flag appends the file to the system
+prompt of every subagent in the call's session: the role agent the wrapper
+starts, and every helper the role agent starts in turn, such as Explore. Each
+of them receives the whole stack and pays for it in its own context.
+
+#### Run the canary first
+
+The flag is hidden from `claude --help`, so only a run shows whether the
+installed CLI honours it. Run the canary before you set the key to `true`, and
+again after every `claude update`. It makes one model call:
+
+```bash
+$KANBAN_ROOT/scripts/canary-subagent-prompt.sh
+```
+
+Exit `0` is PASS. On any other exit, leave the key `false`. The verdict is
+recorded in `<kanban root>/logs/canary-subagent-prompt.json`; flags, verdicts
+and exit codes are in [operator-commands.md](operator-commands.md),
+"canary-subagent-prompt.sh".
+
+**The canary-memo WARNING.** With the key `true`, each wake batch reads that
+memo once and logs one `WARNING` when it is missing or unreadable, holds a
+verdict other than `PASS`, or names a CLI version other than the installed
+one. The warning names the canary command. The batch dispatches with the flag
+anyway: this is not a gate.
+
+#### When the CLI refuses the flag
+
+When a call carried the flag, exited non-zero with output refusing
+`--append-subagent-system-prompt-file` as an unknown option, and the task's
+`status.md` still reads `WORKING`, the wake:
+
+1. writes the batch memo, `stack-flag-refused` in the batch's own temp folder
+   (`wake-batch-<agent>-<start epoch>.<pid>/` under the framework temp root);
+2. logs one `wake-driver-stack-flag-refused` error contract naming
+   `[providers] stack_in_system_prompt`, whose remedy sets it to `false`;
+3. makes the call once more without the flag, with the "read the governance
+   stack" body.
+
+The retry runs at most once per dispatch and draws on the same watchdog budget
+as the first call ("When the wake's time budget stops a task"); its result,
+whatever it is, is the call's result. Every later dispatch of the batch sees
+the memo, writes no stack file and logs one line saying the key reads `false`.
+The next batch reads the key from `kanban.cfg` again. The CLI-too-old refusal
+names no flag and keeps its own handling.
+
+Set the key to `false` until the canary passes on the installed CLI. The full
+key comment is in [`kanban.cfg_example`](../kanban.cfg_example), `[providers]`.
+
 ## Provider Switch
 
 The kanban supports running its agent chain on more than one LLM provider against the same
 task queues, on the same machine, without restart and without data migration. Claude and Codex
-are first-class providers; Gemini is reserved as a future slot. Which provider actually does
-work at any given moment is controlled by a single config value.
+are the two providers; `switch-provider.sh` and `[providers] active` accept those two names
+and no other. Which provider actually does work at any given moment is controlled by a single
+config value.
 
 ### The switch key
 
 `kanban.cfg` `[providers] active` is the single source of truth for the active provider.
-Valid values are `claude`, `codex`, and `gemini`. On a fresh install the key is seeded from
-`[providers] default` (default `claude`); upgrades never overwrite an operator's existing
-value, so the choice is preserved. The legacy `$KANBAN_ROOT/active-provider` file is retired
+Valid values are `claude` and `codex`. A fresh install copies `kanban.cfg_example`, which
+ships `active = claude`; upgrades never overwrite an operator's existing value, so the choice
+is preserved. The legacy `$KANBAN_ROOT/active-provider` file is retired
 and is no longer read or written.
 
 When the key is unset, empty, whitespace-only, or contains an unrecognized value, the
@@ -3433,10 +5351,11 @@ source "$KANBAN_ROOT/scripts/lib/active_provider.sh"
 ACTIVE_PROVIDER="$(read_active_provider "$KANBAN_ROOT")"
 ```
 
-The helper always returns a valid name (`claude`, `codex`, or `gemini`) and exits zero.
-It performs a file read, a `tr -d '[:space:]'`, a `tr` to lowercase, and a `case`
-statement — designed for sub-50-millisecond execution because every wake script calls it
-on every cron tick.
+The helper always returns a valid name (`claude` or `codex`) and exits zero.
+It reads `kanban.cfg` through one `ini_parser.sh` load scope (one `awk`, or none when the
+caller already holds a scope on the file), strips whitespace and lowercases the value with
+shell builtins, and ends in a `case` statement. It starts no other program, because every
+wake script calls it on every cron tick.
 
 `show-queues.sh` prints `Active provider: <name>` as its first output line so the operator
 can verify the current setting at a glance without opening a file.
@@ -3453,7 +5372,10 @@ The wrapper validates the provider name, refuses to switch to any provider whose
 binary is not in `PATH` (loud error, non-zero exit), rewrites the `[providers] active` key
 in place (preserving comments and unrelated keys), and prints a confirmation showing the
 old and new values along with the file it wrote to and the CLI binary it confirmed. The
-change takes effect on the next cron tick, typically within 1–2 minutes.
+change takes effect on each agent's next wake: within 5 minutes on the default `small` tier.
+When the CLI is on your `PATH` but not on the `PATH` the scheduled wakes run with, the switch
+still happens and a `WARNING:` line names the `export PATH="<folder>:$PATH"` line to add to
+`shell-env`.
 
 Editing `kanban.cfg` by hand is also supported — set `[providers] active = codex` directly.
 The hand-edit path has no CLI-presence guard, so use it when you have a specific reason to
@@ -3506,9 +5428,102 @@ follow-up work: file calibration bugs as they appear and fix them in later patch
 adjust role-file prompts. A calibration difference is not a reason to hold back a provider
 switch.
 
+### Every setting, on every provider
+
+Every `[providers]` setting and every per-role model or effort setting
+states, for each provider, the native option it maps to or that the provider
+has no equivalent. A provider that cannot honour a setting reports it in the
+wake log; it never ignores the setting silently. A new provider adds its
+column to this table before it ships.
+
+| Setting | `claude` | `codex` |
+|---|---|---|
+| `active` | Runs `scripts/wake/claude.sh`. | Runs `scripts/wake/codex.sh`. |
+| `available` | Agent files and skills go to `$CLAUDE_CONFIG_DIR/agents/` and `skills/` (default `~/.claude/`). | The same, under `$CODEX_HOME/` (default `~/.codex/`). |
+| `ai_auth_mode` | Exported as `AI_AUTH_MODE` before `secrets` is sourced, so `secrets` can branch on it. With `oauth`, a set `ANTHROPIC_API_KEY` gets one WARNING line. | Exported the same way; with `oauth`, a set `OPENAI_API_KEY` gets the WARNING. The CLI reads its own login (`~/.codex/auth.json`), so changing mode means `codex logout`, then `codex login`. |
+| `llm_thinking_enabled = false` | `--thinking disabled` on every dispatch. | No switch turns reasoning off. Maps to the options that keep reasoning content out of the response, `-c model_reasoning_summary=none -c hide_agent_reasoning=true`, on every dispatch and model preflight; the wake log says so in one line per batch. |
+| `prompt_files` | The wrapper session gets a one-line hand-over naming the prompt files ("How a dispatch delivers its prompt"). | The CLI reads the joined prompt files on stdin (`-`). |
+| `stack_in_system_prompt = true` | `--append-subagent-system-prompt-file` with the governance stack. | No equivalent: ignored, with one wake log line per batch saying so. |
+| `llm_effort`, `PGAI_<ROLE>_EFFORT` | `--effort <value>`. | `-c model_reasoning_effort=<value>`. |
+| `[models.<provider>]`, `PGAI_<ROLE>_MODEL` | `--model <id>`, from `[models.claude]`. | `-m <id>`, from `[models.codex]`. |
+
+With `llm_thinking_enabled` `true` or absent and `stack_in_system_prompt`
+`false`, neither key adds anything to either provider's command. An absent
+`llm_effort` passes no effort option, and an empty model key lets the CLI pick
+its own default. The full comments are in
+[`kanban.cfg_example`](../kanban.cfg_example), `[providers]` and
+`[models.<provider>]`.
+
 ### Proxy compatibility: llm_thinking_enabled
 
-Some deployment environments route provider traffic through older HTTP proxies that reject responses carrying extended-thinking (reasoning) blocks; the visible symptom is that every agent invocation fails outright. Set `[providers] llm_thinking_enabled = false` in `kanban.cfg` on such deployments — the framework then passes the provider's thinking-disable flag on each invocation (currently `--thinking disabled` on the Claude lane; the same key maps to the equivalent switch on other provider lanes as they mature). The default is `true` and modern deployments should not change it; leave the key absent for the default behavior.
+Some deployments route provider traffic through older HTTP proxies that
+reject responses carrying extended-thinking (reasoning) content; every agent
+invocation then fails outright. Set `[providers] llm_thinking_enabled = false`
+in `kanban.cfg` on such deployments:
+
+- **claude** passes `--thinking disabled` on every dispatch.
+- **codex** has no switch that turns reasoning off (`model_reasoning_effort`
+  takes levels only), so it passes
+  `-c model_reasoning_summary=none -c hide_agent_reasoning=true` on every
+  dispatch and model preflight, which keeps reasoning content out of the
+  response. The first call of a wake batch logs one line naming the key and
+  that mapping.
+
+The default is `true`, and modern deployments should leave it; an absent key
+reads as `true`. Any other value gets one WARNING and one operator inbox entry
+at config load, and `true` is used.
+
+### Checking a provider: `provider-status.sh`
+
+`scripts/provider-status.sh` shows each provider in `[providers] available`
+as a wake sees it, the active one marked `*`:
+
+```bash
+"$KANBAN_ROOT/scripts/provider-status.sh"          # one block per provider
+"$KANBAN_ROOT/scripts/provider-status.sh" --json   # the same, as one object
+```
+
+Each block gives the CLI's path and version (or `not installed`), the login
+state and method, the model and effort a dispatch would use (the section
+default plus each role that differs), and the agent sessions of that provider
+running now, with role and task ID.
+
+It asks in the wake's environment: `shell-env`, `claude-env` and `secrets`
+are loaded first, so a token exported from `secrets` counts as it does for a
+dispatch. The login comes from the CLI's own status command (`claude auth
+status`, `codex login status`) and only the state and method are printed,
+never an account, email address or credential. It makes no model call and
+writes nothing.
+
+Exit 0 means the active provider is installed and logged in; exit 3 means it
+is not (not installed, logged out, or login unknown), so the command works as
+a check. `why.sh --details` carries the same facts as one line per provider
+under `== providers ==`, and `GET /providers` returns the `--json` object.
+
+### Redeploying agent files: `install-agents.sh`
+
+The provider agent files (`~/.claude/agents/*.md`, `~/.codex/agents/*.md`)
+are deployed from `$KANBAN_ROOT/subagents/`, which `install.sh` and
+`upgrade.sh` stage for the installed version. When a provider's home has lost
+them, for example after it was recreated to repair a login,
+`scripts/install-agents.sh` puts the installed version's files back without
+touching anything else:
+
+```bash
+"$KANBAN_ROOT/scripts/install-agents.sh" --list               # new, same or changed, per provider
+"$KANBAN_ROOT/scripts/install-agents.sh" --dry-run            # the deploy plan; writes nothing
+"$KANBAN_ROOT/scripts/install-agents.sh" --provider codex     # deploy to one provider
+"$KANBAN_ROOT/scripts/install-agents.sh" --force              # also overwrite changed files
+```
+
+A new file is copied; a changed one is kept and reported (exit 3) unless
+`--force` is given. It never prompts. A deploy skips a provider whose CLI is
+not on `PATH`, with a warning. The deploy is the one `install.sh` and
+`upgrade.sh` run for `--add-claude-agents` and `--add-codex-agents`, and it
+keeps the same record of installed files (`$KANBAN_ROOT/.installed-subagents`):
+a recorded file the manifest no longer names is removed. `upgrade.sh` refuses a request for the version already
+installed; when that request carries an `--add-*-agents` flag, the refusal
+names this command. `GET /agents` returns the `--list --json` object.
 
 ## Reasoning-Effort Controls
 
@@ -3568,7 +5583,7 @@ The autonomous scan described above can be toggled between two modes via the `PG
 
 | Mode | Behavior |
 |---|---|
-| `automatic` | Default. When PM's backlog is empty, the wake script runs the autonomous scan — scanning `requirements/` and `requirements/priority/` for eligible briefs and creating PM self-tickets. This is the fully autonomous pipeline. |
+| `automatic` | Default. When PM's backlog is empty, the wake script runs the autonomous scan — scanning `projects/<name>/priority/` for priority items and `requirements/` for eligible briefs, and creating PM self-tickets. This is the fully autonomous pipeline. |
 | `manual` | The autonomous scan is disabled. PM still processes tickets already in `pm_backlog.md` normally — it just does not create new ones from requirements docs on its own. |
 
 ### Default behavior
@@ -3588,29 +5603,31 @@ When mode is `manual`, the wake script skips the autonomous scan entirely and ex
 
 ### How to set it
 
-Set `PGAI_KANBAN_PM_MODE` through any of the standard configuration channels:
+Each of these reaches a cron-run wake. Where more than one is set, the order in [Settings files and the order they win](#settings-files-and-the-order-they-win) decides.
 
-- **`kanban.cfg`** `[chain] pm_mode` key (recommended for permanent settings; replaces the old `config.cfg` approach)
-- **`env`** file in the kanban root (sourced by wake scripts; set `PGAI_KANBAN_PM_MODE=manual`)
-- **`~/.bashrc`** or shell profile (user-wide)
-- **Cron environment** (per-schedule control)
+- **`kanban.cfg`** `[chain] pm_mode` — recommended for a lasting setting.
+- **The crontab** — a `PGAI_KANBAN_PM_MODE=manual` variable line, for per-schedule control (see "Crontab convention" below).
+- **`~/.config/pgai-kanban.cfg`** — `PGAI_KANBAN_PM_MODE=manual` there, for every install this user runs; the wake's log names the file when it is read.
+
+A shell profile such as `~/.bashrc` does not reach a cron-run wake, and the wake does not source `<root>/env`.
 
 ### Crontab convention
 
 The recommended crontab has one entry per agent, each running `scripts/wake-batch.sh`.
-That script reads `kanban.cfg` `[providers] active` on every firing and dispatches to the
+That script reads `kanban.cfg` `[providers] active` on every firing that passes the global HALT test and dispatches to the
 active provider's wake script itself, so switching providers needs no crontab edit (see
-"Provider Switch" above). Each firing starts one guarded batch per project; "Cron and Wake
-Cadence" above covers the fan-out and the guard.
+"Provider Switch" above). Each firing starts at most one guarded batch per project; "Cron and Wake
+Cadence" above covers the fan-out, the pre-checks and the guard.
 
-The default pattern, `team/templates/install/crontab.example`, fires each agent every 2
-minutes with a sub-minute stagger so agents in the same 2-minute window do not collide.
+The annotated pattern, `team/templates/install/crontab.example`, is the `medium` tier: it
+fires each agent every 2 minutes with a sub-minute stagger so agents in the same 2-minute
+window do not collide. A default install gets the `small` tier instead, every 5 minutes.
 PM, CM, and TESTER fire on even minutes; CODER and WRITER fire on odd minutes.  Operators
 can swap the even/odd assignment if preferred.
 
 ```cron
 PGAI_AGENT_KANBAN_ROOT_PATH=/home/<user>/pgai_agent_kanban
-PATH=/path/to/claude:/path/to/codex:/usr/local/bin:/usr/bin:/bin
+PATH=/path/to/python3.12:/path/to/claude:/path/to/codex:/usr/local/bin:/usr/bin:/bin
 
 # --- Even-minute agents (pm, cm, tester) ---
 */2 * * * * $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/wake-batch.sh --agent=pm     --sleep=0  >> $PGAI_AGENT_KANBAN_ROOT_PATH/logs/cron-pm.log 2>&1
@@ -3640,7 +5657,9 @@ to `--agent=` at your next crontab edit.
 To install or update the crontab automatically, run `team/scripts/install-crontab.sh`.
 That script renders the tier template you choose (`team/templates/install/crontab-small.example`,
 `crontab-medium.example` or `crontab-large.example`; the medium tier carries the schedule
-above), substituting the live kanban root and the directory holding the claude CLI.
+above), substituting the live kanban root, the directory holding the 3.12+ python3
+on its own PATH (left out, with a warning, when it finds none) and the directory
+holding the claude CLI.
 
 While you are stabilizing a new install, you may also wish to include `PGAI_KANBAN_PM_MODE=manual` at
 the top of the crontab to disable the autonomous scan.  Switch
@@ -3652,9 +5671,9 @@ intervention.
 `install.sh` touches operator state outside `$KANBAN_ROOT` — the user's crontab and
 per-provider role-file directories (`~/.claude/agents/`, `~/.codex/agents/`). Every such
 write is prompt-protected and backed up. The script has no code path that silently
-overwrites operator state. Both fresh installs and upgrades use the same code via the
-`--upgrade` flag; the only operational difference is that upgrades skip interactive prompts
-on subagent and role-file installs.
+overwrites operator state. `install.sh` is the fresh-install path only: it refuses an
+existing install and refuses `--upgrade` by name, and `upgrade.sh` upgrades an existing
+install.
 
 The prompt-and-backup contract described below protects against upgrades that silently
 overwrite the operator's live crontab or role-file directories.
@@ -3663,16 +5682,16 @@ overwrite the operator's live crontab or role-file directories.
 
 ```
 ./install.sh                       # interactive install (prompts on every overwrite)
-./install.sh --upgrade             # non-interactive overwrite of kanban tree and subagents
+./install.sh v2.1.0                # lay down a released tag's tree instead of this checkout
 ./install.sh --dry-run             # report what would happen, write nothing
-./install.sh --force               # legacy: overwrite without prompts (kept for parity)
-./install.sh --force-config-rewrite # rebuild config.cfg from template, preserve customizations
+./install.sh --force               # overwrite without prompts; also bypasses the existing-install guard
+./install.sh --wake-tier medium    # select the wake cadence tier: small, medium, large or none
 ```
 
-`--upgrade` keeps the same crontab prompts as the interactive install (crontab is operator
-state that warrants confirmation even on upgrade). It does suppress prompts for subagent
-files in `~/.claude/agents/` and role files in `~/.{provider}/agents/`, because those are
-framework-shipped and an upgrade is expected to refresh them.
+These are the flags the usage banner of `install.sh --help` lists; its options list
+names the rest (`--add-claude-agents`, `--no-system-cron`, `--stamp-version` and others).
+`./install.sh --upgrade` exits 1 with "--upgrade is not supported by install.sh." and
+points at `upgrade.sh`.
 
 `--dry-run` reports every prompt and every write that would occur and exits without
 modifying anything. Safe to run before any upgrade to preview the changes.
@@ -3685,8 +5704,19 @@ on three states:
 | Current state | Prompt | Default |
 |---|---|---|
 | No crontab present | "Install PGAI Kanban crontab now? [Y/n]" | Y (convenience for fresh installs) |
-| Crontab with PGAI entries | "Replace with new template? [y/N]" | N (conservative; upgrade-in-place is opt-in) |
-| Crontab with non-PGAI entries only | "REPLACE this crontab will discard existing entries. Continue? [y/N]" | N (conservative; foreign entries protected) |
+| Crontab with PGAI entries | "Update the kanban-managed lines? [y/N]" | N (conservative; upgrade-in-place is opt-in) |
+| Crontab with non-PGAI entries only | "Add the kanban-managed lines (your other lines are kept)? [y/N]" | N (conservative; a yes keeps your lines and appends the managed block) |
+
+With an explicit tier (`--wake-tier`) there is no prompt and the crontab is merged. A yes
+to either prompt for an existing crontab, each of which first says how many other lines
+are kept and which lines would be dropped, applies the same merge. None of the three replaces the crontab
+wholesale: only the kanban-managed lines are rewritten — the marked block, and outside it
+the lines the shipped templates carry for this root — and every other line is kept,
+including an operator job that only names the root (one logging under `logs/`, say). The
+block is rewritten where it was, so a job below it keeps the `PATH=` the block sets; a
+crontab with no managed line (non-PGAI entries only) keeps all of its lines and gets the
+block appended at the end. An opt-in template line you uncommented stays enabled, and each
+line dropped is listed with the backup path.
 
 Before any modification, the existing crontab is written to
 `$HOME/.crontab.before-install-YYYYMMDD-HHMMSS.bak`. The backup is created **before** the
@@ -3705,23 +5735,27 @@ or absent, `install.sh` prints a loud warning and recovery instructions. An empt
 is the failure signature of the original incident, so it is now an explicit checked
 condition.
 
-When the operator declines a crontab prompt, `install.sh` prints the manual install command
-and continues. The wake schedule simply will not fire until the operator installs it; no
-silent partial install occurs.
+When the operator declines the no-crontab prompt, `install.sh` prints the manual install
+command and continues; declining either prompt for an existing crontab prints "Crontab
+unchanged." and leaves it as it was. Without the kanban-managed lines the wake schedule
+will not fire until the operator installs them; no silent partial install occurs.
 
 ### Role-file handling (multi-provider)
 
-`install.sh` deploys `team/roles/*.md` to one directory per configured provider:
+The role files under `roles/` are shared by every provider and are not deployed per provider.
+What `install.sh` deploys per provider is the agent definitions under `subagents/` (the names
+in `subagents/MANIFEST.txt`), and only for a provider whose flag is passed:
 
-- `~/.claude/agents/` for Claude
-- `~/.codex/agents/` for Codex
+- `--add-claude-agents` deploys them to `$CLAUDE_CONFIG_DIR/agents/` (default `~/.claude/agents/`)
+- `--add-codex-agents` deploys them to `$CODEX_HOME/agents/` (default `~/.codex/agents/`)
 
-The provider list comes from `kanban.cfg`'s `[providers] available` key when present, with
-a hardcoded fallback of `claude codex` until that key is universally present. Providers
-whose CLI binary is missing on `PATH` are skipped with a log message — not silently ignored,
-and not treated as an error.
+Without either flag the installer writes nothing under any agents directory. A flag deploys
+its provider whatever `kanban.cfg`'s `[providers] available` lists; when the list does not
+name the provider, the install prints a notice and deploys it anyway. A provider whose CLI
+binary is missing on `PATH` is skipped with a warning — not silently ignored, and not treated
+as an error.
 
-For each provider, three checks happen per role file:
+For each flagged provider, three checks happen per agent definition:
 
 1. **Target does not exist** — prompt "Install `<target>`? [Y/n]", default Y.
 2. **Target exists, identical to source** — silent no-op via `cmp -s` (no prompt).
@@ -3729,13 +5763,16 @@ For each provider, three checks happen per role file:
    prompt "Overwrite `<target>`? [y/N]", default N.
 
 When the operator agrees to overwrite, the existing file is copied to
-`<target>.before-install-YYYYMMDD-HHMMSS.bak` (in the same directory as the target) before
-the new file is written. Decline prints the manual `cp` command and skips that file; other
-files and other providers continue to be processed independently.
+`$HOME/.<NAME>.md.before-install-YYYYMMDD-HHMMSS.bak` before the new file is written. Decline
+prints the manual `cp` command and skips that file; other files and other providers continue
+to be processed independently. `--force` copies every file without prompting.
 
-If `~/.{provider}/agents/` does not exist on disk, `install.sh` first prompts before
-creating it ("Create directory `<path>` for `<provider>` role files? [Y/n]"). Decline skips
-the entire provider with a `mkdir -p` recovery instruction.
+If the provider's agents directory does not exist on disk, `install.sh` creates it with
+`mkdir -p`; a directory it cannot create stops the install with an error naming the path.
+
+To put the installed version's agent files back without an install or upgrade, run
+`scripts/install-agents.sh` ("Redeploying agent files" under "Provider Switch"); it never
+prompts and keeps a changed file unless given `--force`.
 
 ### Backup file naming and recovery
 
@@ -3745,10 +5782,10 @@ find them with shell globs:
 | Backup of | Path |
 |---|---|
 | Operator crontab | `$HOME/.crontab.before-install-YYYYMMDD-HHMMSS.bak` |
-| Provider role file | `~/.{provider}/agents/<NAME>.md.before-install-YYYYMMDD-HHMMSS.bak` |
+| Provider agent definition | `$HOME/.<NAME>.md.before-install-YYYYMMDD-HHMMSS.bak` |
 | Kanban root, before an upgrade | `$HOME/pgai-kanban-backup-YYYYMMDD-HHMMSS.tar.gz` (mode 600; includes `secrets`) |
 
-`upgrade.sh` writes the pre-upgrade tarball before it deposits anything; `upgrade.sh --no-backup` skips it, leaving no tarball to restore from. The upgrade procedure and the restore command are in [HOW_TO.md](../HOW_TO.md), section 10 ("Upgrade the live install").
+`upgrade.sh` writes the pre-upgrade tarball before it deposits anything; `upgrade.sh --no-backup` skips it, leaving no tarball to restore from. The upgrade procedure and the restore command are in `HOW_TO.md`, section 10 ("Upgrade the live install").
 
 Examples of operator-side recovery:
 
@@ -3759,28 +5796,27 @@ ls -lt $HOME/.crontab.before-install-*.bak
 # Restore the most recent crontab backup
 crontab "$(ls -t $HOME/.crontab.before-install-*.bak | head -1)"
 
-# Find every role-file backup for a given provider
-ls -lt ~/.claude/agents/*.before-install-*.bak
+# Find every agent-definition backup (every provider's land in $HOME)
+ls -lt $HOME/.*.md.before-install-*.bak
 
-# Restore a specific role file
-cp ~/.claude/agents/WRITER.md.before-install-20260519-130050.bak \
-   ~/.claude/agents/WRITER.md
+# Restore a specific agent definition
+cp $HOME/.writer.md.before-install-20260519-130050.bak \
+   ~/.claude/agents/writer.md
 ```
 
 Crontab backups are pruned to the newest `[install] crontab_backups_keep` (default `10`),
-and an unchanged crontab adds none. Role-file backups are never auto-purged: they
-accumulate under `~/.{provider}/agents/` until the operator removes them.
+and an unchanged crontab adds none. Agent-definition backups are never auto-purged: they
+accumulate in `$HOME` until the operator removes them.
 
 ### Recovery when prompts are declined
 
 Every "no" path prints the exact manual command the operator can run later to do what was
 declined. Examples:
 
-- Decline the crontab prompt → `crontab "$KANBAN_ROOT/templates/install/crontab.example"`
-  (with placeholder paths to substitute) and a pointer to
-  `$KANBAN_ROOT/scripts/install-crontab.sh`.
-- Decline a role-file overwrite → `cp <source> <target>` for the specific file.
-- Decline directory creation → `mkdir -p <path>` for the provider directory.
+- Decline the crontab update prompt → `$KANBAN_ROOT/scripts/install-crontab.sh --wake-tier=<tier> --yes`,
+  which applies the tier by the same merge without the prompt (add `--dry-run` first to
+  preview the kanban block).
+- Decline an agent-definition overwrite → `cp <source> <target>` for the specific file.
 
 Declining a prompt is always safe: no partial state is left behind, no other prompts are
 skipped, and the rest of the install continues. Operators can re-run `install.sh` at any
@@ -3954,9 +5990,98 @@ Each role's wake reads layers 1 and 2 as listed in `read-order/<role>.txt`. The 
 
 **Layers 1 and 2 belong to the release.** `upgrade.sh` lays down `DIRECTIVES.md`, `OVERVIEW.md`, `SOP-core.md`, `README.md` and `roles/` from the version you upgrade to. Don't edit these files by hand. Whenever an installed file differs from the release, `upgrade.sh` either overwrites it or skips updating it, so a local edit is either lost or leaves that file behind the release. A change to a generic rule is a change to the kanban's own source (`team/` in its repository), and it reaches your install through an upgrade.
 
-**Layer 3 belongs to you.** `create-project.sh` seeds `projects/<name>/README.md` from `templates/project/README-TEMPLATE.md`. `add-project.sh` does the same when the file is absent. After that the file is never overwritten: upgrade protects everything under `projects/`, and its template refresh skips the project README. Put only this project's facts in it: test runners and the targeted-test command, lints and checks, coding standard, contracts, and git and push settings (`HOW_TO.md` section 2.2 walks through filling it in). Generic rules never go there.
+**Layer 3 belongs to you.** `create-project.sh` seeds `projects/<name>/README.md` from `templates/project/README-TEMPLATE.md`. `add-project.sh` does the same when the file is absent. After that the file is never overwritten: upgrade protects everything under `projects/`, and its template refresh skips the project README. Put only this project's facts in it: test runners and the targeted-test command, lints and checks, coding standard, contracts, and git and push settings. Generic rules never go there. What each field controls and what to write is in `docs/OPERATIONS.md`, "The project README", the next section.
 
 **When layers conflict**, `SOP-core.md`, "Instruction Precedence", decides. `DIRECTIVES.md`, `OVERVIEW.md` and `SOP-core.md` outrank the role file, the role file outranks the project README, and the project README outranks the task README. A project README narrows what an agent does on that project; it cannot override the kanban-wide law above it.
+
+## The project README
+
+`projects/<name>/README.md` is the project's own page of rules for the agents. PM, CODER, WRITER, TESTER and CM read it on every task, after the role file and before the task. It tells them which commands to run, which branches to use and where release notes go. An edit counts from the next task. Upgrades never change it.
+
+`create-project.sh` seeds it from `templates/project/README-TEMPLATE.md`, and `add-project.sh` does the same when the file is absent. Every field you fill starts as a `<...>` placeholder, and so does the project name in the heading. Replace each one with this project's facts, and keep generic rules out: those belong to `SOP-core.md` and the role files.
+
+### Fields
+
+Where a field repeats a `project.cfg` key, change both together.
+
+| Field | What it controls | A good value |
+|---|---|---|
+| Dev tree | The local git repository the agents' worktrees are made from. | The absolute path of the clone. Repeats `dev_tree_path`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Branch prefix | The names of the main branch, the RC branches and the tags. | `ai_` (giving `ai_main`, `ai_rc/vX.Y.Z`, `ai_vX.Y.Z`), or `none`. Repeats `branch_prefix`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Remote | Whether releases leave this host. | The remote's name and the push setting, for example "`origin`; `push_to_remote = true`, CM pushes main and tags at release". Repeats `git_remote_name` and `push_to_remote`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Workflow | Which workflow the project's tasks follow. | `release`, `document` or `testing-only`. Repeats `workflow_type`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Orientation | Where an agent learns the codebase before it starts. | One or two paths, such as the repository's own README and its design doc. |
+| Targeted run (CODER/WRITER) | The test command a CODER or WRITER runs on its own change. | One command that runs only the test files it is given. Repeats `[testing] targeted_test_command`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Certification (TESTER) | The command whose exit code is the TESTER's verdict on the release. | One command that runs the whole suite once. Name one command per integration level (`off`, `standard`, `full`) only when the levels really run different tests. |
+| Long runs (targeted, pre-merge) | How an agent runs a command that may take more than two minutes. | Keep the template's wording. Its `<n>` and `<command>` are part of the instruction, not placeholders to fill. |
+| Never | What no agent may run. | Anything that costs money, needs a container engine, or touches shared state: a publish step, a paid API, a shared database. Write `nothing` when there is nothing. |
+| Coding standard | The style the agents write to. | A file in the repository, or "match the existing code". |
+| Pre-merge checks | The checks a CODER or WRITER runs before it merges, and whether each one blocks. | The lint or generator check, and the words "blocks" or "reports only". Repeats `[testing] pre_merge_command`: scripts and PM read `project.cfg`, the README tells the agents, and the two must say the same. |
+| Contracts | Interface rules a change must keep. | API or schema versions, generated files and who regenerates them. Write `none` when there are none. |
+| Release notes | Where release notes live and who writes them. | A directory and a role, for example "one file per release under `docs/releases/`, written by WRITER". |
+
+### Run time and cost
+
+Every command in the README is run by an agent, and every run costs wall time and tokens. These rules keep that cost down:
+
+- **Certification runs once per release.** Its wall time is the TESTER's floor: no TESTER finishes faster than this command.
+- **Each test runs once.** Never name a second runner for tests the first already runs. A second runner over the same tests doubles the cost of every TESTER and finds nothing new.
+- **The targeted command runs many times per release** — on every CODER and WRITER task, often more than once. It must run only the named files, never the whole suite.
+- **The pre-merge command runs once per CODER and WRITER task.** Keep it to checks that finish in seconds or a few minutes.
+- **Parallelism is the project runner's own job.** Use the runner's own worker option, for example pytest-xdist's `-n`. `kanban.cfg` `[testing] workers` serves only the kanban's own gated runners and never reaches a project's runner.
+- **Every line is a token cost on every task.** The README is read again on every task, so write facts only. No history, no rationale, nothing an agent does not need.
+
+### Verification
+
+An unfilled placeholder leaves the agent reading `<...>` where a command should be. It then guesses a command or skips the run, and the release is verified on that guess.
+
+`verify_project` in the `[project]` section of `project.cfg` turns on a check. It starts `true`, and a missing key or a missing `project.cfg` reads as `true`. While it is `true`, OVERWATCH checks the README on each sweep:
+
+- **Pass:** the README exists and holds none of the installed template's placeholders, the `# Project:` heading's name included. OVERWATCH closes any open inbox entry for it and sets `verify_project = false`. The README is not checked again. A project with neither `project.cfg` nor a legacy `PROJECT.cfg` gets no config file created: the pass writes no flag, so the README is checked again on every sweep, with no error logged.
+- **Fail:** OVERWATCH opens one entry in the operator inbox naming the project and the lines that still hold a placeholder, and leaves the flag `true`. Later failing sweeps do not repeat it. Agents keep reading the README as it is; nothing waits on the check.
+
+The check only reports. It never stops a dispatch, a merge or a release.
+
+**To check a README again**, set `verify_project = true` in its `project.cfg` by hand; the next sweep checks it. Do this after any edit you want checked. One common case: an upgrade prints its README-template notice with a `diff -u` command (`HOW_TO.md`, "Project README template notice"). Run the diff, apply what you want of it to the README, then set the flag back to `true`.
+
+### Worked example
+
+A made-up project, `quillwort`: a small command-line tool with one test runner, pytest. The targeted run is pytest on the named files; certification is pytest on the whole suite, once; pre-merge is one lint. Every field is filled.
+
+```markdown
+# Project: quillwort
+
+Layer 3 of the instruction stack: the rules that apply only when a task belongs to **this** project. Agents read it after their role file and before the task README (`OVERVIEW.md`, "How to read the kanban's instruction stack"). Keep it to this project's facts: generic procedure belongs in `SOP-core.md` and the role files, never here.
+
+## Identity
+
+| Setting | Value |
+|---|---|
+| Dev tree | `/srv/src/quillwort` (tasks run in isolated worktrees of it) |
+| Branch prefix | `ai_` — `ai_main`, `ai_rc/vX.Y.Z`, tags `ai_vX.Y.Z` |
+| Remote | `origin`; `push_to_remote = true`: CM pushes main and tags at release |
+| Workflow | `release` |
+| Orientation | `README.md` and `DESIGN.md` |
+
+## Tests
+
+- **Targeted run (CODER/WRITER):** `python3 -m pytest -q` followed by the test files you added or changed and those covering your change. Never the whole suite.
+- **Certification (TESTER):** `python3 -m pytest -q tests/` — one runner covers every test at every integration level. Run it once.
+- **Long runs (targeted, pre-merge):** a run that may pass two minutes goes through `bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name <n> --wait --seconds 240 -- <command>`, then the same script's `wait <n> --seconds 240` until the state line no longer reads `running`, each call with a 300-second tool timeout; never one call over five minutes. The certification run follows the TESTER role file.
+- **Never:** `make publish` (it uploads to the package index); any test that needs the network.
+
+## Coding standard and checks
+
+- **Coding standard:** `STYLE.md`
+- **Pre-merge checks:** `ruff check .` — reports only: clear the findings your own diff caused and note any you leave in `## Summary` (long runs as in Tests)
+- **Contracts:** `tests/golden/help.txt` holds the tool's `--help` output; a change to an option updates it in the same commit.
+
+## Release notes
+
+One file per release under `docs/releases/`, named for the version and written by WRITER. `CHANGELOG.md` is never edited by hand.
+```
+
+The matching `project.cfg` holds `dev_tree_path = /srv/src/quillwort`, `branch_prefix = ai_`, `git_remote_name = origin`, `push_to_remote = true`, `workflow_type = release`, `targeted_test_command = python3 -m pytest -q {files}` and `pre_merge_command = ruff check .`. Each says the same as its README field. The long-run line is the template's wording, kept as is.
 
 ## Bootstrapping a new project
 
@@ -3973,7 +6098,7 @@ New projects are added with `scripts/create-project.sh`. It bootstraps the full 
   --dev-tree /absolute/path/to/local/clone \
   --git-repo git@github.com:<org>/<repo>.git
 
-# 2. Fill in the project README (runners, lints, coding standard, contracts).
+# 2. Fill in the project README (docs/OPERATIONS.md, "The project README").
 $EDITOR $PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/README.md
 
 # 3. Release workflow only: create the chain's base branch (<prefix>main) once.
@@ -3985,7 +6110,7 @@ $EDITOR $PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/requirements/v0.1.0.md
 
 Nothing holds the chain back after step 1: the discovery pipeline scans the project's `bugs/`, `priority/`, and `requirements/` directories on every wake and begins decomposing anything within the ceilings. Finish steps 1–3 before step 4, because dropping a requirements doc is the act that starts work.
 
-`HOW_TO.md` section 2.2 walks through filling in the project README in step 2. Step 3 follows `push_to_remote`. With the default `true`, the base branch must exist on origin, and `init-project-git-repo.sh` creates and pushes it. With `false`, create it locally in the dev tree instead (`git branch <prefix>main main`) — the init script always pushes.
+What to write in step 2 is in `docs/OPERATIONS.md`, "The project README", the section above. Step 3 follows `push_to_remote`. With the default `true`, the base branch must exist on origin, and `init-project-git-repo.sh` creates and pushes it. With `false`, create it locally in the dev tree instead (`git branch <prefix>main main`) — the init script always pushes.
 
 ### Defaults written by `create-project.sh`
 
@@ -3998,9 +6123,11 @@ Nothing holds the chain back after step 1: the discovery pipeline scans the proj
 | `git_repo_url` | *(empty)* | Set with `--git-repo`, or edit `project.cfg` later. |
 | `branch_prefix` | `ai_` | No flag; edit `project.cfg` to clear or change it. |
 | `push_to_remote` | `true` | No flag; edit `project.cfg` for a local-only project. |
+| `verify_project` | `true` | No flag. OVERWATCH checks the project README on each sweep and sets it `false` once the README passes; set it back to `true` to check again ("The project README"). |
 | `max_patch` | `21` | Permissive. PM is queued for patch numbers up to 21. |
 | `max_minor` | `13` | Permissive. PM is queued for minor numbers up to 13. |
 | `max_major` | `0` | Operator gate. Raise to authorize major releases. |
+| `integration_tests` | `standard` | `[testing]`: how much of the integration suite the gated run includes — `off`, `standard` or `full` (`HOW_TO.md` section 2.1). No flag; set it with `set-integration-tests.sh`. |
 
 ### Override flags
 
@@ -4038,39 +6165,80 @@ Ceilings are operator checkpoints, not an activation switch. To hold a new proje
 ### Inspecting and changing the ceiling later
 
 ```bash
-# Show current ceilings.
+# Show the current patch, minor and major ceilings.
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --show
 
-# Raise minor or major ceiling.
+# Raise the patch, minor or major ceiling.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --patch <N>
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --minor <N>
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --major <N>
 
-# Lift a ceiling (no cap): writes max_minor = none / max_major = none.
+# Lift a ceiling (no cap): writes max_patch = none / max_minor = none / max_major = none.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --no-patch
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --no-minor
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --no-major
 ```
 
-`set-version-ceiling.sh` edits `project.cfg` in place; all other fields are preserved verbatim. `--no-minor` and `--no-major` write the explicit spelling `none` rather than deleting the line, because a deleted line does not mean "no cap": an absent ceiling is the default (21 / 13 / 0), so deleting `max_major` restores the major-release gate instead of removing it. `--show` prints each value in effect: a number, the default marked `(default)` when the key is absent (`max_minor=13 (default)`), `none`, or a malformed value marked invalid.
+`set-version-ceiling.sh` edits `project.cfg` in place; all other fields are preserved verbatim. `--no-patch`, `--no-minor` and `--no-major` write the explicit spelling `none` rather than deleting the line, because a deleted line does not mean "no cap": an absent ceiling is the default (21 / 13 / 0), so deleting `max_major` restores the major-release gate instead of removing it. `--show` prints each value in effect: a number, the default marked `(default)` when the key is absent (`max_minor=13 (default)`), `none`, or a malformed value marked invalid.
 
 ### Registering an existing project
 
 `create-project.sh` aborts if `projects/<name>/` already exists. To register a project directory that's already on disk but missing from `projects.cfg`, use `team/scripts/add-project.sh` instead. When that directory has no `project.cfg` (nor a legacy `PROJECT.cfg`), add-project writes one from the same template, says so in one line, and leaves `dev_tree_path` and `git_repo_url` for you to set; an existing `project.cfg` is never touched.
 
-### Portable release hooks (`.pgai/hooks/`)
+### What lives where: the repository's `.pgai/` folder and the project folder
 
-Release lifecycle hooks (pre-squash, pre-tag, post-tag) can live in three locations. The portable location — the one that travels with the managed repository and survives `remove-project` + `create-project` cycles — is:
+A project the kanban builds has two places for kanban-related files:
 
+- **`.pgai/` in the project's repository** holds what helps a kanban work with that repository and is true for every install: today, hooks. A hook written once and committed is reviewed and travels with the code, the way the repository's other build and release automation does.
+- **The project folder, `$KANBAN_ROOT/projects/<name>/`,** holds everything about one install running that project: its settings, its queue, its tasks, its release state, its logs and ledgers. None of it belongs in the repository, so the repository never fills with the traces of one kanban running.
+
+| In the repository | In the project folder |
+|---|---|
+| `<repo>/.pgai/hooks/cm-release-pre-squash.sh` | `project.cfg`: every setting, including when deep-verify runs, the dashboard's size, version ceilings, providers, ship posture and whether in-repository hooks are allowed |
+| `<repo>/.pgai/hooks/cm-release-pre-tag.sh` | Requirements, priorities and bugs: `requirements/`, `priority/`, `bugs/` |
+| `<repo>/.pgai/hooks/cm-release-post-tag.sh` | Tasks and release state: `tasks/`, `release-state.md` |
+| `<repo>/.pgai/hooks/deep-verify.sh` | The deep-verify ledger: `deep-verify-ledger.md` |
+| | Logs, locks and metrics: `logs/`, `locks/`, `metrics/` |
+| | The operator inbox: `operator-inbox.md` |
+
+Three statements hold for `.pgai/`:
+
+- **The kanban writes nothing under `.pgai/`.** Every file there is one you committed.
+- **A hook there runs only when `allow_in_repo_hooks = true`** under `[hooks]` in the project's `project.cfg`. Otherwise the resolution line reports it as found and not allowed, and it never runs.
+- **A hook of the same name in the project folder wins over it.** The resolution line names the project-folder hook, and an `also found, not used` line after it names the repository copy, which does not run.
+
+**Choosing.** Put a hook in the repository when it should be reviewed and travel with the code. Keep it in the project folder, under `hooks/`, when it belongs to this one install, or when the repository should carry no `.pgai/` folder.
+
+**Moving a hook from the project folder into the repository:**
+
+1. Commit it under `.pgai/hooks/` in the repository with git mode 100755.
+2. Set `allow_in_repo_hooks = true` under `[hooks]` in the project's `project.cfg`.
+3. Remove the project-folder copy.
+4. Confirm with the resolution line: it reads `(source: in-repo` and no `also found, not used` line follows it. A release phase prints its line in the release log.
+
+For the deep-verify hook of a project `my-app`:
+
+```bash
+# 1. In the dev tree: commit the hook with git mode 100755
+mkdir -p .pgai/hooks
+cp "$KANBAN_ROOT/projects/my-app/hooks/deep-verify.sh" .pgai/hooks/deep-verify.sh
+git add --chmod=+x .pgai/hooks/deep-verify.sh
+git commit -m "Carry the deep-verify hook in .pgai/hooks/"
+git ls-files -s .pgai/hooks/deep-verify.sh        # 100755 <blob> 0  .pgai/hooks/deep-verify.sh
+
+# 2. Under [hooks] in $KANBAN_ROOT/projects/my-app/project.cfg:
+#      allow_in_repo_hooks = true
+
+# 3. Remove the project-folder copy
+rm "$KANBAN_ROOT/projects/my-app/hooks/deep-verify.sh"
+
+# 4. Confirm: the resolution line says source: in-repo, and no "also found, not used" line follows
+"$KANBAN_ROOT/scripts/deep-verify.sh" --project my-app --dry-run
 ```
-<dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh
-```
-
-Drop an executable script at that path, commit it to the managed repo with git mode 100755 (or commit a symlink there to a committed executable file), and the release resolves it from the RC branch automatically. No `project.cfg` edit is required for the in-repo tier to work. This is the recommended location for hooks that should always be present regardless of the kanban installation state (for example, a version-bump wrapper whose absence causes shipping drift).
-
-The kanban's `create-project.sh` does not seed a `.pgai/hooks/` directory in the managed repo — the directory is opt-in per project and created only when the project actually needs a portable hook. Full behavior — the three-tier precedence order, the always-printed resolution line, the `cm_release_<phase>_hook_required` flag, and the hook environment contract — is documented in "Release Lifecycle Hooks" above.
 
 ### Workflow template dispatch
 
-`create-project.sh` does not embed the project skeleton's templates inline. It reads them from per-workflow template directories under `templates/project/<workflow>/`. The value passed to `--workflow-type` (default `release`) selects the directory; everything copied into the new project — templates, queue files, README files — comes from that one directory.
+`create-project.sh` does not embed the project skeleton's templates inline. It reads them from per-workflow template directories under `templates/project/<workflow>/`. The value passed to `--workflow-type` (default `release`) selects the directory; every per-workflow file copied into the new project — templates, queue files, README files — comes from that one directory. Two files serve every workflow type and are copied from `templates/project/` itself, outside any per-workflow directory: `templates/project/README-TEMPLATE.md`, seeded as the project's `README.md`, and `templates/project/hooks/deep-verify.sh.example`, seeded as the project's `hooks/deep-verify.sh.example` — an example the deep-verify hook resolver never runs.
 
 This is what makes new workflow types additive: a new workflow is a new directory under `templates/project/`, not a code change.
 
@@ -4192,9 +6360,9 @@ All three are **independent**: each caps its own component and nothing else.
 
 **Every project has all three ceilings.** A field that is absent or empty — or a project with no `project.cfg` at all — takes the default above. Deleting a line therefore restores its default; it never removes the cap, so deleting `max_major` puts the major-release gate back at `0`.
 
-**`none` is the only way to remove a cap.** Write `max_minor = none` (any case) for no minor ceiling; `set-version-ceiling.sh --no-minor` and `--no-major` write exactly that. `0` is a real ceiling, not "unset": `max_patch = 0` allows only vX.Y.0.
+**`none` is the only way to remove a cap.** Write `max_minor = none` (any case) for no minor ceiling; `set-version-ceiling.sh --no-patch`, `--no-minor` and `--no-major` write exactly that. `0` is a real ceiling, not "unset": `max_patch = 0` allows only vX.Y.0.
 
-**A malformed value blocks rather than opens.** Any value that is neither a non-negative whole number nor `none` — `max_major = O` with a letter O, say — is never read as "no ceiling". Discovery and pm-agent print one line naming the file, the key and the value, treat the project as ceiling-blocked for that run and queue nothing for it; discovery also emits the dual-channel refusal `discovery.ceiling-unreadable`. Fix the value (`set-version-ceiling.sh --show` names it) and the next run proceeds.
+**A malformed value blocks rather than opens.** Any value that is neither a non-negative whole number nor `none` — `max_major = O` with a letter O, say — is never read as "no ceiling". Discovery and pm-agent print one line naming the file, the key and the value, treat the project as ceiling-blocked for that run and queue nothing for it; discovery also emits the dual-channel refusal `discovery.ceiling-unreadable`. Fix the value (the refusal's remedy prints a `grep -n` command that shows every ceiling line in that project.cfg, `max_patch` included; `set-version-ceiling.sh --show` prints all three, a malformed one marked invalid) and the next run proceeds.
 
 ### How the check works
 
@@ -4241,7 +6409,8 @@ max_patch = 5    # only vX.Y.Z where Z <= 5 are queued
 **To raise a ceiling** (allow the next minor):
 
 ```bash
-# Edit project.cfg [versioning] directly, or use set-version-ceiling.sh:
+# Edit project.cfg [versioning] directly, or use set-version-ceiling.sh
+# (--patch N and --major N raise the other two the same way):
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --minor 22
 ```
 
@@ -4249,14 +6418,16 @@ max_patch = 5    # only vX.Y.Z where Z <= 5 are queued
 
 ```bash
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --no-minor
+# --no-patch and --no-major lift the other two the same way.
 # Or manually: set max_minor = none in project.cfg [versioning].
 # Removing or commenting out the line restores the default (13), not "no cap".
 ```
 
-**To inspect current ceilings:**
+**To inspect current ceilings** (`--show` prints the value in effect for `max_patch`, `max_minor` and `max_major`; the `grep` prints every ceiling line as written):
 
 ```bash
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project <name> --show
+grep -n -E '^[[:space:]]*max_(patch|minor|major)[[:space:]]*=' "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/project.cfg"
 ```
 
 The discovery pipeline also logs the ceilings in effect, defaults included and any `none` left out of the line, making it easy to confirm the operator's intent in the cron log. The line comes after the HALT, pending-PM-ticket and chain-busy guards, so it appears only on a wake that goes on to scan an idle chain.
@@ -4344,13 +6515,13 @@ export HOME=/home/<user>
 **Foreground (tmux pane — recommended):**
 
 ```bash
-python3 $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py
+python3 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py"
 ```
 
 **Background with log file:**
 
 ```bash
-nohup python3 $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py \
+nohup python3 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py" \
     >> /tmp/pseudocron.log 2>&1 &
 echo "pseudocron PID: $!"
 ```

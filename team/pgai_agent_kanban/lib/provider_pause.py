@@ -66,7 +66,8 @@ lines::
 Recording a pause while one is already in force keeps the later
 ``resumes_at``. :func:`check` reads the marker at dispatch time: in force
 until ``resumes_at``; once that has passed the marker is removed and the
-end reported, once, by whichever wake sees it first.
+end reported, once, by whichever wake sees it first. :func:`peek` gives
+the same answer and removes nothing, for readers that must not write.
 
 Usage (CLI; the wake calls it through pp_run_ops)::
 
@@ -118,6 +119,7 @@ __all__ = [
     "parse_reset",
     "marker_path",
     "record",
+    "peek",
     "check",
     "main",
 ]
@@ -395,13 +397,13 @@ def record(
     return path, fields
 
 
-def check(kanban_root: Path | str, provider: str, now: datetime.datetime) -> PauseState:
-    """Whether *provider* is paused at *now*.
+def peek(kanban_root: Path | str, provider: str, now: datetime.datetime) -> PauseState:
+    """Whether *provider* is paused at *now*, read without changing anything.
 
-    ``paused`` while ``resumes_at`` is ahead; ``ended`` when it has passed
-    (the marker is removed here, so the end is reported once); ``clear``
-    when there is no marker. A marker whose ``resumes_at`` does not parse
-    cannot be timed, so it is removed and reported ``ended``.
+    The same answer :func:`check` gives -- ``paused`` while ``resumes_at``
+    is ahead, ``ended`` once it has passed or when it does not parse,
+    ``clear`` with no marker -- except that an ended marker is left in
+    place, so a read-only reader (the lane verdict) can ask freely.
     """
     path = marker_path(kanban_root, provider)
     if not path.exists():
@@ -410,6 +412,21 @@ def check(kanban_root: Path | str, provider: str, now: datetime.datetime) -> Pau
     until = try_parse_iso(fields.get("resumes_at", ""))
     if until is not None and now < until:
         return PauseState("paused", fields, path)
+    return PauseState("ended", fields, path)
+
+
+def check(kanban_root: Path | str, provider: str, now: datetime.datetime) -> PauseState:
+    """Whether *provider* is paused at *now*.
+
+    ``paused`` while ``resumes_at`` is ahead; ``ended`` when it has passed
+    (the marker is removed here, so the end is reported once); ``clear``
+    when there is no marker. A marker whose ``resumes_at`` does not parse
+    cannot be timed, so it is removed and reported ``ended``.
+    """
+    state = peek(kanban_root, provider, now)
+    if state.state != "ended":
+        return state
+    path, fields = state.marker, state.fields
     try:
         os.unlink(path)
     except OSError:

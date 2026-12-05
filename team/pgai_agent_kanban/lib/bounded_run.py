@@ -38,8 +38,11 @@ The command inherits this process's working directory, environment and
 standard streams, so its output reaches the caller as it is written. The
 exit status is the command's own, 128+N when signal N ended it, 124 when
 the limit passed and its group was stopped (as GNU ``timeout`` reports),
-126 when it could not be started and 127 when it was not found. A SIGTERM
-or SIGINT to this process stops the command's group before it exits.
+126 when it could not be started and 127 when it was not found. A SIGTERM,
+SIGHUP or SIGINT to this process stops the command's group before it exits
+with 128+N for that signal (143, 129 or 130), whatever disposition this
+process inherited for the signal -- an ignored SIGINT included, as a
+background job or cron starts it with.
 
 Public API:
     KILL_GRACE_SECONDS
@@ -245,12 +248,14 @@ def _cli_parser() -> argparse.ArgumentParser:
         description=(
             "Run COMMAND as the leader of a new process group. When the limit passes, the whole "
             "group is stopped -- SIGTERM, then SIGKILL after the grace period -- including any "
-            "background process COMMAND started that ignores SIGTERM. COMMAND inherits the working "
+            "background process COMMAND started that ignores SIGTERM. A SIGTERM, SIGHUP or SIGINT "
+            "to this command stops the group the same way first. COMMAND inherits the working "
             "directory, environment and standard streams."
         ),
         epilog=(
             "Exit status: COMMAND's own; 128+N when signal N ended it; 124 when the limit passed "
-            "and its group was stopped; 126 when it could not be started; 127 when it was not found. "
+            "and its group was stopped; 126 when it could not be started; 127 when it was not found; "
+            "143, 129 or 130 when SIGTERM, SIGHUP or SIGINT to this command stopped the group. "
             "Example: python3 -m pgai_agent_kanban.lib.bounded_run --timeout-seconds 900 -- sleep 5"
         ),
     )
@@ -277,8 +282,15 @@ def _cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: Signals that end the command line by stopping the command's group first.
+#: SIGINT is listed too: Python raises KeyboardInterrupt for it only when it
+#: was not ignored at start-up, and a background job, cron or a wake starts
+#: this process with SIGINT ignored.
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
 def _stop_on_signal(signum: int, _frame: Any) -> None:
-    """Turn SIGTERM into an exit that stops the command's group on the way out."""
+    """Turn a SIGTERM, SIGHUP or SIGINT into an exit that stops the command's group on the way out."""
     signal.signal(signum, signal.SIG_IGN)  # a second signal must not cut the stop short
     raise SystemExit(128 + signum)
 
@@ -294,13 +306,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("no COMMAND given; example: --timeout-seconds 900 -- sleep 5")
     if args.timeout_seconds <= 0 or args.kill_grace_seconds < 0:
         parser.error("--timeout-seconds must be greater than zero and --kill-grace-seconds not negative")
-    signal.signal(signal.SIGTERM, _stop_on_signal)
+    for stop_signal in _STOP_SIGNALS:
+        signal.signal(stop_signal, _stop_on_signal)
     try:
         done = run_in_process_group(
             command, timeout_seconds=args.timeout_seconds, kill_grace_seconds=args.kill_grace_seconds
         )
-    except KeyboardInterrupt:
-        return 128 + signal.SIGINT
     except OSError as exc:
         print(f"bounded_run: cannot run {command[0]}: {exc.strerror}", file=sys.stderr)
         return 127 if exc.errno == errno.ENOENT else 126

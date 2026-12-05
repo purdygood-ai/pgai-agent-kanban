@@ -42,8 +42,9 @@
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve script dir ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -51,9 +52,13 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Source project_paths lib for pp_* helpers
 # shellcheck source=lib/project_paths.sh
 source "${SCRIPT_DIR}/../lib/project_paths.sh"
-# Source shared Python-helper resolver (live-install anchor first — D3 fix)
+# Source shared Python-helper resolver (the install's own copy only)
 # shellcheck source=lib/helper_resolver.sh
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
+# The schedule text every schedule reader parses: the crontab, or on a
+# pseudocron host its pseudocron.cfg written as crontab lines.
+# shellcheck source=lib/schedule_text.sh
+source "${SCRIPT_DIR}/lib/schedule_text.sh"
 # Source shared version helper (single tier-order decision point)
 # shellcheck source=lib/version.sh
 source "${SCRIPT_DIR}/lib/version.sh"
@@ -182,15 +187,15 @@ for (( i=0; i<EMPTY; i++ ));  do BAR="${BAR}${EMPTY_CHAR}"; done
 # --- Cron firings (via cron_parser.py) ---
 declare -A CRON_FIRINGS
 CRON_FIRINGS_AVAILABLE=false
-CRONTAB_TEXT="$("${PGAI_CRONTAB_CMD:-crontab}" -l 2>/dev/null || true)"
+CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "${KANBAN_ROOT}/pm-agent/lib/cron_parser.py")"
 if [[ -n "$CRONTAB_TEXT" ]]; then
   # cron_parser.py is resolved from the live-install anchor only.
   # The dev tree is DATA to the live runtime; executing python code under
   # PGAI_DEV_TREE_PATH is prohibited for live-runtime scripts.
   CRON_PARSER="${KANBAN_ROOT}/pm-agent/lib/cron_parser.py"
   if [[ -f "$CRON_PARSER" ]]; then
-    # Resolve cron_firings.py via shared helper resolver (live-install anchor first — D3 fix).
-    CRON_FIRINGS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "${PGAI_DEV_TREE_PATH:-}" "dashboard/cron_firings.py")"
+    # Resolve cron_firings.py from the install through the shared helper resolver.
+    CRON_FIRINGS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/cron_firings.py")"
     CRON_JSON="$(python3 "$CRON_FIRINGS_PY" "$CRONTAB_TEXT" "$CRON_PARSER" 2>/dev/null || true)"
     if [[ -n "$CRON_JSON" ]]; then
       CRON_FIRINGS_AVAILABLE=true

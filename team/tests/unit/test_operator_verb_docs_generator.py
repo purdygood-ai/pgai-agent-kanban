@@ -128,7 +128,7 @@ def _outside_section(content: str, name: str) -> tuple[str, str]:
 
 def test_render_covers_every_active_verb(docs: dict[str, pathlib.Path]) -> None:
     active_names = [v.name for v in _active_verbs()]
-    assert len(active_names) == 35, (
+    assert len(active_names) == 39, (
         "this suite's expected count has drifted from the census's actual "
         f"active-verb count ({len(active_names)}); update the assertion to match"
     )

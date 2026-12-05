@@ -551,7 +551,8 @@ def _zp_header(
         "task_liveness_record",
         "task_liveness_verdict",
         "task_liveness_is_alive",
-        "_sweep_correct_terminal_marker",
+        "_sweep_queue_marker",
+        "_sweep_correct_marker",
         "reconcile_stale_active",
     ]
     overwatch_protocol = tree / _OVERWATCH_PROTOCOL_LIB

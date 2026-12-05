@@ -30,7 +30,9 @@ Coverage:
     the unverified ship's inbox entry cannot be written, exactly one bug is
     filed through intake naming the inbox file and the by-hand command, a
     re-run files no second one, and the step still returns success; when
-    the entry is written, no bug is filed.
+    the entry is written, no bug is filed. Run a second time for the same
+    version, the step leaves the one open entry it wrote and adds none; an
+    earlier version's open entry does not stop this version's.
 """
 
 from __future__ import annotations
@@ -286,11 +288,11 @@ _AFTER_SHIP_SOURCES = " && ".join(
 )
 
 
-def _after_ship(tmp_path: pathlib.Path, kanban_root: pathlib.Path, project: str, calls: int):
-    """Run cm_verification_retry_after_ship *calls* times for an unverified ship."""
+def _after_ship(tmp_path: pathlib.Path, kanban_root: pathlib.Path, project: str, calls: int, version="v1.4.0"):
+    """Run cm_verification_retry_after_ship *calls* times for an unverified ship of *version*."""
     step = " && ".join(["cm_verification_retry_after_ship"] * calls)
     script = (
-        f"{_AFTER_SHIP_SOURCES} && set -euo pipefail && PROJECT_NAME={project} ACTIVE_RC=v1.4.0 "
+        f"{_AFTER_SHIP_SOURCES} && set -euo pipefail && PROJECT_NAME={project} ACTIVE_RC={version} "
         f"_CM_PROJECT_ROOT='{kanban_root / 'projects' / project}' _VERIFICATION_UNVERIFIED=yes "
         f"_TESTER_TASK_ID={_TESTER_ID} _VERIFICATION_CASE=tester-blocked _VERIFICATION_CAUSE=no-runner && "
         f"{step} && echo continued"
@@ -330,15 +332,31 @@ def test_an_unwritable_inbox_files_one_bug_naming_the_inbox_and_the_by_hand_comm
     assert "\tintake" in (project_root / "bugs" / ".bug-claims.log").read_text(encoding="utf-8")
 
 
-def test_a_written_inbox_entry_files_no_bug(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("calls", [1, 2])
+def test_a_written_inbox_entry_files_no_bug(tmp_path: pathlib.Path, calls: int) -> None:
     project = "after-ship-proj"
     kanban_root = tmp_path / "kanban"
     project_root = kanban_root / "projects" / project
     (project_root / "bugs").mkdir(parents=True)
 
-    result = _after_ship(tmp_path, kanban_root, project, 1)
+    result = _after_ship(tmp_path, kanban_root, project, calls)
 
     out = f"stdout: {result.stdout}\nstderr: {result.stderr}"
     assert result.returncode == 0, out
     assert len(_inbox_open_entries(kanban_root, project)) == 1, out
     assert not list((project_root / "bugs").glob("BUG-*.md")), out
+
+
+def test_an_earlier_versions_open_entry_does_not_stop_this_versions(tmp_path: pathlib.Path) -> None:
+    project = "after-ship-proj"
+    kanban_root = tmp_path / "kanban"
+    (kanban_root / "projects" / project / "bugs").mkdir(parents=True)
+
+    earlier = _after_ship(tmp_path, kanban_root, project, 1, version="v1.3.0")
+    current = _after_ship(tmp_path, kanban_root, project, 2, version="v1.4.0")
+
+    out = f"stdout: {earlier.stdout}{current.stdout}\nstderr: {earlier.stderr}{current.stderr}"
+    assert earlier.returncode == 0 and current.returncode == 0, out
+    entries = _inbox_open_entries(kanban_root, project)
+    assert len(entries) == 2, f"one open entry per unverified version; got {entries}\n{out}"
+    assert "v1.3.0 shipped NON-FUNCTIONAL" in entries[0] and "v1.4.0 shipped NON-FUNCTIONAL" in entries[1], entries

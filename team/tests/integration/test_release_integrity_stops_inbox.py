@@ -130,7 +130,10 @@ class _Lane:
     def _build_root(self) -> None:
         for sub in ("tmp", "logs", "locks"):
             (self.root / sub).mkdir(parents=True)
-        (self.root / "kanban.cfg").write_text("[paths]\n\n[chain]\npm_mode = automatic\n", encoding="utf-8")
+        # ship_posture is set so the only inbox entry is the stop's own.
+        (self.root / "kanban.cfg").write_text(
+            "[paths]\n\n[chain]\npm_mode = automatic\n\n[release]\nship_posture = always\n", encoding="utf-8"
+        )
         (self.root / "projects.cfg").write_text(f"[project:{_PROJECT}]\npriority=1\nenabled=true\n", encoding="utf-8")
         for sub in ("release-state", "tasks/queues", "overwatch", "bugs", "requirements", "hooks"):
             (self.proj / sub).mkdir(parents=True, exist_ok=True)

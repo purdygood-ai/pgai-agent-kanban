@@ -7,8 +7,9 @@ config/provider-error-signatures.txt classes every provider error signature
 as transient, refusal or billing. Three consumers read it:
 
   * the wake's post-exit check (handle_working_after_exit,
-    scripts/lib/wake_lifecycle.sh) -- a transient tail takes the
-    ## Transient Retry path, anything else the zero-progress path;
+    scripts/lib/wake_lifecycle.sh) -- a tail whose provider-written error
+    lines class transient takes the ## Transient Retry path, anything else
+    (the agent's own closing text included) the zero-progress path;
   * OVERWATCH's transient check (_ctae_matches_transient_signature,
     scripts/lib/overwatch-checks/check-transient-api-error.sh);
   * the block-evidence classifier (pgai_agent_kanban.overwatch.block_evidence)
@@ -150,7 +151,7 @@ def _wake_post_exit(tmp_path: pathlib.Path, text: str) -> list[str]:
 @pytest.mark.parametrize("name", sorted(SAMPLES))
 def test_wake_post_exit_retries_only_transient_tails(tmp_path: pathlib.Path, name: str) -> None:
     line, expected = SAMPLES[name]
-    lines = _wake_post_exit(tmp_path, _tail(line))
+    lines = _wake_post_exit(tmp_path, _tail(f"API Error: {line}"))
     if expected == "transient":
         assert lines[0].startswith("path=transient sig="), lines
         assert lines[-1] == "state=BLOCKED", lines
@@ -159,8 +160,38 @@ def test_wake_post_exit_retries_only_transient_tails(tmp_path: pathlib.Path, nam
 
 
 def test_wake_post_exit_stores_the_safeguard_line_from_its_signature_on(tmp_path: pathlib.Path) -> None:
-    lines = _wake_post_exit(tmp_path, _tail(SAMPLES["safeguard"][0]))
+    lines = _wake_post_exit(tmp_path, _tail(f"API Error: {SAMPLES['safeguard'][0]}"))
     assert lines[0] == "path=transient sig=API safeguard error ([reasoning_extraction])", lines
+
+
+@pytest.mark.parametrize(
+    "closing_text",
+    [
+        "The suite is green (429 passed). I ran out of turns before the merge.",
+        "Retried after the overloaded_error; see scripts/lib/rate_limit.sh.",
+        SAMPLES["safeguard"][0],
+    ],
+    ids=["count-of-passed-tests", "signature-words-in-prose", "safeguard-prose"],
+)
+def test_wake_post_exit_never_reads_the_agents_closing_text_as_a_provider_error(
+    tmp_path: pathlib.Path, closing_text: str
+) -> None:
+    # The agent's result text lands in the same log as the provider's own lines.
+    assert _wake_post_exit(tmp_path, _tail(closing_text)) == ["path=zero_progress", "state=BACKLOG"]
+
+
+@pytest.mark.parametrize(
+    "provider_line",
+    ["API Error: 529 Overloaded", '{"type":"error","message":"stream error: 503 Service Unavailable"}'],
+    ids=["claude-api-error-line", "codex-error-event"],
+)
+def test_wake_post_exit_retries_a_provider_written_transient_line(tmp_path: pathlib.Path, provider_line: str) -> None:
+    text = _tail(f"Closing note: 429 passed.\n{provider_line}")
+
+    lines = _wake_post_exit(tmp_path, text)
+
+    assert lines[0].startswith("path=transient sig="), lines
+    assert lines[-1] == "state=BLOCKED", lines
 
 
 def test_wake_post_exit_ignores_digit_noise(tmp_path: pathlib.Path) -> None:
@@ -237,9 +268,10 @@ def test_malformed_line_is_refused_naming_its_line(tmp_path: pathlib.Path, line:
 
 
 def _install_copy(root: pathlib.Path, with_table: bool) -> None:
-    """A minimal install: the bash reader, pp_run_ops, the package, the table."""
+    """A minimal install: the bash reader, pp_run_ops and the path helpers it
+    sources, the package, the table."""
     (root / "scripts" / "lib").mkdir(parents=True)
-    for name in ("provider_signatures.sh", "pp_run_ops.sh"):
+    for name in ("provider_signatures.sh", "pp_run_ops.sh", "path_builtins.sh"):
         shutil.copy2(_TEAM_DIR / "scripts" / "lib" / name, root / "scripts" / "lib" / name)
     shutil.copytree(
         _TEAM_DIR / "pgai_agent_kanban",

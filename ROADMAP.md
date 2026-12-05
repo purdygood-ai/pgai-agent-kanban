@@ -5,8 +5,8 @@ box: six pipeline agents plus the OVERWATCH self-monitor, the Loop
 doctrine and blocking-site census, quality findings filed as bugs
 instead of stops, dual-channel errors, autonomous resolution of known
 block shapes, pluggable workflow types, version-targeted install and
-forward-only upgrade, and four runnable demos. The loopback-only REST
-API ships experimental, with a published, versioned interface contract
+forward-only upgrade, and four runnable demos. The REST API, loopback-only
+by default, ships experimental, with a published, versioned interface contract
 that the separate browser UI repository consumes.
 
 ## Next — field-driven
@@ -21,8 +21,8 @@ operator-experience polish from field reports.
 ## Additional providers — on demonstrated need
 
 Claude is the supported production provider. The Codex/OpenAI lane
-ships experimental and is maintained as the contingency; further
-lanes (Gemini and others are scaffolded) are added when need is
+ships experimental and is maintained as the contingency. Those two
+lanes are the only ones that exist; another is added when need is
 demonstrated, not speculatively. The production bar for any lane:
 one full self-build release under that provider.
 

@@ -26,15 +26,23 @@ Commands (``python3 -m pgai_agent_kanban.cm.release_notes_blocks <command> ...``
       neither is present), and the rationale is scrubbed. An odd argument
       count is refused with exit 1.
 
-  stamp-status NOTES_FILE TARGET_STATUS [KNOWN_ISSUE_BLOCK] [BUGS_SKIPPED_BLOCK]
+  stamp-status NOTES_FILE TARGET_STATUS [KNOWN_ISSUE_BLOCK] [BUGS_SKIPPED_BLOCK] [replace-concrete|keep-status]
       Replace the ``## Status`` PENDING-RELEASE placeholder with
       TARGET_STATUS (pgai_agent_kanban.cm.notes_status_section), and in the
       same write replace the ``## Known Issues`` body with KNOWN_ISSUE_BLOCK
       (only for KNOWN-ISSUE or NON-FUNCTIONAL with a non-empty block) and the
       ``## Bugs Skipped`` body with a non-empty BUGS_SKIPPED_BLOCK; a missing
-      section is appended. Prints one ``Stamped ...`` line per record. Exits
-      1 with a WARNING on stderr, writing nothing, when the placeholder is
-      not found.
+      section is appended. With ``replace-concrete`` as the fifth argument a
+      Status that holds a concrete value other than TARGET_STATUS (no
+      placeholder) is replaced the same way, with the same blocks
+      (notes_status_section.restamp_status_value). Prints one ``Stamped
+      ...`` line per record, the first naming any value replaced. Exits 1
+      with a WARNING on stderr, writing nothing, when there is nothing to
+      stamp: no placeholder (and, under ``replace-concrete``, no differing
+      value). With ``keep-status`` as the fifth argument the Status is left
+      as written and only the blocks are written, the same way; it prints
+      one line per section it changed (none when the blocks already read as
+      given, the file then untouched) and exits 0.
 
   carry-forward ACTIVE_RC BUG_FILE [BUG_FILE ...]
       Write ACTIVE_RC under each bug file's ``## Known Issue Carry Forward``
@@ -68,7 +76,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban.cm.notes_status_section import stamp_status_placeholder  # noqa: E402
+from pgai_agent_kanban.cm.notes_status_section import restamp_status_value, stamp_status_placeholder  # noqa: E402
 from pgai_agent_kanban.cm.release_notes_generator import (  # noqa: E402
     _first_sentence,
     _parse_section,
@@ -170,9 +178,16 @@ def bugs_skipped_rows(pairs: Sequence[str]) -> str:
 
 
 def _replace_or_append(text: str, heading: str, block: str) -> str:
-    """*text* with the body of ``## <heading>`` replaced by *block*, or the section appended."""
-    pattern = re.compile(rf"(^##\s+{re.escape(heading)}\s*$)([\s\S]*?)(?=^##\s+|\Z)", re.MULTILINE)
+    """*text* with the body of ``## <heading>`` replaced by *block*, or the section appended.
+
+    The heading match stops at the end of its own line, and a body that
+    already reads *block* (blank lines around it aside) is left as it is, so
+    writing the same block again gives the same text back.
+    """
+    pattern = re.compile(rf"(^##\s+{re.escape(heading)}[ \t]*$)([\s\S]*?)(?=^##\s+|\Z)", re.MULTILINE)
     match = pattern.search(text)
+    if match and match.group(2).strip("\n") == block.strip("\n"):
+        return text
     if match:
         return text[: match.start(2)] + "\n\n" + block + "\n\n" + text[match.end(2) :]
     if not text.endswith("\n"):
@@ -181,25 +196,46 @@ def _replace_or_append(text: str, heading: str, block: str) -> str:
 
 
 def stamp_release_notes(
-    notes_file: str, target_status: str, known_issue_block: str = "", bugs_skipped_block: str = ""
+    notes_file: str,
+    target_status: str,
+    known_issue_block: str = "",
+    bugs_skipped_block: str = "",
+    replace_concrete: bool = False,
+    keep_status: bool = False,
 ) -> list[str] | None:
-    """Stamp *notes_file* in one write; return the narration lines, or None when there is no placeholder.
+    """Stamp *notes_file* in one write; return the narration lines, or None when there is nothing to stamp.
 
-    See the ``stamp-status`` command for what is replaced. Nothing is written
-    when None is returned.
+    See the ``stamp-status`` command for what is replaced; *replace_concrete*
+    and *keep_status* are its ``replace-concrete`` and ``keep-status``
+    arguments. Nothing is written when None is returned, nor under
+    *keep_status* when the blocks already read as given.
     """
     notes_path = pathlib.Path(notes_file)
-    stamped = stamp_status_placeholder(notes_path.read_text(encoding="utf-8"), target_status)
+    text = notes_path.read_text(encoding="utf-8")
+    stamped = text if keep_status else stamp_status_placeholder(text, target_status)
+    replaced = ""
+    if stamped is None and replace_concrete:
+        restamped = restamp_status_value(text, target_status)
+        if restamped is not None:
+            stamped, old_value = restamped
+            replaced = f" (replaced {old_value!r})" if old_value else " (filled an empty section)"
     if stamped is None:
         return None
-    lines = [f"  Stamped ## Status: {target_status} in release-notes/{notes_path.name}"]
-    if target_status in _BLOCK_STATUSES and known_issue_block:
-        stamped = _replace_or_append(stamped, "Known Issues", known_issue_block)
-        lines.append(f"  Stamped ## Known Issues in release-notes/{notes_path.name}")
-    if bugs_skipped_block:
-        stamped = _replace_or_append(stamped, "Bugs Skipped", bugs_skipped_block)
-        lines.append(f"  Stamped ## Bugs Skipped in release-notes/{notes_path.name}")
-    notes_path.write_text(stamped, encoding="utf-8")
+    lines = []
+    if not keep_status:
+        lines.append(f"  Stamped ## Status: {target_status}{replaced} in release-notes/{notes_path.name}")
+    blocks = [("Bugs Skipped", bugs_skipped_block)]
+    if target_status in _BLOCK_STATUSES:
+        blocks.insert(0, ("Known Issues", known_issue_block))
+    for heading, block in blocks:
+        if not block:
+            continue
+        updated = _replace_or_append(stamped, heading, block)
+        if not keep_status or updated != stamped:
+            lines.append(f"  Stamped ## {heading} in release-notes/{notes_path.name}")
+        stamped = updated
+    if stamped != text:
+        notes_path.write_text(stamped, encoding="utf-8")
     return lines
 
 
@@ -240,7 +276,8 @@ _USAGE = (
     "usage: python3 -m pgai_agent_kanban.cm.release_notes_blocks\n"
     "         known-issues BUG_FILE [BUG_FILE ...]\n"
     "       | bugs-skipped BUG_FILE RATIONALE [BUG_FILE RATIONALE ...]\n"
-    "       | stamp-status NOTES_FILE TARGET_STATUS [KNOWN_ISSUE_BLOCK] [BUGS_SKIPPED_BLOCK]\n"
+    "       | stamp-status NOTES_FILE TARGET_STATUS [KNOWN_ISSUE_BLOCK] [BUGS_SKIPPED_BLOCK]"
+    " [replace-concrete|keep-status]\n"
     "       | carry-forward ACTIVE_RC BUG_FILE [BUG_FILE ...]"
 )
 
@@ -264,12 +301,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 1
         return 0
-    if command == "stamp-status" and 2 <= len(rest) <= 4:
-        lines = stamp_release_notes(*rest)
+    mode = rest[4:]
+    if command == "stamp-status" and 2 <= len(rest) <= 5 and mode in ([], [""], ["replace-concrete"], ["keep-status"]):
+        replace_concrete = mode == ["replace-concrete"]
+        lines = stamp_release_notes(*rest[:4], replace_concrete=replace_concrete, keep_status=mode == ["keep-status"])
         if lines is None:
-            print("WARNING: PENDING-RELEASE placeholder not found under ## Status heading.", file=sys.stderr)
+            missing = "PENDING-RELEASE placeholder not found"
+            if replace_concrete:
+                missing = f"neither the PENDING-RELEASE placeholder nor a status value other than {rest[1]} found"
+            print(f"WARNING: {missing} under ## Status heading.", file=sys.stderr)
             return 1
-        print("\n".join(lines), flush=True)
+        if lines:
+            print("\n".join(lines), flush=True)
         return 0
     if command == "carry-forward" and rest:
         print(stamp_carry_forward(rest[0], rest[1:]), flush=True)

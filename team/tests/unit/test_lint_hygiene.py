@@ -118,8 +118,9 @@ Tests cover:
       class, by documented decision** -- an ordinary string-literal
       VALUE on the test-tree surface (``PROBE = ("# ... BUG-9999 ...
       \\n")``) produces no finding whether or not its own text happens to
-      look like a comment, pinning the module docstring's "What changed
-      in the move" item 3 decision as actual lint behavior rather than
+      look like a comment, pinning the module docstring's "Suppression,
+      token boundaries and string-literal content" item 3 decision as
+      actual lint behavior rather than
       prose that could silently drift from what the code does.
 
   16. **version-history and the surfaces it reaches** -- a seeded
@@ -134,11 +135,15 @@ Tests cover:
       version-history alone; on the test-tree surface a comment is
       reported while a string value, and a docstring naming the version
       its own fixture uses, are not; a root ``*.md``, ``subagents/``,
-      ``team/templates/``, ``team/pm-agent/``, ``docker/``, a root
-      ``*_example`` and a ``team/config/*.txt`` file are each scanned and
-      the lint still exits 0; the shipped-text surface skips binary files
-      and ``tests/``/``__pycache__/`` subtrees; and an explicit
-      ``--text-dirs`` list leaves the repo-root files out.
+      ``team/templates/``, ``team/pm-agent/``, ``docker/``,
+      ``team/workflows/``, ``team/verification/``, ``team/demos/``,
+      ``team/read-order/``, ``team/briefs/``, ``skills/``, each
+      ``team/*.md`` governance file, a root ``*_example`` and a
+      ``team/config/*.txt`` file are each scanned and the lint still exits
+      0; the shipped-text surface skips binary files and
+      ``tests/``/``__pycache__/``/``intake/`` subtrees; and an explicit
+      ``--text-dirs`` list leaves the repo-root and ``team/*.md`` files
+      out.
 
   17. **Identifiers only, wording unchecked, on the test-tree surface** --
       with ``--classes provenance``, a test-tree comment or docstring
@@ -713,8 +718,8 @@ def test_unreadable_sidecar_is_reported_as_a_finding(tmp_path: Path) -> None:
 
 
 def test_in_file_marker_does_not_suppress(tmp_path: Path) -> None:
-    """The old lint_comment_provenance.py opt-out comment is not a supported
-    fallback here -- a file carrying it gets no suppression from it."""
+    """An in-file ``# provenance-allowlist:`` opt-out comment suppresses
+    nothing -- a file carrying it still gets its finding."""
     code_dir = _empty_dir(tmp_path, "code")
     _write(
         code_dir,
@@ -1568,7 +1573,8 @@ def test_test_tree_surface_does_not_read_comment_shaped_string_literal_content(t
     """A plain string-literal VALUE assignment whose own text reads as a
     ``#``-prefixed comment line (the shape a fixture uses to write a real
     comment into a generated file) produces no finding -- the module
-    docstring's "What changed in the move" item 3 documents this as a
+    docstring's "Suppression, token boundaries and string-literal content"
+    item 3 documents this as a
     deliberate decision, not an oversight; this test pins that decision as
     lint behavior."""
     test_tree_dir = _empty_dir(tmp_path, "team_tests")
@@ -1604,7 +1610,9 @@ def _run_default_surfaces(tmp_path: Path, *extra: str) -> tuple[int, list[dict]]
     surface's default is the real team/scripts/ beside the lint, so both
     are pinned to empty directories. Exercises the real default wiring --
     docs/, team/roles/, subagents/, team/templates/, team/pm-agent/,
-    docker/, team/config/, and the repo-root *.md / *_example files."""
+    docker/, team/workflows/, team/verification/, team/demos/,
+    team/read-order/, team/briefs/, skills/, team/config/, the team/*.md
+    files and the repo-root *.md / *_example files."""
     findings_path = tmp_path / "default_surfaces_findings.json"
     argv = [
         "--code-dirs",
@@ -1780,6 +1788,17 @@ def test_test_tree_version_history_in_comment_flagged_but_test_value_exempt(tmp_
         "team/pm-agent/pm_status.py",
         "team/pm-agent/README.md",
         "docker/rocky9/Dockerfile",
+        "team/workflows/release/workflow.sh",
+        "team/verification/verify_script_exec_bits.sh",
+        "team/demos/helloworld-demo/README.md",
+        "team/read-order/coder.txt",
+        "team/briefs/brief.md",
+        "skills/claude/pgai-agent-kanban/SKILL.md",
+        "team/SOP-core.md",
+        "team/OVERVIEW.md",
+        "team/DIRECTIVES.md",
+        "team/TESTING.md",
+        "team/README.md",
         "kanban.cfg_example",
         "team/config/docs-manifest.txt",
     ],
@@ -1787,7 +1806,9 @@ def test_test_tree_version_history_in_comment_flagged_but_test_value_exempt(tmp_
 def test_default_surface_scans_file(tmp_path: Path, relpath: str) -> None:
     """Each shipped location the default surfaces reach -- a root *.md, a
     subagents/ file, a team/templates/ file of any suffix, a team/pm-agent/
-    file, a docker/ build file with no suffix, a root *_example file and a
+    file, a docker/ build file with no suffix, a workflow plugin, a
+    verification script, a demo, a read-order manifest, a brief, a skill,
+    each team/*.md governance file, a root *_example file and a
     team/config/*.txt file -- is scanned, and the lint still exits 0 with
     the finding present."""
     target = tmp_path / relpath
@@ -1801,12 +1822,14 @@ def test_default_surface_scans_file(tmp_path: Path, relpath: str) -> None:
 
 def test_shipped_text_surface_skips_binary_files_and_excluded_segments(tmp_path: Path) -> None:
     """The shipped-text surface collects every TEXT file whatever its
-    suffix: a file with a NUL byte is binary and skipped, and a tests/ or
-    __pycache__/ directory under it is skipped like on the code surface."""
+    suffix: a file with a NUL byte is binary and skipped, a tests/ or
+    __pycache__/ directory under it is skipped like on the code surface,
+    and an intake/ directory of sample intake documents is skipped."""
     text_dir = _empty_dir(tmp_path, "docker")
     (text_dir / "image.bin").write_bytes(b"\x00\x01 CODER-20260101-001\n")
     _write(text_dir / "tests", "check.sh", "# Planted: CODER-20260101-002.\n")
     _write(text_dir / "__pycache__", "stale.txt", "# Planted: CODER-20260101-003.\n")
+    _write(text_dir / "intake", "BUG-0001-sample.md", "# Planted: CODER-20260101-005.\n")
     _write(text_dir, "build.env", "# Planted: CODER-20260101-004.\n")
 
     result, findings = _run(tmp_path, text_dir=text_dir)
@@ -1841,11 +1864,12 @@ def test_nested_example_files_are_scanned_tree_wide(tmp_path: Path) -> None:
 
 
 def test_explicit_text_dirs_leave_out_repo_root_files(tmp_path: Path) -> None:
-    """Root *.md and *_example files join the shipped-text surface only
-    while --text-dirs is left at its default; an explicit list scans only
-    the directories it names."""
+    """Root *.md, team/*.md and *_example files join the shipped-text
+    surface only while --text-dirs is left at its default; an explicit
+    list scans only the directories it names."""
     _write(tmp_path, "README.md", "# Readme\n\nPlanted: CODER-20260101-001.\n")
     _write(tmp_path, "secrets_example", "# Planted: CODER-20260101-002.\n")
+    _write(tmp_path / "team", "SOP-core.md", "# SOP\n\nPlanted: CODER-20260101-004.\n")
     named = _empty_dir(tmp_path, "named")
     _write(named, "notes.md", "Planted: CODER-20260101-003.\n")
 

@@ -26,6 +26,8 @@ Promote only after the internal release has shipped cleanly:
 - The DEEP-VERIFY (cold-build) lane holds a fresh green record for
   `vX.Y.Z`. This one is checked by a command rather than by eye — it is
   step 0 of the procedure below.
+- The release was verified at integration test level `full`, or you
+  run that verification yourself before the push — step 0a below.
 
 If any of those is not true, resolve it before promoting. Promotion is
 not a recovery tool.
@@ -33,15 +35,16 @@ not a recovery tool.
 ## Procedure
 
 Execute the steps in order. Step 0 is the pre-release gate that must
-pass before anything reaches the public remote; steps 1–3 are the
-public-side git operations; step 4 is the internal bookkeeping the
-disclosure model requires.
+pass before anything reaches the public remote; step 0a confirms the
+release's tests ran at level `full`; steps 1–3 are the public-side git
+operations; step 4 is the internal bookkeeping the disclosure model
+requires.
 
 ### 0. Confirm a fresh green deep-verify lane
 
 The cold-build lane no longer runs on every RC — it is the DEEP-VERIFY
 tier, which runs weekly on a schedule and on demand, and is *checked*
-here (see "The DEEP-VERIFY tier" in [team/roles/CM.md](../team/roles/CM.md) for
+here (see "The DEEP-VERIFY tier" in `team/roles/CM.md` for
 the rule and the tier's shape). That trade only holds if the lane
 provably ran, green, against the tree state you are about to disclose.
 Confirm it before you push anything:
@@ -52,19 +55,28 @@ Confirm it before you push anything:
 bash team/scripts/deep-verify-freshness-check.sh --project <name> --version vX.Y.Z
 ```
 
-Exit 0 means the most recent ledger record is `built`, for exactly this
-version, inside the freshness window (`PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS`,
-default 7 days) — promotion may proceed to step 1. The check is
-read-only: it reads the project's deep-verify ledger, writes nothing,
-and never starts the lane on your behalf.
+Exit 0 means the most recent ledger record is `passed` (or an older
+`built`), for exactly this version, inside the freshness window
+(`PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS`, default 7 days) — promotion may
+proceed to step 1. The check is read-only: it reads the project's
+deep-verify ledger, writes nothing, and never starts the hook on your
+behalf.
 
-**The three refusals.** Each exits 1 and prints a dual-channel error
+For the kanban's own project the lane runs through the kanban's
+deep-verify hook, which the repository's in-repo hook
+`.pgai/hooks/deep-verify.sh` connects to the project when its
+`project.cfg [hooks]` sets `allow_in_repo_hooks = true`
+(`docs/OPERATIONS.md`, "The kanban's own hook"). Set that project's `project.cfg [hooks] deep_verify_scheduled_args = --image all`:
+the weekly run passes those words to the hook, and every remedy below
+prints them after a bare `--`.
+
+**The refusals.** Each exits 1 and prints a dual-channel error
 contract — a machine key, a plain-language message, and a runnable
 remedy. Where the remedy re-runs the lane it is the operator-only
-container tier: it carries `PGAI_CONTAINER_TIER=1` and `--image all`,
-and it runs from your own shell, not from inside an agent wake (there
-it prints a `SKIPPED` line, exits 0, and records nothing). What each
-refusal means, and what to do about it:
+container tier: it carries `PGAI_CONTAINER_TIER=1`, and it runs from your
+own shell, not from inside an agent wake (there the hook runs no lane
+and the run is recorded `partial`, or `failed` when a setup-matrix cell
+failed). What each refusal means, and what to do about it:
 
 **1. No record at all — `freshness_gate.no_record`.** The DEEP-VERIFY
 tier has never run for this project, so nothing whatever is known about
@@ -72,31 +84,38 @@ whether its images build. Silence is not a pass. Run the lane, then
 re-run the check:
 
 ```bash
-PGAI_CONTAINER_TIER=1 bash team/scripts/deep-verify.sh --project <name> --image all
+PGAI_CONTAINER_TIER=1 bash team/scripts/deep-verify.sh --project <name> -- --image all
 ```
 
-**2. The last record is not green — `freshness_gate.failed_to_build` or
-`freshness_gate.could_not_attempt`.** These are two different facts and
-they need two different responses; what each verdict means is defined in
-[team/SOP-core.md](../team/SOP-core.md) under "Gates and Refusals"
-("Unusable build blocks; an unavailable build environment does not").
+**2. The last record is not green.** What each verdict means is
+`docs/OPERATIONS.md`, "The four verdicts"; `team/SOP-core.md` under
+"Gates and Refusals" ("Unusable build blocks; an unavailable build
+environment does not") is why the kinds of red get different responses.
 
-- `failed_to_build` is a tree defect. The deep-verify run that produced
-  it already filed a bug naming the failing engine/flavor pair — do not
-  file another. Let the loop fix the build, then re-run the lane against
-  the fixed tree and re-run this check. Do not promote over it: the tag
-  would publish something known not to build.
-- `could_not_attempt` means nothing was learned — no container engine on
-  the host, or an unreachable registry. It can never satisfy promotion no
-  matter how recent it is. Re-run the lane on a host that has a working
-  container engine and reachable registries, then re-run this check.
+- `freshness_gate.hook_failed` is a tree defect. The run that produced it
+  already filed a bug per failed check — `cold-build/<engine>/<flavor>`
+  for a pair that failed to build, `cold-test/<test id>` for a failing
+  cold test — do not file another. Let the loop fix it, then re-run the
+  lane against the fixed tree and re-run this check. Do not promote over
+  it: the tag would publish something known not to build. An older
+  record's `freshness_gate.failed_to_build` is the same fact.
+- `freshness_gate.hook_partial` means part of the lane was left out —
+  no authorization, no image selected, no container engine on the host,
+  or an unreachable registry; the record's partial reasons name which.
+  It can never satisfy promotion no matter how recent it is. Re-run the
+  lane with what the reasons say was missing, then re-run this check. An
+  older record's `freshness_gate.could_not_attempt` is the same fact.
+- `freshness_gate.hook_timed_out` means the hook was stopped at
+  `project.cfg [hooks] deep_verify_hook_timeout_seconds` before it
+  finished. Find why it overran, or raise the limit, then re-run.
 
 **3. Green, but it does not speak for this version —
-`freshness_gate.stale_record`.** The most recent record is `built`, but
-it is for a different version, or older than the freshness window, or
-both; the message names which. A green result ages: a byte-identical
-tree can stop building because something upstream moved. Re-run the lane
-against the tree being promoted, then re-run this check.
+`freshness_gate.stale_record`.** The most recent record is `passed` (or
+an older `built`), but it is for a different version, or older than the
+freshness window, or both; the message names which. A green result ages:
+a byte-identical tree can stop building because something upstream
+moved. Re-run the lane against the tree being promoted, then re-run this
+check.
 
 Two further refusals guard the check's own inputs rather than the
 promotion decision: `freshness_gate.unregistered_project` (the
@@ -116,8 +135,42 @@ build, names that step in a trailing `# after ...` shell comment:
 ```
 error:   freshness_gate.no_record
 message: project 'pgai-agent-kanban' has no deep-verify record at all -- the DEEP-VERIFY tier has never run for it.
-remedy:  PGAI_CONTAINER_TIER=1 bash <kanban-root>/scripts/deep-verify.sh --project pgai-agent-kanban --image all
+remedy:  PGAI_CONTAINER_TIER=1 bash <kanban-root>/scripts/deep-verify.sh --project pgai-agent-kanban -- --image all
 ```
+
+### 0a. Confirm the integration tests ran at level `full`
+
+`full` is the integration test level for the verification before a
+public tag. A release candidate's gated run normally uses `standard`,
+which leaves out the slow tier (tests marked `slow`); only `full` runs
+every integration test. Do one of these before the public push:
+
+- **The per-RC record shows `full`.** Read the `integration_tests`
+  field of the release's per-RC JSON:
+
+  ```bash
+  grep -A 3 '"integration_tests"' "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/release-state/vX.Y.Z.json"
+  ```
+
+  `"level": "full"` means the TESTER verified this release at `full`;
+  go on to step 1. Any other level, `not reported`, or no field at all
+  means it did not.
+- **Otherwise, run it yourself** on a checkout of the tag's tree, from its
+  repository root:
+
+  ```bash
+  bash team/scripts/run-gated-suites.sh --integration full
+  ```
+
+  Its closing summary reads `Integration tests: level full; all run.`,
+  and its exit code is the suites' verdict.
+
+This is a step, not a check: no script reads the level or refuses a
+promotion over it, and a failing `full` run refuses nothing either —
+weigh its failures as you would any red suite before you push. The
+level and its record are in
+[cm-release-reference.md](cm-release-reference.md), "The integration
+test level in full".
 
 ### 1. Prepare the public working tree
 

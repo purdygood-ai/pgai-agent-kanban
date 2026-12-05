@@ -38,7 +38,7 @@
 # NO git operations. Filesystem only.
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH         — kanban root (defaults to ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH         — kanban root (when unset, read from this install's shell-env)
 #   PGAI_AGENT_KANBAN_TEMP_DIR          — temp dir root override (resolved via temp.sh resolver)
 #   PGAI_TARGET_VERSION                 — semver; overrides $2 for callers that set it
 #   PGAI_PROJECT_NAME                   — kanban project name (metadata source + publish target)
@@ -77,7 +77,7 @@ Example:
   scripts/cm/finalize.sh kids-story-creek v0.0.1
 
 Configuration:
-  PGAI_AGENT_KANBAN_ROOT_PATH       kanban root (default: ~/pgai_agent_kanban)
+  PGAI_AGENT_KANBAN_ROOT_PATH       kanban root (when unset, read from this install's shell-env)
   PGAI_AGENT_KANBAN_TEMP_DIR        temp dir root override
   PGAI_PROJECT_NAME                 kanban project name (metadata source + publish target)
   PGAI_ARTIFACT_NAME                artifact slug (default: OUTPUT_NAME from requirement doc)
@@ -109,7 +109,7 @@ if [[ -z "$PROJECT_NAME" || -z "$VERSION_ARG" ]]; then
 fi
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve kanban root ---
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
@@ -133,6 +133,10 @@ source "${_FINALIZE_SCRIPT_DIR}/../lib/temp.sh"
 # shellcheck source=../lib/projects_cfg.sh
 source "${_FINALIZE_SCRIPT_DIR}/../lib/projects_cfg.sh"
 unset _FINALIZE_SCRIPT_DIR
+# This script's own path and its sibling open-doc.sh, named by the refusal
+# remedies below.
+_CM_FINALIZE_SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+_CM_OPEN_DOC="$(dirname "$_CM_FINALIZE_SELF")/open-doc.sh"
 
 # --- Enable strict mode ---
 set -euo pipefail
@@ -151,6 +155,12 @@ trap cleanup_on_exit EXIT
 if [[ ! "$PROJECT_NAME" =~ $PROJECTS_CFG_NAME_RE ]]; then
   echo "ERROR: invalid project name: '$PROJECT_NAME'" >&2
   echo "Project names must match ${PROJECTS_CFG_NAME_RE} (lowercase letters, digits, hyphens only)" >&2
+  pgai_emit_error_contract "cm-finalize.project-name-invalid" \
+    "'$PROJECT_NAME' is not a project name (lowercase letters, digits and hyphens), so no version was finalized and nothing was changed. Re-run with the project's registered name; kids-story-creek and v0.0.1 in the remedy are examples." \
+    "'$_CM_FINALIZE_SELF' kids-story-creek v0.0.1"
+  # BLOCK-WORTHY: an argument-validation refusal -- the name builds every
+  # path finalize reads and publishes to; nothing has been read or written.
+  # CENSUS-ANCHOR: finalize-project-name-invalid-01
   exit 1
 fi
 
@@ -166,6 +176,13 @@ if [[ "$_ver_bare" =~ $SEMVER_RE ]]; then
 else
   echo "ERROR: invalid version argument: '$VERSION_ARG'" >&2
   echo "Version must be semver (e.g. v0.0.1)" >&2
+  pgai_emit_error_contract "cm-finalize.version-invalid" \
+    "'$VERSION_ARG' is not a version of the form vX.Y.Z, so project '$PROJECT_NAME' was not finalized and nothing was changed. Re-run with the version you meant; v0.0.1 in the remedy is an example." \
+    "'$_CM_FINALIZE_SELF' '$PROJECT_NAME' v0.0.1" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: an argument-validation refusal -- a malformed version
+  # cannot name the scratch directory or the published artifact.
+  # CENSUS-ANCHOR: finalize-version-invalid-01
   exit 1
 fi
 
@@ -188,12 +205,26 @@ OUTPUT_DIR="${DOC_SCRATCH_DIR}/output"
 if [[ ! -d "$DOC_SCRATCH_DIR" ]]; then
   echo "ERROR: document scratch directory not found: $DOC_SCRATCH_DIR" >&2
   echo "Run scripts/cm/open-doc.sh $PROJECT_NAME $TARGET_VERSION first to create the working directories." >&2
+  pgai_emit_error_contract "cm-finalize.scratch-dir-missing" \
+    "project '$PROJECT_NAME' $TARGET_VERSION has no document scratch directory at $DOC_SCRATCH_DIR, so there is nothing to finalize and nothing was changed. open-doc.sh creates it; run the remedy, then re-run finalize.sh." \
+    "'$_CM_OPEN_DOC' '$PROJECT_NAME' '$TARGET_VERSION'" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: the open-doc bookend has not run for this version, so
+  # there is no working copy to package; nothing has been written.
+  # CENSUS-ANCHOR: finalize-scratch-dir-missing-01
   exit 1
 fi
 
 # --- Validate working directory exists ---
 if [[ ! -d "$WORKING_DIR" ]]; then
   echo "ERROR: working directory not found: $WORKING_DIR" >&2
+  pgai_emit_error_contract "cm-finalize.working-dir-missing" \
+    "project '$PROJECT_NAME' $TARGET_VERSION has a scratch directory but no working/ directory in it ($WORKING_DIR), so there is nothing to finalize and nothing was changed. open-doc.sh recreates it; run the remedy, then re-run finalize.sh." \
+    "'$_CM_OPEN_DOC' '$PROJECT_NAME' '$TARGET_VERSION'" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: without working/ there is no working copy to package;
+  # nothing has been written.
+  # CENSUS-ANCHOR: finalize-working-dir-missing-01
   exit 1
 fi
 
@@ -254,6 +285,37 @@ _requirement_for_version() {
       fi
     done <<< "$body"
   done < <(find "$req_dir" -mindepth 1 -maxdepth 1 -name '*.md' -print0 2>/dev/null | LC_ALL=C sort -z)
+  return 0
+}
+
+# _record_release_state <release-state.md> <version>
+#   Clear Active RC and the two RC-tracking fields to "none" (mirrors
+#   release.sh Step 12) and raise Last Released to <version>, never lowering
+#   it: a publish below the recorded version keeps the recorded one
+#   (write_rc_state.py release-state --raise-last-released, the rule Step 12
+#   uses). The writer compares the versions as semver and prints the value
+#   it recorded ("Last Released -> V" or "Last Released kept at V (not
+#   lowered to W)"), as Step 12's write does. A missing file or a failed
+#   write is a warning on stderr; always returns 0.
+_record_release_state() {
+  local rs_path="$1" version="$2"
+  echo ""
+  echo "Recording Last Released and clearing Active RC in release-state.md..."
+  if [[ ! -f "$rs_path" ]]; then
+    echo "  WARNING: release-state.md not found at ${rs_path}; cannot record Last Released." >&2
+    echo "  Create the file (${rs_path}) and re-run finalize to record the version." >&2
+    return 0
+  fi
+  if pp_run_ops pgai_agent_kanban.cm.write_rc_state release-state "$rs_path" \
+      --active-rc none --rc-opened-at none --rc-opened-by-task none \
+      --raise-last-released "$version"
+  then
+    echo "  release-state.md updated: Active RC -> none"
+    echo "  Path: ${rs_path}"
+  else
+    echo "  WARNING: failed to write release-state.md at ${rs_path}" >&2
+    echo "  Last Released will not be recorded; pp_last_released_version may return v0.0.0." >&2
+  fi
   return 0
 }
 
@@ -325,6 +387,13 @@ if [[ -z "$_writer_artifacts_dir" ]]; then
   echo "ERROR: PGAI_WRITER_POLISH_TASK_ARTIFACTS is not set." >&2
   echo "  finalize requires the WRITER polish task artifacts directory to source the deliverable." >&2
   echo "  Set PGAI_WRITER_POLISH_TASK_ARTIFACTS to the polish task's artifacts/ path before running finalize." >&2
+  pgai_emit_error_contract "cm-finalize.polish-artifacts-unset" \
+    "PGAI_WRITER_POLISH_TASK_ARTIFACTS is not set, so finalize.sh does not know which WRITER polish task holds the deliverable for project '$PROJECT_NAME' $TARGET_VERSION; nothing was published. The remedy lists the polished.md files the project's tasks hold; set the variable to the artifacts/ directory of this version's polish task and re-run finalize.sh." \
+    "ls -d '$KANBAN_ROOT/projects/$PROJECT_NAME/tasks/'*/artifacts/polished.md" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: finalize never falls back to the scratch working copy,
+  # which may be stale; publishing it could ship the wrong deliverable.
+  # CENSUS-ANCHOR: finalize-polish-artifacts-unset-01
   exit 1
 fi
 _writer_polished="${_writer_artifacts_dir}/polished.md"
@@ -333,6 +402,13 @@ if [[ ! -f "$_writer_polished" ]]; then
   echo "  finalize must publish the deliverable the WRITER actually produced for this version." >&2
   echo "  Ensure the WRITER polish task has completed and written polished.md to its artifacts/ directory." >&2
   echo "  PGAI_WRITER_POLISH_TASK_ARTIFACTS=${_writer_artifacts_dir}" >&2
+  pgai_emit_error_contract "cm-finalize.polished-missing" \
+    "the WRITER polish task artifacts directory ${_writer_artifacts_dir} holds no polished.md, so project '$PROJECT_NAME' $TARGET_VERSION was not finalized and nothing was published. Finish the WRITER polish task, or point PGAI_WRITER_POLISH_TASK_ARTIFACTS at the right task's artifacts/, then re-run finalize.sh." \
+    "ls -la '${_writer_artifacts_dir}'" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: finalize publishes only what the WRITER produced for this
+  # version; without it there is no deliverable to publish.
+  # CENSUS-ANCHOR: finalize-polished-missing-01
   exit 1
 fi
 DELIVERABLE="$_writer_polished"
@@ -604,9 +680,10 @@ else
   # serve as the canonical "last released version" record.  After the artifact
   # is published above, write '## Last Released' to the project-scoped
   # release-state.md so that pp_last_released_version and the dashboard can
-  # return the correct version for this project.
+  # return the correct version for this project. The field never moves
+  # backwards: a publish below the recorded version leaves it unchanged.
   #
-  # Active RC is cleared to 'none' here (mirroring release.sh Step 15 which
+  # Active RC is cleared to 'none' here (mirroring release.sh Step 12 which
   # clears Active RC after release). open-doc.sh sets Active RC at doc-open;
   # finalize clears it at finalize — symmetric lifecycle.
   #
@@ -616,26 +693,7 @@ else
   # (cm/write_rc_state.py release-state): it changes only those fields, keeps
   # every other line (appended event blocks included), and writes atomically,
   # so there are never partial writes or stray fields.
-  _rs_path="${KANBAN_ROOT}/projects/${_pub_kanban_project}/release-state.md"
-  echo ""
-  echo "Recording Last Released and clearing Active RC in release-state.md..."
-  if [[ ! -f "$_rs_path" ]]; then
-    echo "  WARNING: release-state.md not found at ${_rs_path}; cannot record Last Released." >&2
-    echo "  Create the file (projects/${_pub_kanban_project}/release-state.md) and re-run finalize to record the version." >&2
-  else
-    # Active RC and the two RC-tracking fields cleared to 'none' (mirrors
-    # release.sh Step 15); Last Released set to the published semver.
-    if pp_run_ops pgai_agent_kanban.cm.write_rc_state release-state "$_rs_path" \
-        --active-rc none --rc-opened-at none --rc-opened-by-task none \
-        --last-released "${_pub_ver}"
-    then
-      echo "  release-state.md updated: Active RC -> none, Last Released -> ${_pub_ver}"
-      echo "  Path: ${_rs_path}"
-    else
-      echo "  WARNING: failed to write release-state.md at ${_rs_path}" >&2
-      echo "  Last Released will not be recorded; pp_last_released_version may return v0.0.0." >&2
-    fi
-  fi
+  _record_release_state "${KANBAN_ROOT}/projects/${_pub_kanban_project}/release-state.md" "${_pub_ver}"
 
 fi  # publish target version and project resolved
 
@@ -706,7 +764,7 @@ if [[ -n "${_pub_kanban_project:-}" ]]; then
   _rc_state_json="${_rc_state_dir}/${TARGET_VERSION}.json"
   _closed_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   mkdir -p "$_rc_state_dir" 2>/dev/null || true
-  python3 "$KANBAN_ROOT/pgai_agent_kanban/cm/write_rc_state.py" ship \
+  pp_run_ops pgai_agent_kanban.cm.write_rc_state ship \
       "$_rc_state_json" "$TARGET_VERSION" "$_closed_at_utc" 2>&1 || \
     echo "[cm-finalize] WARNING: could not update per-version release-state JSON at $_rc_state_json" >&2
 fi

@@ -22,7 +22,7 @@ exist so any caller not opted into family tracking is unaffected.
 
 The project-scoped release-state.md markdown file has one writer here too:
 update_release_state_fields (CLI subcommand ``release-state``). It is the only
-path open-rc.sh, release_finalize.sh and cancel-rc.sh use to change that file.
+path open-rc.sh, release_close.sh and cancel-rc.sh use to change that file.
 It edits the four schema fields — Active RC, RC Opened At, RC Opened By Task,
 Last Released — in place and leaves every other line of the file byte-for-byte
 as it was, so blocks appended after the fields (``## HALT Event``,
@@ -30,6 +30,15 @@ as it was, so blocks appended after the fields (``## HALT Event``,
 ``## OVERWATCH Decision``, ``## Auto-Resolve Event``, ...) survive every RC
 open, release and cancel. The write is atomic: the new content goes to a
 temporary file in the same directory, which is then renamed over the target.
+raise_last_released (the subcommand's ``--raise-last-released``) is the
+release's form of that write: it sets ``## Last Released`` only when the
+field holds no version or a lower one, so a release never moves it
+backwards; ship.py applies the same rule through the same function.
+restore_release_state_fields (CLI subcommand ``restore-fields``) is the
+rollback of a field write: given the text the file held before, it puts the
+field region (everything above the first appended block) back to that text
+and keeps every block appended since, so a failed open-rc.sh undoes its own
+fields without deleting a block another writer appended meanwhile.
 
 append_auto_ship_event (CLI subcommand ``auto-ship-event``) appends one
 ``## Auto-Ship Event`` block to the end of release-state.md: the record of a
@@ -46,10 +55,13 @@ Usage (CLI):
     python3 write_rc_state.py open <rc> <opened_at>
     python3 write_rc_state.py open-with-attempt <rc> <opened_at> <attempt> <family_key> <cargo_json>
     python3 write_rc_state.py ship <path> <rc> <closed_at>
+                                   [--integration-level LEVEL [--integration-not-run N|unknown]]
     python3 write_rc_state.py cancel <path> <rc> <closed_at>
     python3 write_rc_state.py archive-cancelled <path> <rc> <closed_at>
     python3 write_rc_state.py release-state <path> [--active-rc V] [--rc-opened-at V]
-                                            [--rc-opened-by-task V] [--last-released V]
+                                            [--rc-opened-by-task V]
+                                            [--last-released V | --raise-last-released V]
+    python3 write_rc_state.py restore-fields <path> --snapshot FILE   (FILE '-' reads stdin)
     python3 write_rc_state.py auto-ship-event <path> --version V --trigger N
                                               --error-key KEY --ship-posture P
                                               --tester-task ID [--filed-bug NAME]
@@ -60,10 +72,13 @@ Usage (import):
     write_open("v1.8.0", "2026-07-07T12:00:00Z")
     write_open_with_attempt("v2.0.1", "2026-07-27T12:00:00Z", 2, "family-abc123", ["BUG-NNNN-foo.md"])
     write_ship("/path/to/v1.8.0.json", "v1.8.0", "2026-07-07T13:00:00Z")
+    write_ship("/path/to/v1.8.0.json", "v1.8.0", "2026-07-07T13:00:00Z",
+               integration_tests={"level": "standard", "not_run": 69})
     write_cancel("/path/to/v1.8.0.json", "v1.8.0", "2026-07-07T13:00:00Z")
     archive_cancelled("/path/to/v1.8.0.json", "v1.8.0", "2026-07-07T13:00:00Z")
     update_release_state_fields("/path/to/release-state.md",
                                 {"Active RC": "none", "Last Released": "v1.8.0"})
+    raise_last_released("/path/to/release-state.md", "v1.8.0", {"Active RC": "none"})
     append_auto_ship_event("/path/to/release-state.md", version="v1.8.0",
                            trigger=2, error_key="cm-release.trigger-2.systemic-risk-high",
                            ship_posture="always", tester_task="TESTER-example-verify")
@@ -183,7 +198,7 @@ def _write_rc_json(path: str, state: dict) -> None:
     )
 
 
-def write_ship(path: str, rc: str, closed_at: str) -> None:
+def write_ship(path: str, rc: str, closed_at: str, integration_tests: dict | None = None) -> None:
     """Update an existing per-RC release-state JSON with shipped outcome.
 
     Reads the JSON file at *path* (or starts from an empty dict if the file is
@@ -195,11 +210,20 @@ def write_ship(path: str, rc: str, closed_at: str) -> None:
       - opened_at is preserved when present; not added when absent
       - closed_at and outcome are always overwritten
       - outcome is set to 'shipped' (not 'cancelled')
+      - integration_tests is set when given, and otherwise left as it is
+        (kept when present, not added when absent)
 
     Args:
         path:      Path to the JSON state file to read and update in-place.
         rc:        The RC version string (e.g. "v1.8.0").
         closed_at: ISO8601 UTC timestamp string for the ship time.
+        integration_tests: The integration test level the release was
+                   verified at, recorded as given: ``{"level": "standard",
+                   "not_run": 69}``. ``level`` is ``off``, ``standard``,
+                   ``full`` or ``not reported``; ``not_run`` is the count of
+                   integration tests that level left out, or None when it
+                   could not be taken or no level was reported. A record
+                   only: no release decision reads it.
     """
     try:
         state = json.loads(open(path).read()) if os.path.exists(path) else {}
@@ -209,6 +233,8 @@ def write_ship(path: str, rc: str, closed_at: str) -> None:
     # opened_at is preserved when present; not added when absent (no error on missing key)
     state["closed_at"] = closed_at
     state["outcome"] = "shipped"
+    if integration_tests is not None:
+        state["integration_tests"] = integration_tests
     _write_rc_json(path, state)
     print("  Per-RC release-state JSON updated (shipped): " + path)
 
@@ -564,6 +590,126 @@ def update_release_state_fields(path: str, updates: dict) -> None:
     )
 
 
+def last_released_after_release(current: str, version: str) -> str:
+    """The ``## Last Released`` value a release of *version* leaves: never lower than *current*.
+
+    *current* is the field as written (``""`` when absent, ``none`` before
+    any release). A value that is not a release version is replaced by
+    *version*; a version at or above *version*, compared as semver, is kept.
+    """
+    # Imported here so the RC open and cancel writers load with nothing
+    # beyond atomic_write, as a sandbox holding only cm/ and the section
+    # reader modules lays the package out.
+    from pgai_agent_kanban.lib import semver
+
+    current = current.strip()
+    if semver.parse_version(current) is None:
+        return version
+    return current if semver.ge(current, version) else version
+
+
+def _field_value(text: str, heading: str) -> str:
+    """The value line of schema field *heading* in *text*, stripped; ``""`` when absent or empty."""
+    lines = text.splitlines(keepends=True)
+    heading_idx = _heading_index(lines, heading, _field_region_end(lines))
+    if heading_idx is None:
+        return ""
+    value_idx = _value_index(lines, heading_idx)
+    return "" if value_idx is None else lines[value_idx].strip()
+
+
+def raise_last_released(path: str, version: str, updates: dict | None = None) -> str:
+    """Raise ``## Last Released`` to *version* unless it already holds that or a higher version.
+
+    The field never moves backwards: :func:`last_released_after_release`
+    decides its new value from the value the file holds when it is read,
+    inside the same atomic rewrite as *updates* (the other fields to set, as
+    :func:`update_release_state_fields` takes them). A missing file is
+    created.
+
+    Returns:
+        The ``## Last Released`` value the file holds afterwards.
+    """
+    kept = {}
+
+    def transform(original: str) -> str:
+        current = _field_value(original, "Last Released")
+        kept["value"] = last_released_after_release(current, version)
+        merged = dict(updates or {})
+        if kept["value"] != current:
+            merged["Last Released"] = kept["value"]
+        return render_release_state(original, merged)
+
+    _rewrite_release_state(path, transform, create_missing=True)
+    return kept["value"]
+
+
+def _trailing_blank_count(lines: list) -> int:
+    """How many whitespace-only lines end *lines*."""
+    count = 0
+    for line in reversed(lines):
+        if line.strip():
+            break
+        count += 1
+    return count
+
+
+def render_restored_release_state(current: str, snapshot: str) -> str:
+    """Return *current* with its field region put back to *snapshot*'s.
+
+    The field region is everything above the first appended block (the
+    title, the schema fields and the lines among them; see
+    :func:`_field_region_end`). The result is *snapshot*'s field region
+    followed by every line of *current* from its own first appended block
+    on, so a block another writer appended after *snapshot* was taken --
+    a ``## HALT Event``, an ``## OVERWATCH Decision`` -- is kept, and the
+    fields read again as they did in *snapshot*.
+
+    When nothing was appended since *snapshot*, the result is *snapshot*
+    byte for byte (a final newline the field writer added to a file that
+    lacked one included). When *snapshot* had no appended block, the blank
+    lines that separated *current*'s first appended block from the fields
+    are kept, so the block stays set apart. An empty *current* (the file
+    has gone) returns *snapshot* whole.
+    """
+    if not current:
+        return snapshot
+    snap_lines = snapshot.splitlines(keepends=True)
+    cur_lines = current.splitlines(keepends=True)
+    snap_end = _field_region_end(snap_lines)
+    cur_end = _field_region_end(cur_lines)
+    region = snap_lines[:snap_end]
+    snap_tail = "".join(snap_lines[snap_end:])
+    tail = "".join(cur_lines[cur_end:])
+    if not tail:
+        return "".join(region)
+    if not snapshot.endswith("\n") and tail == snap_tail + "\n":
+        # Only the final newline the field writer adds differs.
+        tail = snap_tail
+    if region and not region[-1].endswith("\n"):
+        region[-1] += "\n"
+    if not snap_tail:
+        gap = _trailing_blank_count(cur_lines[:cur_end]) - _trailing_blank_count(region)
+        region += ["\n"] * max(gap, 0)
+    return "".join(region) + tail
+
+
+def restore_release_state_fields(path: str, snapshot: str) -> None:
+    """Put the fields of release-state.md at *path* back to *snapshot*'s, atomically.
+
+    The rollback form of :func:`update_release_state_fields`: a run that
+    changed the fields and then failed hands back the text it read before
+    its write, and every block appended to the file since is kept (see
+    :func:`render_restored_release_state`). Same atomic replace, same kept
+    permission bits; a missing file is recreated from *snapshot*.
+    """
+    _rewrite_release_state(
+        path,
+        lambda current: render_restored_release_state(current, snapshot),
+        create_missing=True,
+    )
+
+
 def _rewrite_release_state(path: str, transform, create_missing: bool) -> None:
     """Replace release-state.md at *path* with ``transform(current_text)``, atomically.
 
@@ -772,7 +918,8 @@ def main() -> None:
             "the 'cancel' subcommand to merge a cancelled outcome in-place, "
             "or the 'archive-cancelled' subcommand to move a cancelled JSON "
             "to history/ and free the version slot. The 'release-state' "
-            "subcommand sets release-state.md fields in place, and the "
+            "subcommand sets release-state.md fields in place, the "
+            "'restore-fields' subcommand puts them back to an earlier copy, and the "
             "'auto-ship-event' subcommand appends an '## Auto-Ship Event' "
             "block to it."
         ),
@@ -844,6 +991,25 @@ def main() -> None:
         "closed_at",
         help="ISO8601 UTC timestamp string for the ship time.",
     )
+    p_ship.add_argument(
+        "--integration-level",
+        default=None,
+        metavar="LEVEL",
+        help=(
+            "Record integration_tests {level, not_run} in the JSON: the integration test level the "
+            "release was verified at (off, standard, full, or 'not reported'), stored as given. "
+            "Omitted, an existing integration_tests is kept."
+        ),
+    )
+    p_ship.add_argument(
+        "--integration-not-run",
+        default=None,
+        metavar="N",
+        help=(
+            "With --integration-level: how many integration tests that level left out (e.g. 69). "
+            "A value that is not a whole number ('unknown') records null."
+        ),
+    )
 
     # cancel subcommand
     p_cancel = subparsers.add_parser(
@@ -912,6 +1078,42 @@ def main() -> None:
             default=None,
             help=f"New value for '## {heading}'.",
         )
+    p_state.add_argument(
+        "--raise-last-released",
+        dest="raise_last_released",
+        metavar="VERSION",
+        default=None,
+        help=(
+            "Set '## Last Released' to VERSION only when the field holds no version or a lower one, "
+            "compared as semver; it never moves backwards. Prints the value the field holds afterwards. "
+            "Not combined with --last-released."
+        ),
+    )
+
+    # restore-fields subcommand (the rollback of a release-state field write)
+    p_restore = subparsers.add_parser(
+        "restore-fields",
+        help=(
+            "Put the fields of release-state.md back to an earlier copy of the file, "
+            "atomically, keeping every block appended since."
+        ),
+        description=(
+            "Replace the field region of release-state.md (everything above the first "
+            "appended '## ' block) with the field region of SNAPSHOT, an earlier copy of the "
+            "file, and keep every line from the current file's first appended block on. "
+            "With nothing appended since SNAPSHOT was taken, the file is SNAPSHOT byte for byte."
+        ),
+    )
+    p_restore.add_argument(
+        "path",
+        help="Path to the release-state.md file to restore.",
+    )
+    p_restore.add_argument(
+        "--snapshot",
+        required=True,
+        metavar="FILE",
+        help="The earlier copy of the file to take the fields from; '-' reads it from stdin.",
+    )
 
     # auto-ship-event subcommand (appends one ## Auto-Ship Event block)
     p_event = subparsers.add_parser(
@@ -988,7 +1190,16 @@ def main() -> None:
         cargo = json.loads(args.cargo_json)
         write_open_with_attempt(args.rc, args.opened_at, args.attempt, family_key, cargo)
     elif args.command == "ship":
-        write_ship(args.path, args.rc, args.closed_at)
+        integration_tests = None
+        if args.integration_level is not None:
+            not_run = (args.integration_not_run or "").strip()
+            integration_tests = {
+                "level": args.integration_level,
+                "not_run": int(not_run) if not_run.isdigit() else None,
+            }
+        elif args.integration_not_run is not None:
+            p_ship.error("--integration-not-run needs --integration-level, e.g. --integration-level standard")
+        write_ship(args.path, args.rc, args.closed_at, integration_tests=integration_tests)
     elif args.command == "cancel":
         write_cancel(args.path, args.rc, args.closed_at)
     elif args.command == "archive-cancelled":
@@ -999,12 +1210,31 @@ def main() -> None:
             for heading in RELEASE_STATE_FIELDS
             if getattr(args, heading.lower().replace(" ", "_")) is not None
         }
-        if not updates:
+        if args.raise_last_released is not None and "Last Released" in updates:
+            p_state.error("--raise-last-released and --last-released name the same field; pass one of them")
+        if not updates and args.raise_last_released is None:
             p_state.error("name at least one field, e.g. --active-rc none")
         try:
-            update_release_state_fields(args.path, updates)
+            if args.raise_last_released is None:
+                update_release_state_fields(args.path, updates)
+            else:
+                kept = raise_last_released(args.path, args.raise_last_released, updates)
+                if kept == args.raise_last_released:
+                    print(f"  Last Released -> {kept}")
+                else:
+                    print(f"  Last Released kept at {kept} (not lowered to {args.raise_last_released})")
         except ValueError as exc:
             p_state.error(str(exc))
+    elif args.command == "restore-fields":
+        try:
+            if args.snapshot == "-":
+                snapshot = sys.stdin.buffer.read().decode("utf-8")
+            else:
+                with open(args.snapshot, encoding="utf-8", newline="") as fh:
+                    snapshot = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            p_restore.error(f"cannot read the snapshot {args.snapshot}: {exc}")
+        restore_release_state_fields(args.path, snapshot)
     elif args.command == "auto-ship-event":
         try:
             append_auto_ship_event(

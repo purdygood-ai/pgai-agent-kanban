@@ -149,17 +149,18 @@ EXAMPLES
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-# The finding shape and the error-contract emitter live in the team package
-# beside scripts/; this script is run directly as well as imported, so the
-# package root is put on sys.path from this file's own location.
+# The finding shape, the error-contract emitter and the function-definition
+# pattern live in the team package beside scripts/; this script is run
+# directly as well as imported, so the package root is put on sys.path from
+# this file's own location.
 _TEAM_DIR = Path(__file__).resolve().parent.parent  # team/
 if str(_TEAM_DIR) not in sys.path:
     sys.path.insert(0, str(_TEAM_DIR))
+from pgai_agent_kanban.codegraph.extractors.bash_patterns import CONVENTIONAL_FUNCTION_DEF_RE  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.lint.findings import (  # noqa: E402
     display_path,
@@ -184,11 +185,11 @@ _DEFAULT_ALLOW_FILES: frozenset[str] = frozenset(
 )
 
 # ---------------------------------------------------------------------------
-# Function-definition pattern
+# Function-definition pattern: CONVENTIONAL_FUNCTION_DEF_RE, imported above.
 #
 # Matches a shell function definition at the start of a line:
 #   name()
-# where name is [a-z0-9_]+.  The parentheses may be followed by optional
+# where name is [a-z][a-z0-9_]*.  The parentheses may be followed by optional
 # whitespace and an open brace on the same line, but only the name and ()
 # are required for detection.
 #
@@ -196,7 +197,6 @@ _DEFAULT_ALLOW_FILES: frozenset[str] = frozenset(
 # lowercase.  Upper-case names (like RETIRED_IDENTIFIERS-style constants)
 # are not functions.
 # ---------------------------------------------------------------------------
-_FUNC_DEF_RE: re.Pattern[str] = re.compile(r"^([a-z][a-z0-9_]*)\(\)")
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +226,7 @@ def find_functions_in_file(path: Path) -> list[str]:
         stripped = line.lstrip()
         if stripped.startswith("#"):
             continue
-        m = _FUNC_DEF_RE.match(line)
+        m = CONVENTIONAL_FUNCTION_DEF_RE.match(line)
         if m:
             names.append(m.group(1))
 

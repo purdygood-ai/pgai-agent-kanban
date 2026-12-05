@@ -52,7 +52,14 @@
 [[ -n "${_PGAI_PROVIDER_SIGNATURES_SH_LOADED:-}" ]] && return 0
 _PGAI_PROVIDER_SIGNATURES_SH_LOADED=1
 
-_PGAI_PROVIDER_SIGNATURES_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_PGAI_PROVIDER_SIGNATURES_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_PROVIDER_SIGNATURES_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_PROVIDER_SIGNATURES_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PGAI_PROVIDER_SIGNATURES_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_PROVIDER_SIGNATURES_LIB_DIR "${BASH_SOURCE[0]}"
 
 # Classes in precedence order, and each one's combined pattern, index-aligned.
 declare -ga _PGAI_PROVIDER_SIGNATURE_CLASSES=()

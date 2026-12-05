@@ -51,9 +51,9 @@
 #                               wake_task_state.sh's mark_backlog/get_state/
 #                               task_liveness_* primitives, so sourced
 #                               immediately after it.
-#   7. wake_task_transition.sh — transition_task_state, the single write
-#                               path that moves a task's ## State and its
-#                               queue marker together. Depends on
+#   7. wake_task_transition.sh — transition_task_state, the paired write
+#                               that moves a task's ## State and its queue
+#                               marker together. Depends on
 #                               wake_task_state.sh's set_state/mark_backlog,
 #                               so sourced immediately after it.
 #   8. wake_lifecycle.sh      — post-exit WORKING handling
@@ -81,6 +81,22 @@
 #                               _disc_get_release_field, already sourced
 #                               transitively via wake_bootstrap.sh's own
 #                               discovery.sh source line.
+#   11. wake_halt_marker.sh   — the halt marker wake-batch.sh's project-HALT
+#                               pre-check reads (wake_halt_marker_note_halt,
+#                               wake_halt_marker_clear), written beside the
+#                               per-project HALT stamps below. Depends on
+#                               wake_blocked_ledger.sh and on
+#                               wake_batch_precheck.sh, sourced just before it.
+#   12. wake_idle_stamp.sh    — the idle stamp wake-batch.sh's pre-check
+#                               reads: wake_idle_stamp_begin_chain before
+#                               each first-pass chain,
+#                               wake_idle_stamp_note_chain at the end of
+#                               run_project_chain, and wake_idle_stamp_finish
+#                               at the end of wake_common_run, which writes
+#                               the stamp after a clean idle pass and removes
+#                               it after any other. Reads
+#                               WAKE_BATCH_START_EPOCH, set below before any
+#                               stage is sourced.
 #
 # This file's own remaining code is the two functions every wake script
 # calls directly -- wake_common_preflight (script-level preflight) and
@@ -104,12 +120,18 @@
 #   wake_common_preflight — script-level preflight checks.
 #   wake_common_run       — main entry point; sets up env, runs
 #                           multi-project loop.
-#   wake_stop_file_present — true while the operator's stop file exists;
+#   wake_stop_file_present — true while the operator's stop file exists
+#                           (WAKE_STOP_FILE_SEEN names the path found);
 #                           the batch-level stop condition wake_common_run
 #                           and run_project_chain both read.
 #
 # Provider-neutral substrate shared by provider_claude.sh,
 # provider_codex.sh, and future provider scripts.
+
+# --- The batch's start, before the bootstrap reads any config or project
+# file: the idle stamp (wake_idle_stamp.sh) takes its time from it, so a
+# change made at or after this moment is newer than the stamp. ---
+WAKE_BATCH_START_EPOCH="$EPOCHSECONDS"
 
 # --- Source bootstrap stage (env/config/secrets sourcing, tunables,
 # path/lock resolution, debug/training gates) ---
@@ -141,8 +163,8 @@ source "${SCRIPT_DIR}/../lib/wake_task_state.sh"
 # shellcheck source=scripts/lib/wake_reconcile_sweeps.sh
 source "${SCRIPT_DIR}/../lib/wake_reconcile_sweeps.sh"
 
-# --- Source task-transition stage (the single write path that moves a
-# task's ## State and queue marker together). Depends on wake_task_state.sh's
+# --- Source task-transition stage (the paired write that moves a task's
+# ## State and queue marker together). Depends on wake_task_state.sh's
 # set_state/mark_backlog, so sourced immediately after it. ---
 # shellcheck source=scripts/lib/wake_task_transition.sh
 source "${SCRIPT_DIR}/../lib/wake_task_transition.sh"
@@ -177,6 +199,18 @@ source "${SCRIPT_DIR}/../lib/wake_project.sh"
 # shellcheck source=scripts/lib/wake_blocked_ledger.sh
 source "${SCRIPT_DIR}/../lib/wake_blocked_ledger.sh"
 
+# --- Source the halt marker stage (and the pre-check file whose marker path
+# and chain-role list it shares). ---
+# shellcheck source=scripts/lib/wake_batch_precheck.sh
+source "${SCRIPT_DIR}/../lib/wake_batch_precheck.sh"
+# shellcheck source=scripts/lib/wake_halt_marker.sh
+source "${SCRIPT_DIR}/../lib/wake_halt_marker.sh"
+
+# --- Source the idle stamp stage (written or removed per project at the end
+# of the batch; see its header for the clean-idle-pass rule). ---
+# shellcheck source=scripts/lib/wake_idle_stamp.sh
+source "${SCRIPT_DIR}/../lib/wake_idle_stamp.sh"
+
 # ---------------------------------------------------------------------------
 # wake_common_preflight
 # Script-level preflight checks. Called by the wake script after sourcing
@@ -194,20 +228,35 @@ wake_common_preflight() {
 
 # ---------------------------------------------------------------------------
 # wake_stop_file_present
-# True while the operator's stop file (STOP_FILE; kanban.cfg [wake]
-# stop_file) exists. The file is operator-owned and shared by every wake
-# batch on the host: each batch, for every agent and every registered
-# project, stops at its own next task boundary while the file exists, and
-# nothing in the chain ever removes it -- the operator deletes it to let
+# True while the operator's stop file exists: STOP_FILE (kanban.cfg [wake]
+# stop_file, default <kanban root>/STOP) and, only while neither the key
+# nor the STOP_FILE environment variable is set (STOP_FILE_SOURCE=default,
+# config_loader.sh), the old place <temp root>/wakeup/stop too. Sets
+# WAKE_STOP_FILE_SEEN to the path found, followed for the old place by
+# "(old location; move it to <kanban root>/STOP)", for the caller's log
+# line. The file is operator-owned and shared by every wake batch on the
+# host: each batch, for every agent and every registered project, stops at
+# its own next task boundary while the file exists, and nothing in the
+# chain ever creates, moves or removes it -- the operator deletes it to let
 # dispatch resume. The boundaries are: before each task within a project
 # (run_project_chain, lib/wake_driver.sh), before each project, and before
 # the end-of-iteration contention retry pass (both in wake_common_run
 # below); a wake waiting for a wake chain's repo lock also stops waiting at
-# its next attempt (lib/wake_lock_wait.sh). Call it only inside an `if` condition: this file runs under
-# `set -e`, and a bare false call would trip errexit.
+# its next attempt (lib/wake_lock_wait.sh). Call it only inside an `if`
+# condition: this file runs under `set -e`, and a bare false call would
+# trip errexit.
 # ---------------------------------------------------------------------------
 wake_stop_file_present() {
-  [[ -n "${STOP_FILE:-}" && -f "$STOP_FILE" ]]
+  WAKE_STOP_FILE_SEEN=""
+  if [[ -n "${STOP_FILE:-}" && -f "$STOP_FILE" ]]; then
+    WAKE_STOP_FILE_SEEN="$STOP_FILE"
+    return 0
+  fi
+  [[ "${STOP_FILE_SOURCE:-}" == "default" && -n "${STOP_FILE:-}" && -n "${PGAI_AGENT_KANBAN_TEMP_DIR:-}" ]] || return 1
+  local _old="${PGAI_AGENT_KANBAN_TEMP_DIR%/}/wakeup/stop"
+  [[ -f "$_old" ]] || return 1
+  WAKE_STOP_FILE_SEEN="${_old} (old location; move it to ${STOP_FILE})"
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -263,12 +312,19 @@ wake_common_run() {
       exit 0
     fi
   else
+    # The batch's registry questions -- the fleet HALT stamp's project list
+    # below (asked in a subshell), the batch scope check and each project's
+    # enabled check -- answer from this one read of projects.cfg while the
+    # file is unchanged; an edit made mid-batch is read at the next
+    # question (lib/projects.sh, "The registry copy").
+    projects_cfg_registry_read || true
     if [[ -f "${TEAM_ROOT}/HALT" ]]; then
       log "HALT flag detected at ${TEAM_ROOT}/HALT — exiting cleanly without processing tasks"
       # Fleet-scoped HALT blocks every project's own active RC at once —
       # stamp a block-start for each one (best-effort; a no-op once a
-      # prior cycle already opened it). CENSUS CLASS CONVERT: this must
-      # never affect the HALT skip/exit it rides beside.
+      # prior cycle, or wake_entry.sh's own early HALT exit, already
+      # opened it). CENSUS CLASS CONVERT: this must never affect the HALT
+      # skip/exit it rides beside.
       pgai_stamp_fleet_halt_boundary "halt:global" start
       exit 0
     fi
@@ -287,7 +343,7 @@ wake_common_run() {
   fi
 
   # Capture post-stagger work begin epoch; excludes the stagger from work_delta.
-  WAKE_WORK_BEGIN_EPOCH=$(date +%s)
+  clock_epoch_into WAKE_WORK_BEGIN_EPOCH
 
   # --- Multi-project iteration ---
   log "starting multi-project iteration (agent=${AGENT})"
@@ -313,6 +369,8 @@ wake_common_run() {
   # pass below therefore stays within the batch too. A direct run of a
   # provider wake script iterates every registered project.
   declare -a _ITER_PROJECTS=()
+  # In this shell, before the list's subshell: see the read above.
+  projects_cfg_registry_read || true
   if [[ -n "${WAKE_BATCH_PROJECT:-}" ]]; then
     if projects_cfg_has "$WAKE_BATCH_PROJECT" 2>/dev/null; then
       _ITER_PROJECTS=("$WAKE_BATCH_PROJECT")
@@ -336,7 +394,7 @@ wake_common_run() {
     # starts while the file already exists dispatches nothing at all. The
     # file is left in place -- see wake_stop_file_present.
     if wake_stop_file_present; then
-      log "stop file present at ${STOP_FILE} -- stopping the batch before project ${_iter_project} (every agent's batch stops at its next task boundary while the file exists; remove it to resume dispatch)"
+      log "stop file present at ${WAKE_STOP_FILE_SEEN} -- stopping the batch before project ${_iter_project} (every agent's batch stops at its next task boundary while the file exists; remove it to resume dispatch)"
       break
     fi
 
@@ -366,9 +424,16 @@ wake_common_run() {
     # in run_project_chain (claude.sh / codex.sh) — so this carve-out narrows
     # only "does the resolution stage get to classify the HALT", never "does
     # a halted project still get worked".
+    #
+    # The halt marker (lib/wake_halt_marker.sh) is written after the start
+    # stamp and removed when the HALT is gone: while it is current,
+    # wake-batch.sh starts no batch for the halted project at all.
+    # The marker's time: now, before the HALT and the Active RC are read.
+    _iter_halt_seen_at="${EPOCHREALTIME/,/.}"
     if pp_project_halted "$_iter_project" 2>/dev/null; then
       # Best-effort; never affects the skip/carve-out decision below.
       pgai_stamp_halt_boundary "$_iter_project" "halt:project" start
+      wake_halt_marker_note_halt "$_iter_project" "$_iter_halt_seen_at"
       if [[ "$AGENT" != "overwatch" ]]; then
         log "project ${_iter_project}: per-project HALT present, skipping"
         continue
@@ -379,6 +444,7 @@ wake_common_run() {
       # project's own "halt:project" source. No-op when nothing was ever
       # opened -- see wake_blocked_ledger.sh's own header.
       pgai_stamp_halt_boundary "$_iter_project" "halt:project" end
+      wake_halt_marker_clear "$_iter_project"
     fi
 
     export PGAI_PROJECT_ROOT="$(pp_project_root "$_iter_project")"
@@ -388,6 +454,9 @@ wake_common_run() {
     _ITER_PROJECT_COUNT=$(( _ITER_PROJECT_COUNT + 1 ))
     log "project ${_iter_project}: beginning chain (project ${_ITER_PROJECT_COUNT})"
     WAKE_BATCH_PROJECTS_PENDING="$(_wake_batch_projects_pending "$_iter_index" "${_ITER_PROJECTS[@]}")"
+    # The project's idle stamp is removed now and written again at the end
+    # of the batch only if this pass turns out a clean idle pass.
+    wake_idle_stamp_begin_chain "$_iter_project"
 
     # set +e/-e: run_project_chain returns 3 on repo-lock contention (see
     # its contract comment in lib/wake_driver.sh), and this script runs
@@ -400,23 +469,24 @@ wake_common_run() {
     _rpc_exit=$?
     set -e
 
-    if [[ $_rpc_exit -eq 3 ]]; then
-      _CONTENDED_PROJECTS+=("$_iter_project")
-    fi
-
     # --- HALT-AFTER post-work check ---
     # Evaluate whether the HALT-AFTER drain condition is satisfied NOW that the
     # agent has drained its actionable queue for this project this wake.  Placing
     # the check here (after run_project_chain) prevents premature promotion where
     # the drain was assessed before the agent picked up its pending task, causing
-    # HALT-AFTER to fire just before the agent did its work.
+    # HALT-AFTER to fire just before the agent did its work. A chain that
+    # returned 3 never held the repo lock this firing, so the check waits for
+    # the retry pass (or the next firing) whose chain does; the check itself
+    # runs under the repo lock (_check_halt_after_for_project, wake_project.sh).
     #
     # The call MUST live in the `if` condition: _check_halt_after_for_project
     # returns non-zero (1/2/3) in the common cases, and wake_common.sh runs under
     # `set -e`.  A bare call on its own line would trip errexit and kill the wake
     # on every project that has no HALT-AFTER sentinel.  A function in an `if`
     # condition is exempt from errexit — this is the safe idiom.
-    if _check_halt_after_for_project "$_iter_project"; then
+    if [[ $_rpc_exit -eq 3 ]]; then
+      _CONTENDED_PROJECTS+=("$_iter_project")
+    elif _check_halt_after_for_project "$_iter_project"; then
       log "project ${_iter_project}: HALT-AFTER promoted after work loop — halted for next wake"
     fi
 
@@ -442,14 +512,15 @@ wake_common_run() {
   # wait; one the first pass reached last has usually waited it out, so its
   # retry is a single attempt.
   if (( ${#_CONTENDED_PROJECTS[@]} > 0 )); then
-    _RETRY_ELAPSED=$(( $(date +%s) - WAKE_START_EPOCH ))
+    clock_epoch_into _wake_now
+    _RETRY_ELAPSED=$(( _wake_now - WAKE_START_EPOCH ))
     # The operator stop file is a task boundary for the retry pass too: a
     # retry dispatches tasks exactly as the first pass does, so a file that
     # appeared during the first pass (or during an earlier retry, below)
     # performs no retry. Checked ahead of the runtime budget so the log
     # names the operator's stop, not an incidental budget reading.
     if wake_stop_file_present; then
-      log "retry pass: stop file present at ${STOP_FILE} -- performing no retry for ${#_CONTENDED_PROJECTS[@]} contended project(s): ${_CONTENDED_PROJECTS[*]}"
+      log "retry pass: stop file present at ${WAKE_STOP_FILE_SEEN} -- performing no retry for ${#_CONTENDED_PROJECTS[@]} contended project(s): ${_CONTENDED_PROJECTS[*]}"
     elif wd_batch_budget_reached "$_RETRY_ELAPSED"; then
       log "retry pass: batch runtime budget already exhausted (elapsed=${_RETRY_ELAPSED}s, cap=$(wd_configured_max_runtime_seconds)s) -- performing no retry for ${#_CONTENDED_PROJECTS[@]} contended project(s): ${_CONTENDED_PROJECTS[*]}"
       _LOCK_DEFERRED_PROJECTS=("${_CONTENDED_PROJECTS[@]}")
@@ -459,10 +530,11 @@ wake_common_run() {
       for _retry_index in "${!_CONTENDED_PROJECTS[@]}"; do
         _retry_project="${_CONTENDED_PROJECTS[$_retry_index]}"
         if wake_stop_file_present; then
-          log "retry pass: stop file present at ${STOP_FILE} -- skipping remaining retries (next would have been project ${_retry_project})"
+          log "retry pass: stop file present at ${WAKE_STOP_FILE_SEEN} -- skipping remaining retries (next would have been project ${_retry_project})"
           break
         fi
-        _RETRY_ELAPSED=$(( $(date +%s) - WAKE_START_EPOCH ))
+        clock_epoch_into _wake_now
+        _RETRY_ELAPSED=$(( _wake_now - WAKE_START_EPOCH ))
         if wd_batch_budget_reached "$_RETRY_ELAPSED"; then
           log "retry pass: batch runtime budget reached mid-retry (elapsed=${_RETRY_ELAPSED}s, cap=$(wd_configured_max_runtime_seconds)s) -- skipping remaining retries"
           _LOCK_DEFERRED_PROJECTS+=("${_CONTENDED_PROJECTS[@]:$_retry_index}")
@@ -477,11 +549,13 @@ wake_common_run() {
         # through so run_overwatch_resolution_stage gets a look, and
         # run_project_chain's own per-project HALT check still refuses
         # further task processing for a halted project either way.
+        _retry_halt_seen_at="${EPOCHREALTIME/,/.}"
         if pp_project_halted "$_retry_project" 2>/dev/null; then
-          # Best-effort; same call as the first pass's own HALT check —
+          # Best-effort; same calls as the first pass's own HALT check —
           # a project reaching the retry pass never got this stamp on the
           # first pass (it wasn't halted then, or it would not be here).
           pgai_stamp_halt_boundary "$_retry_project" "halt:project" start
+          wake_halt_marker_note_halt "$_retry_project" "$_retry_halt_seen_at"
           if [[ "$AGENT" != "overwatch" ]]; then
             log "project ${_retry_project}: retry pass: per-project HALT now present, not retried"
             continue
@@ -523,13 +597,13 @@ wake_common_run() {
           _LOCK_DEFERRED_PROJECTS+=("$_retry_project")
         else
           log "project ${_retry_project}: retry pass: chain completed"
-        fi
-
-        # Same HALT-AFTER post-work check as the first pass, evaluated now
-        # that the retried project's queue has actually had a chance to
-        # drain on this firing.
-        if _check_halt_after_for_project "$_retry_project"; then
-          log "project ${_retry_project}: HALT-AFTER promoted after retry work loop -- halted for next wake"
+          # Same HALT-AFTER post-work check as the first pass, evaluated now
+          # that the retried project's queue has actually had a chance to
+          # drain on this firing. A chain still contended skips it: the
+          # next firing whose chain holds the lock evaluates it.
+          if _check_halt_after_for_project "$_retry_project"; then
+            log "project ${_retry_project}: HALT-AFTER promoted after retry work loop -- halted for next wake"
+          fi
         fi
       done
     fi
@@ -543,12 +617,17 @@ wake_common_run() {
     wlw_starvation_note_deferral "$_deferred_project"
   done
 
-  ELAPSED=$(( $(date +%s) - WAKE_START_EPOCH ))
+  # --- Idle stamp: written for each project whose pass was a clean idle
+  # pass, removed for every other (lib/wake_idle_stamp.sh) ---
+  wake_idle_stamp_finish "${_ITER_PROJECTS[@]}"
+
+  clock_epoch_into _wake_now
+  ELAPSED=$(( _wake_now - WAKE_START_EPOCH ))
   log "done: iterated ${_ITER_PROJECT_COUNT} project(s), total elapsed=${ELAPSED}s"
 
   # Capture post-stagger work end epoch before the tail pause so the fixed ~1s
   # sleep is excluded from work_delta; delta equals pure work time.
-  WAKE_WORK_END_EPOCH=$(date +%s)
+  clock_epoch_into WAKE_WORK_END_EPOCH
   WAKE_WORK_DELTA_SECS=$(( WAKE_WORK_END_EPOCH - WAKE_WORK_BEGIN_EPOCH ))
   log "timing: work_begin=${WAKE_WORK_BEGIN_EPOCH} work_end=${WAKE_WORK_END_EPOCH} work_delta=${WAKE_WORK_DELTA_SECS}s"
 

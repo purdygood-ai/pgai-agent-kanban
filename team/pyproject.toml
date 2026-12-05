@@ -4,7 +4,8 @@ requires-python = ">=3.12"
 [tool.pytest.ini_options]
 markers = [
     "dashboard_layout: tests that assert on rendered visual output (column counts, pane widths, character counts)",
-    "quarantine(reason): a test whose verdict depends on test order or wall-clock timing rather than on the code under test; reason= names that dependence. Both gated runners deselect it by default (-m \"not quarantine\") and run exactly the quarantined set with --quarantined",
+    "quarantine(reason): a test whose verdict depends on test order or wall-clock timing rather than on the code under test; reason= names that dependence. Both gated runners deselect it by default (-m \"not quarantine and not slow\") and run exactly the quarantined set with --quarantined",
+    "slow: too costly for every release candidate's gated run; deselected by default; `run-integration-tests.sh --full` includes it",
     "serial: a test that is not safe to run in parallel with tests in other processes (a fixed port, a tmux server name, a shared file outside its own tmp dir), or a test that starts pytest-xdist workers of its own. When a gated runner runs with pytest-xdist workers, serial-marked tests run afterwards in one process (-m \"... and serial\"); every other test runs in the parallel lane (-m \"... and not serial\")",
 ]
 

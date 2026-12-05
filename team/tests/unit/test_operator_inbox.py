@@ -607,3 +607,71 @@ def test_cli_empty_question_exits_2_and_writes_nothing(root, ctx, tmp_path):
     assert refused.returncode == 2, refused.stderr
     assert "error:   inbox.empty_question" in refused.stderr
     assert not _inbox_file(ctx).exists()
+
+
+# ---------------------------------------------------------------------------
+# Undoing one firing: only the firing's entries go
+# ---------------------------------------------------------------------------
+
+
+def _firing(ctx: OpsContext):
+    """An inbox before a firing, the firing's own entry, then a later entry and a later answer."""
+    earlier = _write(ctx, "Q0?")
+    before = _inbox_file(ctx).read_text(encoding="utf-8")
+    firings = _write(ctx, "Q1?", minutes=5)
+    later = _write(ctx, "Q2?", minutes=60)
+    inbox.answer_entry(ctx, PROJECT, earlier.entry_id, "keep", now=_T0 + datetime.timedelta(minutes=61))
+    return before, earlier, firings, later
+
+
+@pytest.mark.parametrize("by", ["id", "time"])
+def test_undo_firing_removes_only_the_firings_entry(ctx, by):
+    before, earlier, firings, later = _firing(ctx)
+    selector = (
+        {"entry_ids": [firings.entry_id.lower()]} if by == "id" else {"written_by": _T0 + datetime.timedelta(minutes=6)}
+    )
+
+    undo = inbox.undo_firing_entries(ctx, PROJECT, before, **selector)
+
+    assert undo == inbox.FiringUndo((firings.entry_id,), (), (firings.entry_id,))
+    left = inbox.read_inbox(ctx, PROJECT)
+    assert [e.entry_id for e in left.open] == [earlier.entry_id, later.entry_id]
+    assert left.open[0].answer == "keep"
+
+
+def test_undo_firing_keeps_everything_when_the_firings_entry_was_answered_unless_forced(ctx):
+    before, _earlier, firings, _later = _firing(ctx)
+    inbox.answer_entry(ctx, PROJECT, firings.entry_id, "done by hand")
+    held = _snapshot(_inbox_file(ctx))
+
+    kept = inbox.undo_firing_entries(ctx, PROJECT, before, entry_ids=[firings.entry_id])
+    dry = inbox.undo_firing_entries(ctx, PROJECT, before, entry_ids=[firings.entry_id], force=True, dry_run=True)
+    assert kept == dry == inbox.FiringUndo((firings.entry_id,), (firings.entry_id,), ())
+    assert _snapshot(_inbox_file(ctx)) == held
+
+    forced = inbox.undo_firing_entries(ctx, PROJECT, before, entry_ids=[firings.entry_id], force=True)
+    assert forced.removed == (firings.entry_id,)
+    assert firings.entry_id not in {e.entry_id for e in inbox.read_inbox(ctx, PROJECT).open}
+
+
+def test_undo_firing_never_takes_an_entry_the_backup_already_held(ctx):
+    _write(ctx, "Q0?")
+    before = _inbox_file(ctx).read_text(encoding="utf-8")
+    held = _snapshot(_inbox_file(ctx))
+    undo = inbox.undo_firing_entries(ctx, PROJECT, before, entry_ids=["INBOX-0001"])
+    assert undo == inbox.FiringUndo()
+    assert _snapshot(_inbox_file(ctx)) == held
+
+
+def test_cli_undo_firing_reports_each_entry(root, ctx, tmp_path):
+    before, _earlier, firings, _later = _firing(ctx)
+    backup = tmp_path / "before.md"
+    backup.write_text(before, encoding="utf-8")
+    args = ("undo-firing", "--kanban-root", str(root), "--project", PROJECT, "--before", str(backup))
+
+    dry = _run_cli(root, tmp_path, *args, "--id", firings.entry_id, "--dry-run")
+    assert (dry.returncode, dry.stdout) == (0, f"would-remove {firings.entry_id}\n"), dry.stderr
+    done = _run_cli(root, tmp_path, *args, "--id", firings.entry_id)
+    assert (done.returncode, done.stdout) == (0, f"removed {firings.entry_id}\n"), done.stderr
+    bad = _run_cli(root, tmp_path, *args, "--written-by", "yesterday")
+    assert bad.returncode == 2 and "inbox.bad_time" in bad.stderr

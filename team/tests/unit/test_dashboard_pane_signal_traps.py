@@ -83,7 +83,6 @@ from tests.fixtures.binary_guard import (
 # ---------------------------------------------------------------------------
 _THIS_FILE = pathlib.Path(__file__).resolve()
 _TEAM_DIR = _THIS_FILE.parent.parent.parent  # team/tests/unit/ -> team/
-_REPO_ROOT = _TEAM_DIR.parent
 _CREATE_SH = _TEAM_DIR / "scripts" / "dashboard" / "create.sh"
 _KILL_SH = _TEAM_DIR / "scripts" / "dashboard" / "kill.sh"
 _PANE_READINESS_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "pane_readiness.sh"
@@ -98,6 +97,14 @@ _DASHBOARD_CONSTANTS_SH = _SCRIPTS_DIR / "lib" / "dashboard_constants.sh"
 _TYPED_TAG = "# pgai-agent-kanban-dashboard"
 
 _TMUX_SKIP_LABEL = "pane-signal-traps"
+
+# The end-to-end test's arm stall bound (PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS):
+# seconds create.sh may wait with no further pane reporting armed. Well above
+# the operator default so a host shared with another suite never trips it.
+_E2E_ARM_STALL_SECONDS = 120
+# The end-to-end test's ceiling on the whole create.sh run, above the stall
+# bound so a refusal is reported with create.sh's own message, not a timeout.
+_E2E_CREATE_TIMEOUT_SECONDS = 300
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +212,7 @@ def test_no_pane_first_command_bypasses_the_armed_wrapper() -> None:
          startup path re-establishes its signal set rather than trusting
          what it inherited, contrary to the plain POSIX fork/exec rule
          that holds for every other pane). Each of these two panes gets
-         exactly one follow-up `trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; : >
+         exactly one follow-up `trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; printf
          ...` send-keys call (composed through dashboard_typed_line), typed into the now-resident shell
          immediately after its exec-chain first command, to
          re-establish the ignore disposition the exec silently dropped
@@ -226,12 +233,12 @@ def test_no_pane_first_command_bypasses_the_armed_wrapper() -> None:
 
     allowed_bare_substrings = (
         '"$(dashboard_typed_line \'[ -f "$HOME/.bashrc" ]',  # operator shell follow-up #1
-        '"$(dashboard_typed_line "source ${KANBAN_ROOT}/shell-env")" Enter',  # operator shell follow-up #2
+        '"$(dashboard_typed_line "source ${q_env}")" Enter',  # operator shell follow-up #2
         "\"$(dashboard_typed_line \"printf '\\\\033[H",  # operator shell follow-up #3: the screen clear
         # Re-arm follow-ups (see docstring point 3): one per bare-`exec
         # bash` pane, each re-installing the ignore trap that exec drops
         # and touching that pane's armed marker in the same typed line.
-        "\"$(dashboard_typed_line \"trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; : > ",
+        "\"$(dashboard_typed_line \"trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; $(dashboard_pane_arm_report ",
     )
 
     unexpected = [line for line in bare_lines if not any(sub in line for sub in allowed_bare_substrings)]
@@ -310,7 +317,7 @@ def test_pane_wrap_installs_trap_as_the_literal_first_statement() -> None:
     # The inner command and the armed-report touch both still appear,
     # strictly after the trap.
     trap_pos = wrapped.index("trap ''")
-    touch_pos = wrapped.index(": > ")
+    touch_pos = wrapped.index('printf %s "${TMUX_PANE:-}" > ')
     inner_pos = wrapped.index("echo inner")
     assert trap_pos < touch_pos < inner_pos
 
@@ -320,7 +327,8 @@ def test_pane_wrap_installs_trap_as_the_literal_first_statement() -> None:
     [
         (
             'dashboard_pane_wrap_cmd "armed-dir" "main.0" "echo inner"',
-            f"trap '' USR1; : > armed-dir/main.0; echo inner {_TYPED_TAG}",
+            f"trap '' USR1; command -v -- echo >/dev/null 2>&1 && printf %s \"${{TMUX_PANE:-}}\" > armed-dir/main.0; "
+            f"echo inner {_TYPED_TAG}",
         ),
         (
             'dashboard_pane_wrap_cmd_no_marker "cd /srv && exec bash"',
@@ -346,6 +354,148 @@ def test_composed_typed_lines_end_with_the_source_tag(call: str, expected: str) 
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
+
+
+def _run_wrapped_line(tmp_path: pathlib.Path, inner: str) -> pathlib.Path:
+    """Compose the arming line for *inner* and run it in a shell, as a pane's
+    shell would; return the marker path it may write."""
+    armed_dir = tmp_path / "armed"
+    armed_dir.mkdir(exist_ok=True)
+    composed = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(_PANE_READINESS_SH))}; "
+            f"dashboard_pane_wrap_cmd {shlex.quote(str(armed_dir))} main.0 {shlex.quote(inner)}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={**os.environ, "PGAI_DASHBOARD_PANE_SIGNAL": "USR1", "DASHBOARD_PANE_INSTALL_ENV": ""},
+    )
+    assert composed.returncode == 0, composed.stderr
+    subprocess.run(
+        ["bash", "-c", composed.stdout],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+        env={**os.environ, "TMUX_PANE": "%7"},
+    )
+    return armed_dir / "main.0"
+
+
+def _space_script(tmp_path: pathlib.Path) -> pathlib.Path:
+    script = tmp_path / "root sp" / "loop.sh"
+    script.parent.mkdir()
+    script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def test_a_pane_whose_command_starts_reports_armed(tmp_path: pathlib.Path) -> None:
+    script = _space_script(tmp_path)
+
+    marker = _run_wrapped_line(tmp_path, f"{shlex.quote(str(script))} --interval 5")
+
+    assert marker.read_text(encoding="utf-8") == "%7"
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        pytest.param("{script} --interval 5", id="path-split-on-a-space"),
+        pytest.param("{missing} --interval 5", id="missing-script"),
+    ],
+)
+def test_a_pane_whose_first_command_cannot_start_never_reports_armed(tmp_path: pathlib.Path, inner: str) -> None:
+    script = _space_script(tmp_path)
+
+    marker = _run_wrapped_line(tmp_path, inner.format(script=script, missing=tmp_path / "missing.sh"))
+
+    assert not marker.exists(), "a pane whose command did not start was reported ready"
+
+
+def test_wait_all_armed_fails_a_pane_whose_command_cannot_start(tmp_path: pathlib.Path) -> None:
+    script = _space_script(tmp_path)
+    _run_wrapped_line(tmp_path, f"{script} --interval 5")
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(_PANE_READINESS_SH))}; "
+            f"dashboard_wait_all_armed {shlex.quote(str(tmp_path / 'armed'))} 1 main.0",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout.split() == ["main.0"]
+
+
+@pytest.mark.parametrize(
+    ("call", "after_export"),
+    [
+        (
+            'dashboard_pane_wrap_cmd "armed-dir" "main.0" "echo inner"',
+            'command -v -- echo >/dev/null 2>&1 && printf %s "${TMUX_PANE:-}" > armed-dir/main.0;',
+        ),
+        ('dashboard_pane_wrap_cmd_no_marker "cd /srv && exec bash"', "cd /srv && exec bash"),
+    ],
+    ids=["arming-line", "arming-line-no-marker"],
+)
+def test_both_wraps_export_the_install_values_right_after_the_trap(call: str, after_export: str) -> None:
+    """With DASHBOARD_PANE_INSTALL_ENV set (create.sh sets it from
+    dashboard_install_env_export), both wraps put that export between the
+    trap and the rest of the line, so a pane's commands run with the install
+    values whatever the tmux server's environment holds; the export, run by
+    a shell, sets the four values exactly, a root with a space included."""
+    # "/srv/kanban b", "/srv/tmp" and "armed-dir" are sample data: the composed
+    # line is only inspected and its export statement evaluated by bash.
+    script = (
+        f"source {shlex.quote(str(_PANE_READINESS_SH))}; "
+        'DASHBOARD_PANE_INSTALL_ENV="$(dashboard_install_env_export "/srv/kanban b" /srv/tmp dash-b)"; '
+        f"{call}; echo; "
+        'env -i bash -c "$DASHBOARD_PANE_INSTALL_ENV; '
+        'printf \'%s|\' \\"\\$PGAI_AGENT_KANBAN_ROOT_PATH\\" \\"\\$KANBAN_ROOT\\" '
+        '\\"\\$PGAI_AGENT_KANBAN_TEMP_DIR\\" \\"\\$PGAI_DASHBOARD_SESSION_NAME\\""'
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={**os.environ, "PGAI_DASHBOARD_PANE_SIGNAL": "USR1"},
+    )
+    assert result.returncode == 0, result.stderr
+    line, evaluated = result.stdout.split("\n", 1)
+    export = (
+        "export PGAI_AGENT_KANBAN_ROOT_PATH=/srv/kanban\\ b KANBAN_ROOT=/srv/kanban\\ b "
+        "PGAI_AGENT_KANBAN_TEMP_DIR=/srv/tmp PGAI_DASHBOARD_SESSION_NAME=dash-b"
+    )
+    assert line.startswith(f"trap '' USR1; {export}; {after_export}"), line
+    assert line.endswith(f" {_TYPED_TAG}"), line
+    assert evaluated == "/srv/kanban b|/srv/kanban b|/srv/tmp|dash-b|", evaluated
+
+
+def test_create_sh_sets_the_install_export_before_its_first_pane_command() -> None:
+    """create.sh builds DASHBOARD_PANE_INSTALL_ENV from its own root, temp
+    root and session name before it types any pane's first command, and sets
+    the same values in its session's environment right after new-session."""
+    text = _CREATE_SH.read_text(encoding="utf-8")
+    export_at = text.index(
+        'DASHBOARD_PANE_INSTALL_ENV="$(dashboard_install_env_export "$KANBAN_ROOT" '
+        '"$PGAI_AGENT_KANBAN_TEMP_DIR" "$SESSION_NAME")"'
+    )
+    new_session_at = text.index('tmux new-session -d -s "$SESSION_NAME"')
+    session_env_at = text.index(
+        'dashboard_set_session_install_env "$SESSION_NAME" "$KANBAN_ROOT" "$PGAI_AGENT_KANBAN_TEMP_DIR"'
+    )
+    first_send_at = text.index('\ndashboard_send_armed_keys "')
+    assert export_at < new_session_at < session_env_at < first_send_at
 
 
 def test_typed_line_tag_is_defined_once_in_the_scripts_tree() -> None:
@@ -689,7 +839,7 @@ def test_create_sh_signals_a_real_pane_alive_immediately_after_return(
     populated), and signalling a real pane's pid with the pane signal
     immediately afterward must leave it alive and still rendering --
     the survival guarantee this module covers. Then kill.sh must
-    remove every readiness marker under the pgai temp root.
+    remove every readiness marker in the dashboard state folder.
     """
     if not _CREATE_SH.exists() or not _KILL_SH.exists():
         pytest.fail(f"create.sh/kill.sh not found under {_TEAM_DIR / 'scripts' / 'dashboard'}")
@@ -697,24 +847,32 @@ def test_create_sh_signals_a_real_pane_alive_immediately_after_return(
     session = f"e2e-{uuid.uuid4().hex[:6]}"
     kanban_temp = tmp_path / "kanban-temp"
     kanban_temp.mkdir()
+    # An empty fixture kanban root: its logs/dashboard holds the armed markers.
+    kanban_root = tmp_path / "kanban-root"
+    kanban_root.mkdir()
 
     env = dict(private_tmux.env)
-    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(_REPO_ROOT)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
     env["TERM"] = "xterm-256color"
+    # The verdict is whether every pane arms, not how fast a busy host starts
+    # the pane scripts: the stall bound is raised well past the operator
+    # default, so a pane that never arms still ends in the refusal asserted
+    # absent below, and a slow but steady start never does.
+    env["PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS"] = str(_E2E_ARM_STALL_SECONDS)
 
     create_result = subprocess.run(
         [
             "bash",
             str(_CREATE_SH),
             "--kanban-root",
-            str(_REPO_ROOT),
+            str(kanban_root),
             "--session",
             session,
         ],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=_E2E_CREATE_TIMEOUT_SECONDS,
         env=env,
         stdin=subprocess.DEVNULL,
     )
@@ -743,7 +901,7 @@ def test_create_sh_signals_a_real_pane_alive_immediately_after_return(
 
         # Every armed marker this run should have produced is present --
         # the handshake genuinely completed rather than returning early.
-        armed_root = kanban_temp / "dashboard" / "armed" / session
+        armed_root = kanban_root / "logs" / "dashboard" / "armed" / session
         assert armed_root.is_dir(), f"expected armed marker directory at {armed_root}"
         markers = sorted(p.name for p in armed_root.iterdir())
         assert (
@@ -771,7 +929,7 @@ def test_create_sh_signals_a_real_pane_alive_immediately_after_return(
                 "bash",
                 str(_KILL_SH),
                 "--kanban-root",
-                str(_REPO_ROOT),
+                str(kanban_root),
                 "--session",
                 session,
             ],
@@ -783,10 +941,11 @@ def test_create_sh_signals_a_real_pane_alive_immediately_after_return(
         assert kill_result.returncode == 0, f"kill.sh failed: {kill_result.stdout}\n{kill_result.stderr}"
 
     # No readiness marker survives kill.sh -- the acceptance criterion
-    # verbatim. kill.sh wipes the whole "dashboard" temp subtree wholesale
-    # (pgai_temp_cleanup on pgai_temp_subdir "dashboard"), so the session's
-    # armed directory must be gone entirely, not merely emptied.
-    armed_root = kanban_temp / "dashboard" / "armed" / session
+    # verbatim. kill.sh removes the session's armed folder, and the whole
+    # dashboard state folder with the last session (dashboard_state_remove),
+    # so the session's armed directory must be gone entirely, not merely
+    # emptied.
+    armed_root = kanban_root / "logs" / "dashboard" / "armed" / session
     assert not armed_root.exists(), (
         f"expected kill.sh to remove the readiness marker directory; " f"{armed_root} still exists"
     )

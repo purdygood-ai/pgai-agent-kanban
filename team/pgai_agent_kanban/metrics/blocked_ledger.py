@@ -91,21 +91,36 @@ A block's class — what block_intervals() reports — is "human" when its
 block-start says "human", when it carries a block-escalate mark, or when
 its block-end's resolution class is "human"; otherwise "any".
 
-Three write operations, all atomic (temp file in the same directory +
+Five write operations, all atomic (temp file in the same directory +
 os.replace — the same pattern pgai_agent_kanban.deep_verify.ledger and
 pgai_agent_kanban.overwatch.ledger both use for their own atomic writes):
 
   - append_block_start(ledger_path, version, source, timestamp,
-    *, block_class=None, cause=None, reason_code=None) — opens a
-    new interval for (version, source). Raises LedgerError, writing
+    *, block_class=None, cause=None, reason_code=None,
+    keep_rc_interval=False) — opens a new interval for (version, source). Raises LedgerError, writing
     nothing, if (version, source) already has an open, unclosed start —
     a source cannot block twice without unblocking first; this
     invariant is what makes the reader's start/end pairing unambiguous.
+    With keep_rc_interval=True, a NO_RC_VERSION start for a source
+    already open under another version is refused the same way, so a
+    block that outlives its RC stays one interval.
   - append_block_end(ledger_path, version, source, timestamp,
     *, block_class=None, cause=None, reason_code=None) — closes
     the open interval for (version, source); block_class is the class
     of the resolution. Raises LedgerError, writing nothing, if there is
     no matching open start.
+  - close_open_blocks(ledger_path, version, source, timestamp,
+    *, block_class=None, cause=None, reason_code=None) — closes every
+    open interval of *source*, whatever version each was opened under
+    (*version*'s own first), in one atomic write, and returns the
+    versions closed. Raises LedgerError, writing nothing, if *source*
+    has no open start under any version.
+  - close_blocks(ledger_path, closures, *, refresh_reliability=True) —
+    closes each still-open (version, source) named in *closures*, a list
+    of (version, source, timestamp, reason_code), class any, in one atomic
+    write, and returns how many it closed. A closure naming no open block
+    is skipped rather than refused. The reliability refresh uses it to
+    close the blocks of tasks that have finished.
   - mark_block_escalated(ledger_path, version, source, timestamp,
     *, reason_code=None) — appends a block-escalate line (class
     "human") for the open interval of (version, source), so that block
@@ -187,15 +202,21 @@ re-derived (this module's whole reason to exist):
       None while still open).
     Same LedgerError conditions as blocked_minutes(), plus a
     block-escalate with no open block-start to mark.
+  - open_blocks_for_source(ledger_path, source) returns the block_intervals()
+    entries of *source* still open, under any version, in block-start
+    file order.
   - parse_records(ledger_path) returns the raw records in file order.
 
 Usage (CLI):
-    python3 blocked_ledger.py start    <ledger_path> <version> <source> <timestamp> [--class human|any] [--cause chain|operator] [--reason-code CODE] [--project NAME]
-    python3 blocked_ledger.py end      <ledger_path> <version> <source> <timestamp> [--class human|any] [--cause chain|operator] [--reason-code CODE] [--project NAME]
+    python3 blocked_ledger.py start    <ledger_path> <version> <source> <timestamp> [--class human|any] [--cause chain|operator] [--reason-code CODE] [--keep-rc-interval] [--project NAME]
+    python3 blocked_ledger.py end      <ledger_path> <version> <source> <timestamp> [--class human|any] [--cause chain|operator] [--reason-code CODE] [--every-version] [--project NAME]
     python3 blocked_ledger.py escalate <ledger_path> <version> <source> <timestamp> [--reason-code CODE] [--project NAME]
     python3 blocked_ledger.py read     <ledger_path> <version> <window_opened_at> <window_closed_at> [--project NAME]
 
   <version> is the Active RC, or no-rc when the Active RC is none.
+  --keep-rc-interval passes keep_rc_interval to append_block_start();
+  --every-version makes ``end`` call close_open_blocks() instead of
+  append_block_end().
 
   --project names the project the ledger belongs to: a refusal is recorded
   in that project's refusal ledger (default: PGAI_PROJECT_NAME). The
@@ -206,8 +227,9 @@ Usage (CLI):
 Usage (import):
     from pgai_agent_kanban.metrics.blocked_ledger import (
         LedgerError, ERROR_NO_OP, NO_RC_VERSION, append_block_start,
-        append_block_end, mark_block_escalated, block_intervals,
-        blocked_minutes, ledger_path_for_project, version_for_active_rc,
+        append_block_end, close_open_blocks, mark_block_escalated,
+        block_intervals, blocked_minutes, ledger_path_for_project,
+        open_blocks_for_source, version_for_active_rc,
     )
     append_block_start(ledger_path, "v2.24.0", "halt:project", "2026-09-18T09:15:22+00:00")
     append_block_end(ledger_path, "v2.24.0", "halt:project", "2026-09-18T09:55:22+00:00")
@@ -279,7 +301,7 @@ _FIELD_REASON_CODE = "reason_code"
 # open, or a block-end with no open block-start to close. Distinct from
 # "blocked-ledger.malformed" (used for actual structural corruption) so a
 # caller can tell its own designed steady state apart from a genuine fault.
-# See the module docstring's "Two write operations" section.
+# See the module docstring's "Five write operations" section.
 ERROR_NO_OP = "blocked-ledger.no-op"
 
 
@@ -471,15 +493,23 @@ def parse_records(ledger_path: str) -> list:
 
 
 def _append_line(ledger_path: str, record: dict) -> None:
+    _append_lines(ledger_path, [record])
+
+
+def _append_lines(ledger_path: str, records: list, *, refresh: bool = True) -> None:
+    """Append *records*, one JSON line each, in one atomic write, then
+    refresh the reliability.json beside the ledger once (unless *refresh*
+    is False: a caller that rewrites that file itself)."""
     existing = ""
     if os.path.isfile(ledger_path):
         with open(ledger_path, encoding="utf-8") as handle:
             existing = handle.read()
-    line = json.dumps(record, sort_keys=True)
     new_content = existing if existing.endswith("\n") or not existing else existing + "\n"
-    new_content += line + "\n"
+    for record in records:
+        new_content += json.dumps(record, sort_keys=True) + "\n"
     _write_ledger_file(ledger_path, new_content)
-    _refresh_reliability_best_effort(ledger_path)
+    if refresh:
+        _refresh_reliability_best_effort(ledger_path)
 
 
 def _refresh_reliability_best_effort(ledger_path: str) -> None:
@@ -573,9 +603,10 @@ def append_block_start(
     block_class: str | None = None,
     cause: str | None = None,
     reason_code: str | None = None,
+    keep_rc_interval: bool = False,
 ) -> None:
     """Stamp the start of a blocked interval for (*version*, *source*).
-    See module docstring "Three write operations" for the pairing rule this
+    See module docstring "Five write operations" for the pairing rule this
     enforces and the atomicity guarantee. The no-op refusal below is the
     designed steady state for a caller that re-attempts the same
     block-start every cycle while still blocked -- it carries the
@@ -586,7 +617,14 @@ def append_block_start(
     *reason_code* are written only when given; a class or cause outside
     its vocabulary raises LedgerError ``blocked-ledger.invalid-field``
     and writes nothing. Pass *version* as version_for_active_rc(...) so a
-    block with no Active RC lands under NO_RC_VERSION."""
+    block with no Active RC lands under NO_RC_VERSION.
+
+    With *keep_rc_interval*, a NO_RC_VERSION start for a source that is
+    already open under any other version is the same ERROR_NO_OP: a block
+    that outlives the RC it was opened under (an RC unwound while it was
+    blocked) stays the one interval it already is. A start under an RC
+    version is unaffected, so a block that spans an RC opening still
+    attributes its time to the new RC from the first call that sees it."""
     optional = _optional_fields(block_class, cause, reason_code)
     records = parse_records(ledger_path)
     open_by_source = _open_blocks(records, version)
@@ -599,6 +637,17 @@ def append_block_start(
             "append a block-end for this source before starting a new "
             "block, or confirm the caller is not double-firing",
         )
+    if keep_rc_interval and version == NO_RC_VERSION:
+        still_open = open_blocks_for_source(ledger_path, source)
+        if still_open:
+            raise LedgerError(
+                ERROR_NO_OP,
+                f"source {source!r} is already blocked under version "
+                f"{still_open[0]['version']!r} (open since {still_open[0]['start']}) — "
+                f"refusing a second block-start under {NO_RC_VERSION!r}",
+                "nothing to do: the open block keeps running until a block-end "
+                "closes every open block of the source",
+            )
     _append_line(ledger_path, _boundary_record(version, KIND_START, source, timestamp, optional))
 
 
@@ -613,7 +662,7 @@ def append_block_end(
     reason_code: str | None = None,
 ) -> None:
     """Stamp the end of a blocked interval for (*version*, *source*). See
-    module docstring "Three write operations" for the pairing rule this
+    module docstring "Five write operations" for the pairing rule this
     enforces and the atomicity guarantee. The no-op refusal below is the
     designed steady state for a caller that re-attempts the same
     block-end every cycle once the interval is already closed (or was
@@ -635,6 +684,70 @@ def append_block_end(
             "caller is not closing a block that was never opened",
         )
     _append_line(ledger_path, _boundary_record(version, KIND_END, source, timestamp, optional))
+
+
+def close_open_blocks(
+    ledger_path: str,
+    version: str,
+    source: str,
+    timestamp: str,
+    *,
+    block_class: str | None = None,
+    cause: str | None = None,
+    reason_code: str | None = None,
+) -> list:
+    """Stamp a block-end for every open block of *source*, whatever version
+    each was opened under, and return the versions closed, in the order
+    their block-ends were written: *version*'s own block first when it is
+    open, then the rest in block-start file order. All block-ends land in
+    one atomic write, each naming its own block's version. The optional
+    fields are as for append_block_end().
+
+    Raises LedgerError ERROR_NO_OP, writing nothing, when *source* has no
+    open block under any version -- the same steady state as
+    append_block_end()'s."""
+    optional = _optional_fields(block_class, cause, reason_code)
+    versions = [block["version"] for block in open_blocks_for_source(ledger_path, source)]
+    if not versions:
+        raise LedgerError(
+            ERROR_NO_OP,
+            f"source {source!r} has no open block-start under any version to close",
+            "append a block-start for this source first, or confirm the "
+            "caller is not closing a block that was never opened",
+        )
+    if version in versions:
+        versions.remove(version)
+        versions.insert(0, version)
+    _append_lines(
+        ledger_path,
+        [_boundary_record(closed, KIND_END, source, timestamp, optional) for closed in versions],
+    )
+    return versions
+
+
+def close_blocks(ledger_path: str, closures: list, *, refresh_reliability: bool = True) -> int:
+    """Stamp one block-end, class any, for each still-open block in
+    *closures*, all in one atomic write, and return how many were written.
+
+    Each closure is ``(version, source, timestamp, reason_code)``: the
+    version the block was opened under (block_intervals()'s ``version``),
+    its source, the time it ended and how. A closure naming no open block
+    is skipped, never refused, so a caller acting on an earlier read cannot
+    close a block twice. Nothing open to close writes nothing. With
+    *refresh_reliability* False the reliability.json refresh is left to
+    the caller (pgai_agent_kanban.metrics.reliability, which closes blocks
+    on its own refresh and then rewrites that file itself)."""
+    still_open = {(block["version"], block["source"]) for block in block_intervals(ledger_path) if block["end"] is None}
+    records = []
+    for version, source, timestamp, reason_code in closures:
+        if (version, source) not in still_open:
+            continue
+        still_open.discard((version, source))
+        optional = _optional_fields(CLASS_ANY, None, reason_code)
+        records.append(_boundary_record(version, KIND_END, source, timestamp, optional))
+    if records:
+        _append_lines(ledger_path, records, refresh=refresh_reliability)
+    return len(records)
 
 
 def mark_block_escalated(
@@ -867,6 +980,14 @@ def block_intervals(ledger_path: str, version: str | None = None) -> list:
     return entries
 
 
+def open_blocks_for_source(ledger_path: str, source: str) -> list:
+    """The still-open blocks of *source*, under whatever version each was
+    opened, as block_intervals() entries in block-start file order. An
+    absent ledger, or no open block, returns []. Same LedgerError
+    conditions as block_intervals()."""
+    return [block for block in block_intervals(ledger_path) if block["source"] == source and block["end"] is None]
+
+
 # ---------------------------------------------------------------------------
 # Path convention helper
 # ---------------------------------------------------------------------------
@@ -958,6 +1079,24 @@ def main() -> int:
         default=None,
         help="class of the resolution: human when a human had to clear the block; " "a record without it reads as any",
     )
+    p_start.add_argument(
+        "--keep-rc-interval",
+        dest="keep_rc_interval",
+        action="store_true",
+        help=(
+            f"with VERSION {NO_RC_VERSION}, write nothing when the source is already open under "
+            "any other version, so a block that outlives its RC stays one interval"
+        ),
+    )
+    p_end.add_argument(
+        "--every-version",
+        dest="every_version",
+        action="store_true",
+        help=(
+            "close every open block of the source, whatever version each was opened under "
+            "(VERSION's own first); without it only VERSION's block is closed"
+        ),
+    )
     for subparser in (p_start, p_end):
         subparser.add_argument(
             "--cause",
@@ -996,16 +1135,20 @@ def main() -> int:
 
     try:
         if args.command in ("start", "end"):
-            writer = append_block_start if args.command == "start" else append_block_end
-            writer(
-                args.ledger_path,
-                args.version,
-                args.source,
-                args.timestamp,
-                block_class=args.block_class,
-                cause=args.cause,
-                reason_code=args.reason_code,
-            )
+            fields = {"block_class": args.block_class, "cause": args.cause, "reason_code": args.reason_code}
+            if args.command == "start":
+                append_block_start(
+                    args.ledger_path,
+                    args.version,
+                    args.source,
+                    args.timestamp,
+                    keep_rc_interval=args.keep_rc_interval,
+                    **fields,
+                )
+            elif args.every_version:
+                close_open_blocks(args.ledger_path, args.version, args.source, args.timestamp, **fields)
+            else:
+                append_block_end(args.ledger_path, args.version, args.source, args.timestamp, **fields)
             sys.stdout.write(json.dumps({"written": True}) + "\n")
         elif args.command == "escalate":
             mark_block_escalated(

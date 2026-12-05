@@ -32,6 +32,19 @@ WHAT THE TREE HOLDS
 No case asks for a roll-up that is missing: the CLI builds a missing one by
 running the aggregator, which would write into the tree.
 
+TASK BOARDS
+-----------
+:func:`build_task_board` lays out a separate throwaway root whose one
+project holds task folders instead of roll-ups: :data:`BOARD_TASKS`, their
+``tokens.json`` written in the old shape, the dispatch shape, or both
+(:data:`BOARD_SHAPES`), from the same calls through the real writer. One
+task's latest call failed after costed calls. :func:`write_scripted_board_task`
+adds a :data:`SCRIPTED_TASKS` CM task: one the wake ran itself, or one whose
+failed run a diagnosis call followed. :func:`board_totals` sums the
+files' top-level totals, the figures every cost surface should report once
+:func:`run_board_aggregator` (or the cost report, for a missing roll-up)
+has built the roll-ups. The golden file records nothing from a board.
+
 WHAT A CASE IS
 --------------
 A CLI case names a script, its arguments and any extra environment (a run
@@ -57,6 +70,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -68,6 +82,17 @@ if str(_TEAM_DIR) not in sys.path:
 
 from tests.fixtures.rc_rollup_history import AgentLoad, RcSeed, rollup_payload  # noqa: E402
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env  # noqa: E402
+from tests.fixtures.tokens_json_shapes import (  # noqa: E402
+    FAILED_CALL,
+    flat_call,
+    old_shape,
+    per_model_call,
+    write_dispatch_shape,
+    write_record,
+    write_scripted_shape,
+    write_scripted_then_diagnosed_shape,
+)
+from pgai_agent_kanban.lib.provider_usage import SCRIPT_PROVIDER  # noqa: E402
 
 GOLDEN_FILE = _TEAM_DIR / "tests" / "fixtures" / "golden" / "metrics_costs_cli.json"
 
@@ -443,9 +468,9 @@ def build_usage_tree(root: pathlib.Path, today: datetime.date | None = None) -> 
     """Lay out the fixture kanban root under *root* and return it.
 
     *today* names the daily roll-up the costs pane reads (default: the
-    local date, which is what ``date +%Y-%m-%d`` in the pane returns).
+    UTC date, which is what ``date -u +%Y-%m-%d`` in the pane returns).
     """
-    today = today or datetime.date.today()
+    today = today or datetime.datetime.now(datetime.UTC).date()
     root.mkdir(parents=True, exist_ok=True)
     (root / "projects.cfg").write_text(
         "".join(f"[project:{name}]\npriority={prio}\nenabled=true\n\n" for name, prio in PROJECTS),
@@ -514,6 +539,306 @@ def build_usage_tree(root: pathlib.Path, today: datetime.date | None = None) -> 
 
     (root / "projects" / "fresh").mkdir(parents=True, exist_ok=True)
     return root
+
+
+# ---------------------------------------------------------------------------
+# Task boards in both tokens.json shapes
+# ---------------------------------------------------------------------------
+
+#: The project a task board registers, and the RC its tasks belong to.
+BOARD_PROJECT = "board"
+BOARD_RC = "v2.0.0"
+
+#: How a board writes its tasks' tokens.json files: every file in the old
+#: shape, every file in the dispatch shape, or the coder and pm files in the
+#: dispatch shape beside the tester and cm files in the old shape.
+BOARD_SHAPES = ("old", "dispatch", "mixed")
+
+
+#: The kanban's own pricing table, the one a board's root carries. The
+#: aggregator prices a flat file from the table in its own tree, and the
+#: reports and the costs pane from the root's; a board gives both the same.
+_BOARD_PRICING_FILE = _TEAM_DIR / "scripts" / "lib" / "token_pricing.json"
+
+
+def _price(model: str, input_tokens: int, output_tokens: int, cache_write: int, cache_read: int) -> float:
+    """The kanban pricing table's price of these token counts under *model*, rounded as the aggregator rounds."""
+    pricing = json.loads(_BOARD_PRICING_FILE.read_text(encoding="utf-8"))
+    rates = next(p["models"][model] for p in pricing["providers"].values() if model in p["models"])
+    return round(
+        (
+            input_tokens * rates["input_per_1m"]
+            + output_tokens * rates["output_per_1m"]
+            + cache_write * rates.get("cache_creation_per_1m", 0.0)
+            + cache_read * rates.get("cache_read_per_1m", 0.0)
+        )
+        / 1_000_000,
+        6,
+    )
+
+
+def _priced_call(model: str, input_tokens: int, output_tokens: int, cache_write: int, cache_read: int) -> dict:
+    """One captured call under *model* whose CLI cost is the kanban pricing table's price of its tokens.
+
+    Reports read a call's ``total_cost_usd``; the dashboard's costs pane
+    prices a roll-up's tokens from the table. Pricing each call at the
+    table's rates makes both show the same dollars.
+    """
+    return per_model_call(
+        model=model,
+        cost_usd=_price(model, input_tokens, output_tokens, cache_write, cache_read),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_input_tokens=cache_write,
+        cache_read_input_tokens=cache_read,
+    )
+
+
+#: A board's tasks: task id -> (role, model, the provider calls in order).
+#: The coder task's latest call failed (``captured: false``) after two
+#: costed ones; the cm task's calls carry token counts and no cost (the flat
+#: schema), the last of them failed too. Its model is one no other task
+#: uses: the costs pane shows a model's precomputed per-category costs when
+#: a roll-up carries any, and only a flat file's entry carries them.
+BOARD_TASKS: dict[str, tuple[str, str, list[dict]]] = {
+    "CODER-20260601-001-costed-then-failed": (
+        "coder",
+        "claude-opus-4-8",
+        [
+            _priced_call("claude-opus-4-8", 200_000, 40_000, 80_000, 2_000_000),
+            _priced_call("claude-opus-4-8", 100_000, 20_000, 0, 1_000_000),
+            FAILED_CALL,
+        ],
+    ),
+    "TESTER-20260601-002-one-call": (
+        "tester",
+        "claude-sonnet-4-6",
+        [_priced_call("claude-sonnet-4-6", 100_000, 20_000, 40_000, 1_000_000)],
+    ),
+    "PM-20260601-003-two-calls": (
+        "pm",
+        "claude-sonnet-4-6",
+        [
+            _priced_call("claude-sonnet-4-6", 50_000, 10_000, 0, 0),
+            _priced_call("claude-sonnet-4-6", 50_000, 10_000, 20_000, 500_000),
+        ],
+    ),
+    "CM-20260601-004-flat-then-failed": (
+        "cm",
+        "claude-haiku-4-5",
+        [flat_call(input_tokens=100_000, output_tokens=10_000, cache_read_input_tokens=200_000), FAILED_CALL],
+    ),
+}
+
+#: The tasks a "mixed" board writes in the old shape.
+_MIXED_OLD_SHAPE_TASKS = frozenset({"TESTER-20260601-002-one-call", "CM-20260601-004-flat-then-failed"})
+
+
+def board_task_dir(root: pathlib.Path, task_id: str) -> pathlib.Path:
+    """The folder of *task_id* on the board under *root*."""
+    return root / "projects" / BOARD_PROJECT / "tasks" / task_id
+
+
+def write_board_task(
+    root: pathlib.Path, task_id: str, shape: str, today: datetime.date, *, release_version: str = BOARD_RC
+) -> dict:
+    """Write *task_id*'s README and its tokens.json in *shape* ("old" or "dispatch"); return the file, parsed.
+
+    Both shapes come from the same calls through the real writer, so they
+    carry the same top-level totals; every call is stamped noon UTC of *today*.
+    """
+    role, model, calls = BOARD_TASKS[task_id]
+    task_dir = board_task_dir(root, task_id)
+    tokens_json = task_dir / "artifacts" / "tokens.json"
+    record = write_dispatch_shape(
+        tokens_json, calls, model=model, agent=role, rc_version=release_version, now=f"{today.isoformat()}T12:00:00Z"
+    )
+    if shape == "old":
+        record = old_shape(record)
+        write_record(tokens_json, record)
+    _write_board_readme(task_dir, role, release_version)
+    return record
+
+
+def _write_board_readme(task_dir: pathlib.Path, role: str, release_version: str) -> None:
+    """Write a board task's README: its ``## Role`` and ``## Release Version``."""
+    (task_dir / "README.md").write_text(
+        f"# Task\n\n## Role\n{role.upper()}\n\n## Release Version\n{release_version}\n", encoding="utf-8"
+    )
+
+
+#: A board's scripted CM tasks: task id -> the writer of its tokens.json. The
+#: first is a CM operation the wake ran itself (provider ``script``, cost 0.0,
+#: one invocation); the second is one whose failed run a diagnosis call
+#: followed (the call's provider, model and cost on top, two invocations).
+SCRIPTED_TASKS = {
+    "CM-20260601-005-scripted": write_scripted_shape,
+    "CM-20260601-006-scripted-then-diagnosed": write_scripted_then_diagnosed_shape,
+}
+
+
+def write_scripted_board_task(
+    root: pathlib.Path, task_id: str, today: datetime.date, *, release_version: str = BOARD_RC
+) -> dict:
+    """Write :data:`SCRIPTED_TASKS` *task_id*'s README and tokens.json on the board under *root*; return the file.
+
+    The record comes through the real scripted path (and, for the diagnosed
+    task, the real writer's merge of its diagnosis call), stamped noon UTC of
+    *today*; the README names role CM and the status is the one a scripted run leaves.
+    """
+    task_dir = board_task_dir(root, task_id)
+    record = SCRIPTED_TASKS[task_id](
+        task_dir / "artifacts" / "tokens.json", rc_version=release_version, now=f"{today.isoformat()}T12:00:00Z"
+    )
+    _write_board_readme(task_dir, "cm", release_version)
+    diagnosed = record["invocations"] > 1
+    (task_dir / "status.md").write_text(
+        _SCRIPTED_STATUS.format(
+            task=task_id,
+            state="BLOCKED" if diagnosed else "DONE",
+            exit_code=7 if diagnosed else 0,
+            model="claude-sonnet-4-6" if diagnosed else "none (scripted)",
+        ),
+        encoding="utf-8",
+    )
+    return record
+
+
+#: The status a scripted run leaves: the scripted Summary and Model, and for the
+#: diagnosed task the release HALT block's ``## Blocked By Agent`` (HUMAN), which
+#: a reader of a ``## Agent`` section must not take for the task's agent.
+_SCRIPTED_STATUS = """# Status
+
+## Task
+{task}
+
+## Role
+CM
+
+## Model
+{model}
+
+## State
+{state}
+
+## Summary
+Agent: CM (scripted by the wake), Model: none. release.sh exited {exit_code}.
+
+## Blockers
+none
+
+## Blocked By Agent
+HUMAN
+
+## Needs Human
+no
+"""
+
+
+def build_task_board(
+    root: pathlib.Path, shape: str, today: datetime.date | None = None, *, skip: tuple[str, ...] = ()
+) -> pathlib.Path:
+    """Lay out a kanban root whose one project holds :data:`BOARD_TASKS` in *shape*; return the root.
+
+    The root carries the kanban's own pricing table and a ``projects.cfg``
+    registering :data:`BOARD_PROJECT`, whose ``release-state.md`` names
+    :data:`BOARD_RC` as the active RC. It holds no roll-up: a surface that
+    reads one needs the aggregator run first. The tasks named in *skip* are
+    left out (a test writes them later with :func:`write_board_task`).
+    """
+    if shape not in BOARD_SHAPES:
+        raise ValueError(f"unknown board shape {shape!r}; expected one of {BOARD_SHAPES}")
+    today = today or datetime.datetime.now(datetime.UTC).date()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "projects.cfg").write_text(f"[project:{BOARD_PROJECT}]\npriority=1\nenabled=true\n", encoding="utf-8")
+    (root / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(_BOARD_PRICING_FILE, root / "scripts" / "lib" / "token_pricing.json")
+    project = root / "projects" / BOARD_PROJECT
+    (project / "tasks").mkdir(parents=True, exist_ok=True)
+    (project / "project.cfg").write_text(f"[project]\nproject_name = {BOARD_PROJECT}\n", encoding="utf-8")
+    (project / "release-state.md").write_text(
+        f"# Release State\n\n## Active RC\n{BOARD_RC}\n\n## RC Opened At\n{today.isoformat()}T00:00:00Z\n\n"
+        "## RC Opened By Task\nCM-open\n\n## Last Released\nnone\n",
+        encoding="utf-8",
+    )
+    for task_id in BOARD_TASKS:
+        if task_id in skip:
+            continue
+        task_shape = shape if shape != "mixed" else ("old" if task_id in _MIXED_OLD_SHAPE_TASKS else "dispatch")
+        write_board_task(root, task_id, task_shape, today)
+    return root
+
+
+#: The two roll-up writers, by name: the token roll-ups (usage/rc, usage/daily)
+#: and the metrics roll-ups (metrics/rc).
+AGGREGATORS = {
+    "tokens": _TEAM_DIR / "pm-agent" / "aggregate_tokens.py",
+    "metrics": _TEAM_DIR / "scripts" / "lib" / "metrics_aggregator.py",
+}
+
+
+def run_board_aggregator(root: pathlib.Path, which: str, *argv: str) -> subprocess.CompletedProcess:
+    """Run the *which* aggregator CLI (a key of :data:`AGGREGATORS`) on the board under *root*.
+
+    The argument shape is the one release finalize uses: ``--project`` and
+    ``--kanban-root`` beside *argv* (``--rc <version>``, ``--day <date>``,
+    ``--workflow-type <type>``).
+    """
+    return subprocess.run(
+        [sys.executable, str(AGGREGATORS[which]), "--project", BOARD_PROJECT, *argv, "--kanban-root", str(root)],
+        cwd=str(_TEAM_DIR),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def board_totals(root: pathlib.Path) -> dict[str, Any]:
+    """The sum of the board's tokens.json top-level totals, read back from the files on disk.
+
+    A per-model file counts its ``total_cost_usd`` and its ``model_usage``
+    token counts; a flat file (no cost) counts its top-level token counts,
+    priced from the pricing table as the aggregator prices them; a scripted
+    run's file (provider ``script``, no model call) counts no tokens and no
+    cost under the model name ``script``.
+
+    Keys: ``cost_usd``, ``input``, ``output``, ``cache_write``, ``cache_read``,
+    ``invocations`` and ``tasks``; ``by_model`` and ``by_agent`` (model or
+    role -> the four token counts, ``cost_usd`` and ``invocations``).
+    """
+    fields = {
+        "input": "input_tokens",
+        "output": "output_tokens",
+        "cache_write": "cache_creation_input_tokens",
+        "cache_read": "cache_read_input_tokens",
+    }
+
+    def _zero() -> dict[str, Any]:
+        return {key: 0 for key in fields} | {"cost_usd": 0.0, "invocations": 0}
+
+    out: dict[str, Any] = _zero() | {"tasks": 0, "by_model": {}, "by_agent": {}}
+    for tokens_json in sorted((root / "projects" / BOARD_PROJECT / "tasks").glob("*/artifacts/tokens.json")):
+        record = json.loads(tokens_json.read_text(encoding="utf-8"))
+        if record.get("provider") == SCRIPT_PROVIDER:
+            parts = [(SCRIPT_PROVIDER, dict.fromkeys(fields.values(), 0), 0.0)]
+        elif isinstance(record.get("model_usage"), dict):
+            parts = [(model, usage, usage["cost_usd"]) for model, usage in record["model_usage"].items()]
+        else:
+            counts = [record[field] for field in fields.values()]
+            parts = [(record["model"], record, _price(record["model"], *counts))]
+        out["tasks"] += 1
+        agent = out["by_agent"].setdefault(record["agent"], _zero())
+        for target in (out, agent):
+            target["invocations"] += record["invocations"]
+        for model, usage, cost in parts:
+            entry = out["by_model"].setdefault(model, _zero())
+            entry["invocations"] += record["invocations"]
+            for target in (out, agent, entry):
+                target["cost_usd"] += cost
+                for key, field in fields.items():
+                    target[key] += usage[field]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -719,7 +1044,7 @@ def run_rest_case(case: tuple, client: Any, root: pathlib.Path, today: datetime.
 
 def record(work: pathlib.Path) -> dict[str, Any]:
     """Build a tree under *work* and run every case; the golden file's shape."""
-    today = datetime.date.today()
+    today = datetime.datetime.now(datetime.UTC).date()
     root = build_usage_tree(work / "kanban", today)
     out: dict[str, Any] = {"cli": {}, "rest": {}}
     for case in CLI_CASES:

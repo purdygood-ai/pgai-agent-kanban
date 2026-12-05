@@ -13,7 +13,7 @@ This file is both:
   reports running; ``stop`` then ``rm`` make it absent); and
 * **the helpers a test imports** to set it up and read it back:
   :class:`FakeEngine`, the scenario builders :func:`container`,
-  :func:`scheduler_process`, :func:`agent_process` and
+  :func:`bind_mount`, :func:`scheduler_process`, :func:`agent_process` and
   :func:`wake_driver_process`, and :func:`install_fake_crontab`.
 
 Typical use::
@@ -40,26 +40,50 @@ Scenario format (JSON; every key optional)::
           "processes": [{"pid": 1, "args": "bash -l",
                          "session": "pseudocron",     # tmux session it runs in
                          "exits_after_polls": 2}],    # gone after 2 'ps' polls
-          "tmux_sessions": ["pseudocron"]
+          "tmux_sessions": ["pseudocron"],
+          "mounts": [{"Type": "bind", "Source": "/h",  # [container] inspect's
+                      "Destination": "/h"}]            # Mounts list (default [])
         }
       },
       "scheduler": {"log": "<kanban root>/logs/pseudocron.log",
                     "fires": true},              # what a scheduler start writes
+      "image_meta": {"pgai-kanban:latest": {"id": "sha256:...",
+                                            "created": "2026-10-11T07:00:00Z",
+                                            "entrypoint": ["/entrypoint.sh"]}},
+      "build_failures": ["rocky9"],              # or {"rocky9": {"exit": 1, "stderr": "..."}}
       "failures": {"<command>": {"exit": 125, "stderr": "...", "stdout": ""}}
     }
+
+``image_meta`` gives an image its ID, creation time and configured
+entrypoint; an image without an entry has an ID derived from its name (so
+two names never share one), the creation time ``2026-10-11T07:00:00Z`` and
+the kanban entrypoint ``["/entrypoint.sh"]`` (``null`` configures none). Two
+tags name the same image when their IDs are equal; ``tag`` carries the
+entrypoint to the new name, and an image ``build`` makes has the kanban
+entrypoint. ``image inspect`` and ``[container] inspect`` report it as
+``Config.Entrypoint`` -- a container's is its image's unless its scenario
+entry sets ``"entrypoint"``.
 
 ``failures`` forces a command to fail before it does anything. Its keys are
 the command as the engine names it, with a leading ``container`` dropped:
 ``inspect``, ``image inspect``, ``ps``, ``run``, ``stop``, ``rm``,
-``start``, ``kill``, ``exec`` (every exec) or ``exec <program>`` (one
-program inside the container, e.g. ``exec ps``).
+``start``, ``kill``, ``build``, ``tag``, ``exec`` (every exec) or
+``exec <program>`` (one program inside the container, e.g. ``exec ps``).
+``build_failures`` fails only the builds of the flavors it names (the
+flavor is the folder holding the ``-f`` Dockerfile), with exit 1 unless an
+entry says otherwise.
 
 Commands answered: ``[container] inspect`` (also ``--format`` with
 ``{{.Path}}`` and ``{{json .}}`` templates), ``image inspect``,
 ``ps`` / ``container ls`` (``-a``, ``-q``, ``--filter name=``,
-``--format``), ``images`` / ``image ls``, ``run``, ``start``, ``stop``,
-``kill``, ``rm``, ``exec``, ``version``, ``info``, ``build``, ``pull``
-(the last two only record and succeed: nothing is built or fetched). Inside
+``--format``), ``images`` / ``image ls`` (``--filter reference=PATTERN``;
+``--format`` with ``{{.Repository}}``, ``{{.Tag}}``, ``{{.ID}}`` and
+``{{.CreatedAt}}``; without ``--format`` one image name per line),
+``run``, ``start``, ``stop``, ``kill``, ``rm``, ``exec``, ``version``,
+``info``, ``build`` (adds every ``-t`` tag to ``images`` as one new image,
+unless the scenario fails it), ``tag SOURCE TARGET`` (TARGET names
+SOURCE's image), ``rmi`` / ``image rm`` (removes the tags) and ``pull``
+(only records and succeeds: nothing is fetched). Inside
 ``exec`` the fake answers ``ps`` (always ``pid args`` rows with no header,
 the ``ps -eo pid=,args=`` shape), ``tmux new|new-session -s S CMD``,
 ``tmux has-session -t S``, ``tmux kill-session -t S``, ``pkill [-f]
@@ -80,6 +104,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -163,10 +188,13 @@ def container(
     started_at: str = "2026-10-11T07:00:00Z",
     processes: Iterable[dict] = (),
     tmux_sessions: Iterable[str] = (),
+    mounts: Iterable[dict] = (),
 ) -> dict:
     """A scenario container entry. A running container always has pid 1
     (``bash -l``, what the image's entrypoint leaves running); a scheduler
-    process in *processes* puts its tmux session in ``tmux_sessions``."""
+    process in *processes* puts its tmux session in ``tmux_sessions``.
+    *mounts* (built with :func:`bind_mount`) is what ``inspect`` reports as
+    the container's ``Mounts``; an entry without any carries no key."""
     procs = [dict(p) for p in processes]
     if status == "running" and not any(p.get("pid") == 1 for p in procs):
         procs.insert(0, {"pid": 1, "args": "bash -l"})
@@ -175,12 +203,28 @@ def container(
         session = proc.get("session")
         if session and session not in sessions:
             sessions.append(session)
-    return {
+    entry = {
         "status": status,
         "image": image,
         "started_at": started_at,
         "processes": procs if status == "running" else [],
         "tmux_sessions": sessions if status == "running" else [],
+    }
+    if mounts:
+        entry["mounts"] = [dict(m) for m in mounts]
+    return entry
+
+
+def bind_mount(destination: os.PathLike | str, source: os.PathLike | str | None = None) -> dict:
+    """A ``Mounts`` entry as docker reports a ``-v SOURCE:DESTINATION`` bind
+    mount; *source* defaults to *destination* (the same path on both sides)."""
+    return {
+        "Type": "bind",
+        "Source": str(source if source is not None else destination),
+        "Destination": str(destination),
+        "Mode": "",
+        "RW": True,
+        "Propagation": "rprivate",
     }
 
 
@@ -341,6 +385,21 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+#: The creation time of a scenario image that has no ``image_meta`` entry.
+DEFAULT_IMAGE_CREATED = "2026-10-11T07:00:00Z"
+
+#: The entrypoint every kanban image configures; a scenario image has it unless ``image_meta`` says otherwise.
+KANBAN_ENTRYPOINT = ["/entrypoint.sh"]
+
+
+def _split_ref(ref: str) -> tuple[str, str]:
+    """The repository and tag of image reference *ref* (tag ``latest`` when none)."""
+    head, sep, tag = ref.rpartition(":")
+    if not sep or "/" in tag:
+        return ref, "latest"
+    return head, tag
+
+
 def _command_key(argv: list[str]) -> tuple[str, list[str]]:
     """The command key for *argv* and the arguments after it."""
     if not argv:
@@ -432,8 +491,15 @@ class _Engine:
                 "Running": running,
                 "StartedAt": c.get("started_at") or "0001-01-01T00:00:00Z",
             },
-            "Config": {"Image": c.get("image", "")},
+            "Config": {"Image": c.get("image", ""), "Entrypoint": self._container_entrypoint(c)},
+            "Mounts": list(c.get("mounts", [])),
         }
+
+    def _container_entrypoint(self, c: dict) -> list[str] | None:
+        """A container's configured entrypoint: its own scenario entry's, else its image's."""
+        if "entrypoint" in c:
+            return c["entrypoint"]
+        return self._image_meta(c.get("image", ""))["entrypoint"]
 
     def _next_pid(self, c: dict) -> int:
         return max([99] + [int(p.get("pid", 0)) for p in c.get("processes", [])]) + 1
@@ -449,7 +515,7 @@ class _Engine:
             if c is not None:
                 objs.append(self._inspect_obj(name, c))
             elif name in self.s["images"]:
-                objs.append({"Id": "sha256:" + "1" * 12, "RepoTags": [name]})
+                objs.append(self._image_obj(name))
             else:
                 missing.append(name)
         if fmt:
@@ -464,15 +530,52 @@ class _Engine:
     def image_inspect(self, args: list[str]) -> int:
         names = _positionals(args)
         found = [n for n in names if n in self.s["images"]]
-        self.out.append(json.dumps([{"Id": "sha256:" + "1" * 12, "RepoTags": [n]} for n in found], indent=4))
+        self.out.append(json.dumps([self._image_obj(n) for n in found], indent=4))
         missing = [n for n in names if n not in self.s["images"]]
         if missing:
             self.err.append(f"Error: No such image: {missing[0]}")
             return 1
         return 0
 
+    def _image_meta(self, ref: str) -> dict:
+        meta = (self.s.get("image_meta") or {}).get(ref) or {}
+        return {
+            "id": meta.get("id") or "sha256:" + hashlib.sha256(f"image:{ref}".encode()).hexdigest(),
+            "created": meta.get("created") or DEFAULT_IMAGE_CREATED,
+            "entrypoint": meta["entrypoint"] if "entrypoint" in meta else list(KANBAN_ENTRYPOINT),
+        }
+
+    def _image_obj(self, ref: str) -> dict:
+        """What ``image inspect`` reports for scenario image *ref*."""
+        entrypoint = self._image_meta(ref)["entrypoint"]
+        return {"Id": "sha256:" + "1" * 12, "RepoTags": [ref], "Config": {"Entrypoint": entrypoint}}
+
+    def _add_image(self, ref: str, image_id: str, created: str, entrypoint: list[str] | None = None) -> None:
+        if ref not in self.s["images"]:
+            self.s["images"].append(ref)
+        self.s.setdefault("image_meta", {})[ref] = {
+            "id": image_id,
+            "created": created,
+            "entrypoint": list(KANBAN_ENTRYPOINT) if entrypoint is None else entrypoint,
+        }
+
     def images(self, args: list[str]) -> int:
-        self.out.extend(self.s["images"])
+        refs = list(self.s["images"])
+        flt = _flag_value(args, "--filter", "-f")
+        if flt and flt.startswith("reference="):
+            pattern = flt[len("reference=") :]
+            refs = [
+                r for r in refs if fnmatch.fnmatchcase(r, pattern) or fnmatch.fnmatchcase(_split_ref(r)[0], pattern)
+            ]
+        fmt = _flag_value(args, "--format")
+        if not fmt:
+            self.out.extend(refs)
+            return 0
+        for ref in refs:
+            repository, tag = _split_ref(ref)
+            meta = self._image_meta(ref)
+            row = {"Repository": repository, "Tag": tag, "ID": meta["id"], "CreatedAt": meta["created"]}
+            self.out.append(_render_template(fmt, row))
         return 0
 
     def ps(self, args: list[str]) -> int:
@@ -586,9 +689,52 @@ class _Engine:
     info = version
 
     def build(self, args: list[str]) -> int:
+        tags = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ("-t", "--tag")]
+        tags += [arg.split("=", 1)[1] for arg in args if arg.startswith("--tag=")]
+        dockerfile = _flag_value(args, "-f", "--file") or ""
+        flavor = pathlib.PurePath(dockerfile).parent.name if dockerfile else ""
+        failing = self.s.get("build_failures") or []
+        if flavor and flavor in failing:
+            forced = failing.get(flavor) if isinstance(failing, dict) else None
+            forced = forced if isinstance(forced, dict) else {}
+            raise _Exit(
+                int(forced.get("exit", 1)),
+                forced.get("stdout", ""),
+                forced.get("stderr", f"fake container engine: the build of {flavor} failed"),
+            )
+        builds = self.s.setdefault("builds", [])
+        image_id = "sha256:" + hashlib.sha256(f"build:{len(builds)}:{flavor}".encode()).hexdigest()
+        created = _now_iso()
+        builds.append({"flavor": flavor, "tags": tags, "id": image_id})
+        for ref in tags:
+            self._add_image(ref, image_id, created)
         return 0
 
-    pull = build
+    def pull(self, args: list[str]) -> int:
+        return 0
+
+    def tag(self, args: list[str]) -> int:
+        refs = _positionals(args)
+        if len(refs) != 2:
+            raise _Exit(UNSUPPORTED_EXIT, stderr="fake container engine: tag needs SOURCE and TARGET")
+        source, target = refs
+        if source not in self.s["images"]:
+            raise _Exit(1, stderr=f"Error response from daemon: No such image: {source}")
+        meta = self._image_meta(source)
+        self._add_image(target, meta["id"], meta["created"], meta["entrypoint"])
+        return 0
+
+    def rmi(self, args: list[str]) -> int:
+        force = any(a in ("-f", "--force") for a in args)
+        for ref in _positionals(args):
+            if ref not in self.s["images"]:
+                if force:
+                    continue
+                raise _Exit(1, stderr=f"Error response from daemon: No such image: {ref}")
+            self.s["images"].remove(ref)
+            (self.s.get("image_meta") or {}).pop(ref, None)
+            self.out.append(f"Untagged: {ref}")
+        return 0
 
     # -- exec ---------------------------------------------------------------
 
@@ -663,7 +809,7 @@ class _Engine:
             sessions.append(target)
             cmd = " ".join(a for a in args if a not in ("-d", "-s", target))
             if "pseudocron.py" in cmd:
-                script = next((t for t in shlex.split(cmd) if t.endswith("pseudocron.py")), "pseudocron.py")
+                script = next((t for t in _command_words(cmd) if t.endswith("pseudocron.py")), "pseudocron.py")
                 c["processes"].append({"pid": self._next_pid(c), "args": f"python3 {script}", "session": target})
                 self._scheduler_started()
             elif cmd:
@@ -729,6 +875,11 @@ class _Engine:
             "info": self.info,
             "build": self.build,
             "pull": self.pull,
+            "tag": self.tag,
+            "rmi": self.rmi,
+            "image rm": self.rmi,
+            "image tag": self.tag,
+            "image build": self.build,
         }.get(key)
         if handler is None:
             raise _Exit(
@@ -751,6 +902,15 @@ class _Engine:
             inner = shlex.split(command[idx]) if idx < len(command) else []
             return inner[0].rsplit("/", 1)[-1] if inner else program
         return program
+
+
+def _command_words(cmd: str) -> list[str]:
+    """The words of a shell command line, with a ``bash|sh -c 'SCRIPT'``
+    wrapper's SCRIPT split into words of its own."""
+    words = shlex.split(cmd)
+    if len(words) >= 3 and words[0].rsplit("/", 1)[-1] in ("bash", "sh") and words[1] == "-c":
+        return words[:2] + shlex.split(words[2])
+    return words
 
 
 @contextlib.contextmanager

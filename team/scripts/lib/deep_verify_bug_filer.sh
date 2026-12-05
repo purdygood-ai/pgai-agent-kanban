@@ -42,6 +42,30 @@
 #       deep-verify finding files a bug like any other TESTER finding and
 #       never touches whatever RC happens to be open).
 #
+#   deep_verify_bug_filer_file_check <project_name> <version> <commit>
+#           <hook_path> <hook_source> <log_dir> <check> <reason> <log_path>
+#           [<hook_arg>...]
+#       Files one medium-severity bug for one failed check of a deep-verify
+#       hook run into the named project's bugs/ directory, or cites the
+#       open, running or needs-operator bug that already records the same
+#       check name. <hook_path> and <hook_source> are the resolved hook and
+#       its tier (cfg, kanban-side or in-repo); <log_path> is the log the
+#       fail line named and may be empty, in which case the bug names
+#       <log_dir>, the run's log folder. Every <hook_arg> is passed on in
+#       order (an argument holding spaces stays one argument). Call it once
+#       per failed check; a passing check is never filed. Prints
+#       "key=value" lines to stdout, one field per line:
+#
+#         outcome=filed|duplicate
+#         bug_id=BUG-NNNN            (the filed bug, or the live bug cited)
+#         bug_path=/abs/path/to/file (empty for outcome=duplicate)
+#         check=<check name>
+#
+#       Returns 0 on either outcome; 1 (diagnostic on stderr) when the
+#       filer fails. Writes only into the project's bugs/ directory, like
+#       deep_verify_bug_filer_file. Bugs filed for cold-build pairs or test
+#       sets are never cited for or modified by a check filing.
+#
 # Design note (mirrors deep_verify_ledger.sh's own note): this adapter is
 # pure bash plus one python3 subprocess per call -- every consumer named in
 # this release (team/scripts/deep-verify.sh) is itself a bash entry point.
@@ -74,4 +98,33 @@ deep_verify_bug_filer_file() {
 
     pp_run_ops pgai_agent_kanban.deep_verify.bug_filer \
         "$bugs_dir" "$name" "$version" "$commit" "$output_file"
+}
+
+# ---------------------------------------------------------------------------
+# deep_verify_bug_filer_file_check <project_name> <version> <commit>
+#     <hook_path> <hook_source> <log_dir> <check> <reason> <log_path>
+#     [<hook_arg>...]
+# See "Public API" above.
+# ---------------------------------------------------------------------------
+deep_verify_bug_filer_file_check() {
+    local name="${1:-}" version="${2:-}" commit="${3:-}" hook_path="${4:-}" hook_source="${5:-}"
+    local log_dir="${6:-}" check="${7:-}" reason="${8:-}" log_path="${9:-}"
+    shift $(($# < 9 ? $# : 9))
+    name="$(pp_require_project_context "$name")" || return 1
+
+    local bugs_dir
+    bugs_dir="$(pp_bugs_dir "$name")" || return 1
+
+    # The --option=VALUE form keeps a value that starts with "-" a value.
+    local -a hook_arg_opts=()
+    local hook_arg
+    for hook_arg in "$@"; do
+        hook_arg_opts+=("--hook-arg=${hook_arg}")
+    done
+
+    pp_run_ops pgai_agent_kanban.deep_verify.bug_filer check \
+        "$bugs_dir" "$name" "$version" "$commit" \
+        "--check=${check}" "--reason=${reason}" "--log-path=${log_path}" "--log-dir=${log_dir}" \
+        "--hook=${hook_path}" "--hook-source=${hook_source}" \
+        "${hook_arg_opts[@]}"
 }

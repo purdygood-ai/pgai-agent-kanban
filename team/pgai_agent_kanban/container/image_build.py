@@ -14,7 +14,10 @@ script decides, so the script itself only parses flags, gates and runs:
 * :func:`build_arguments` — the engine argv after the engine name:
   ``build [--no-cache] -f <repo>/docker/<flavor>/Dockerfile
   --build-arg CLAUDE_CODE_VERSION=... --build-arg CODEX_VERSION=...
-  -t pgai-kanban:<flavor> -t pgai-kanban:<tag> <repo>``. The build context
+  [--build-arg KANBAN_UID=N] [--build-arg KANBAN_GID=N]
+  -t pgai-kanban:<flavor> -t pgai-kanban:<tag> <repo>``. The user and group
+  id arguments appear only when asked for; without them every Dockerfile
+  creates its user at its default id (1000). The build context
   is always the repository root, as an absolute path, so the command is the
   same whatever directory the build is started from.
 
@@ -32,7 +35,7 @@ file path, ``python3 team/pgai_agent_kanban/container/image_build.py ...``)::
 
     python3 -m pgai_agent_kanban.container.image_build flavors [--repo-root DIR]
     python3 -m pgai_agent_kanban.container.image_build build-args FLAVOR
-        [--repo-root DIR] [--tag TAG] [--no-cache]
+        [--repo-root DIR] [--tag TAG] [--no-cache] [--uid N] [--gid N]
 
 ``flavors`` prints one flavor per line. ``build-args`` prints the build argv,
 one argument per line. Exit codes: 0 success; 1 the pinned versions cannot be
@@ -84,6 +87,10 @@ class InvalidTagError(ValueError):
     """The --tag value is not a well-formed image tag."""
 
 
+class InvalidIdError(ValueError):
+    """A --uid or --gid value is not a usable numeric id."""
+
+
 class UnknownFlavorError(ValueError):
     """The requested flavor has no ``docker/<flavor>/Dockerfile``.
 
@@ -125,6 +132,31 @@ def valid_tag(tag: str) -> bool:
     return bool(_TAG_RE.match(tag))
 
 
+def valid_id(value: str) -> bool:
+    """True when *value* is a container user or group id a build accepts:
+    a whole number from 1 to 2147483647 (0 is root, never the kanban user)."""
+    return value.isascii() and value.isdigit() and 1 <= int(value) <= 2147483647
+
+
+def user_id_build_args(uid: str | None = None, gid: str | None = None) -> list[str]:
+    """Return the ``--build-arg KANBAN_UID=``/``KANBAN_GID=`` pairs for the ids
+    given, none for an id left out. Raises InvalidIdError for a bad value."""
+    argv = []
+    for flag, key, value, host in (
+        ("--uid", "KANBAN_UID", uid, "id -u"),
+        ("--gid", "KANBAN_GID", gid, "id -g"),
+    ):
+        if value is None:
+            continue
+        if not valid_id(str(value)):
+            raise InvalidIdError(
+                f"{flag} {value!r} is not a usable id: give a whole number from 1 to 2147483647, "
+                f"e.g. {flag} 1001 (the host's '{host}')"
+            )
+        argv += ["--build-arg", f"{key}={int(value)}"]
+    return argv
+
+
 def pinned_build_args(repo_root: pathlib.Path | str | None = None) -> list[str]:
     """Return ``--build-arg KEY=value`` pairs from ``docker/cli-versions.env``.
 
@@ -140,12 +172,18 @@ def build_arguments(
     repo_root: pathlib.Path | str | None = None,
     tag: str = DEFAULT_EXTRA_TAG,
     no_cache: bool = False,
+    uid: str | None = None,
+    gid: str | None = None,
 ) -> list[str]:
     """Return the engine argv (after the engine name) that builds *flavor*.
 
+    *uid* / *gid* build the image's user with those ids (``KANBAN_UID`` /
+    ``KANBAN_GID``); left out, the Dockerfile's default applies.
+
     Raises UnknownFlavorError when *flavor* has no Dockerfile, InvalidTagError
-    for a malformed *tag*, and the pin reader's FileNotFoundError / ValueError
-    when ``docker/cli-versions.env`` cannot supply both pinned versions.
+    for a malformed *tag*, InvalidIdError for a malformed *uid* or *gid*, and
+    the pin reader's FileNotFoundError / ValueError when
+    ``docker/cli-versions.env`` cannot supply both pinned versions.
     """
     root = pathlib.Path(repo_root if repo_root is not None else REPO_ROOT).resolve()
     flavors = dockerfile_flavors(root)
@@ -156,11 +194,13 @@ def build_arguments(
             f"--tag {tag!r} is not a valid image tag: use letters, digits, '_', '.' and '-' "
             "(starting with a letter, digit or '_'), at most 128 characters, e.g. --tag dev"
         )
+    id_args = user_id_build_args(uid, gid)
     argv = ["build"]
     if no_cache:
         argv.append("--no-cache")
     argv += ["-f", str(docker_dir(root) / flavor / "Dockerfile")]
     argv += pinned_build_args(root)
+    argv += id_args
     for ref in image_tags(flavor, tag):
         argv += ["-t", ref]
     argv.append(str(root))
@@ -204,6 +244,12 @@ def _parser() -> argparse.ArgumentParser:
         help=f"second tag, replacing '{DEFAULT_EXTRA_TAG}' (default: {DEFAULT_EXTRA_TAG})",
     )
     p.add_argument("--no-cache", action="store_true", help="add --no-cache to the build")
+    p.add_argument(
+        "--uid", metavar="N", default=None, help="build the image's user with this id (default: the Dockerfile's, 1000)"
+    )
+    p.add_argument(
+        "--gid", metavar="N", default=None, help="build the image's group with this id (default: the Dockerfile's, 1000)"
+    )
     return parser
 
 
@@ -219,11 +265,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "build-args":
         try:
-            built = build_arguments(args.flavor, repo_root=args.repo_root, tag=args.tag, no_cache=args.no_cache)
+            built = build_arguments(
+                args.flavor,
+                repo_root=args.repo_root,
+                tag=args.tag,
+                no_cache=args.no_cache,
+                uid=args.uid,
+                gid=args.gid,
+            )
         except UnknownFlavorError as exc:
             print(f"image_build: {exc}", file=sys.stderr)
             return EXIT_UNKNOWN_FLAVOR
-        except InvalidTagError as exc:
+        except (InvalidTagError, InvalidIdError) as exc:
             print(f"image_build: {exc}", file=sys.stderr)
             return EXIT_USAGE
         except (FileNotFoundError, ValueError) as exc:

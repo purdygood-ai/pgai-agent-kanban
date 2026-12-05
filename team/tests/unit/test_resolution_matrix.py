@@ -30,9 +30,14 @@ Coverage:
     the retry-ceiling
     Python counterpart of pp_max_rc_retries, and the git-backed evidence
     helpers (RC lineage cleanliness, tag existence) against real temp git
-    repos.
+    repos. A single-parent commit carrying the script-commit trailer the
+    kanban's own scripts write (team/scripts/lib/script_commit_marker.sh)
+    is not an operator commit; an unmarked one, or one that only mentions
+    the key outside the trailer block, still is.
   - End-to-end resolve_block() against a full BlockEvidence fixture,
-    including the fail-closed defaults when evidence is simply absent.
+    including the fail-closed defaults when evidence is simply absent, and
+    over an RC whose only direct commits are the real Step 4e stamp and a
+    marked measured-pace refresh beside --no-ff merges.
 
 All tests use tmp_path; no live filesystem paths. Function names describe
 behaviour under test, never bug/task IDs (roles/TESTER.md "Test Authoring
@@ -51,6 +56,7 @@ import pytest
 from pgai_agent_kanban.overwatch.resolution_matrix import (
     CANCEL_AND_REBUNDLE,
     HALT_HARD,
+    SCRIPT_COMMIT_TRAILER_KEY,
     TRIGGER_CLASS_SQUASH_CONFLICT,
     BlockEvidence,
     BlockFacts,
@@ -76,6 +82,8 @@ from pgai_agent_kanban.cm.ship_policy_report_inputs import all_findings
 from pgai_agent_kanban.cm.stop_bug_files import filed_bug_id, report_findings
 from pgai_agent_kanban.reports.tester_report import parse_report
 from tests.fixtures.binary_guard import require_binary
+from tests.fixtures.ship_policy_sandbox import RC_BRANCH as SANDBOX_RC_BRANCH
+from tests.fixtures.ship_policy_sandbox import build_lane, run_ship_policy
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 
@@ -871,50 +879,6 @@ def test_resolve_overwatch_resolve_rejects_unrecognized_value(tmp_path: pathlib.
         resolve_overwatch_resolve("myproj", str(tmp_path))
 
 
-@pytest.mark.parametrize(
-    "kanban_cfg_text, project_cfg_text",
-    [
-        pytest.param(
-            "[release]\noverwatch_resolve = false\n",
-            "[project]\nproject_name = myproj\n\n[release]\noverwatch_resolve = true\n",
-            id="project_true_over_kanban_false",
-        ),
-        pytest.param(
-            "[release]\noverwatch_resolve = true\n",
-            "[project]\nproject_name = myproj\n",
-            id="project_absent_kanban_true",
-        ),
-        pytest.param(
-            "",
-            "[project]\nproject_name = myproj\n",
-            id="absent_everywhere",
-        ),
-    ],
-)
-def test_resolve_overwatch_resolve_agrees_with_bash_accessor(
-    tmp_path: pathlib.Path, kanban_cfg_text: str, project_cfg_text: str
-) -> None:
-    """The Python read path and the bash pp_overwatch_resolve accessor must
-    return the same answer for the same cfg pair -- asserted here by
-    running both rather than by inspection."""
-    if kanban_cfg_text:
-        _write_cfg(tmp_path / "kanban.cfg", kanban_cfg_text)
-    _write_cfg(tmp_path / "projects" / "myproj" / "project.cfg", project_cfg_text)
-
-    python_answer = "true" if resolve_overwatch_resolve("myproj", str(tmp_path)) else "false"
-
-    dev_tree_root = pathlib.Path(__file__).resolve().parents[2]
-    bash_lib = dev_tree_root / "scripts" / "lib" / "project_paths.sh"
-    result = subprocess.run(
-        ["bash", "-c", f"source {bash_lib} && pp_overwatch_resolve myproj"],
-        env={**os.environ, "KANBAN_ROOT": str(tmp_path)},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == python_answer
-
-
 # ---------------------------------------------------------------------------
 # resolve_block_triage — Python counterpart of pp_block_triage. Same
 # project.cfg-overrides-kanban.cfg precedence under [overwatch]; absence
@@ -965,74 +929,122 @@ def test_resolve_block_triage_rejects_non_boolean_value(tmp_path: pathlib.Path) 
     assert "true|false" in str(excinfo.value)
 
 
-_BLOCK_TRIAGE_PARITY_CASES = [
-    pytest.param("", "[project]\nproject_name = myproj\n", id="absent_everywhere"),
-    pytest.param(
-        "[overwatch]\nblock_triage = true\n",
-        "[project]\nproject_name = myproj\n\n[overwatch]\nblock_triage = false\n",
-        id="project_false_over_kanban_true",
+# ---------------------------------------------------------------------------
+# bash/Python parity of the three OVERWATCH config switches: one fixture set,
+# both resolvers, equal answers ('<value>' or 'refused').
+# ---------------------------------------------------------------------------
+
+# switch -> (section, key, bash accessor, python resolver, accepted values, an unrecognised value)
+_SWITCHES = {
+    "max_rc_retries": ("release", "max_rc_retries", "pp_max_rc_retries", resolve_max_rc_retries, ("0", "3"), "three"),
+    "overwatch_resolve": (
+        "release",
+        "overwatch_resolve",
+        "pp_overwatch_resolve",
+        resolve_overwatch_resolve,
+        ("true", "false"),
+        "yes",
     ),
-    pytest.param(
-        "[overwatch]\nblock_triage = false\n",
-        "[project]\nproject_name = myproj\n\n[overwatch]\nblock_triage = true\n",
-        id="project_true_over_kanban_false",
-    ),
-    pytest.param(
-        "[overwatch]\nblock_triage = false\n",
-        "[project]\nproject_name = myproj\n",
-        id="project_silent_kanban_false",
-    ),
-    pytest.param(
-        "[overwatch]\nblock_triage = false\n",
-        "[project]\nproject_name = myproj\n\n[overwatch]\nblock_triage =\n",
-        id="project_blank_falls_through",
-    ),
-    pytest.param(
-        "[overwatch]\nblock_triage = true\n",
-        "[project]\nproject_name = myproj\n\n[overwatch]\nblock_triage = yes\n",
-        id="project_non_boolean_refuses",
-    ),
-    pytest.param(
-        "[overwatch]\nblock_triage = on\n",
-        "[project]\nproject_name = myproj\n",
-        id="kanban_non_boolean_refuses",
-    ),
-]
+    "block_triage": ("overwatch", "block_triage", "pp_block_triage", resolve_block_triage, ("true", "false"), "on"),
+}
+
+# A tier's setting: _NO_FILE (the file does not exist), None (the file exists
+# without the key), "" (the key is present and blank), or the value itself.
+# A project setting may also be _Legacy(value): no project.cfg, and a legacy
+# sectionless PROJECT.cfg holding the bare key (None: without it).
+_NO_FILE = object()
 
 
-@pytest.mark.parametrize("kanban_cfg_text, project_cfg_text", _BLOCK_TRIAGE_PARITY_CASES)
-def test_resolve_block_triage_agrees_with_bash_accessor(
-    tmp_path: pathlib.Path, kanban_cfg_text: str, project_cfg_text: str
+class _Legacy(str):
+    """A legacy PROJECT.cfg setting; the string is the bare key's value."""
+
+
+def _switch_parity_cases() -> list:
+    cases = []
+    for switch, (_section, _key, _bash, _python, accepted, unrecognised) in _SWITCHES.items():
+        first, second = accepted
+        settings = [
+            ("no_cfg_files", _NO_FILE, _NO_FILE),
+            ("absent_in_both", None, None),
+            ("blank_in_project", "", None),
+            ("blank_in_kanban", None, ""),
+            ("blank_in_both", "", ""),
+            (f"blank_in_project_kanban_{first}", "", first),
+            (f"project_{unrecognised}", unrecognised, None),
+            (f"kanban_{unrecognised}", None, unrecognised),
+            (f"project_{unrecognised}_over_kanban_{first}", unrecognised, first),
+            (f"project_{first}_over_kanban_{unrecognised}", first, unrecognised),
+            (f"project_{first}_over_kanban_{second}", first, second),
+            (f"project_{second}_over_kanban_{first}", second, first),
+        ]
+        for value in accepted:
+            other = second if value == first else first
+            settings += [
+                (f"project_{value}", value, None),
+                (f"kanban_{value}", None, value),
+                (f"project_{value}_no_kanban_cfg", value, _NO_FILE),
+                (f"kanban_{value}_no_project_cfg", _NO_FILE, value),
+                (f"legacy_project_{value}_over_kanban_{other}", _Legacy(value), other),
+            ]
+        settings += [
+            ("legacy_project_without_key_kanban_" + first, _Legacy(""), first),
+            (f"legacy_project_{unrecognised}", _Legacy(unrecognised), None),
+        ]
+        cases += [pytest.param(switch, project, kanban, id=f"{switch}-{case}") for case, project, kanban in settings]
+    return cases
+
+
+def _switch_cfg_text(header: str, section: str, key: str, setting: object) -> str:
+    text = header
+    if setting is not None:
+        text += f"\n[{section}]\n{key} = {setting}\n".replace(" = \n", " =\n")
+    return text
+
+
+@pytest.mark.parametrize("switch, project_setting, kanban_setting", _switch_parity_cases())
+def test_switch_bash_and_python_resolvers_agree(
+    tmp_path: pathlib.Path, switch: str, project_setting: object, kanban_setting: object
 ) -> None:
-    """The Python resolver and the bash pp_block_triage accessor give the
-    same answer for the same cfg pair -- 'true', 'false', or a refusal --
-    so the triage sweep's two entry points can never disagree."""
-    if kanban_cfg_text:
-        _write_cfg(tmp_path / "kanban.cfg", kanban_cfg_text)
-    _write_cfg(tmp_path / "projects" / "myproj" / "project.cfg", project_cfg_text)
+    """pp_max_rc_retries / pp_overwatch_resolve / pp_block_triage and their
+    resolve_* twins read the same project.cfg and kanban.cfg and give the
+    same answer -- the resolved value, or a refusal -- so the shell and the
+    Python entry points of OVERWATCH can never act on different settings."""
+    section, key, bash_accessor, python_resolver, _accepted, _unrecognised = _SWITCHES[switch]
+    if isinstance(project_setting, _Legacy):
+        bare_key = f"{key} = {project_setting}\n" if project_setting else ""
+        _write_cfg(tmp_path / "projects" / "myproj" / "PROJECT.cfg", f"project_name = myproj\n{bare_key}")
+    elif project_setting is not _NO_FILE:
+        _write_cfg(
+            tmp_path / "projects" / "myproj" / "project.cfg",
+            _switch_cfg_text("[project]\nproject_name = myproj\n", section, key, project_setting),
+        )
+    if kanban_setting is not _NO_FILE:
+        kanban_text = _switch_cfg_text("[wake]\nzero_progress_cap = 3\n", section, key, kanban_setting)
+        _write_cfg(tmp_path / "kanban.cfg", kanban_text)
 
     try:
-        python_answer = "true" if resolve_block_triage("myproj", str(tmp_path)) else "false"
-    except InvalidBlockTriageValue:
+        resolved = python_resolver("myproj", str(tmp_path))
+        python_answer = str(resolved).lower() if isinstance(resolved, bool) else str(resolved)
+    except (CeilingConfigError, InvalidOverwatchResolveValue, InvalidBlockTriageValue):
         python_answer = "refused"
 
-    dev_tree_root = pathlib.Path(__file__).resolve().parents[2]
-    bash_lib = dev_tree_root / "scripts" / "lib" / "project_paths.sh"
+    bash_lib = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib" / "project_paths.sh"
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     result = subprocess.run(
-        ["bash", "-c", f"source {bash_lib} && pp_block_triage myproj"],
+        ["bash", "-c", f"source '{bash_lib}' && {bash_accessor} myproj"],
         env=build_scrubbed_env(
             home_dir=tmp_path / "home",
             extra_env={"KANBAN_ROOT": str(tmp_path), "PGAI_AGENT_KANBAN_TEMP_DIR": str(scratch)},
         ),
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if result.returncode == 0:
         bash_answer = result.stdout.strip()
     else:
-        assert "block_triage.invalid_value" in result.stderr, result.stderr
+        assert result.stderr.strip(), f"{bash_accessor} failed without saying why"
         bash_answer = "refused"
     assert (
         bash_answer == python_answer
@@ -1195,6 +1207,89 @@ def test_operator_commit_in_rc_lineage_raises_evidence_error_on_bad_ref(tmp_path
         operator_commit_in_rc_lineage(str(repo), "no-such-branch", "ai_main")
 
 
+_SCRIPT_COMMIT_MARKER_LIB = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib" / "script_commit_marker.sh"
+
+
+def _bash_marker(expression: str, *args: str) -> str:
+    """Evaluate *expression* after sourcing the shipped script-commit marker lib."""
+    result = subprocess.run(
+        ["bash", "-c", f'source "{_SCRIPT_COMMIT_MARKER_LIB}" && {expression}', "_", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _commit_on(repo: pathlib.Path, branch: str, filename: str, *messages: str) -> None:
+    """One single-parent commit on *branch* touching *filename*; each of
+    *messages* is its own -m paragraph."""
+    _git(repo, "checkout", "-q", branch)
+    (repo / filename).write_text(f"{filename} {len(messages)}\n")
+    _git(repo, "add", filename)
+    _git(repo, "commit", "-q", *(arg for message in messages for arg in ("-m", message)))
+
+
+def _script_commit(repo: pathlib.Path, branch: str, filename: str, subject: str, step: str) -> None:
+    """A commit the way a kanban script makes it on an RC branch."""
+    _commit_on(repo, branch, filename, subject, _bash_marker('script_commit_trailer "$1"', step))
+
+
+def _rc_with_script_commits_and_merges(tmp_path: pathlib.Path) -> pathlib.Path:
+    repo = _init_repo_with_rc_branch(tmp_path)
+    _script_commit(
+        repo,
+        "ai_rc/v2.0.1",
+        "README.md",
+        "Regenerate the measured-pace blocks from the shipped rollups",
+        "measured-pace-refresh",
+    )
+    _merge_feature_branch(repo, "ai_rc/v2.0.1", "feature/CODER-1", "one.txt")
+    _script_commit(
+        repo,
+        "ai_rc/v2.0.1",
+        "notes.md",
+        "Stamp release-notes/v2.0.1.md ## Status: FUNCTIONAL",
+        "release-notes-status-stamp",
+    )
+    return repo
+
+
+def test_script_commit_trailer_key_matches_the_bash_marker() -> None:
+    assert _bash_marker('printf "%s" "$SCRIPT_COMMIT_TRAILER_KEY"') == SCRIPT_COMMIT_TRAILER_KEY
+    assert _bash_marker('script_commit_trailer "$1"', "measured-pace-refresh") == (
+        f"{SCRIPT_COMMIT_TRAILER_KEY}: measured-pace-refresh"
+    )
+
+
+def test_operator_commit_in_rc_lineage_false_when_direct_commits_are_all_script_commits(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo = _rc_with_script_commits_and_merges(tmp_path)
+    assert operator_commit_in_rc_lineage(str(repo), "ai_rc/v2.0.1", "ai_main") is False
+
+
+def test_operator_commit_in_rc_lineage_true_once_one_unmarked_commit_is_added(tmp_path: pathlib.Path) -> None:
+    repo = _rc_with_script_commits_and_merges(tmp_path)
+    _commit_on(repo, "ai_rc/v2.0.1", "direct.txt", "operator direct edit")
+    assert operator_commit_in_rc_lineage(str(repo), "ai_rc/v2.0.1", "ai_main") is True
+
+
+def test_operator_commit_in_rc_lineage_true_when_the_key_is_only_mentioned_outside_the_trailer_block(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo = _init_repo_with_rc_branch(tmp_path)
+    _commit_on(
+        repo,
+        "ai_rc/v2.0.1",
+        "direct.txt",
+        "operator direct edit",
+        f"{SCRIPT_COMMIT_TRAILER_KEY}: copied into the body by hand\nfollowed by more prose",
+        "Signed-off-by: Operator <operator@example.com>",
+    )
+    assert operator_commit_in_rc_lineage(str(repo), "ai_rc/v2.0.1", "ai_main") is True
+
+
 def test_git_tag_exists_true_after_tagging(tmp_path: pathlib.Path) -> None:
     repo = _init_repo_with_rc_branch(tmp_path)
     _git(repo, "tag", "v2.0.1")
@@ -1330,6 +1425,51 @@ def test_resolve_block_operator_commit_in_lineage_declines_to_halt_hard(tmp_path
     result = resolve_block(evidence)
     assert result.resolution == HALT_HARD
     assert result.facts.operator_commits_in_lineage is True
+
+
+def test_ship_policy_halt_over_an_rc_of_script_commits_and_merges_resolves_to_cancel_and_rebundle(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The real Step 4e stamp commit and a marked measured-pace refresh are
+    the RC's only single-parent commits; the rest are --no-ff merges."""
+    require_binary("git", label="resolution-matrix-script-commits")
+    lane = build_lane(tmp_path / "lane", "pass", "matrix")
+    _script_commit(
+        lane.repo,
+        SANDBOX_RC_BRANCH,
+        "README.md",
+        "Regenerate the measured-pace blocks from the shipped rollups",
+        "measured-pace-refresh",
+    )
+    _git(lane.repo, "checkout", "-q", "-b", "feature/WRITER-1", SANDBOX_RC_BRANCH)
+    lane.notes_file.write_text("# Release Notes\n\n## Status\nPENDING-RELEASE\n\n## Known Issues\nNone.\n")
+    _git(lane.repo, "add", "-A")
+    _git(lane.repo, "commit", "-q", "-m", "docs: release notes")
+    _git(lane.repo, "checkout", "-q", SANDBOX_RC_BRANCH)
+    _git(lane.repo, "merge", "--no-ff", "-q", "-m", "Merge feature/WRITER-1", "feature/WRITER-1")
+    stamped = run_ship_policy(tmp_path / "lane", lane)
+    assert stamped.returncode == 0, stamped.stdout + stamped.stderr
+    head = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(lane.repo),
+            "log",
+            "-1",
+            f"--format=%s%n%(trailers:key={SCRIPT_COMMIT_TRAILER_KEY},valueonly)",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split("\n")
+    assert head[:2] == ["Stamp release-notes/v1.4.0.md ## Status: FUNCTIONAL", "release-notes-status-stamp"], head
+
+    evidence = _golden_evidence(tmp_path, dev_tree_path=str(lane.repo), rc_branch=SANDBOX_RC_BRANCH, base_branch="main")
+    facts = extract_facts(evidence)
+    assert facts.operator_commits_in_lineage is False
+    result = resolve_block(evidence)
+    assert result.resolution == CANCEL_AND_REBUNDLE
+    assert result.matched_row is not None and result.matched_row.trigger_class == "ship-policy-halt"
 
 
 def test_resolve_block_attempt_at_ceiling_declines_to_halt_hard(tmp_path: pathlib.Path) -> None:

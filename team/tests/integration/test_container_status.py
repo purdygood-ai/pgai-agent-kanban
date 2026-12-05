@@ -6,9 +6,12 @@ scripts/container-status.sh reports the kanban container in one block:
   * --json reports each state -- absent, stopped, running without a
     scheduler, running with one -- from the fake engine's output, exiting
     3, 3, 3 and 0;
-  * the JSON carries the state, image, uptime, scheduler, last heartbeat
-    age, agent sessions (role and task ID) and whether the host crontab
-    carries kanban wake lines -- counted, never echoed;
+  * the JSON carries the state, image, uptime, the temp root and whether
+    the container mounts it, scheduler, last heartbeat age, agent sessions
+    (role and task ID) and whether the host crontab carries kanban wake
+    lines -- counted, never echoed;
+  * the temp root reads mounted, not mounted, or unknown when there is no
+    container, and changes neither the exit code nor the ERROR lines;
   * the plain block prints each of those fields, and an ERROR line when the
     crontab carries wake lines while the container runs;
   * a failed engine state query, a failed process listing on a running
@@ -37,6 +40,7 @@ import pytest
 from tests.fixtures.fake_container_engine import (
     FakeEngine,
     agent_process,
+    bind_mount,
     container,
     install_fake_crontab,
     scheduler_process,
@@ -88,9 +92,9 @@ class _Sandbox:
     container until a test describes one, and a crontab stub (no crontab
     unless a test installs one) first on PATH."""
 
-    def __init__(self, tmp_path: pathlib.Path) -> None:
+    def __init__(self, tmp_path: pathlib.Path, root_name: str = "kanban_root") -> None:
         self.tmp = tmp_path
-        self.root = (tmp_path / "kanban_root").resolve()
+        self.root = (tmp_path / root_name).resolve()
         self.root.mkdir()
         self.home = (tmp_path / "home").resolve()
         self.home.mkdir()
@@ -111,17 +115,27 @@ class _Sandbox:
         scenario.update(changes)
         self.engine.set_scenario(scenario)
 
-    def stopped(self) -> None:
-        self.scenario(containers={_NAME: container(status="exited", image=_IMAGE, started_at=_STARTED_AT)})
+    def stopped(self, *, temp_mounted: bool = False) -> None:
+        mounts = [bind_mount(self.temp)] if temp_mounted else []
+        self.scenario(
+            containers={_NAME: container(status="exited", image=_IMAGE, started_at=_STARTED_AT, mounts=mounts)}
+        )
 
-    def running(self, *, scheduler: bool = True, agent: bool = False, name: str = _NAME) -> None:
+    def running(
+        self, *, scheduler: bool = True, agent: bool = False, name: str = _NAME, temp_mounted: bool = False
+    ) -> None:
+        mounts = [bind_mount(self.home), bind_mount(self.root)]
+        if temp_mounted:
+            mounts.append(bind_mount(self.temp))
         processes = []
         if scheduler:
             processes.append(scheduler_process(_SCHEDULER_PID, self.root))
         if agent:
             processes.append(agent_process(_AGENT_PID, _TASK))
             self.liveness_record(_TASK, _AGENT_PID)
-        self.scenario(containers={name: container(image=_IMAGE, started_at=_STARTED_AT, processes=processes)})
+        self.scenario(
+            containers={name: container(image=_IMAGE, started_at=_STARTED_AT, processes=processes, mounts=mounts)}
+        )
 
     def liveness_record(self, task_id: str, pid: int) -> None:
         records = self.root / "locks" / "task-liveness"
@@ -236,7 +250,7 @@ def test_json_reports_each_state_with_its_exit_code(sandbox, setup, expected_sta
 
 
 def test_json_carries_every_field(sandbox):
-    sandbox.running(agent=True)
+    sandbox.running(agent=True, temp_mounted=True)
     sandbox.heartbeat()
     cron_line = sandbox.crontab_with_wake_line()
     result, data = sandbox.status_json()
@@ -254,6 +268,13 @@ def test_json_carries_every_field(sandbox):
         {"role": "CODER", "task_id": _TASK, "pid": _AGENT_PID, "provider": "claude"}
     ], data["agent_sessions"]
     assert data["host_crontab"] == {"wake_lines_present": True, "wake_line_count": 1}, data["host_crontab"]
+    assert data["temp_root"] == {
+        "path": str(sandbox.temp),
+        "mounted": True,
+        "mount_type": "bind",
+        "mount_source": str(sandbox.temp),
+        "mount_destination": str(sandbox.temp),
+    }, data["temp_root"]
     assert any("host crontab carries 1 kanban wake line" in e for e in data["errors"]), data["errors"]
     # Counted, never echoed.
     assert _CRON_SECRET not in result.stdout and cron_line not in result.stdout, result.stdout
@@ -275,7 +296,7 @@ def test_json_with_no_crontab_and_no_heartbeat_reports_their_absence(sandbox):
 
 
 def test_plain_block_prints_every_field_and_an_error_line_for_cron_while_running(sandbox):
-    sandbox.running(agent=True)
+    sandbox.running(agent=True, temp_mounted=True)
     sandbox.heartbeat()
     cron_line = sandbox.crontab_with_wake_line()
     result = sandbox.status()
@@ -283,12 +304,22 @@ def test_plain_block_prints_every_field_and_an_error_line_for_cron_while_running
     assert result.returncode == 0, _diagnostic(result)
     lines = result.stdout.splitlines()
     labels = [line.split(":", 1)[0].strip() for line in lines if not line.startswith(" ")]
-    for label in ("container", "image", "uptime", "scheduler", "last heartbeat", "agent sessions", "host crontab"):
+    for label in (
+        "container",
+        "image",
+        "uptime",
+        "temp root",
+        "scheduler",
+        "last heartbeat",
+        "agent sessions",
+        "host crontab",
+    ):
         assert label in labels, _diagnostic(result)
     by_label = {line.split(":", 1)[0].strip(): line.split(":", 1)[1].strip() for line in lines if ":" in line}
     assert by_label["container"] == f"{_NAME} (running)"
     assert by_label["image"] == _IMAGE
     assert by_label["uptime"] != "-"
+    assert by_label["temp root"] == f"{sandbox.temp} (mounted)"
     assert by_label["scheduler"] == f"running (pid {_SCHEDULER_PID})"
     assert by_label["last heartbeat"].endswith(" ago (2026-01-01T00:05:00+00:00)"), lines
     assert by_label["agent sessions"] == "1"
@@ -316,6 +347,38 @@ def test_plain_block_for_an_absent_container(sandbox):
     assert result.returncode == 3, _diagnostic(result)
     assert f"{_NAME} (absent)" in result.stdout, _diagnostic(result)
     assert "not running" in result.stdout and "no kanban wake lines" in result.stdout
+    assert f"temp root:       {sandbox.temp} (mount unknown: no container)" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "setup, mounted, expected_exit, text",
+    [
+        ("running-mounted", True, 0, "(mounted)"),
+        ("running-not-mounted", False, 0, "(not mounted: on the container's own layer)"),
+        ("stopped-mounted", True, 3, "(mounted)"),
+        ("stopped-not-mounted", False, 3, "(not mounted: on the container's own layer)"),
+        ("absent", None, 3, "(mount unknown: no container)"),
+    ],
+)
+def test_temp_root_reports_its_mount_state_without_changing_the_exit_or_errors(
+    sandbox, setup, mounted, expected_exit, text
+):
+    if setup.startswith("running"):
+        sandbox.running(temp_mounted=bool(mounted))
+    elif setup.startswith("stopped"):
+        sandbox.stopped(temp_mounted=bool(mounted))
+    result, data = sandbox.status_json()
+
+    assert result.returncode == expected_exit, _diagnostic(result)
+    assert data["temp_root"]["path"] == str(sandbox.temp), data["temp_root"]
+    assert data["temp_root"]["mounted"] is mounted, data["temp_root"]
+    assert data["errors"] == [], data["errors"]
+
+    result = sandbox.status()
+    assert result.returncode == expected_exit, _diagnostic(result)
+    assert f"temp root:       {sandbox.temp} {text}" in result.stdout.splitlines(), _diagnostic(result)
+    assert "ERROR:" not in result.stdout, _diagnostic(result)
+    _assert_read_only(sandbox)
 
 
 # ---------------------------------------------------------------------------
@@ -422,3 +485,12 @@ def test_kanban_cfg_names_the_container_and_name_flag_overrides_it(sandbox):
     assert from_flag.returncode == 3, _diagnostic(from_flag)
     assert (data["container"]["name"], data["container"]["state"]) == ("flag-kanban", "absent")
     assert ["container", "inspect", "flag-kanban"] in sandbox.engine.calls()
+
+
+def test_root_with_a_space_reads_its_scheduler_running(tmp_path):
+    sb = _Sandbox(tmp_path, root_name="my kanban root")
+    sb.running()
+    result, data = sb.status_json()
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert data["scheduler"] == {"running": True, "pids": [_SCHEDULER_PID]}, _diagnostic(result)

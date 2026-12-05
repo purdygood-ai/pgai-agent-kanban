@@ -224,7 +224,7 @@ configuration.
 ## Where to go next
 - **First time? The worked tutorial** —
   [../../docs/tutorial-first-workflow.md](../../docs/tutorial-first-workflow.md)
-  builds and runs a throwaway type in ~15 minutes.
+  builds and runs a throwaway type end to end.
 - **Authoring a new plugin** (either as a live-install operator or as a
   contributor shipping the plugin with the framework):
   [../../docs/creating-a-workflow.md](../../docs/creating-a-workflow.md).

@@ -55,10 +55,11 @@
 # tests that checkout; run from an install (<kanban-root>/scripts/), it
 # tests the resolved dev tree -- PGAI_DEV_TREE_PATH, else kanban.cfg
 # [paths] dev_tree_path. resolve_runner_repo_root in
-# team/scripts/lib/dev_tree.sh holds the rule.
+# team/scripts/lib/dev_tree.sh holds the rule. --help/-h needs no dev tree:
+# it prints the usage and exits 0 even when the resolved path does not exist.
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   PGAI_DEV_TREE_PATH           — dev tree an install-layout run works in
 
 # --- Bootstrap: self-locate → source shell-env → fail loud ---
@@ -96,7 +97,16 @@ if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RGT_SELF_ROOT}" ]]; then
     export PGAI_DEV_TREE_PATH="${_RGT_SELF_ROOT}"
 fi
 unset _RGT_SELF_ROOT
-require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+# A help invocation (--help/-h) is decided here, ahead of the dev-tree
+# check: it only prints usage, so it needs no dev tree. The parse loop's
+# --help|-h arm prints the usage and exits 0.
+_RGT_HELP_ONLY=false
+if gated_runner_argv_requests_help "$@"; then
+  _RGT_HELP_ONLY=true
+fi
+if [[ "$_RGT_HELP_ONLY" != "true" ]]; then
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+fi
 
 # --- Now enable strict mode ---
 set -euo pipefail
@@ -120,9 +130,13 @@ CLEANUP_ON_EXIT_PRE_HOOK=_rg_release_basetemp_on_exit
 # --- Resolve script directory and the repository root ---
 # Run from a checkout (team/scripts/), the root is that checkout; run from an
 # install (scripts/), it is the resolved dev tree, PGAI_DEV_TREE_PATH
-# (resolve_runner_repo_root in lib/dev_tree.sh).
+# (resolve_runner_repo_root in lib/dev_tree.sh). A help invocation reads
+# no tree, so it resolves none.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+REPO_ROOT=""
+if [[ "$_RGT_HELP_ONLY" != "true" ]]; then
+  REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+fi
 
 # --- Parse arguments ---
 VERBOSE=false

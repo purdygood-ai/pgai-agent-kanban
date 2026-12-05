@@ -7,7 +7,7 @@
 #   switch-provider.sh [--help|-h]
 #
 # Options:
-#   --provider NAME     One of: claude, codex, gemini (required)
+#   --provider NAME     One of: claude, codex (required)
 #   --help, -h          Print this help and exit
 #
 # Behaviour:
@@ -15,11 +15,15 @@
 #   provider to the Python switch_provider function in
 #   pgai_agent_kanban.ops.write (the same function
 #   POST /operations/switch-provider calls), which:
-#   1. Validates that --provider is a recognized value (case-insensitive),
-#      refusing an unknown one with the dual-channel error/message/remedy
-#      block.
+#   1. Validates that --provider is a recognized value (case-insensitive):
+#      a provider with a wake script, wake/<provider>.sh. An unknown one is
+#      refused with the dual-channel error/message/remedy block.
 #   2. Checks that the target provider's CLI binary is installed in PATH.
-#      Refuses to switch (exits non-zero) when the CLI is not found.
+#      Refuses to switch (exits non-zero) when the CLI is not found. When
+#      it is found but is not on the PATH the scheduled wakes run with (the
+#      crontab job line's PATH= with shell-env sourced over it, or the
+#      bundled scheduler's environment), the switch goes ahead and prints a
+#      WARNING line naming the shell-env export PATH line that fixes it.
 #   3. Updates kanban.cfg [providers] active in place: comment lines that
 #      mention "active" and every other key and section keep their bytes,
 #      and the file is replaced atomically with its permission mode
@@ -29,10 +33,10 @@
 # Provider-to-CLI mapping:
 #   claude  → claude
 #   codex   → codex
-#   gemini  → gemini
 #
-# $KANBAN_ROOT defaults to $PGAI_AGENT_KANBAN_ROOT_PATH, then falls
-# back to $HOME/pgai_agent_kanban when that variable is not set.
+# $KANBAN_ROOT is $PGAI_AGENT_KANBAN_ROOT_PATH; when that variable is not
+# set it is read from the shell-env of the root this script is installed
+# in (lib/env_bootstrap.sh). There is no default root.
 #
 # Exit codes:
 #   0   Provider written successfully.
@@ -45,7 +49,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # ---------------------------------------------------------------------------
 # Resolve kanban root and source operator_args.sh
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/operator_args.sh
@@ -78,14 +82,14 @@ if argparse_has "help" || argparse_has "h"; then
         "Switch the active LLM provider for the kanban framework." \
         OPERATOR_VALID_FLAGS \
         "" \
-        "  --provider accepts: claude, codex, gemini  (required)"
+        "  --provider accepts: claude, codex  (required)"
     exit 0
 fi
 
 # Reject unexpected positional arguments (hard-cut: no positional provider).
 if [[ "${#ARGPARSE_POSITIONAL[@]}" -gt 0 ]]; then
     echo "switch-provider.sh: error: unexpected positional argument: ${ARGPARSE_POSITIONAL[0]}" >&2
-    echo "Usage: switch-provider.sh --provider <claude|codex|gemini>" >&2
+    echo "Usage: switch-provider.sh --provider <claude|codex>" >&2
     exit 1
 fi
 
@@ -97,7 +101,7 @@ operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 # ---------------------------------------------------------------------------
 if ! argparse_has "provider"; then
     echo "switch-provider.sh: error: --provider is required" >&2
-    echo "Usage: switch-provider.sh --provider <claude|codex|gemini>" >&2
+    echo "Usage: switch-provider.sh --provider <claude|codex>" >&2
     exit 1
 fi
 

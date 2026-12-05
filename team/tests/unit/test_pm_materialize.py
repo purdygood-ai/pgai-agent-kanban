@@ -14,11 +14,25 @@ Covers the assembly logic of the materializer:
   - Feature-workflow assembly (CODER create-shared-branch, no CM bookends).
   - Utility functions: format_list, format_checklist, normalize_workspace_value,
     validate_model_override, compute_plan_hash.
+  - Human approval: ``required`` in the requirements document's
+    ## Human Approval Required or the plan's human_approval_required injects
+    the HUMAN-APPROVE gate; a disagreement is logged; with no readable
+    document the plan decides.  Run through the real CLI like the
+    bundled-item cases below.
+  - A gate belongs to one cut: its README names the cut's open task and
+    when it was written; a gate folder another cut left under the natural
+    id (approved or rejected, written before gates named their cut
+    included) is never reused -- the cut gets a fresh gate in WAITING
+    listing its own tasks, the CM-release task names it, and the approval
+    gate check counts it alone; a re-run of the same cut reuses its gate,
+    unless a cancel retired it.
   - Bundled-item coverage: a plan leaving a ## Bundled Items entry named by
     no ticket and not under needs_operator is refused dual-channel and
     writes nothing; needs_operator, ride-along and a requirement without
     the section pass. These cases run the real CLI as a subprocess against
     a throwaway kanban root with all five root variables set or cleared.
+  - Run by a python3 older than 3.12, the materializer stops before its
+    imports with the dual-channel python_version_guard.too_old refusal.
 
 All filesystem writes target tmp_path (never bare /tmp).
 No git calls are exercised — functions that read a git dev tree are not
@@ -34,6 +48,7 @@ import sys
 
 import pytest
 
+from pgai_agent_kanban.cm import approval_gate
 from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.overwatch import inbox
@@ -610,6 +625,106 @@ def test_create_task_folder_raises_when_tasks_root_is_none(
     task["prerequisite_ids"] = []
     with pytest.raises(ValueError, match="tasks_root must be explicitly provided"):
         pm.create_task_folder(task, str(tmp_path), tasks_root=None, release_version="v0.5.0")
+
+
+def test_human_approve_folder_readme_names_close_to_approve_and_wontdo_to_reject(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The HUMAN-APPROVE README gives the approve and reject commands for its project, not a BLOCKED edit."""
+    tasks_root = tmp_path / "projects" / "demo-board" / "tasks"
+    tasks_root.mkdir(parents=True)
+    tasks = _stamp_ids(_make_tasks(1))
+    pm.inject_cm_bookends(tasks, "v0.5.0", "20260101", 100, "CLAUDE", human_approval_required="required")
+    (gate,) = [t for t in tasks if t.get("role") == "HUMAN"]
+    pm.create_human_approve_folder(gate, str(tmp_path), tasks_root=tasks_root)
+    readme = (tasks_root / gate["task_id"] / "README.md").read_text()
+    assert f"scripts/close.sh --project demo-board --key {gate['task_id']}" in readme
+    assert f"scripts/wontdo.sh --project demo-board --key {gate['task_id']} --note '<reason>'" in readme
+    assert "## Close Note" in readme
+    assert "BLOCKED to reject" not in readme and "set State to BLOCKED" not in readme
+    assert "## State\n    BLOCKED" not in readme
+    assert "BLOCKED to reject" not in gate["notes"] and "wontdo.sh" in gate["notes"]
+    assert read_section(readme, "RC Open Task").strip() == "CM-20260101-100-open-rc-0-5-0"
+    assert approval_gate._parse_moment(read_section(readme, "Created At").strip()) is not None
+
+
+def _gated_bookends(date_str: str = "20260101", base_seq: int = 100) -> list:
+    """A one-work-task release plan for v0.5.0 with its HUMAN-APPROVE gate injected."""
+    tasks = _stamp_ids(_make_tasks(1), date_str)
+    pm.inject_cm_bookends(tasks, "v0.5.0", date_str, base_seq, "CLAUDE", human_approval_required="required")
+    return tasks
+
+
+def _earlier_gate(tasks_root: pathlib.Path, task_id: str, *, open_task: str | None, prerequisites: str) -> pathlib.Path:
+    """A gate folder an earlier cut left: DONE, naming *open_task* (``None``: written before gates named one)."""
+    folder = tasks_root / task_id
+    folder.mkdir(parents=True)
+    cut = f"## RC Open Task\n{open_task}\n\n" if open_task else ""
+    (folder / "README.md").write_text(
+        f"# Task\n\n## Task ID\n{task_id}\n\n## Prerequisites\n{prerequisites}\n\n{cut}## Release Version\nv0.5.0\n",
+        encoding="utf-8",
+    )
+    (folder / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    return folder
+
+
+def test_claim_human_approve_id_takes_the_natural_id_when_it_is_free(tmp_path: pathlib.Path) -> None:
+    (gate,) = [t for t in _gated_bookends() if t.get("_human_approve")]
+    assert pm.claim_human_approve_id(gate, tmp_path / "tasks") == ("HUMAN-APPROVE-v0.5.0-102", False)
+
+
+@pytest.mark.parametrize(
+    "open_task", ["CM-20251201-100-open-rc-0-5-0", None], ids=["names-another-open", "written-before-cuts-were-named"]
+)
+def test_an_earlier_cuts_gate_under_the_natural_id_is_never_reused(tmp_path: pathlib.Path, open_task) -> None:
+    tasks = _gated_bookends()
+    tasks_root = tmp_path / "tasks"
+    _earlier_gate(tasks_root, "HUMAN-APPROVE-v0.5.0-102", open_task=open_task, prerequisites="- CODER-20251201-001-x")
+    _earlier_gate(tasks_root, "HUMAN-APPROVE-v0.5.0-103", open_task=open_task, prerequisites="- CODER-20251202-001-x")
+    before = {f: f.read_bytes() for f in tasks_root.rglob("*") if f.is_file()}
+
+    renames = pm.claim_human_approve_ids(tasks, tasks_root)
+
+    (gate,) = [t for t in tasks if t.get("_human_approve")]
+    (release,) = [t for t in tasks if t.get("cm_operation") == "release"]
+    assert renames == {"HUMAN-APPROVE-v0.5.0-102": "HUMAN-APPROVE-v0.5.0-104"}
+    assert gate["task_id"] == "HUMAN-APPROVE-v0.5.0-104"
+    assert "HUMAN-APPROVE-v0.5.0-104" in release["prerequisite_ids"]
+    assert "HUMAN-APPROVE-v0.5.0-102" not in release["prerequisite_ids"]
+    assert {f: f.read_bytes() for f in tasks_root.rglob("*") if f.is_file()} == before
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["names-this-open", "lists-this-plans-tasks"])
+def test_a_rerun_of_the_same_cut_reuses_its_gate(tmp_path: pathlib.Path, named: bool, capsys) -> None:
+    tasks_root = tmp_path / "tasks"
+    (gate,) = [t for t in _gated_bookends() if t.get("_human_approve")]
+    folder = _earlier_gate(
+        tasks_root,
+        "HUMAN-APPROVE-v0.5.0-102",
+        open_task="CM-20260101-100-open-rc-0-5-0" if named else None,
+        prerequisites="- " + "\n- ".join(gate["prerequisite_ids"]),
+    )
+    readme = (folder / "README.md").read_bytes()
+
+    assert pm.create_human_approve_folder(gate, str(tmp_path), tasks_root=tasks_root) == "HUMAN-APPROVE-v0.5.0-102"
+    assert "Skipping existing HUMAN-APPROVE task of this cut: HUMAN-APPROVE-v0.5.0-102" in capsys.readouterr().err
+    assert (folder / "README.md").read_bytes() == readme
+    assert sorted(d.name for d in tasks_root.iterdir()) == ["HUMAN-APPROVE-v0.5.0-102"]
+
+
+def test_a_gate_a_cancel_retired_is_never_reused_by_its_own_plan(tmp_path: pathlib.Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    tasks = _gated_bookends()
+    (gate,) = [t for t in tasks if t.get("_human_approve")]
+    _earlier_gate(
+        tasks_root,
+        "HUMAN-APPROVE-v0.5.0-102",
+        open_task="CM-20260101-100-open-rc-0-5-0",
+        prerequisites="- " + "\n- ".join(gate["prerequisite_ids"]),
+    )
+    approval_gate.retire_gates(str(tasks_root), "v0.5.0", "rc/v0.5.0")
+
+    assert pm.claim_human_approve_ids(tasks, tasks_root) == {"HUMAN-APPROVE-v0.5.0-102": "HUMAN-APPROVE-v0.5.0-103"}
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1404,185 @@ def test_an_empty_plan_against_a_bundle_is_still_a_no_op(tmp_path) -> None:
     assert _coverage_snapshot(project_root) == before
 
 
+# ---------------------------------------------------------------------------
+# Human approval: the requirements document and the plan combine
+# ---------------------------------------------------------------------------
+
+_APPROVAL_LOG = "[pm-materialize] human approval: requirements document says"
+
+
+def _approval_requirement(project_root: pathlib.Path, section: str | None) -> pathlib.Path:
+    """A v9.9.6 release requirement; *section* is its ## Human Approval Required body, ``None`` omits it."""
+    path = project_root / "requirements" / "v9.9.6-bugfix-bundle-20990101.md"
+    approval = f"## Human Approval Required\n\n{section}\n\n" if section is not None else ""
+    path.write_text(
+        "# v9.9.6-bugfix-bundle-20990101\n\n## Status\nrunning\n\n## Target Version\nv9.9.6\n\n"
+        f"## Workflow Type\nrelease\n\n{approval}## Acceptance Criteria\n\n- It works.\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _approval_materialize(tmp_path: pathlib.Path, sandbox: tuple, plan_value: str | None, requirements_path: str):
+    """Materialize a one-ticket release plan; *plan_value* ``None`` leaves human_approval_required out."""
+    root, project_root = sandbox
+    plan = _coverage_plan(pathlib.Path(requirements_path), "Fix the uploader.")
+    plan["requirements_path"] = requirements_path
+    if plan_value is None:
+        del plan["human_approval_required"]
+    else:
+        plan["human_approval_required"] = plan_value
+    return _coverage_materialize(root, project_root, tmp_path, plan)
+
+
+def _approval_gate(project_root: pathlib.Path) -> tuple:
+    """``(HUMAN-APPROVE task IDs, CM-release ## Prerequisites body)`` of the materialized batch."""
+    names = _coverage_task_dirs(project_root)
+    gates = [n for n in names if n.startswith("HUMAN-APPROVE-")]
+    [release] = [n for n in names if n.startswith("CM-") and "-release-" in n]
+    readme = (project_root / "tasks" / release / "README.md").read_text(encoding="utf-8")
+    return gates, read_section(readme, "Prerequisites") or ""
+
+
+@pytest.mark.parametrize(
+    ("document", "plan_value", "gated", "disagreement"),
+    [
+        ("required", "auto", True, True),
+        ("required", None, True, True),
+        ("required", "required", True, False),
+        ("auto", "required", True, True),
+        (None, "required", True, True),
+        ("auto", "auto", False, False),
+        ("auto", None, False, False),
+        (None, "auto", False, False),
+        (None, None, False, False),
+    ],
+    ids=[
+        "doc-required-plan-auto",
+        "doc-required-plan-absent",
+        "both-required",
+        "doc-auto-plan-required",
+        "doc-no-section-plan-required",
+        "both-auto",
+        "doc-auto-plan-absent",
+        "doc-no-section-plan-auto",
+        "doc-no-section-plan-absent",
+    ],
+)
+def test_human_approval_required_on_either_side_injects_the_gate(
+    tmp_path, document, plan_value, gated, disagreement
+) -> None:
+    sandbox = _coverage_sandbox(tmp_path)
+    project_root = sandbox[1]
+    requirement = _approval_requirement(project_root, document)
+
+    result = _approval_materialize(tmp_path, sandbox, plan_value, str(requirement))
+
+    assert result.returncode == 0, result.stderr
+    gates, release_prereqs = _approval_gate(project_root)
+    if gated:
+        [gate] = gates
+        assert gate in release_prereqs
+    else:
+        assert gates == []
+        assert "HUMAN-APPROVE" not in release_prereqs
+    applied = "required" if gated else "auto"
+    assert f"[pm-materialize] human_approval_required: {applied}" in result.stderr
+    lines = [line for line in result.stderr.splitlines() if _APPROVAL_LOG in line]
+    if disagreement:
+        [line] = lines
+        assert f"document says '{document or 'absent'}'" in line
+        assert f"plan says '{plan_value or 'absent'}'" in line
+        assert f"applying '{applied}'" in line
+    else:
+        assert lines == []
+
+
+@pytest.mark.parametrize("plan_value", ["required", "auto", None], ids=["plan-required", "plan-auto", "plan-absent"])
+@pytest.mark.parametrize("missing", ["none", "missing-file"])
+def test_with_no_readable_requirements_document_the_plan_decides(tmp_path, plan_value, missing) -> None:
+    requirements_path = "none" if missing == "none" else str(tmp_path / "absent" / "v9.9.6-requirement.md")
+
+    sandbox = _coverage_sandbox(tmp_path)
+    project_root = sandbox[1]
+
+    result = _approval_materialize(tmp_path, sandbox, plan_value, requirements_path)
+
+    assert result.returncode == 0, result.stderr
+    gates, release_prereqs = _approval_gate(project_root)
+    if plan_value == "required":
+        [gate] = gates
+        assert gate in release_prereqs
+    else:
+        assert gates == []
+    assert _APPROVAL_LOG not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("plan_value", "document_text", "expected"),
+    [
+        ("auto", "## Human Approval Required\n\nrequired\n", "required"),
+        (None, "## Human Approval Required\n<!-- auto or required -->\n**Required**\n", "required"),
+        ("required", "## Human Approval Required\n\nauto\n", "required"),
+        ("auto", "## Status\nrunning\n", "auto"),
+        (None, None, "auto"),
+        ("required", None, "required"),
+        ("Required", None, "required"),
+    ],
+)
+def test_resolve_human_approval(plan_value, document_text, expected) -> None:
+    assert pm.resolve_human_approval(plan_value, document_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("plan_value", "document_text", "origin"),
+    [
+        ("auto", "## Human Approval Required\n\nmaybe\n", "requirements document"),
+        ("sometimes", "## Human Approval Required\n\nauto\n", "plan"),
+        ("sometimes", None, "plan"),
+        ("yes", "# T\n\n## Status\nopen\n", "plan"),
+    ],
+)
+def test_resolve_human_approval_warns_on_an_unrecognised_value_and_reads_it_as_required(
+    capsys, plan_value, document_text, origin
+) -> None:
+    assert pm.resolve_human_approval(plan_value, document_text) == "required"
+    err = capsys.readouterr().err
+    [warning] = [line for line in err.splitlines() if "WARNING" in line]
+    assert "unrecognised human approval value" in warning
+    assert "read as 'required'" in warning
+    assert origin in warning
+
+
+@pytest.mark.parametrize("value", ["required.", "required,", "- required", "Required: yes", "yes", "true"])
+def test_a_document_value_in_another_spelling_is_read_as_required(capsys, value) -> None:
+    document = f"# T\n\n## Human Approval Required\n{value}\n\n## Summary\nx\n"
+
+    assert pm.resolve_human_approval(None, document) == "required"
+    [warning] = [line for line in capsys.readouterr().err.splitlines() if "WARNING" in line]
+    assert f"'{value}'" in warning
+    assert "read as 'required'" in warning
+
+
+@pytest.mark.parametrize(
+    ("section", "expected"),
+    [
+        ("## Human Approval Required\nrequired\n\n", "required"),
+        ("## Human Approval Required\n**required**\n\n", "required"),
+        ("## Human Approval Required\nREQUIRED — a person signs off\n\n", "required"),
+        ("## Human Approval Required\nauto\n\n", "auto"),
+        ("## Human Approval Required\n\n", "auto"),
+        ("", "auto"),
+    ],
+    ids=["required", "bold", "with-prose", "auto", "empty-section", "absent-section"],
+)
+def test_a_recognised_or_missing_document_value_reads_without_a_warning(capsys, section, expected) -> None:
+    document = f"# T\n\n{section}## Summary\nx\n"
+
+    assert pm.resolve_human_approval(None, document) == expected
+    assert "WARNING" not in capsys.readouterr().err
+
+
 def _plan_naming(*texts: str) -> dict:
     return {"tasks": [{"sequence": 1, "goal": texts[0], "inputs": list(texts[1:]), "depends_on": [2]}]}
 
@@ -1344,3 +1638,163 @@ def test_parked_and_ride_along_items_are_covered_by_file_name(tmp_path) -> None:
 def test_no_requirement_or_an_unreadable_one_has_nothing_to_cover(tmp_path, requirement) -> None:
     path = str(tmp_path / "missing.md") if requirement == "MISSING" else requirement
     assert pm.uncovered_bundled_items(_plan_naming("nothing"), path) == []
+
+
+# ---------------------------------------------------------------------------
+# A re-cut of a version gets its own gate (real CLI)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "earlier_open", ["CM-20200101-002-open-rc-9-9-6", None], ids=["names-its-open", "written-before-cuts-were-named"]
+)
+def test_a_recut_over_an_earlier_cuts_approved_gate_gets_a_fresh_gate_the_check_holds_on(
+    tmp_path, earlier_open
+) -> None:
+    sandbox = _coverage_sandbox(tmp_path)
+    project_root = sandbox[1]
+    tasks_root = project_root / "tasks"
+    requirement = _approval_requirement(project_root, "required")
+    # A fresh project numbers the plan's one work task 001, so its open task is 002
+    # and its gate's natural id is the one the earlier cut's gate holds.
+    natural = pm.build_cm_task_ids("v9.9.6", 2, "20200101")["human_approve_id"]
+    earlier = tasks_root / natural
+    earlier.mkdir(parents=True)
+    cut = f"## RC Open Task\n{earlier_open}\n\n" if earlier_open else ""
+    (earlier / "README.md").write_text(
+        f"# Task\n\n## Task ID\n{natural}\n\n## Inputs\n- CODER-20200101-001-uploader-fixes\n\n"
+        f"## Prerequisites\n- CODER-20200101-001-uploader-fixes\n\n{cut}",
+        encoding="utf-8",
+    )
+    (earlier / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    earlier_bytes = {f.name: f.read_bytes() for f in earlier.iterdir()}
+
+    result = _approval_materialize(tmp_path, sandbox, "required", str(requirement))
+
+    assert result.returncode == 0, result.stderr
+    assert f"HUMAN-APPROVE task {natural} belongs to another cut" in result.stderr
+    assert "Skipping existing HUMAN-APPROVE task" not in result.stderr
+    gates, release_prereqs = _approval_gate(project_root)
+    [fresh] = [g for g in gates if g != natural]
+    assert fresh in release_prereqs and natural not in release_prereqs
+    assert {f.name: f.read_bytes() for f in earlier.iterdir()} == earlier_bytes
+    names = _coverage_task_dirs(project_root)
+    [work] = [n for n in names if n.startswith("CODER-")]
+    [open_task] = [n for n in names if n.startswith("CM-") and "-open-rc-" in n]
+    fresh_readme = (tasks_root / fresh / "README.md").read_text(encoding="utf-8")
+    assert work in read_section(fresh_readme, "Inputs")
+    assert read_section(fresh_readme, "RC Open Task").strip() == open_task
+    assert read_section((tasks_root / fresh / "status.md").read_text(encoding="utf-8"), "State").strip() == "WAITING"
+
+    release_state = project_root / "release-state.md"
+    release_state.write_text(
+        "# Release State\n\n## Active RC\nv9.9.6\n\n"
+        f"## RC Opened At\n{open_task[3:7]}-{open_task[7:9]}-{open_task[9:11]}T23:59:00+00:00\n\n"
+        f"## RC Opened By Task\n{open_task}\n",
+        encoding="utf-8",
+    )
+    check = approval_gate.approval_gate_check(str(tasks_root), "v9.9.6", str(release_state))
+    assert check.unmet == [(fresh, "WAITING")]
+    (tasks_root / fresh / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+    check = approval_gate.approval_gate_check(str(tasks_root), "v9.9.6", str(release_state))
+    assert check.gates == [(fresh, "DONE")] and check.unmet == []
+
+
+# ---------------------------------------------------------------------------
+# An interpreter older than the floor is refused before the imports
+# ---------------------------------------------------------------------------
+
+# Runs the materializer as __main__ the way a 3.9 interpreter would meet it:
+# sys.version_info reports 3.9 and datetime has no UTC (added in 3.11), so a
+# version check placed after that import shows up as an ImportError traceback.
+_RUN_AS_OLD_PYTHON = (
+    "import datetime, sys\n"
+    "del datetime.UTC\n"
+    "path = sys.argv[1]\n"
+    "sys.argv = [path, '--dry-run', 'plan.json']\n"
+    "sys.version_info = (3, 9, 25, 'final', 0)\n"
+    "code = compile(open(path, encoding='utf-8').read(), path, 'exec')\n"
+    "exec(code, {'__name__': '__main__', '__file__': path})\n"
+)
+
+
+def test_an_interpreter_older_than_the_floor_is_refused_before_the_imports(tmp_path: pathlib.Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _RUN_AS_OLD_PYTHON, str(_MATERIALIZE_SCRIPT)],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path)}),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "Traceback" not in result.stderr, result.stderr
+    triple = parse_error_contract(result.stderr)
+    assert triple is not None, result.stderr
+    assert triple["error"] == "python_version_guard.too_old", triple
+    assert "is 3.9.25" in triple["message"] and "needs Python 3.12 or newer" in triple["message"], triple
+    assert triple["remedy"].endswith(f"{_MATERIALIZE_SCRIPT} --dry-run plan.json"), triple["remedy"]
+
+
+def test_a_current_interpreter_runs_the_materializer_past_the_check() -> None:
+    result = subprocess.run(
+        [sys.executable, str(_MATERIALIZE_SCRIPT), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("usage: pm_materialize.py"), result.stdout
+
+
+def _symlinked_materializer(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Return the materializer's path through a root whose pm-agent/ is a symlink.
+
+    The root holds no pgai_agent_kanban package of its own, so the script must
+    find the package beside its real location.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "pm-agent").symlink_to(_MATERIALIZE_SCRIPT.parent, target_is_directory=True)
+    return root / "pm-agent" / "pm_materialize.py"
+
+
+def test_a_symlinked_pm_agent_folder_runs_the_materializer_past_the_check(tmp_path: pathlib.Path) -> None:
+    script = _symlinked_materializer(tmp_path)
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path)}),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
+    assert result.stdout.startswith("usage: pm_materialize.py"), result.stdout
+
+
+def test_a_symlinked_pm_agent_folder_still_refuses_an_old_interpreter(tmp_path: pathlib.Path) -> None:
+    script = _symlinked_materializer(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-c", _RUN_AS_OLD_PYTHON, str(script)],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path)}),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "Traceback" not in result.stderr, result.stderr
+    triple = parse_error_contract(result.stderr)
+    assert triple is not None, result.stderr
+    assert triple["error"] == "python_version_guard.too_old", triple
+    assert triple["remedy"].endswith(f"{script} --dry-run plan.json"), triple["remedy"]

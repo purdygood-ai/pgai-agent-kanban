@@ -3,12 +3,16 @@
 # Human-invoked: closes an active release candidate branch.
 #
 # Usage:
-#   cm/release.sh [--project <name>] [--decide-only] [--help]
+#   cm/release.sh [--project <name>] [--decide-only] [--detailed-exit] [--help]
 #   cm/release.sh [--project <name>] --force --reason <text>     (operator only)
 #
 # --project <name>   explicit project name (overrides PGAI_PROJECT_NAME env var)
 # --decide-only      print the ship-policy decision and exit (0 ship, 3 HALT)
 #                     without writing anything (release_decide_only.sh)
+# --detailed-exit    a HALT exits 7 and an approval-gate refusal 9, not 1
+#                     (--decide-only keeps 3 and 1);
+#                     PGAI_CM_DIAGNOSIS=1 refuses every run but --help and
+#                     --decide-only (lib/cm/detailed_exit.sh)
 # --help, -h         print full usage and exit 0 (see _cm_release_help below
 #                     for the full argument/exit-code/configuration reference)
 #
@@ -22,22 +26,20 @@
 #                            live INTENT.md entry
 #
 # Thin driver: argument parsing plus an ordered composition of the CM
-# release lib stages under team/scripts/lib/cm/ (release_preflight.sh,
+# release lib stages under team/scripts/lib/cm/, sourced and called below in
+# this order: release_preflight.sh, release_approval_gate.sh,
 # release_known_issue.sh, release_operator_override.sh,
-# release_ship_posture.sh, release_ship_policy.sh, release_squash.sh, release_notes.sh,
-# release_campaign_spend.sh, release_finalize.sh — sourced and called below
-# in that order; release_decide_only.sh, the --decide-only stage, is sourced
-# last and ends a decide-only run at the ship-policy decision;
-# release_origin_summary.sh, the closing-summary formatter
-# release_finalize.sh calls, is sourced just ahead of it; release_notes.sh
-# sources its own VERSION-file stage, release_version_file.sh, and
-# release_finalize.sh its own Fixed-In stage, release_fixed_in.sh, and
-# archive stage, release_archive.sh). Each
-# stage documents its own steps, HALT triggers, and globals in its own
-# file header. The pre-tag/post-tag hook steps stay defined below
-# (_cm_run_pre_tag_hook_step / _cm_run_post_tag_hook_step) and are
-# threaded into release_finalize.sh by name — see that file's "Why two
-# callbacks" for why.
+# release_ship_posture.sh, release_ship_policy.sh, release_squash.sh,
+# release_notes.sh, release_campaign_spend.sh, release_finalize.sh.
+# release_decide_only.sh, the --decide-only stage, is sourced last and ends
+# a decide-only run at the ship-policy decision; release_origin_summary.sh
+# and release_integration_level.sh, which release_close.sh calls, are
+# sourced just ahead of it. release_notes.sh sources release_version_file.sh,
+# and release_finalize.sh sources release_close.sh, which sources the
+# Fixed-In and archive stages. Each stage documents its own steps, HALT
+# triggers and globals in its file header. The pre-tag/post-tag hook steps
+# stay defined below and are threaded into release_finalize.sh by name --
+# see that file's "Why two callbacks".
 #
 # Reads the Active RC from the project-scoped release-state.md at
 # $KANBAN_ROOT/projects/<name>/release-state.md. Works regardless of which
@@ -45,7 +47,7 @@
 #
 # Verify before destroy: every gate that can veto the release runs BEFORE
 # any destructive step (RC branch deletion, release-state.md rewrite),
-# which run only after release_finalize.sh's "verification complete"
+# which run only after release_close.sh's "verification complete"
 # narration — see cm_release_cleanup_on_exit (release_preflight.sh) for the
 # rollback this buys on an earlier failure. HALT triggers create the
 # project-scoped $KANBAN_ROOT/projects/<name>/HALT (never the global HALT)
@@ -68,7 +70,9 @@
 #           <tag>). Under push_to_remote = false cm/finalize-release.sh
 #           contacts no remote either; it pushes only once the flag is true.
 # A push the release itself made and the remote refused is push lag
-# (release_resolve.sh); the push-lag check retries it.
+# (release_resolve.sh). The push-lag check retries it only for an explicit
+# push_to_remote = true; otherwise (an absent key included) the release says
+# nothing retries it and names scripts/cm/push-watchdog.sh to run by hand.
 
 # --- Argument parsing ---
 # Done before strict mode so error messages are clean.
@@ -101,11 +105,17 @@ OVERWATCH_LANE_B_ARG="false"
 # run then stops after the ship-policy decision (release_decide_only.sh).
 DECIDE_ONLY_ARG="false"
 
+# --- Detailed exit state ---
+# _CM_DETAILED_EXIT is set by the --detailed-exit case branch below; cm_halt
+# then exits 7 and the approval-gate refusal 9 instead of 1.
+_CM_DETAILED_EXIT="false"
+
 _cm_release_usage() {
-  echo "Usage: $(basename "$0") [--project <name>] [--decide-only] [--help]" >&2
+  echo "Usage: $(basename "$0") [--project <name>] [--decide-only] [--detailed-exit] [--help]" >&2
   echo "" >&2
   echo "  --project <name>  project name (required when PGAI_PROJECT_NAME not set)" >&2
-  echo "  --decide-only     print the ship-policy decision and exit; writes nothing" >&2
+  echo "  --decide-only     print the ship-policy decision and exit; writes nothing but a trigger-8 window" >&2
+  echo "  --detailed-exit   a HALT exits 7, the approval-gate refusal 9, instead of 1" >&2
   echo "  --help, -h        print full usage and exit 0" >&2
   echo "" >&2
   echo "Operator-only options:" >&2
@@ -117,7 +127,7 @@ _cm_release_usage() {
 
 _cm_release_help() {
   cat <<HELPTEXT
-Usage: $(basename "$0") [--project <name>] [--decide-only] [--help]
+Usage: $(basename "$0") [--project <name>] [--decide-only] [--detailed-exit] [--help]
 
 Close an active release candidate: squash-merge to main, tag, and ship.
 
@@ -131,7 +141,9 @@ Arguments:
                     full run would reach, and stop. Writes nothing: no
                     fetch, push or checkout, no commit, branch or tag, no
                     HALT file, no release-state.md change, no bug filed and
-                    no release-notes stamp. Runs under an agent wake
+                    no release-notes stamp. The one exception: a trigger-8
+                    HALT records its window of three releases, as a full
+                    run does, so unhalt.sh acknowledges it. Runs under an agent wake
                     (PGAI_AGENT_WAKE_ACTIVE=1). Cannot be combined with
                     --force or --reason. Narration goes to stderr; stdout
                     carries one line:
@@ -144,6 +156,12 @@ Arguments:
                     4 for both). On HALT the line is
                     followed by the would-be HALT's error:, message: and
                     remedy: lines; error: is the HALT error key.
+  --detailed-exit   a HALT exits 7 instead of 1, after writing what a HALT
+                    writes (HALT file, release-state.md HALT Event, operator
+                    inbox entry), and the approval-gate refusal exits 9.
+                    Every other status keeps its meaning, and with
+                    --decide-only a HALT decision still exits 3. For a
+                    scripted caller; agents do not pass it.
   --help, -h        print this message and exit 0
 
 Operator-only options:
@@ -183,33 +201,45 @@ Exit codes:
      BLOCKED or WONT-DO again, or DONE with no report, the release ships
      NON-FUNCTIONAL with "Verification did not run" under the notes'
      ## Known Issues and an operator inbox entry
-  1  HALT condition, pre-condition error, or git failure
+  1  HALT condition, pre-condition error, git failure, or an RC whose
+     approval gate (its HUMAN-APPROVE task) is not DONE
      (a \$KANBAN_ROOT/projects/<name>/HALT file is created on HALT
      conditions — project-scoped; the global \$KANBAN_ROOT/HALT is never
      written by this script); with --decide-only, a pre-condition error
      that kept the decision from being reached (nothing on stdout).
-     The integrity stops (triggers 4, 10 and 11, the pre-tag hook and the
-     pre-tag VERSION gate) also write one operator inbox entry carrying the
-     stop's error key, reason and remedy; a pre-tag hook that exits
-     non-zero and the VERSION gate write no HALT file
-  3  --decide-only: the decision is HALT (nothing is written)
+     Every HALT, the pre-tag hook failure and the pre-tag VERSION gate
+     also write one operator inbox entry carrying the stop's error key,
+     reason and remedy; a pre-tag hook that exits non-zero and the
+     VERSION gate write no HALT file. With --detailed-exit a HALT exits 7
+     instead; under PGAI_CM_DIAGNOSIS=1 a run that is not --help or
+     --decide-only is refused with 1 before anything is read or written
+  3  --decide-only: the decision is HALT (nothing is written but a
+     trigger-8 HALT's window record), with or without --detailed-exit
   5  Not shipped: the squash into main conflicted (trigger 5). The squash
      was backed out, the RC cancelled and its cargo returned for rebundling
      through the resolution stage's CANCEL-AND-REBUNDLE drill (its open
      tasks, this release task included, are closed WONT-DO), and one
      operator inbox entry names every conflicting path. No HALT is written.
      When the resolution matrix does not allow the cancel (an approval
-     gate, the retry ceiling), the trigger 5 HALT is written instead (status 1)
+     gate, the retry ceiling), the trigger 5 HALT is written instead (status
+     1, 7 with --detailed-exit)
   6  Not shipped: the release tag is already on the remote (trigger 7).
      One operator inbox entry names the tag; no HALT is written and
      nothing changes locally (main returns to its pre-release commit, no
      tag is cut, the RC branch and release-state.md are untouched)
+  7  --detailed-exit only: a HALT condition. The HALT file, the
+     release-state.md HALT Event and the operator inbox entry are written
+     as for status 1
+  9  --detailed-exit only: the RC's approval gate is not DONE. Refused
+     before the squash; nothing is written but the refusal-ledger record
 
 A push the remote refuses after the tag is cut (trigger 6: the RC-branch
 delete or the main and tag push) is push lag, not a failure: the release
-exits 0, appends a '## Push Lag Event' to release-state.md, and the
-push-lag check (scripts/cm/push-watchdog.sh) pushes main and the tag, and
-deletes the RC branch the event names, once the remote accepts.
+exits 0 and appends a '## Push Lag Event' to release-state.md. With
+push_to_remote = true the scheduled push-lag check pushes main and the tag
+once the remote accepts; for any other value (an absent key included) it
+does not, and the release says so. scripts/cm/push-watchdog.sh pushes
+both, and deletes the RC branch the event names, when the operator runs it.
 
 Example:
   scripts/cm/release.sh --project my-project
@@ -218,10 +248,16 @@ Example:
 Configuration:
   PGAI_PROJECT_NAME              fallback project name (when --project flag not used)
   REPO_ROOT                      override path to the repository root
+  PGAI_CM_DIAGNOSIS              set to 1 in a diagnosis session: every run but
+                                 --help and --decide-only is refused (exit 1)
+                                 before anything is read or written; the wake's
+                                 run is in the task's logs/release.log
+                                 (\$KANBAN_ROOT/projects/<name>/tasks/
+                                 \$PGAI_TASK_ID/logs/release.log)
   CM_SQUASH_STRICT_POLLUTION_GUARD
                                  set to 'true' to HALT on squash pollution detection
-  [release] ship_posture         matrix|always, in project.cfg or kanban.cfg
-                                 (default always). Under always, ship-policy
+  [release] ship_posture         matrix|always, in project.cfg or kanban.cfg;
+                                 the one posture key. Under always, ship-policy
                                  triggers 2 and 3 ship with release-notes Status
                                  NON-FUNCTIONAL instead of halting, and trigger 8
                                  files a bug naming the pattern and ships; each
@@ -230,10 +266,9 @@ Configuration:
                                  under ship_posture=always (would have halted:
                                  trigger N — <error key>)' under the release
                                  notes' '## Known Issues'. Every other HALT is
-                                 unchanged.
-                                 A push_to_remote = true lane also needs
-                                 [release] ship_posture_confirm_remote = true,
-                                 else it resolves to matrix. Set
+                                 unchanged. Absent or unrecognized resolves to
+                                 matrix, with one warning line and one operator
+                                 inbox entry for the project. Set
                                  ship_posture = matrix to halt on every HALT row.
 HELPTEXT
 }
@@ -276,6 +311,10 @@ while [[ $# -gt 0 ]]; do
       DECIDE_ONLY_ARG="true"
       shift
       ;;
+    --detailed-exit)
+      _CM_DETAILED_EXIT="true"
+      shift
+      ;;
     --*)
       echo "ERROR: unknown flag: $1" >&2
       echo "" >&2
@@ -299,7 +338,10 @@ done
 # reference to PGAI_AGENT_KANBAN_ROOT_PATH, which is the Lane B admission
 # check further down (_cm_release_lane_b_intent_verified's first argument).
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
+# without the root it names no release can ship against the intended install.
+# CENSUS-ANCHOR: release-env-bootstrap-01
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Operator force-override refusals ---
 # Both refusals below must run before ANY project/repo state is touched
@@ -323,6 +365,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh
 # before project/config resolution has run.
 # shellcheck source=../lib/pp_run_ops.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
+# --detailed-exit's HALT status and the diagnosis-session refusal below.
+# shellcheck source=../lib/cm/detailed_exit.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/detailed_exit.sh"
 
 # Helper: independently verify that *reason* is the verbatim declaration
 # text of a LIVE entry in <kanban_root>/projects/<project>/INTENT.md, read
@@ -376,6 +421,18 @@ if [[ "$DECIDE_ONLY_ARG" == "true" && ( "$FORCE_ARG" == "true" || -n "$FORCE_REA
   # BLOCK-WORTHY: an argument-validation refusal -- an override flag would
   # make the decider report something other than the unforced decision.
   # CENSUS-ANCHOR: release-decide-only-override-refused-01
+  exit 1
+fi
+
+# A diagnosis session (PGAI_CM_DIAGNOSIS=1) looks into a release the wake
+# already ran, so a full run is refused before any project or repository
+# state is read; --decide-only writes nothing and still runs.
+if cm_diagnosis_session_active && [[ "$DECIDE_ONLY_ARG" != "true" ]]; then
+  cm_diagnosis_session_refusal "$(basename "$0")" "cm-release.diagnosis-session-refused" \
+    "$(basename "$0") --help and $(basename "$0") --decide-only" "${PROJECT_ARG:-${PGAI_PROJECT_NAME:-}}"
+  # BLOCK-WORTHY: an approval-by-design invariant -- a diagnosis session
+  # reads the run it looks into and must not make a second one over it.
+  # CENSUS-ANCHOR: release-diagnosis-refused-01
   exit 1
 fi
 
@@ -451,10 +508,6 @@ if [[ "$FORCE_ARG" == "true" ]]; then
   fi
 fi
 
-# env_bootstrap.sh already sourced above (before the operator force-override
-# refusals), so PGAI_AGENT_KANBAN_ROOT_PATH is already resolved and exported
-# by this point — nothing further to do here.
-
 # --- Source optional config files (BEFORE strict mode) — bashrc/env may ---
 # --- have unset vars or non-zero returns that would trip strict mode.  ---
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
@@ -501,7 +554,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
 
 # HALT-AFTER scope-root resolution + `python3 -m halt_after` invocation --
 # shared with the wake loop (team/scripts/lib/wake_project.sh) so CM's
-# ship-time spend of a version-pinned sentinel (release_finalize.sh, Step
+# ship-time spend of a version-pinned sentinel (release_close.sh, Step
 # 12c) uses the exact same evaluator, not a second implementation.
 # shellcheck source=lib/halt_after_invoke.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/halt_after_invoke.sh"
@@ -515,6 +568,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/error_contract.sh
 # (see each file's own header for its public API and step-by-step doc).
 # shellcheck source=lib/cm/release_preflight.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_preflight.sh"
+# shellcheck source=lib/cm/release_approval_gate.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_approval_gate.sh"
 # shellcheck source=lib/cm/release_known_issue.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_known_issue.sh"
 # shellcheck source=lib/cm/release_operator_override.sh
@@ -533,6 +588,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_campai
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_halt_after_spend.sh"
 # shellcheck source=lib/cm/release_origin_summary.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_origin_summary.sh"
+# shellcheck source=lib/cm/release_integration_level.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_integration_level.sh"
 # shellcheck source=lib/cm/release_finalize.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_finalize.sh"
 # shellcheck source=lib/cm/release_decide_only.sh
@@ -561,18 +618,32 @@ git_step() {
   fi
 }
 
+# Route SIGINT, SIGTERM and SIGHUP through exit with the shell's 128+N status
+# (130, 143, 129), so the EXIT trap (cm_release_cleanup_on_exit) sees a
+# non-zero status and rolls local main back. With no trap for a signal, bash
+# runs the EXIT trap with $? still 0, and a stop between the squash and the
+# tag would leave an untagged release on main.
+_cm_release_route_stop_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+_cm_release_route_stop_signals
+
 # --- Preflight: project/config resolution, RC discovery/validation, checkout ---
 # Runs the original Steps 1 through 4a (see release_preflight.sh for the
 # full step-by-step doc). Sets PROJECT_NAME, MAIN_BRANCH, REPO_ROOT,
 # _CM_PROJECT_ROOT, PROJECT_HOOKS_DIR, PROJECT_HALT_FILE, _CM_PUSH_TO_REMOTE,
 # RELEASE_STATE, RC_BRANCH, ACTIVE_RC, STATE_ACTIVE_RC for the rest of this
-# script, and registers the script's one EXIT trap.
+# script, and registers the script's one EXIT trap. Then the approval gate
+# (release_approval_gate.sh): an RC whose gate is not DONE is refused here.
 # A --decide-only run enters decide-only mode first (release_decide_only.sh):
 # narration moves to stderr and the stages below write nothing.
 if [[ "$DECIDE_ONLY_ARG" == "true" ]]; then
   cm_release_decide_only_begin
 fi
 cm_release_preflight
+cm_release_approval_gate_check
 
 # --- Step 4b: Pre-squash hook (if configured); HALT on failure. ---
 # Kept inline in release.sh (not moved to release_ship_policy.sh, unlike
@@ -662,7 +733,7 @@ _cm_run_pre_tag_hook_step() {
   # Failure here blocks the release (tag has NOT yet been created).
   # Resolution, visibility printing, and required-flag enforcement are handled by
   # cm_resolve_and_enforce_hook (see team/scripts/lib/cm_release_hooks.sh).
-  echo "[Step 12c] Running pre-tag hook (if present)..."
+  echo "[Step 12d] Running pre-tag hook (if present)..."
   CM_RESOLVED_HOOK_PATH=""
   # BLOCK-WORTHY: a pre-tag hook that cannot run is an integrity invariant;
   # the HALT also writes the operator inbox (--inbox).
@@ -696,11 +767,21 @@ _cm_run_post_tag_hook_step() {
   # block the release; the tag already exists locally and will be pushed at Step 14.
   # Resolution, visibility printing, and required-flag enforcement are handled by
   # cm_resolve_and_enforce_hook (see team/scripts/lib/cm_release_hooks.sh).
+  # Called twice: by cm_release_finalize with "resolve" BEFORE the tag is cut, so
+  # a required post-tag hook that cannot resolve HALTs while no tag exists and
+  # main is rolled back; then by cm_release_close with no argument after the
+  # cut, to run the hook resolved here.
+  if [[ "${1:-}" == "resolve" ]]; then
+    echo "[Step 13b] Resolving post-tag hook before the tag is cut..."
+    CM_RESOLVED_HOOK_PATH=""
+    cm_resolve_and_enforce_hook "$PROJECT_NAME" "post-tag" "$PROJECT_HOOKS_DIR" "$REPO_ROOT" "$RC_BRANCH" || {
+      echo "[cm-release] WARNING: post-tag in-repo hook exists but is not executable — skipping (post-tag does not block release)" >&2
+    }
+    _CM_POST_TAG_HOOK_PATH="$CM_RESOLVED_HOOK_PATH"
+    return 0
+  fi
   echo "[Step 13b] Running post-tag hook (if present)..."
-  CM_RESOLVED_HOOK_PATH=""
-  cm_resolve_and_enforce_hook "$PROJECT_NAME" "post-tag" "$PROJECT_HOOKS_DIR" "$REPO_ROOT" "$RC_BRANCH" || {
-    echo "[cm-release] WARNING: post-tag in-repo hook exists but is not executable — skipping (post-tag does not block release)" >&2
-  }
+  CM_RESOLVED_HOOK_PATH="${_CM_POST_TAG_HOOK_PATH:-}"
   if [[ -n "$CM_RESOLVED_HOOK_PATH" ]]; then
     _run_release_hook "cm-release-post-tag" "$CM_RESOLVED_HOOK_PATH" --no-block
   fi
@@ -714,5 +795,6 @@ _cm_run_post_tag_hook_step() {
 # --- Finalize (Steps 12b-16c + summary): tag, RC teardown, release-state.md, ---
 # --- promotion, auto-push, metrics, cleanup, Fixed-In stamp, then the       ---
 # --- archive (16c, quality class: never blocks the release). See           ---
-# --- release_finalize.sh (callbacks above keep hook calls in this file).    ---
+# --- release_finalize.sh and release_close.sh (callbacks above keep hook  ---
+# --- calls in this file).                                                  ---
 cm_release_finalize "_cm_run_pre_tag_hook_step" "_cm_run_post_tag_hook_step"

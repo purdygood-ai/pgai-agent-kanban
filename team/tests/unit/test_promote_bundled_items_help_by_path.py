@@ -2,7 +2,7 @@
 test_promote_bundled_items_help_by_path.py
 ==========================================
 team/scripts/cm/promote_bundled_items.py is run by file path -- by
-lib/cm/release_finalize.sh, by cm/finalize.sh's ``--doc-mode`` step, and by
+lib/cm/release_close.sh, by cm/finalize.sh's ``--doc-mode`` step, and by
 the doc-truth lint's ``--help`` probe -- so it must locate its own
 ``pgai_agent_kanban`` package without the caller putting it on PYTHONPATH.
 

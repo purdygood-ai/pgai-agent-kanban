@@ -39,7 +39,7 @@ repository root):
   traversal          def of ``_has_traversal``            team/pgai_agent_kanban/api/validation.py
   version-parse      def of ``_parse_version``            team/pgai_agent_kanban/lib/semver.py
   iso-parse          def of ``_parse_iso``                team/pgai_agent_kanban/lib/timeutil.py
-  read-section       def of ``read_section``              team/pgai_agent_kanban/task_status.py
+  read-section       def of ``read_section``              team/pgai_agent_kanban/lib/md_sections.py
   ini-instantiation  a ``configparser.*Parser(...)`` call team/pgai_agent_kanban/lib/ini.py
   state-regex        a regex matching a ``## State``      team/pgai_agent_kanban/task_status.py
                      heading
@@ -188,7 +188,7 @@ DENY_NAMES: tuple[DenyName, ...] = (
     DenyName("traversal", "_has_traversal", "team/pgai_agent_kanban/api/validation.py"),
     DenyName("version-parse", "_parse_version", "team/pgai_agent_kanban/lib/semver.py"),
     DenyName("iso-parse", "_parse_iso", "team/pgai_agent_kanban/lib/timeutil.py"),
-    DenyName("read-section", "read_section", "team/pgai_agent_kanban/task_status.py"),
+    DenyName("read-section", "read_section", "team/pgai_agent_kanban/lib/md_sections.py"),
 )
 INI_FAMILY = "ini-instantiation"
 INI_OWNER = "team/pgai_agent_kanban/lib/ini.py"

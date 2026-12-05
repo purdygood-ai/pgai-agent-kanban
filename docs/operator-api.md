@@ -12,7 +12,8 @@
 > graduates to general availability. The scripts the API fronts are
 > stable and unaffected by that refinement.
 
-A localhost-only HTTP interface to the operator command surface. The primary
+An HTTP interface to the operator command surface, bound to loopback by
+default ([Section 3](#3-access-model)). The primary
 consumer is the sibling pgai-agent-kanban-ui project (a browser dashboard).
 The secondary consumer is `curl` — anything you can do at a shell prompt
 against the operator scripts, you can do through the API.
@@ -25,6 +26,9 @@ to future releases.
 
 The interactive OpenAPI/Swagger UI is served at `/docs` on the running
 service. This page is the operator overview; `/docs` is the request-builder.
+`/docs` and `/redoc` load their script from a public CDN
+([Section 3](#3-access-model)).
+
 
 ---
 
@@ -66,22 +70,34 @@ HTTP status is derived from `exit_code` and, on a non-zero exit, from the
 kind of refusal (`adapter.http_status_for`, first match wins):
 
 - `200 OK` when `exit_code == 0`.
+- `500 Internal Server Error` for an I/O failure: the ops layer's `IoError`,
+  or a key that names something unreadable, a failed write, move or git
+  step, or an unavailable dependency (`unwind_rc.state_unreadable`,
+  `archive.run_failed`).
 - `422 Unprocessable Entity` when required parameters are missing or
   invalid, and when the refusal's error key names an invalid, malformed,
-  required or conflicting-options value (`defer.until_malformed`,
-  `archive.invalid_count`).
+  required or conflicting-options value, or the wrong kind of target
+  (`defer.until_malformed`, `archive.invalid_count`, `wontdo.not_a_task`).
 - `404 Not Found` when the key names something not found or missing
   (`project_resolve.not_found`, `show_queues.project_directory_missing`),
   or the operation raised the ops layer's `NotFound`.
 - `409 Conflict` when the key names an ambiguous or conflicting state
   (`project_resolve.ambiguous`), or the operation raised the ops layer's
   `Refused` or `Ambiguous` (`remove_project.active_rc`, a `delete` of a
-  non-terminal item).
+  non-terminal item); and for every other refusal by design that carries
+  its own key: a CM verb's typed refusal, plain-text ones included
+  (`unwind_rc.refused`, `cancel_rc.refused`, `ship_rc.active_rc_mismatch`),
+  a dual-channel block whose key names no kind above
+  (`archive.restore_not_archived`), and an intake deposit whose target
+  file already exists.
 - `504 Gateway Timeout` when a shelled-out script outlives the server's
   `[api] shell_out_timeout_seconds` (`shell_out.timeout`).
-- `500 Internal Server Error` for any other non-zero exit — a key that names
-  none of the kinds above, such as a `<verb>.refused` fallback key over a
-  CM verb's plain-text refusal (`unwind_rc.refused`, `cancel_rc.refused`).
+- `500 Internal Server Error` for any other non-zero exit: a plain-text
+  failure with no typed refusal behind it, reported under the route's
+  `<verb>.refused` fallback key.
+
+A non-zero result that carries a refusal key and is not an I/O failure is
+never `500`.
 
 The envelope is raw and honest. If a script prints a warning to stderr and
 exits `0`, the envelope shows the warning in `stderr` and returns HTTP 200.
@@ -119,10 +135,12 @@ for the full contract and worked examples.
 
 ### Non-goals
 
-- **No authentication, no TLS.** Access rests on loopback trust in three
-  layers — the loopback bind, the `Host` allow-list, and JSON-only mutations
-  — described in [Section 3](#3-access-model). Auth and TLS are documented
-  in [Section 8](#8-future-work) as deferred.
+- **No authentication, no TLS.** With the default configuration access
+  rests on loopback trust in three layers — the loopback bind, the `Host`
+  allow-list, and JSON-only mutations — described in
+  [Section 3](#3-access-model); `[api] localhost_only = false` removes the
+  first two. Auth and TLS are documented in [Section 8](#8-future-work) as
+  deferred.
 - **No scheduler of its own.** Cron remains the sole scheduler. The API
   manages inputs, reads state, and fires the same one-off wake the CLI's
   `wake-now` verb fires (`POST /operations/wake-now`) — exactly what an
@@ -140,7 +158,9 @@ for the full contract and worked examples.
 
 ### The wrapper script
 
-`scripts/api-server.sh` manages the API process. It backgrounds a `uvicorn`
+The installer does not start the API: it runs only when an operator starts
+it, and nothing in cron starts it. `scripts/api-server.sh` manages the API
+process. It backgrounds a `uvicorn`
 worker, writes a pidfile under the kanban root and a log under the framework
 temp root, and handles stale pidfile cleanup on `status`.
 
@@ -154,9 +174,9 @@ Subcommands:
 
 | Subcommand | Effect |
 |---|---|
-| `start`  | Start the API in the background. No-op with a message when already running. |
-| `stop`   | Verify that the target — the pidfile's pid, or the untracked process holding the API port — is the API server by its command line, then send `SIGTERM` to its process group, remove the pidfile, and wait for the port to be released. A target that is not the API server is refused dual-channel with exit 1 (`api-server.stop.target_not_api_server`) and nothing is signalled. No-op when not running. |
-| `status` | Print `running (pid N)` or `not running`, or name an untracked process holding the API port. A pidfile whose pid is dead, or alive but reused by a process that is not the API server, reads as not running. Cleans up stale pidfiles once the port is also free. |
+| `start`  | Start the API in the background, with this kanban root on its command line (`--kanban-root`). No-op with a message when already running. |
+| `stop`   | Verify that the target — the pidfile's pid, or the untracked process holding the API port — is the API server by its command line, then send `SIGTERM` to its process group, remove the pidfile, and wait for the port to be released. A target that is not the API server is refused dual-channel with exit 1 (`api-server.stop.target_not_api_server`) and nothing is signalled. An untracked server is stopped only when its command line names this kanban root; another install's server, or one with no root on its command line, is refused with exit 1 (`api-server.stop.other_install_server`) and left running. No-op when not running. |
+| `status` | Print `running (pid N)` or `not running`, or name an untracked process holding the API port. Another install's server on the port is named with its kanban root and the `[api] port` setting, exit 1. A pidfile whose pid is dead, or alive but reused by a process that is not the API server, reads as not running. Cleans up stale pidfiles once the port is also free. |
 
 Flags:
 
@@ -182,32 +202,47 @@ tree.
 
 ### Configuration keys
 
-The `[api]` section of `kanban.cfg` controls the bind host and port:
+The `[api]` section of `kanban.cfg` controls the bind address, the port,
+and who may call the API:
 
 ```ini
 [api]
 host = 127.0.0.1
+localhost_only = true
+allowed_origins = localhost
 port = 8300
 ```
 
 | Key | Default | Effect |
 |---|---|---|
-| `host` | `127.0.0.1` | Address `uvicorn` binds to. Must be a loopback address (see [Section 3](#3-access-model)). |
+| `host` | `127.0.0.1` | Address `uvicorn` binds to. Must be a loopback address while `localhost_only` is true (see [Section 3](#3-access-model)). |
+| `localhost_only` | `true` | `true`: bind loopback only and answer only a loopback `Host`. `false`: bind every interface (or a non-loopback `host`) and warn at start that the API has no authentication. Accepted values and what each exposes: [Section 3](#3-access-model). |
+| `allowed_origins` | `localhost` | Browser origins allowed to call the API cross-origin: `localhost` (any localhost or 127.0.0.1 origin, any port), `none`, or a list of exact origins. See [Section 3](#3-access-model). |
 | `port` | `8300` | TCP port the server listens on, unless `PGAI_API_PORT` overrides it (see the environment table above). |
 
-When `kanban.cfg` is absent or the `[api]` section is missing, both keys fall
-back to their defaults. This makes the service startable with no configuration
+Every key is read at server start; apply a change with
+`scripts/api-server.sh stop`, then `start`. When `kanban.cfg` is absent or
+the `[api]` section is missing, every key falls back to its default. This makes the service startable with no configuration
 file at all — useful for local testing.
 
 ### Verifying the server is up
 
-`GET /health` is the liveness endpoint. It also reports the installed
-kanban version.
+`GET /health` is the liveness endpoint. It also reports the kanban version
+installed on disk and the version the server process started with.
 
 ```bash
 curl -sS http://127.0.0.1:8300/health
-# {"service":"pgai-agent-kanban-api","kanban_root":"/home/<user>/pgai_agent_kanban","version":"v1.2.0"}
+# {"service":"pgai-agent-kanban-api","kanban_root":"/home/<user>/pgai_agent_kanban","version":"v1.2.0","installed":"v1.2.0","running":"v1.2.0","warnings":[]}
 ```
+
+| Field | Value |
+|---|---|
+| `service` | Always `pgai-agent-kanban-api`. |
+| `kanban_root` | The kanban root the server reads. |
+| `version` | The installed version; the same value as `installed`. |
+| `installed` | The installed version, read from `<kanban_root>/VERSION` on each request; `unknown` when that file is absent or unreadable. |
+| `running` | The version on disk when the server process started, read once. A server that outlived an upgrade keeps reporting its start-up version here, so `running` differing from `installed` shows the server is older than the install. |
+| `warnings` | One entry per unknown query parameter; `[]` on a clean call. |
 
 The interactive Swagger UI is at `http://127.0.0.1:8300/docs`.
 
@@ -252,22 +287,61 @@ paths, user, and environment lines match your install first.
 
 ## 3. Access model
 
-### Loopback-only by design
+### How the API is exposed
 
-The server binds to `127.0.0.1` (or another address in `127.0.0.0/8`, or
-`::1`) and refuses to bind anywhere else. On startup the process checks the
-configured host; if it does not resolve to a loopback address, the server
-exits non-zero with:
+- **The installer does not start the API.** `install.sh` and `upgrade.sh`
+  install it; it runs only after `scripts/api-server.sh start` and stops
+  with `stop`. It is not a cron citizen.
+- **It has no authentication and no TLS.** Any request that reaches the
+  server and passes the checks below can read the kanban and change its
+  state: halt projects, delete tasks, deposit intake files, unwind an
+  in-flight RC. The endpoints are the operator command surface, in full.
+- **Two `kanban.cfg [api]` keys decide who can reach it.** Both are read at
+  server start; apply a change with `scripts/api-server.sh stop`, then
+  `start`. `kanban.cfg_example` carries both with their defaults.
+
+| Key | Default | Accepted | What each setting exposes |
+|---|---|---|---|
+| `localhost_only` | `true` | `true` \| `false` (also `yes`/`no`, `on`/`off`, `1`/`0`, any case). Any other value reads as `true`, with a warning on stderr. | `true`: the server binds `host`, which must be a loopback address, and answers only requests whose `Host` header names a loopback host. Only processes on this machine reach it. `false`: the server binds every interface (`0.0.0.0`), or `host` when that names a non-loopback address, accepts any `Host` header, and prints one warning at start that the API has no authentication. Anyone who can reach the port can read the kanban and change its state. |
+| `allowed_origins` | `localhost` | `localhost`, `none`, or a list of exact origins (`scheme://host[:port]`) separated by commas or spaces; the word `localhost` may be one of them. An entry that is not an `http(s)` origin is ignored, with a warning on stderr. | `localhost`: a page served from any `http(s)://localhost` or `http(s)://127.0.0.1` origin, on any port, can call the API cross-origin, the state-changing routes included. A list: only the origins listed (and localhost pages, when the list holds `localhost`). `none`: cross-origin access is off; no response carries an `Access-Control-Allow-Origin` header, so no page from another origin can call a state-changing route. |
+
+**With the defaults, any page served from a localhost port can call the
+API.** A local development server, a notebook, another tool's web UI — any
+page the operator's browser loads from `localhost` or `127.0.0.1` — can send
+requests to every route, `POST /operations/*` included. To narrow that, set
+`allowed_origins` to the exact origin of the browser client you use (for
+example `allowed_origins = http://localhost:3000`), or to `none` when no
+browser client calls the API. `curl` and other non-browser clients are not
+affected by `allowed_origins`.
+
+**`/docs` and `/redoc` load script from a public CDN.** The interactive
+Swagger UI at `/docs` and the ReDoc page at `/redoc` are FastAPI's default
+pages, and they are always on. The HTML the server returns loads their
+JavaScript and stylesheets from a public CDN (`cdn.jsdelivr.net` under
+FastAPI's defaults), so the browser fetches third-party script into a page
+on the API's own origin, and the pages render only with internet access.
+The contract itself needs neither: `/openapi.json` is served by the API, and
+the published ICD is `docs/api/icd.json` ([Section 9](#9-icd--the-published-api-contract)).
+
+### The loopback bind (default)
+
+With `localhost_only = true` the server binds `host` (default `127.0.0.1`;
+any address in `127.0.0.0/8`, or `::1`, is accepted) and refuses to bind
+anywhere else. On startup the process checks the configured host; if it
+does not resolve to a loopback address, the server exits non-zero with:
 
 ```
 ERROR: Refusing to start — configured host '<host>' is not a loopback
-address. The pgai-agent-kanban API must bind to 127.0.0.1 (or another
-loopback address). Access from remote hosts is by SSH tunnel or SOCKS proxy.
+address.  The pgai-agent-kanban API must bind to 127.0.0.1 (or another
+loopback address) while [api] localhost_only is true.  Access from remote
+hosts is by SSH tunnel or SOCKS proxy, or set localhost_only = false in
+kanban.cfg [api] to bind this address.
 ```
 
-There is no configuration knob to disable this guard. Direct external
-exposure is refused by design — see [Why direct binding is refused](#why-direct-external-binding-is-refused)
-below.
+The SSH routes below are the recommended way to reach the API from
+elsewhere: they keep the default bind and every check in this section.
+Binding beyond loopback is described in
+[Binding beyond loopback](#binding-beyond-loopback-localhost_only--false).
 
 ### Reaching the API from a remote machine
 
@@ -311,21 +385,27 @@ curl --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:8300/health
 The browser UI project will consume the API the same way — through a
 tunnel or a SOCKS proxy from the operator's workstation.
 
-### CORS — browser access from loopback origins
+### CORS — browser access, set by `allowed_origins`
 
-Browser pages served from any loopback origin may call the API. "Loopback
-origin" means an `http` or `https` URL whose host is `127.0.0.1` or
-`localhost`, on any port — for example `http://127.0.0.1:8000` or
-`http://localhost:3000`.
+`allowed_origins` names the browser origins whose pages may call the API
+cross-origin. Methods are `GET` and `POST`, every request header is
+allowed, and credentials are never allowed.
 
-Non-loopback origins receive no `Access-Control-Allow-Origin` header and are
-blocked by the browser. `allow_origins=["*"]` (open wildcard) is intentionally
-not used: the mutation endpoints (`POST /operations/*`) would otherwise be
-driveable by any web page an operator's browser visits — the loopback story
-must hold at the CORS layer exactly as it holds at the bind layer.
+- **`localhost` (the default).** Any `http` or `https` origin whose host is
+  `127.0.0.1` or `localhost`, on any port — for example
+  `http://127.0.0.1:8000` or `http://localhost:3000`. It is matched by a
+  regex rather than a list because the UI's serving port is operator-chosen.
+- **A list.** Each entry is matched exactly, without a trailing slash;
+  `localhost` in the list adds the loopback regex beside them.
+- **`none`.** The CORS layer is not installed: no response carries an
+  `Access-Control-Allow-Origin` header, so a browser lets no page from
+  another origin read a response or send a JSON `POST`.
 
-The regex form is required (not a static list) because the UI's serving port
-is operator-chosen and may vary between installs.
+An origin the key does not allow receives no `Access-Control-Allow-Origin`
+header and is blocked by the browser. The open wildcard
+(`allow_origins=["*"]`) is never used: the mutation endpoints
+(`POST /operations/*`) would then be driveable by any web page an
+operator's browser visits.
 
 A reverse-proxy same-origin deployment — nginx `location /api` proxying to
 `127.0.0.1:8300` — is the equivalent alternative for browser consumers and
@@ -333,9 +413,9 @@ needs no CORS at all: from the browser's perspective, the API and the page
 share the same origin.
 
 CORS is a browser rule about *origins*, and there is one browser case it
-never sees. That case is why the loopback CORS rule alone is not the
-boundary, and why two further checks stand in front of every route — the
-next subsection.
+never sees. That case is why the CORS rule alone is not the boundary, and
+why two further checks stand in front of every route — the next
+subsection.
 
 ### Host allow-list and JSON-only mutations — why CORS alone is not the boundary
 
@@ -352,8 +432,8 @@ same `error`/`message`/`remedy`/`warnings` JSON body the action routes use
 for their own refusals (Section 5), so a client parses one refusal shape
 whichever layer refused.
 
-**Host allow-list — every request, every route.** The `Host` header must
-name a loopback host:
+**Host allow-list — every request, every route, while `localhost_only` is
+true.** The `Host` header must name a loopback host:
 
 | Accepted `Host` values | Examples |
 |---|---|
@@ -376,10 +456,11 @@ curl -sS -H 'Host: evil.example' http://127.0.0.1:8300/health
  "warnings": []}
 ```
 
-The allow-list is fixed by design and is not a configuration key: widening
-it to a non-loopback name is exactly the exposure the check exists to
-close. Reaching the API from a remote machine goes through the SSH tunnel
-or SOCKS proxy above, both of which present a loopback `Host`.
+The allow-list itself is fixed and is not a configuration key. Reaching the
+API from a remote machine goes through the SSH tunnel or SOCKS proxy above,
+both of which present a loopback `Host`. With `localhost_only = false` the
+check is not installed — a server bound beyond loopback is addressed by
+names it cannot know — and its DNS-rebinding defence goes with it.
 
 **JSON-only mutations.** A request whose method is anything but `GET`,
 `HEAD` or `OPTIONS` must carry `Content-Type: application/json` — the
@@ -390,24 +471,30 @@ before the route is reached. Read routes are untouched. This is the second
 half of the rebinding defence: a browser form or "simple" cross-site
 request can produce the form and `text/plain` types without a preflight,
 but it cannot produce `application/json` without one — and the preflight
-is what the loopback CORS rule refuses for a non-loopback origin.
+is what the CORS layer refuses for an origin `allowed_origins` does not
+allow. The check applies whatever `localhost_only` says.
 
 The `curl` examples on this page carry the JSON header for that reason; a
 `POST` without it is refused whatever its body says.
 
-### Why direct external binding is refused
+### Binding beyond loopback (`localhost_only = false`)
 
 The API is authenticated by network topology. There is no HTTP-layer
-auth. If the port were bound to a routable address, any client
-on the network could halt projects, delete tasks, deposit intake files, or
-unwind an in-flight RC — the endpoints are the operator command surface, in
-full.
+auth. With `localhost_only = false` the port is bound to a routable
+address, and any client on the network that reaches it can halt projects,
+delete tasks, deposit intake files, or unwind an in-flight RC, in
+plaintext. At start the server prints:
+
+```
+WARNING: [api] localhost_only = false -- the API is listening on <address>:<port> and has no authentication: anyone who can reach this port can read the kanban and change its state. Set localhost_only = true in kanban.cfg [api] to bind loopback only.
+```
 
 Loopback binding is the simplest control that reduces the exposed surface
 to "shells on the box." SSH already handles who gets a shell; layering the
-API on SSH inherits that decision instead of reproducing it. When the auth
-work in [Section 8](#8-future-work) lands, direct binding can become a
-configuration choice. Until then, it stays refused.
+API on SSH inherits that decision instead of reproducing it. Setting
+`localhost_only = false` hands that decision to whatever controls the
+network path to the port — a host firewall, a private network, a reverse
+proxy that adds TLS and authentication — and the operator owns it.
 
 ### Loopback trust boundary — a rule the structured read layer inherits
 
@@ -419,10 +506,10 @@ for example. **The structured read layer assumes the loopback trust
 boundary: `dev_tree_path` and `git_repo` are returned verbatim, never
 redacted; public exposure requires redaction that does not exist.**
 The bind guard, the `Host` allow-list, the JSON-only rule for mutating
-requests, the CORS regex, and the SSH-tunnel access model are the only
-exposure controls the API has. Any deployment that routes the
-API through a non-loopback interface — even inadvertently — leaks those
-fields to whoever reaches the port. Do not do it.
+requests, the CORS origins, and the SSH-tunnel access model are the only
+exposure controls the API has. Setting `localhost_only = false`, or routing
+the API through a non-loopback interface any other way, returns those
+fields to whoever reaches the port.
 
 ---
 
@@ -458,13 +545,16 @@ byte-identical. A GET that mutates fails the RC.
 
 - All read endpoints in [Section 5](#5-endpoint-table) are GET and mutate
   nothing. Every route, read or mutation, calls the shared Python function
-  its CLI twin reaches, in process, except four that start a process:
+  its CLI twin reaches, in process, except four that start an operator script:
   `GET /dashboard/{pane}` renders the `input` and `queue` panes in process
   and, for the `metrics`, `attention`, `header` and `status-window` panes
   only, runs the pane's dashboard script and waits for it;
   `POST /operations/wake-now` runs `wake-now.sh`, detached when `bg`
   or `all` is set; and `POST /operations/deep-verify` and
-  `POST /operations/cold-build-now` start their script detached. The
+  `POST /operations/cold-build-now` start their script detached. An
+  in-process route still starts a process where its function does: for
+  example, the CM routes run git, and `GET /status`, `GET /board` and the
+  dashboard `input` pane read a project's release tags through git. The
   structured-read endpoints (`/board`, `/projects/{name}`,
   `?format=json` on `/metrics` and `/costs`, `/logs/{kind}`, `/traces`,
   `/traces/{trace_id}`) read the underlying data files directly in Python;
@@ -526,6 +616,18 @@ CLI twin paths are relative to `<kanban_root>/scripts/`.
 
 `GET /dashboard/{pane}` returns `422 Unprocessable Entity` when `{pane}`
 is not one of the six values above.
+
+`GET /test-report`, `GET /costs` (text form) and `GET /rejected` answer a
+`project` that names no project directory with `404`: the envelope keeps
+the read's own `exit_code`, `stdout` and `stderr` (what the CLI twin
+prints) and adds `error` (`test_report.project_not_found`,
+`costs.project_not_found`, `rejected.project_not_found`), `message` and
+`remedy` (a runnable `grep` listing the projects `projects.cfg`
+registers). `GET /test-report` with a `vX.Y.Z` key reads the newest
+TESTER task whose `-verify-X-Y-Z` slug matches the version exactly — the
+folder name ends there or continues with `-` — so `v0.93.1` never reads
+`v0.93.10`'s report; a version with no TESTER task answers `404`
+(`exit_code` 3).
 
 **The column panes draw one board column per request.** `input` and
 `queue` are the board's two column kinds, and a request selects the column
@@ -592,8 +694,8 @@ CLI produces. None of them re-derives a result of its own.
   are what `verify-rc-state.sh` prints and returns for the same project.
   `200` on `exit_code` 0; `500` for the verb's "1 — ERROR findings"
   outcome; for "2 — pre-flight failure", the status the refusal's key names
-  (`404` for `verify_rc_state.project_directory_missing`, `500` for an
-  unloadable project config or an unset dev tree path); `422` when
+  (`404` for `verify_rc_state.project_directory_missing`, `409` for an
+  unset dev tree path, `500` for an unloadable project config); `422` when
   `project` is missing or empty. The route's description in the published
   ICD gives the same status for each exit code and refusal key, and also
   names `404` for a name that matches no registered project
@@ -660,22 +762,37 @@ and the error codes noted per row otherwise.
 
 | Endpoint | Required params | Optional params | Response shape | Error codes |
 |---|---|---|---|---|
-| `GET /board` | none | — | `{generated_at, projects:[{name,color,halt,halt_text}], columns:[{name, items:[…], truncated}]}`. `halt` and `halt_text` report every HALT the dashboard header shows for the project: `halt` is `true` under a HALT of the project's own or, when the project has neither HALT nor HALT-AFTER, the kanban-wide HALT, and `false` while a HALT-AFTER drains; `halt_text` is `""`, `"HALT"` or `"HALT-AFTER <event>"`. A kanban-wide HALT-AFTER is reported as `halt: false` with `halt_text` `"HALT-AFTER <event>"` when the project has no sentinel of its own and the kanban root holds no HALT. Columns in fixed order: `BUGS, PRIORITIES, REQUIREMENTS, PM, CODER, WRITER, TESTER, CM`. Each item: `{id, project, kind, key, title, status, version_label, active_rc, color}` where `id` is the composite `<project>/<kind>/<key>`, `status` ∈ `open \| working \| carried \| needs-operator \| done \| wont-do \| duplicate \| blocked \| label`, and `color` is the project's colour: its `projects.cfg` `dashboard_color` verbatim, else the default-palette entry at the project's ordinal in priority order. A `REQUIREMENTS` item's `status` is classified against the project's active RC and the last release the dashboard's requirements pane reads (the highest release tag in the project's git dev tree, or `release-state.md`'s `## Last Released` when no tag matches or the project has no git dev tree; order in [`docs/cm-release-reference.md`](cm-release-reference.md), "Historical release state in full"), so the board and the pane agree. A `running` bug or priority is `working` while a live bundle (or none) lists it, and `carried` once every bundle that lists it is closed: the release shipped without fixing it. A `needs-operator` bug or priority is waiting on an operator-inbox answer, and a `duplicate` one was closed as a duplicate of another item. A `WONT-DO` task and a `wont-do` intake file are `wont-do`, never `done`. An intake file that still carries the retired status `superseded` is also returned as `wont-do`, because the closed states are `done`, `wont-do` and `duplicate` only. | `422` when `?project=` is supplied (the board is the unfiltered aggregation view; the UI filters client-side). |
+| `GET /board` | none | — | `{generated_at, projects:[{name,color,halt,halt_text}], columns:[{name, items:[…], truncated}]}`. `halt` and `halt_text` report every HALT the dashboard header shows for the project: `halt` is `true` under a HALT of the project's own or the kanban-wide HALT, which halts every project, and `false` while a HALT-AFTER drains with no kanban-wide HALT; `halt_text` is `""`, `"HALT"`, `"HALT-AFTER <event>"`, or `"HALT, HALT-AFTER <event>"` for a draining project under the kanban-wide HALT. A kanban-wide HALT-AFTER is reported as `halt: false` with `halt_text` `"HALT-AFTER <event>"` when the project has no sentinel of its own and the kanban root holds no HALT. Columns in fixed order: `BUGS, PRIORITIES, REQUIREMENTS, PM, CODER, WRITER, TESTER, CM`. Each item: `{id, project, kind, key, title, status, version_label, active_rc, color}` where `id` is the composite `<project>/<kind>/<key>`, `status` ∈ `open \| working \| carried \| needs-operator \| done \| wont-do \| duplicate \| blocked \| label`, and `color` is the project's colour: its `projects.cfg` `dashboard_color` verbatim, else the default-palette entry at the project's ordinal in priority order. A `REQUIREMENTS` item's `status` is classified against the project's active RC and the last release the dashboard's requirements pane reads (the highest release tag in the project's git dev tree, or `release-state.md`'s `## Last Released` when no tag matches or the project has no git dev tree; order in [`docs/cm-release-reference.md`](cm-release-reference.md), "Historical release state in full"), so the board and the pane agree. A `running` bug or priority is `working` while a live bundle (or none) lists it, and `carried` once every bundle that lists it is closed: the release shipped without fixing it. A `needs-operator` bug or priority is waiting on an operator-inbox answer, and a `duplicate` one was closed as a duplicate of another item. A `WONT-DO` task and a `wont-do` intake file are `wont-do`, never `done`. An intake file that still carries the retired status `superseded` is also returned as `wont-do`, because the closed states are `done`, `wont-do` and `duplicate` only. | `422` when `?project=` is supplied (the board is the unfiltered aggregation view; the UI filters client-side). |
 | `GET /projects/{name}` | `name` (path) | — | `{name, workflow_type, branch_prefix, dev_tree_path, git_repo, priority, color, ceilings:{max_major,max_minor,max_patch}, last_released, active_rc, halt, halt_text, queue_counts:{PM:{open,working,done}, CODER:{…}, WRITER:{…}, TESTER:{…}, CM:{…}}}`. `active_rc` and `last_released` are `null` when the release-state sentinel is `none`. `halt` and `halt_text` are the same pair `GET /board` reports for the project, a kanban-wide HALT-AFTER included. `dev_tree_path` and `git_repo` are returned verbatim. | `404` `{"error":"project not found","name":"<name>"}` when the name is not in `projects.cfg`. |
 | `GET /projects/{name}/reliability` | `name` (path) | — | The project's `metrics/reliability.json` as stored, plus `warnings`: `{schema_version, project, computed_at, first_record_at, hands_off, clean, warnings}`, each streak `{class, status, rcs, hours, since, last_block}` (`status` ∈ `resolved \| open \| no block on record`). These are the Hands-off and Clean streaks the rc-metrics pane shows, read through `pgai_agent_kanban.metrics.reliability_view.load_reliability`, the reader `metrics-report.sh --reliability --format json` uses; the record schema is in `pgai_agent_kanban.metrics.reliability`'s module docstring. Read-only: the route never computes or writes the file, which is rewritten at every block-ledger write and RC close. Added in ICD 1.20.0. | `404` `{"error":"project not found","name":"<name>","warnings":[]}` when the name is not in `projects.cfg`. `404` `{error:"reliability not computed", name, message, remedy, warnings}` when the project is registered but has no `reliability.json` yet; `remedy` is the `python3 -m pgai_agent_kanban.metrics.reliability refresh` command that writes it. `422` with the same keys and `error` `"reliability unreadable"` when the file does not parse or lacks a streak field. |
 | `GET /projects/{name}/inbox` | `name` (path; an exact registered name or an unambiguous prefix, resolved as `--project` is) | — | `{project, open:[entry], done:[entry], warnings}`, each entry `{entry_id, status, date, source, question, meanwhile, how_to_answer, answer, answered_at, closed_at, extra}` (`status` ∈ `open \| done`; `answer`, `answered_at` and `closed_at` are `""` until set). The project's operator inbox (`projects/<name>/operator-inbox.md`): the questions parked for a human answer, open ones in file order and closed ones in the order closed. The read twin of `inbox.sh --project NAME list`, through the same function, `pgai_agent_kanban.overwatch.inbox.read_inbox`; answering is `POST /operations/inbox-answer`. Read-only: a missing inbox file is an empty inbox and is not created. Added in ICD 1.21.0. | `{project, error, message, remedy, warnings}` carrying the triple `inbox.sh list` prints: `404` `project_resolve.not_found` (no registered project matches), `409` `project_resolve.ambiguous`, `404` `inbox.unknown_project` (registered, no directory), `422` `inbox.name_invalid` (not one plain name). |
 | `GET /metrics?format=json` | `project`, `format=json` | `last` | JSON array of per-RC row objects — `[{version, tasks, wall_seconds, blocked_seconds, tokens_in, tokens_out, cache_read_pct, est_cost}, …]`. Fields are omitted when the underlying source has no value. `blocked_seconds` is `history.csv`'s `blocked_minutes` column (the same figure the text renderer's "Blocked" column shows) converted to seconds — resolved through `pgai_agent_kanban.metrics.blocked_ledger.blocked_minutes()` at RC-close time, never recomputed from task folders in this handler. Rows are in CSV order (oldest to newest). | `422` when `format=json` is set without `project`. Omit `format` for the pre-v1.6.0 text envelope (byte-identical). `per_agent` is not applicable to the JSON branch. |
-| `GET /costs?format=json` | `project`, `format=json` | `month`, `day`, `rc` (at most one) | JSON array of per-RC row objects — `[{version, tasks, tokens_in, tokens_out, cache_read_pct, est_cost}, …]`. Fields are omitted when the underlying source has no value. `rc` returns a single-element array; `month` and `day` filter by `shipped_at` prefix; omitting all three returns every RC file under `usage/rc/`. | `422` when `format=json` is set without `project`. Omit `format` for the pre-v1.6.0 text envelope (byte-identical). |
+| `GET /costs?format=json` | `project`, `format=json` | `month`, `day`, `rc` (at most one) | JSON array of per-RC row objects — `[{version, tasks, tokens_in, tokens_out, cache_read_pct, est_cost, codegraph_queries}, …]`. Fields are omitted when the underlying source has no value; `codegraph_queries` (the code-graph verb runs the RC's tasks counted) appears only for an RC whose roll-up counts them, added in ICD 1.25.0. `rc` returns a single-element array; `month` and `day` filter by `shipped_at` prefix; omitting all three returns every RC file under `usage/rc/`. | `422` when `format=json` is set without `project`. Omit `format` for the pre-v1.6.0 text envelope (byte-identical). |
 | `GET /logs/{kind}` | see per-kind table below | `tail` (int, default 200, hard cap 2000) | Standard envelope. `stdout` is the tail text; `exit_code == 0` when the file was read, `exit_code == 1` when the resolved path does not exist on disk (still HTTP 200). | `404` `{"error":"unknown log kind","kind":"<kind>"}` when `{kind}` is not one of the six known values. `422` when a required param is missing, when `agent`/`project` contains a traversal sequence (`..`, `/`, `\`, `%2F`, `%5C`, `%2E`, null bytes), when `agent` is not in the fixed role set, when `project` is not registered (and not `global` for the overwatch kind), or when `tail` is not a positive integer. |
 | `GET /traces` | none | `project`, `agent`, `limit` (int, default 50, hard cap 2000) | JSON array of trace index entries, newest-first — `[{id, project, agent, task_key, timestamp, path_basename}, …]`. `id` is an opaque server-minted token (the trace file stem). `timestamp` is ISO-8601 UTC derived from the filename prefix. Unknown `project` or `agent` values return an empty array (not an error). | `422` when `project` or `agent` contains a traversal sequence, when `agent` is not in the fixed role set, or when `limit` is not a positive integer. |
 | `GET /traces/{trace_id}` | `trace_id` (path) — the `id` of an entry `GET /traces` returned | — | Standard envelope. `stdout` is the trace file's markdown body; `exit_code == 0`. | `404` `{"detail":{"error":"trace not found","id":"<trace_id>"}}` when `{trace_id}` is not present in the server's own enumeration. Traversal-shaped or fabricated ids also resolve to 404 — a path component inside `{trace_id}` is never interpreted as filesystem navigation. |
 | `GET /approvals` | none | `project` | JSON array of pending HUMAN-APPROVE gate records, one per task, sorted by project name then task ID — `[{task_id, project, state, rc, target_version, age, review, review_cmds, approve_cmd, reject_cmd}, ...]`. Empty array `[]` when no gates are pending. `state` is `WAITING` or `BACKLOG`; `target_version` is an alias for `rc` (both are included for consumers that prefer one or the other). `approve_cmd` and `reject_cmd` are the verbatim shell commands the operator would copy-paste. `review` is the task's `## Goal` lines joined with ` \| `. `review_cmds` is an ordered array of verbatim inspect-before-deciding commands (see field notes below). Absent `?project=` aggregates across ALL registered projects (no default project). Added in ICD 1.1.0: the `review_cmds` field. | `422` `{"detail":"Unknown project '<name>'. No such project directory found."}` when `?project=` names a project that is not registered. An empty array is **never** substituted for the unknown-project error. |
 | `GET /auto-resolutions` | none | `project` | JSON array of OVERWATCH auto-resolution ledger records, newest-first within each project, projects ordered alphabetically — `[{project, rc, attempt_from, attempt_to, ceiling, attempt_display, decision, outcome, trigger, findings, evidence_paths, ledger_path, entry_id, family_key, timestamp}, ...]`. Empty array `[]` when no autonomous resolutions have ever run (the good news). `attempt_display` is `"N/M"` (`attempt_from` over the project's configured retry ceiling); `ceiling` renders `"?"` when the ceiling config cannot be resolved (a read-only display degrades gracefully rather than raising). `outcome` is a backfilled terminal state (e.g. `"SHIPPED attempt 2"`) or the literal `"pending"`. `evidence_paths` plus `ledger_path`/`entry_id` are the drilldown to the TESTER report and the ledger entry — the browser Auto-Resolutions tab's list-plus-drilldown pattern. Read-only: no approve/reject/mutate affordance in the response. Absent `?project=` aggregates across ALL registered projects (no default project). Added in ICD 1.3.0. | `422` `{"detail":"Unknown project '<name>'. No such project directory found."}` when `?project=` names a project that is not registered. An empty array is **never** substituted for the unknown-project error. |
 | `GET /verdicts` | none | `project`, `details` (requires `project`) | `{"verdicts": [...], "warnings": [...]}`; with `details=true`, also `posture`, `release_locks`, `queue_tails` — the JSON face of `why.sh --details`, resolved through the same functions (added in ICD 1.8.0; see the field notes below). Each `verdicts` entry is one of two shapes. Resolved: `{project, verdict, exit_code, cause, remedy, line, task_id, task_state, minutes_in_state}` where `verdict` ∈ `RUNNING \| BLOCKED \| HALTED \| STUCK-LOCK \| IDLE` and `task_id`/`task_state` are present only for `RUNNING`/`BLOCKED`, `minutes_in_state` only for `RUNNING` (fields with no content are omitted, never null). Unresolved (the project is registered in `projects.cfg` but has no directory on disk): `{project, error: "project directory not found", cause, remedy}`. Resolved in process by `resolve_verdicts` (`team/pgai_agent_kanban/ops/verdict.py`) — the exact function `why.sh` reaches through `pp_run_ops` — so the CLI and this endpoint can never disagree about a lane's verdict. Absent `?project=` walks every registered project in `projects.cfg` priority order (same order `why.sh` walks them). Added in ICD 1.4.0. | `422` `{"detail":"Unknown project '<name>'. Not registered in projects.cfg."}` when `?project=` names a value not registered in `projects.cfg` at all, and `422` when `details=true` is given without `project`. A project registered in `projects.cfg` but missing its directory returns `200` with an unresolved entry, never `422` and never `5xx`. |
-| `GET /agent-metrics` | `project` | `window` (int, default 10), `last` (int), `all` (bool, default false), `since` (`vX.Y.Z`, leading `v` optional) — the span, mutually exclusive: give at most one; with none the span is the newest 10 shipped RCs. `window` counts as given only when it appears in the query string, and `all=false` is the same as omitting it. | `{"project": str, "window": int, "span": {"kind", "count", "since"}, "shipped_count": int, "excluded_count": int, "agents": [...], "warnings": [...]}`. Each `agents` entry: `{agent, avg_wall_minutes, avg_tokens, avg_tasks, rc_count, total_tokens, total_tasks}`. Only shipped RCs count: a cancelled or otherwise unshipped rollup enters no figure — neither numerator nor denominator — and is counted in `excluded_count` instead; `shipped_count` is the number of shipped RCs the figures rest on (the CLI footer's "window: 10 shipped RCs (2 cancelled excluded)"). `span.kind` is `last` (with `count` N), `all`, or `since` (with `since` the bound as given); the unused member is `null`. `window` is N for a `window`/`last` span and `shipped_count` for an `all` or `since` span. `avg_wall_minutes`, `avg_tokens` and `avg_tasks` are JSON numbers carrying exactly one decimal (`2.0`, `4.7`), never integer-floored; `total_tokens` and `total_tasks` are integer sums across the span; none is comma-formatted — thousands separation is a CLI-renderer-only concern. `avg_wall_minutes` is in minutes and is a mean PER TASK, pooled from each invocation RC's own per-agent wall-clock data (never the RC's own shared elapsed time, which every agent that touched the RC would otherwise show identically) — it is `null` when none of the agent's invocation RCs carry that per-task data. `avg_tokens`/`avg_tasks` are each a mean PER INVOCATION RC (`rc_count`, the count of shipped RCs in the span the agent was invoked in) — a different denominator from `avg_wall_minutes`, by design; see the field notes below. `agents` is sorted by agent name ascending and is empty when the span holds no shipped rollup. Computed by the same functions `team/scripts/dashboard/agent-metrics.sh` calls, in `team/pgai_agent_kanban/lib/agent_metrics.py`, so the CLI and this endpoint can never disagree about a figure. No `projects.cfg` registration check is performed on `project` — exactly matching the CLI's own `--project` handling, which accepts any name and renders the empty/no-metrics placeholder for one that resolves to no rollup files. Added in ICD 1.5.0. ICD 1.10.0 extended it additively: the `last`, `all` and `since` parameters and the `span`, `shipped_count`, `excluded_count`, `total_tokens` and `total_tasks` keys are new, no key was removed or renamed, and the three averages keep their names and stay JSON numbers but now carry one decimal instead of a whole number. | `422` FastAPI's standard missing-required-query-param body (`{"detail":[{"type":"missing","loc":["query","project"],...}]}`) when `project` is omitted entirely, and `{"detail":"Required parameter 'project' is missing or empty."}` when it is empty; `{"detail":"window, last, all and since are mutually exclusive; give at most one (got: <names>)."}` when two or more span parameters are given; `{"detail":"window must be a positive integer (got: <n>)."}` or `{"detail":"last must be a positive integer (got: <n>)."}` for a non-positive count; `{"detail":"since must be a version of the form vX.Y.Z (got: <value>)."}` when `since` is not a version. |
+| `GET /agent-metrics` | `project` | `window` (int, default 10), `last` (int), `all` (bool, default false), `since` (`vX.Y.Z`, leading `v` optional) — the span, mutually exclusive: give at most one; with none the span is the newest 10 shipped RCs. `window` counts as given only when it appears in the query string, and `all=false` is the same as omitting it. | `{"project": str, "window": int, "span": {"kind", "count", "since"}, "shipped_count": int, "excluded_count": int, "agents": [...], "code_graph": [...], "warnings": [...]}`. Each `agents` entry: `{agent, avg_wall_minutes, avg_tokens, avg_tasks, rc_count, total_tokens, total_tasks}`. `code_graph` holds one row per project `projects.cfg` registers, whatever `project` names: `{project, root, state, reason, rule, files:{indexed,seen}, nodes, edges, coverage, sizes, updated_at, commit, census_source, docs, codegraph_queries, queries_by_role, health}` for that project's dev-tree root, read from its code-graph cache without building, listing the checkout or running git; `state` is `available`, `partial`, `unavailable` or `not built`, `coverage` and `sizes` are `null` when no census is known, and `codegraph_queries` sums that project's own shipped rollups in the span. Added in ICD 1.25.0. Each row's `health` is the project's last code-graph health check as the dashboard prints it — `healthy <age> ago`, `repaired <age> ago`, `degraded (<reason>)`, `n/a` or `not checked` — read from its health record alone. Added in ICD 1.29.0. Each row's `docs` is the docs object `code-graph.sh --project NAME status --json` reports — `{state, reason, files, skipped, mentions, unresolved}`, `state` ∈ `indexed \| off \| not indexed` — and its `queries_by_role` is `{pm, coder, writer, tester}`, each role's share of the span's code-graph queries (0 when no rollup counts one; other agents' queries count only in `codegraph_queries`). Added in ICD 1.31.0. Only shipped RCs count: a cancelled or otherwise unshipped rollup enters no figure — neither numerator nor denominator — and is counted in `excluded_count` instead; `shipped_count` is the number of shipped RCs the figures rest on (the CLI footer's "window: 10 shipped RCs (2 cancelled excluded)"). `span.kind` is `last` (with `count` N), `all`, or `since` (with `since` the bound as given); the unused member is `null`. `window` is N for a `window`/`last` span and `shipped_count` for an `all` or `since` span. `avg_wall_minutes`, `avg_tokens` and `avg_tasks` are JSON numbers carrying exactly one decimal (`2.0`, `4.7`), never integer-floored; `total_tokens` and `total_tasks` are integer sums across the span; none is comma-formatted — thousands separation is a CLI-renderer-only concern. `avg_wall_minutes` is in minutes and is a mean PER TASK, pooled from each invocation RC's own per-agent wall-clock data (never the RC's own shared elapsed time, which every agent that touched the RC would otherwise show identically) — it is `null` when none of the agent's invocation RCs carry that per-task data. `avg_tokens`/`avg_tasks` are each a mean PER INVOCATION RC (`rc_count`, the count of shipped RCs in the span the agent was invoked in) — a different denominator from `avg_wall_minutes`, by design; see the field notes below. `agents` is sorted by agent name ascending and is empty when the span holds no shipped rollup. Computed by the same functions `team/scripts/dashboard/agent-metrics.sh` calls, in `team/pgai_agent_kanban/lib/agent_metrics.py`, so the CLI and this endpoint can never disagree about a figure. No `projects.cfg` registration check is performed on `project` — exactly matching the CLI's own `--project` handling, which accepts any name and renders the empty/no-metrics placeholder for one that resolves to no rollup files. Added in ICD 1.5.0. ICD 1.10.0 extended it additively: the `last`, `all` and `since` parameters and the `span`, `shipped_count`, `excluded_count`, `total_tokens` and `total_tasks` keys are new, no key was removed or renamed, and the three averages keep their names and stay JSON numbers but now carry one decimal instead of a whole number. | `422` FastAPI's standard missing-required-query-param body (`{"detail":[{"type":"missing","loc":["query","project"],...}]}`) when `project` is omitted entirely, and `{"detail":"Required parameter 'project' is missing or empty."}` when it is empty; `{"detail":"window, last, all and since are mutually exclusive; give at most one (got: <names>)."}` when two or more span parameters are given; `{"detail":"window must be a positive integer (got: <n>)."}` or `{"detail":"last must be a positive integer (got: <n>)."}` for a non-positive count; `{"detail":"since must be a version of the form vX.Y.Z (got: <value>)."}` when `since` is not a version. |
 | `GET /release-state` | `project` | — | `{project, active_rc, rc_opened_at, rc_opened_by_task, last_released, warnings}` — the project's `release-state.md` fields, validated through the same loader the `release-state` CLI verb uses (`pgai_agent_kanban.ops.read.get_release_state`); one resolver, two renderers. A field that is legitimately unset is `null`, matching `/projects/{name}`. Read-only: this route never writes CM's file. Added in ICD 1.8.0. | `404` `{project, error, message, remedy, warnings}` when `project` is not a registered project. `422` with the same four keys when a field fails validation — the machine key, message and remedy the CLI prints, never a guessed value. |
-| `GET /deep-verify-status` | `project` | — | `{project, mode, entries, latest, warnings}` — the project's resolved DEEP-VERIFY cadence (`mode` ∈ `weekly \| off`, from `[release] deep_verify` in its `project.cfg`, else `kanban.cfg`, else the default `weekly`), every ledger entry (`{timestamp, project, version, commit, verdict, detail}`), and the newest one as `latest` (`null`, with `entries` `[]`, when the project has never been deep-verified). Resolved through `pgai_agent_kanban.ops.read.get_deep_verify_status`, the function the `deep-verify-status` CLI verb calls. Reads the ledger only; running the lane is `POST /operations/deep-verify`. Added in ICD 1.8.0. | `404` `{project, error, message, remedy, warnings}` when `project` is not a registered project. `422` with the same keys when the ledger is malformed or the configured `deep_verify` value is outside its accepted vocabulary. |
-| `GET /skills` | none | — | `{source, providers:[{provider, home, skills:[{name, state, origin, error, message}]}], warnings}` — every skill in the staging directory `<kanban_root>/skills/<provider>/<skill-name>/`, per provider (claude, then codex), with its provider home and, per skill, `state` ∈ `new \| same \| changed \| invalid` against that home and `origin` ∈ `shipped \| operator-added` (from `<kanban_root>/.installed-skills`); `error` and `message` appear only on an `invalid` skill. Listed through `pgai_agent_kanban.lib.skills_install.list_skills`, the function `install-skills.sh --list --json` calls; the body is the object that verb prints, plus `warnings`. No staging directory lists every provider with `skills: []`; a provider is listed whether or not its CLI is on the server's `PATH`. Read-only: installing is the CLI verb's. Added in ICD 1.22.0. | `422` `{error, message, remedy, warnings}` when the skills module refuses the staging layout (skills directly under `skills/`, or `skills` is not a directory) or cannot read `.installed-skills`. |
+| `GET /deep-verify-status` | `project` | — | `{project, mode, entries, latest, warnings}` — the project's resolved DEEP-VERIFY cadence (`mode` ∈ `weekly \| off`, from `[release] deep_verify` in its `project.cfg`, else `kanban.cfg`, else the default `weekly`), every ledger entry (`{timestamp, project, version, commit, verdict, detail, images, hook, hook_source, hook_args, failed_checks, partial_reasons, notes}`), and the newest one as `latest` (`null`, with `entries` `[]`, when the project has never been deep-verified). Resolved through `pgai_agent_kanban.ops.read.get_deep_verify_status`, the function the `deep-verify-status` CLI verb calls. A hook run's record sets `hook` (the hook's absolute path), `hook_source` (`cfg`, `kanban-side` or `in-repo`), `hook_args` (the hook arguments, in order), `failed_checks`, `partial_reasons` and `notes`, and its `verdict` is `passed`, `failed`, `partial` or `timed-out`. An older cold-build record keeps its verdict as written (`built`, `failed-to-build`, `could-not-attempt`) with `detail` and `images` (the comma-separated image flavors it covered). A scalar field a record does not state is `null`; a list field it does not state is `[]`. Reads the ledger only; running a hook is `POST /operations/deep-verify`. Added in ICD 1.8.0. | `404` `{project, error, message, remedy, warnings}` when `project` is not a registered project. `422` with the same keys when the ledger is malformed or the configured `deep_verify` value is outside its accepted vocabulary. |
+| `GET /skills` | none | — | `{source, providers:[{provider, home, skills:[{name, state, origin, error, message}]}], warnings}` — every skill in the staging directory `<kanban_root>/skills/<provider>/<skill-name>/`, per provider (claude, then codex), with its provider home and, per skill, `state` ∈ `new \| same \| changed \| invalid` against that home and `origin` ∈ `shipped \| operator-added` (from `<kanban_root>/.installed-skills`); `error` and `message` appear only on an `invalid` skill. Listed through `pgai_agent_kanban.lib.skills_install.list_skills`, the function `install-skills.sh --list --json` calls; the body is the object that verb prints, plus `warnings`. No staging directory lists every provider with `skills: []`; a provider is listed whether or not its CLI is on the server's `PATH`. Read-only: installing is the CLI verb's. Added in ICD 1.22.0. | `422` `{error, message, remedy, warnings}` when the skills module refuses the staging layout (skills directly under `skills/`, or `skills` is not a directory), cannot check `skills` or an entry beneath it because a directory above it cannot be searched, cannot read or check `.installed-skills`, or cannot read any other path the listing reads (the staging directory, an installed skill or a provider skill home, the message naming that path); the `error` key is `skills_install.flat_needs_one_provider`, `skills_install.source_missing`, `skills_install.source_unsearchable`, `skills_install.shipped_manifest_unreadable` or `skills_install.path_unreadable`. |
+| `GET /providers` | none | — | `{active, available, ok, providers:[{name, active, installed, path, version, ready, scheduler_path:{found, source, remedy}, login:{state, method}, model:{value, source, roles}, effort:{value, source, roles}, sessions:{count, running:[{role, task_id, pid}]}}], warnings}` — each agent provider in `kanban.cfg [providers] available` (the active one added when the list leaves it out), as a wake on the server's root sees it: the CLI's `path` and `version` on the wake's `PATH` (`installed: false`, `path` and `version` `null`, when it is not there), `login.state` ∈ `logged-in \| logged-out \| unknown \| not-installed` and `login.method` from a fixed vocabulary (`null` unless logged in), the `model` and `effort` a dispatch would use with each role that differs under `roles`, and the agent sessions of it running now. `scheduler_path` says whether the CLI is also on the `PATH` the scheduled wakes run with (the crontab job line's `PATH=` with the root's `shell-env` sourced over it, or the bundled scheduler's environment): `found` is `null` when that `PATH` cannot be read (a `warnings` entry says why), `source` is `crontab` or `bundled scheduler`, and `remedy` is the `shell-env` line `export PATH="<folder>:$PATH"` when the CLI is installed but not found there. `ok` is `true` when the active provider is installed, logged in and not missing from the scheduler's `PATH` (`ready`). Reported through `pgai_agent_kanban.ops.provider_status.provider_status`, the function `provider-status.sh --json` calls; the body is the object that verb prints, its `warnings` followed by one per unknown query parameter. The tools are asked in the wake's environment (`shell-env`, `claude-env`, `secrets`); no account name, email address or credential is reported, no model is called, nothing is written. Answers `200` whether or not the active provider is ready, where the CLI exits `3`. Added in ICD 1.37.0; `scheduler_path` added in ICD 1.41.0. | — |
+| `GET /agents` | none | — | `{source, providers:[{provider, home, agents:[{name, state}]}], warnings}` — the installed version's provider agent files, staged by install and upgrade in `<kanban_root>/subagents/` (the names its `MANIFEST.txt` lists whose `<name>.md` is staged, in manifest order), per provider (claude, then codex), with its agent home and, per file, `state` ∈ `new \| same \| changed` against that home. Listed through `pgai_agent_kanban.lib.agents_install.list_agents`, the function `install-agents.sh --list --json` calls; the body is the object that verb prints, plus `warnings`. No staging directory lists every provider with `agents: []`; a provider is listed whether or not its CLI is on the server's `PATH`. Read-only: deploying is the CLI verb's. Added in ICD 1.38.0. | `422` `{error, message, remedy, warnings}` when the agents module refuses the staging path (`subagents` exists but is not a directory, added in ICD 1.39.0, lies beneath a path that is not a directory, or lies beneath a directory that cannot be searched), cannot read its `MANIFEST.txt`, cannot check a staged agent's provider home copy because a directory above it cannot be searched, or cannot read any other path the listing reads (a staged or installed agent file, the message naming that path); the `error` key is `agents_install.source_not_directory`, `agents_install.source_beneath_file`, `agents_install.source_unsearchable`, `agents_install.manifest_unreadable`, `agents_install.home_unsearchable` or `agents_install.path_unreadable`. |
+| `GET /projects/{name}/codegraph/status` | `name` (path) | `root` | `{question, project, root, outcome, reason, remedy, state, state_reason, rule, coverage, sizes, built, graph, commit, built_at, updated_at, cold_build_seconds, files, unread_directories, files_partly_read, nodes, edges, plugin_failures, health, docs, warnings}` — the `code-graph.sh --project NAME status --json` document, from `pgai_agent_kanban.codegraph.query.status`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. An `unavailable` project answers its state and reason; a root with no graph answers `not_built` with the command that builds it. Each `coverage.languages` entry carries `reason`: `language pack not installed` for a language a shipped tag query covers when the optional pack is absent, else empty. `plugin_failures` lists each project plugin module that failed in the last build (`plugin`, `path`, `stage`, `error`). `unread_directories` lists each submodule and nested repository the build did not enter (`path`, `kind`), and `files_partly_read` counts the files read with error regions. `health` is the object `/codegraph/health` returns — the check of the dev-tree root, whatever `root` asks about — and `cold_build_seconds` the seconds the last cold build took, absent when none is recorded; both added in ICD 1.29.0. `docs` is what the graph's last doc pass recorded: `state` ∈ `indexed \| off \| not indexed`, `reason` (why the docs are not indexed, else empty), `files` (doc files read), `skipped` (doc files over 1 MB, not read), `mentions` and `unresolved`; the four counts are zero unless `state` is `indexed`, and a graph that is unavailable or not built reads `not indexed` with the reason ([OPERATIONS.md](OPERATIONS.md), "Doc links"). Never builds. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/health` | `name` (path) | — | `{project, root, verdict, failing_probe, reason, probes, repairs, repair_allowed, cold_build_seconds, box_seconds, orphans_swept, checked_at, warnings}` — the project's last health record, `projects/<name>/codegraph/health.json` as stored, read through `pgai_agent_kanban.codegraph.health.recorded_health`: the object `code-graph.sh --project NAME health --json` printed when it wrote the record, plus `warnings`. `verdict` ∈ `healthy \| repaired \| degraded \| not applicable \| build in progress`. A project with no record is not checked: `{"verdict": "not checked", "warnings": []}`. The same object as `/codegraph/status`'s `health`. Returns the record only: it never runs a probe or a repair and never builds — the check itself is `code-graph.sh health` and OVERWATCH's sweep ([overwatch.md](overwatch.md), "The code-graph health check"). No `root`: the check reads only the dev-tree root. Added in ICD 1.29.0. | `{project, error, message, remedy, warnings}`: `404` `codegraph_build.project_missing` (no project directory), `422` `codegraph_build.project_invalid`. |
+| `GET /projects/{name}/codegraph/where` | `name` (path), `symbol` | `root` | The question result (`subject`, `depth`, `matches`, `hits`, `complete`, `gap`, `suggestions` beside the status fields' common part) — the `code-graph.sh --project NAME where SYMBOL --json` document, from `pgai_agent_kanban.codegraph.query.where`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/callers` | `name` (path), `symbol` | `root`, `depth` | As `/where`; each hit a caller at its call site — the `code-graph.sh --project NAME callers SYMBOL --json` document, from `pgai_agent_kanban.codegraph.query.callers`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/callees` | `name` (path), `symbol` | `root`, `depth` | As `/where`; each hit a callee at its definition — the `code-graph.sh --project NAME callees SYMBOL --json` document, from `pgai_agent_kanban.codegraph.query.callees`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/file` | `name` (path), `path` | `root` | As `/where`, plus `file`, the file's record — the `code-graph.sh --project NAME file PATH --json` document, from `pgai_agent_kanban.codegraph.query.file`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/tests-for` | `name` (path), `symbol` | `root`, `depth` | As `/where`; each hit a `test` node that reaches the symbol — the `code-graph.sh --project NAME tests-for SYMBOL --json` document, from `pgai_agent_kanban.codegraph.query.tests_for`, plus `warnings`; `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`. Added in ICD 1.24.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/impact` | `name` (path) | `changed` (repeatable, one changed file each, changed whole), `base`, `depth` (default 2, a whole number of at least 0), `root` | What a change touches: the question fields' common part (`question` is `impact`, `subject` the changed paths joined by `, `, `depth` the depth used) plus `changed`, `callers` and `tests` (hits as for `/callers`, each with its `depth`; a changed file the graph does not index is one `file` hit with `indexed` false), `changed_files`, `base` (`{ref, commit, source}`, `null` for a given list), `complete` and `gap` — the `code-graph.sh --project NAME impact ... --json` document, from `pgai_agent_kanban.codegraph.impact.impact`, plus `warnings`. With no `changed`, the changed files are read from git in the root against `base` or the default base (the merge base with the project's RC branch, else its main branch), as the verb does. `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`; `not_indexed` only when every changed file is not indexed. Never builds. Added in ICD 1.26.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` (a negative or non-integer `depth`) or `codegraph_build.project_invalid`, `422` `codegraph_changes.not_a_checkout`, `base_unresolved`, `release_state_invalid` or `diff_failed` (git cannot give the changed files), `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/extractors` | `name` (path) | `root` | `{project, root, extractors, uncovered, plugin_failures, warnings}` — the `code-graph.sh --project NAME extractors --json` document, from `pgai_agent_kanban.codegraph.extractor_listing.list_extractors`, plus `warnings`. `extractors`: every registered extractor, shipped first (`name`, `language`, `source` ∈ `shipped \| project`, `plugin`, `mode`, `extensions`, `interpreters`); `uncovered`: each language with files in the root that no extractor reads (`language`, `files`, `reason`, such as `language pack not installed`); `plugin_failures`: each project plugin module that failed to load or register (`plugin`, `path`, `stage`, `error`). Reads the extractor registry and the root, not the graph, so every listing is `200` whatever the graph's state, a root with no graph included. The project's plugins load for that request alone. Never builds. Added in ICD 1.27.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_build.project_invalid`. |
+| `GET /projects/{name}/codegraph/map` | `name` (path) | `budget_lines` (a whole number of at least 1; omitted, the project's `[codegraph] map_budget_lines` when positive, else 200), `root` | The repo map: the question fields' common part (`question` is `map`, `subject` empty, `depth` `null`) plus `budget` (`lines`, `source` — `given`, the config file the value came from, or `default` — and `warnings`), `entries` (each kept definition's `kind`, `name`, `qualified_name`, `file`, `line`, `line_end`, `language`, `rank` and `signature`, in output order), `definitions` (how many the graph holds), `truncated`, `complete` and `gap` — the `code-graph.sh --project NAME map --json` document, from `pgai_agent_kanban.codegraph.repomap.repo_map`, plus `warnings`. Read from the ranks stored at build time; `map_budget_lines = 0` switches off only the dispatched map, not this route. `outcome` ∈ `answered \| unavailable \| not_built`, each `200`. Never builds. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` (a `budget_lines` that is not a whole number of at least 1) or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/pack` | `name` (path), at least one `symbol` or `file` | `symbol` (repeatable, by name or qualified name), `file` (repeatable, relative to the root or absolute inside it), `budget_lines` (a whole number of at least 1; omitted, the project's `[codegraph] pack_budget_lines` when positive, else 150), `root` | The context pack: the question fields' common part (`question` is `pack`, `subject` empty, `depth` 1) plus `budget` (as for `/map`), `names` (one per name asked for: `kind` ∈ `symbol \| file`, `name`, `indexed`, `reason`, `definitions`), `entries` (each definition the budget kept: `kind`, `name`, `qualified_name`, `file`, `line`, `line_end`, `language`, `rank`, `signature`, `doc`, and the full `callers`, `callees` and `tests` hit lists), `not_indexed`, `symbols` (how many definitions the names reach), `truncated`, `complete` and `gap` — the `code-graph.sh --project NAME pack --symbol NAME --file PATH --json` document, from `pgai_agent_kanban.codegraph.pack.pack`, plus `warnings`. `pack_budget_lines = 0` switches off only the dispatched pack, not this route. `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`; `not_indexed` only when every name is not indexed. Never builds. An entry also carries `docs` when the graph's docs are indexed and at least one doc mentions its definition: every mention, by doc path then line, each `{doc, line, token}`. An entry no doc mentions, and every entry when the docs are off or not indexed, has no `docs` key. Added in ICD 1.31.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` (no `symbol` and no `file`, a blank name, or a `budget_lines` that is not a whole number of at least 1) or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/docs-for` | `name` (path), exactly one of `symbol`, `file`, `for_changes` or `unresolved` | `symbol`, `file` (relative to the root or absolute inside it), `for_changes` (a flag, with `changed` (repeatable) and `base`, read as `/impact` reads them), `unresolved` (a flag), `root`; a flag reads `true`, `1`, `yes`, `on` or blank as asked and `false`, `0`, `no`, `off` as not | The question fields' common part (`question` is `docs-for`) plus `form`, `matches`, `mentions` (each `doc`, `line`, `token`, `target`), `unresolved` (each `doc`, `line`, `path`), `changed_files`, `base`, `suggestions` and `docs` (as in `/status`) — the `code-graph.sh --project NAME docs-for ... --json` document, from `pgai_agent_kanban.codegraph.docs_for.docs_for`, plus `warnings`. `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`; docs that are off or not indexed answer `unavailable`. Never builds. Added in ICD 1.30.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed`, `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` (no form or two, `changed` or `base` without `for_changes`, a blank name, or a flag value that is not a flag word), `codegraph_changes.*` or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
+| `GET /projects/{name}/codegraph/search` | `name` (path), `q` | `kind` (repeatable, one of `function`, `method`, `class`, `test`, `module`, `script`; omitted, all six), `limit` (a whole number from 1 to 200, default 20), `root` | The question fields' common part (`question` is `search`, `subject` the text with its ends stripped, `depth` `null`) plus `matches`, `hits` (each `kind`, `name`, `qualified_name`, `file`, `line`, `line_end`, `language`, `confidence` and `signature`, best first), `complete`, `gap`, `suggestions`, `kinds` (the kinds searched), `limit` (the limit used) and `not_shown` (how many matches the limit cut) — the `code-graph.sh --project NAME search TEXT --json` document, from `pgai_agent_kanban.codegraph.search.search`, plus `warnings`. A definition matches when its name or qualified name contains every whitespace-separated word of `q`, ASCII letter case ignored. `outcome` ∈ `answered \| not_indexed \| unavailable \| not_built`, each `200`; a text no definition of the kinds asked matches answers `not_indexed` as `/where` does for the same text. Never builds. Added in ICD 1.32.0. | `{project, error, message, remedy, warnings}`: `403` `codegraph_api.root_not_allowed` (a `root` that is neither the project's `dev_tree_path` nor in its `codegraph/roots/index.tsv`), `404` `codegraph_build.project_missing` or `root_missing`, `409` `codegraph_build.root_unconfigured`, `422` `codegraph_api.argument_invalid` (a missing or blank `q`, a `kind` not listed, or a `limit` that is not a whole number from 1 to 200) or `codegraph_build.project_invalid`, `500` `codegraph_api.read_failed`. |
 
 **`GET /logs/{kind}` — kinds and their required params.** The `{kind}`
 path segment selects a fixed row of the server-side confinement table;
@@ -766,7 +883,7 @@ project name then task ID:
       "scripts/show-test-report.sh --project pgai-agent-kanban --key v1.10.0"
     ],
     "approve_cmd": "scripts/close.sh --project pgai-agent-kanban --key HUMAN-APPROVE-v1.10.0-099",
-    "reject_cmd": "scripts/wontdo.sh --project pgai-agent-kanban --key HUMAN-APPROVE-v1.10.0-099"
+    "reject_cmd": "scripts/wontdo.sh --project pgai-agent-kanban --key HUMAN-APPROVE-v1.10.0-099 --note '<reason>'"
   }
 ]
 ```
@@ -822,9 +939,9 @@ gates" must not collapse to the same response.
 layer's standard conventions, the same ones the structured reads above
 follow:
 
-- **Loopback bind.** Access is by the same loopback trust boundary
-  described in [Section 3](#3-access-model). No auth layer, no TLS, no
-  non-loopback bind.
+- **Same access model.** Access is by the trust boundary described in
+  [Section 3](#3-access-model): loopback by default, no auth layer, no
+  TLS.
 - **Opaque server-minted ids.** `task_id` is the task folder name
   minted by the pipeline — never a filesystem path a caller can
   fabricate to escape the projects tree.
@@ -943,7 +1060,7 @@ registered project returns `422`, using the same error shape as `GET
 An empty array is **never** substituted for the unknown-project error.
 
 **Standard read-layer conventions.** Same conventions as `GET
-/approvals`: loopback bind only, opaque server-minted ids (`entry_id`),
+/approvals`: the [Section 3](#3-access-model) access model, opaque server-minted ids (`entry_id`),
 `422`-before-any-filesystem-scan on an unknown project, and no
 shell-out — the handler reads the ledger and config files directly.
 
@@ -1119,7 +1236,7 @@ not parse refuses rather than reporting an absence it cannot confirm. An
 unreadable ledger reads as unusable, never as "no refusals." The full
 description is in [`docs/operator-commands.md`](operator-commands.md).
 
-**Standard read-layer conventions.** Loopback bind only, per
+**Standard read-layer conventions.** The access model of
 [Section 3](#3-access-model). Read-only — the underlying script creates no
 file, edits no file, and removes no file, so a poll loop against this endpoint
 changes nothing. `422` on an unregistered project: the registry check
@@ -1150,7 +1267,8 @@ agent's average wall time, tokens and task count, plus its total tokens and
 total tasks. The figures cover a chosen span of **shipped** RCs, read from the
 per-RC metrics rollups (`projects/<name>/metrics/rc/v*.json`, written by
 `team/scripts/lib/metrics_aggregator.py`). The span is the newest 10 unless
-you choose another.
+you choose another. It also returns one code-graph row per registered
+project, the rows the panes' `CODE GRAPH` block prints.
 
 **The parity guarantee.** Both surfaces call the same functions in
 `team/pgai_agent_kanban/lib/agent_metrics.py`. `select_rc_span()` picks the
@@ -1208,6 +1326,7 @@ rollup file is skipped without taking a slot in the span.
 | `shipped_count` | integer | The number of shipped RCs the span selected, meaning the RCs every figure rests on. It can be below N when fewer have shipped. |
 | `excluded_count` | integer | The number of non-shipped rollups inside the span's range. None of them entered any figure. |
 | `agents` | array | One entry per agent invoked in the span (below). |
+| `code_graph` | array | One row per project `projects.cfg` registers, in priority order, whatever `project` names (below). |
 | `warnings` | array | The read layer's standard warnings, e.g. an unrecognized query parameter. |
 
 Each `agents` entry:
@@ -1222,6 +1341,29 @@ Each `agents` entry:
 | `total_tokens` | integer | Tokens summed across the agent's invocation RCs. |
 | `total_tasks` | integer | Tasks summed across the agent's invocation RCs. |
 
+Each `code_graph` row describes that project's dev-tree root as its code-graph
+cache holds it. Reading a row never builds, refreshes, lists the checkout or
+runs git.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `project` | string | The registered project. |
+| `root` | string | The dev-tree root the row describes; `""` when it cannot be located. |
+| `state` | string | `available`, `partial`, `unavailable` or `not built` (no cache yet). |
+| `reason` | string | Why the root is in that state, as `code-graph.sh status` gives it. |
+| `rule` | string | The state rule that decided it (`disabled` for `enabled = false`); `""` when none did. |
+| `files` | object | `{"indexed": int, "seen": int}`: source files the graph read, over all source files. |
+| `nodes`, `edges` | integer | The graph's node and edge counts; `0` with no graph. |
+| `coverage` | object or `null` | The `coverage` block `status --json` prints (`files_seen`, `files_indexed`, `files_not_indexed`, `files_test_data`, `pct`, `languages`, `bash_mode`, `line`); `null` when no census is known. |
+| `sizes` | object or `null` | The size census: `languages` (`language`, `files`, `lines`, `code_lines`) and `tests` (`files`, `lines`, `functions`); `null` when no census is known. |
+| `updated_at` | string | When the graph was last built or refreshed, or when an `unavailable` build recorded its census; `""` when unknown. |
+| `commit` | string | The commit the graph, or the recorded census, was taken at; `""` outside git or when unknown. |
+| `census_source` | string | Where the figures came from: `graph`, `last_build` (the census an `unavailable` build recorded) or `none`. |
+| `docs` | object | The `docs` object `status --json` prints: `{"state": str, "reason": str, "files": int, "skipped": int, "mentions": int, "unresolved": int}`. `state` is `indexed` (the counts are the doc tables': doc files read, docs skipped as too large, mentions, and paths a doc names that no file has), `off` (the last build ran with `doc_links = false`) or `not indexed` (the doc pass failed, the last build recorded no docs state, or the graph is `unavailable` or `not built`). `reason` says why the docs are not indexed and is `""` otherwise; every count is `0` unless `state` is `indexed`. Added in ICD 1.31.0. |
+| `codegraph_queries` | integer | The project's own code-graph query total over its shipped rollups in the span. Projects are never blended. |
+| `queries_by_role` | object | `{"pm": int, "coder": int, "writer": int, "tester": int}`: the same span's code-graph queries by role, each the sum of the rollups' `codegraph_queries.by_agent` entry for that role. All four keys are always present; a role no rollup counts reads `0`. Other agents' queries count only in `codegraph_queries`, so the four can sum to less. Added in ICD 1.31.0. |
+| `health` | string | The last health check of the dev-tree graph, as the dashboard prints it: `healthy <age> ago`, `repaired <age> ago`, `degraded (<reason>)`, `n/a` or `not checked` (no record). Read from the project's health record; [OPERATIONS.md](OPERATIONS.md), "Code graph" → "Health", says what each means. |
+
 An example body (illustrative values, newest-10 span with one cancelled RC in
 range):
 
@@ -1235,6 +1377,9 @@ range):
   "agents": [
     {"agent": "coder", "avg_wall_minutes": 30.4, "avg_tokens": 41000.0, "avg_tasks": 2.3, "rc_count": 4, "total_tokens": 164000, "total_tasks": 9},
     {"agent": "writer", "avg_wall_minutes": null, "avg_tokens": 3000.0, "avg_tasks": 1.0, "rc_count": 1, "total_tokens": 3000, "total_tasks": 1}
+  ],
+  "code_graph": [
+    {"project": "my-app", "root": "/srv/my-app", "state": "not built", "reason": "no code graph has been built for /srv/my-app", "rule": "", "files": {"indexed": 0, "seen": 0}, "nodes": 0, "edges": 0, "coverage": null, "sizes": null, "updated_at": "", "commit": "", "census_source": "none", "docs": {"state": "not indexed", "reason": "no code graph has been built for /srv/my-app", "files": 0, "skipped": 0, "mentions": 0, "unresolved": 0}, "codegraph_queries": 0, "queries_by_role": {"pm": 0, "coder": 0, "writer": 0, "tester": 0}, "health": "not checked"}
   ],
   "warnings": []
 }
@@ -1304,9 +1449,11 @@ it **additively**:
   one decimal instead of a whole number. `window` remains an integer.
 
 No key was removed or renamed and no parameter became required, so a 1.5.0
-client keeps working. It simply ignores the new keys.
+client keeps working. It simply ignores the new keys. ICD 1.25.0 added the
+`code_graph` array, ICD 1.29.0 each row's `health`, and ICD 1.31.0 each row's
+`docs` and `queries_by_role`, all additively.
 
-**Standard read-layer conventions.** Loopback bind only, per
+**Standard read-layer conventions.** The access model of
 [Section 3](#3-access-model). Read-only: no file is created, edited, or
 removed, so a poll loop against this endpoint changes nothing.
 
@@ -1359,15 +1506,16 @@ becomes `keep_artifacts`).
 | `POST /operations/unhalt-global` | `unhalt-global.sh` | (none) | — |
 | `POST /operations/defer` | `defer.sh` | `project` | `until` (required by the script, not pre-validated here), `dry_run` |
 | `POST /operations/undefer` | `undefer.sh` | `project` | `dry_run` |
-| `POST /operations/deep-verify` | `deep-verify.sh` | `project` (unless `scheduled` is true with no project) | `scheduled`, `image`, `dry_run` |
+| `POST /operations/deep-verify` | `deep-verify.sh` | `project` (unless `scheduled` is true with no project) | `scheduled`, `args` (the hook arguments, a list of strings), `dry_run` |
 | `POST /operations/wake-now` | `wake-now.sh` | `agent` (unless `all` is true) | `all`, `bg`, `dry_run` |
 | `POST /operations/reset` | `reset.sh` | `project`, and exactly one of `key` / `agent` / `bug` / `priority` / `requirement` | `keep_artifacts`, `discard_branch` |
 | `POST /operations/close` | `close.sh` | `project`, `key` | `state`, `note`, `dry_run` |
-| `POST /operations/wontdo` | `wontdo.sh` | `project`, `key` | — |
+| `POST /operations/wontdo` | `wontdo.sh` | `project`, `key` | `note`, `dry_run` |
 | `POST /operations/delete` | `delete.sh` | `project`, `key` | `force`, `dry_run` |
 | `POST /operations/intake` | `intake.sh` | `project`, `filename`, `content` | `dry_run` |
 | `POST /operations/unwind-rc` | `unwind-rc.sh` | `project`, `key`, `confirm` (`true`, when `dry_run` is not `true`) | `force`, `dry_run` |
-| `POST /operations/set-version-ceiling` | `set-version-ceiling.sh` | `project` | `show`, `minor`, `major`, `no_minor`, `no_major`, `dry_run` |
+| `POST /operations/set-version-ceiling` | `set-version-ceiling.sh` | `project` | `show`, `patch`, `minor`, `major`, `no_patch`, `no_minor`, `no_major`, `dry_run` |
+| `POST /operations/set-integration-tests` | `set-integration-tests.sh` | `project` | `show`, `level` (`off`, `standard` or `full`), `dry_run` |
 | `POST /operations/switch-provider` | `switch-provider.sh` | `provider` | — |
 | `POST /operations/create-project` | `create-project.sh` | `project` | `workflow_type`, `max_patch`, `max_minor`, `max_major`, `git_remote`, `priority`, `color`, `no_migrate`, `dry_run`, `dev_tree`, `git_repo` |
 | `POST /operations/add-project` | `add-project.sh` | `project` | `priority`, `color`, `no_migrate`, `dry_run` |
@@ -1395,42 +1543,52 @@ Notes on specific mutations:
   kind maps to under [The envelope](#the-envelope).
 - **`deep-verify`** — Added in ICD 1.7.0. Like `cold-build-now` and a
   `wake-now` with `bg` or `all`, it does **not** wait for its script to
-  finish. `deep-verify.sh` blocks
-  for the cold-build lane's full duration (budget roughly thirteen
-  minutes), and holding an HTTP connection open that long is the case this
-  endpoint exists to avoid: the script is launched detached and the handler
-  returns as soon as the child starts. **The response confirms the run
-  started; it never reports a verdict**, because the lane has not produced
-  one yet. Poll the project's `deep-verify-ledger.md` or `GET /verdicts`
-  once the run completes. The run is the operator-only container tier, and
-  no body field authorizes it: it runs only when the server was started
-  with `PGAI_CONTAINER_TIER=1` in its environment.
+  finish. `deep-verify.sh` blocks for as long as the project's deep-verify
+  hook runs — up to `project.cfg [hooks] deep_verify_hook_timeout_seconds`,
+  an hour by default — and holding an HTTP connection open that long is the
+  case this endpoint exists to avoid: the script is launched detached and
+  the handler returns as soon as the child starts. **The response confirms
+  the run started; it never reports a verdict**, because the hook has not
+  produced one yet. Poll `GET /deep-verify-status` or `GET /verdicts` once
+  the run completes. What the hook is, where it lives and what each verdict
+  means is `docs/OPERATIONS.md`, "Project deep-verify hooks".
 
-  The optional `image` field selects the images this call builds. It is the
-  REST form of `--image`: a list of names declared in
-  `team/config/container-images.txt`, or the string `"all"`, with each
-  entry passed to the script as one `--image <entry>`, in order. A name the
-  manifest does not declare is refused `422` with
-  `container_tier.unknown_image` before anything is spawned, `dry_run`
-  included. Omit the field (or send `null` or an empty list) and the run
-  builds what `kanban.cfg [release] container_images` selects; with no image
-  default either, it lists the available images and builds nothing. The
-  field never grants the `PGAI_CONTAINER_TIER=1` authorization the server's
-  environment must carry.
+  The body takes `project`, `scheduled`, `dry_run` and `args`. `args` is the
+  REST form of the words after a bare `--`: a list of strings placed after
+  `--` on the script's command line, unchanged and in order, for the
+  project's hook to read. Omitted or empty, no `--` is passed. The kanban's
+  own hook, which the repository's in-repo hook `.pgai/hooks/deep-verify.sh`
+  connects to the kanban's project when its `project.cfg [hooks]` sets
+  `allow_in_repo_hooks = true` (`docs/OPERATIONS.md`, "The kanban's own
+  hook"), reads its image
+  selection there, so
+  `{"project": "my-app", "args": ["--image", "all"]}` is the REST form of
+  `deep-verify.sh --project my-app -- --image all`. A `dry_run` describes
+  the call shell-quoted. There is no `image` field: a body that still sends
+  one gets a warning naming the unknown field, and no argument is produced.
 
-  Without the authorization the detached run prints one `SKIPPED` line and
-  exits 0; with no image selected it lists the images and exits 0. Either
-  way nothing is built and no ledger record is written, so a `200` here is
-  not evidence the lane ran (`docs/operator-commands.md`, "deep-verify,
-  cold-build-now"). `200` once dispatch succeeds; `422` when `project` is
-  missing and `scheduled` is not true, or when `image` names an undeclared
-  image. A start failure (the script not executable, say) raises rather
+  No body field grants the container tier's operator authorization: an
+  `args` entry `--operator-approved` is refused `422`
+  (`deep_verify.operator_approved_in_args`) before anything is spawned,
+  `dry_run` included. An `args` entry holding a NUL character, which no
+  process argument can carry, is refused `422` (`deep_verify.nul_in_args`)
+  the same way: the message names the entry, the remedy re-sends the body
+  without it, and nothing is spawned, `dry_run` included. For the kanban's
+  own hook the authorization is
+  `PGAI_CONTAINER_TIER=1` in the server's environment; without it the hook
+  runs no lane and the run is recorded `partial`, or `failed` when a
+  setup-matrix cell failed, so a `200` here is not evidence the lane ran.
+  `200` once dispatch succeeds; `422` when `project`
+  is missing and `scheduled` is not true, for `--operator-approved` in
+  `args`, or for an `args` entry holding a NUL character. A start failure (the script not executable, say) raises rather
   than returning a fabricated envelope — there is no completed subprocess
   to report an `exit_code` from.
 - **`wake-now`** — Added in ICD 1.7.0. Dispatch splits on the flags.
   `bg` or `all` take the same detached path as `deep-verify` and return
   `200` confirming `wake-now.sh` **started**, not that any fired agent
-  finished; `bg` is the recommended form for an HTTP caller. Supplying
+  finished; `bg` is the recommended form for an HTTP caller. Before that
+  detached start, an `agent` outside `wake-now.sh`'s own agent list is
+  refused `422` `wake_now.unknown_agent` and nothing is spawned. Supplying
   neither flag uses the ordinary blocking path and returns the script's own
   completed `exit_code`/`stdout`/`stderr` — a faithful mirror of the bare
   CLI's foreground contract. The mutual-exclusivity refusal between `agent`
@@ -1459,6 +1617,15 @@ Notes on specific mutations:
   `v<its version>-example.md`, a `BUG-*` name `BUG-<its number>-example.md`,
   and a name with no routing prefix `BUG-0001-example.md`. It is the same
   name `intake.sh` offers for that refusal.
+
+  A deposit whose target file already exists in the project (an intake of
+  a requirement or priority file name already filed) writes nothing and is
+  refused `409`, its `deposit_intake: target already exists (no clobber)`
+  text as `message` under the fallback key `intake.refused`.
+  A name an archived item already holds
+  (`archive/<project>/priority/` or `requirements/`) is refused the same
+  way, `409`, under `intake.archived_name_taken`, its `message` naming the
+  archived path.
 
   A bare name that matches no routing prefix (`notes.md`, say) is refused
   with the deposit's own `deposit_intake: cannot route ...` text as
@@ -1489,7 +1656,21 @@ Notes on specific mutations:
   `priority`, or `requirement`. Two or more selectors returns 422 naming
   the conflicting fields; zero selectors returns 422 naming the missing
   choice. No silent precedence between selector kinds. `keep_artifacts`
-  and `discard_branch` are optional.
+  and `discard_branch` are optional. An intake file with no `## Status`
+  section (a requirement filed from a template without one) gets the
+  section, after `## Title` when present, else after the file's first
+  heading, holding `open`.
+- **`close`** — On an agent task, `state` `wont-do` retires the task as
+  `POST /operations/wontdo` does (`## State` becomes `WONT-DO`); no
+  `state`, `done` or `duplicate` writes `DONE`. On a bug, priority or
+  requirement `state` is written to `## Status` as given, and a file with
+  no `## Status` section gets one first, placed as `reset` places it. A
+  `note` is recorded in `## Close Note` either way, and the `stdout` line
+  `close: <key> closed (status: <state>)` names the state written.
+- **`wontdo`** — Retires agent tasks only: a key naming a bug, priority or
+  requirement is refused `422` `wontdo.not_a_task`, nothing written, its
+  `remedy` the `close.sh ... --state wont-do` command that retires that
+  item.
 - **`delete`** — Refuses on ambiguous keys and on non-terminal items
   (unless `force` is true). Refusals propagate as the script's non-zero
   exit code, with the refusal lifted to the top-level
@@ -1523,12 +1704,12 @@ Notes on specific mutations:
   shipped-tag checks. Those checks belong to `unwind_rc`; a failed one
   returns a non-zero `exit_code`, the guard message in `stderr`, and the
   refusal lifted to the top-level keys (see the refusal shape below). The
-  guards refuse in plain text, lifted under the fallback key
-  `unwind_rc.refused`, which names no kind of refusal, so the HALT,
-  Active-RC, project-directory, version-format and shipped-tag refusals
-  return HTTP 500. A `project` the resolver cannot match is the
-  exception: `404` for `project_resolve.not_found`, `409` for
-  `project_resolve.ambiguous`.
+  guards refuse in plain text, lifted under the key `unwind_rc.refused`;
+  each is a refusal by design, so the HALT, Active-RC, project-directory,
+  version-format and shipped-tag refusals return HTTP 409. A `project` the
+  resolver cannot match answers `404` for `project_resolve.not_found` and
+  `409` for `project_resolve.ambiguous`; a state file that cannot be read
+  (`unwind_rc.state_unreadable`) is a fault, `500`.
 
   `dry_run: true` stops at the API layer: nothing runs, `stdout` describes
   the CLI call a live request is equivalent to, and `confirm` is not
@@ -1537,6 +1718,19 @@ Notes on specific mutations:
   answers the prompt, so a scripted recovery can pass it alone. Over REST
   it never does. The worked example is in
   [Section 7](#unwind-rc-example-dry-run-first-then-real).
+- **`set-integration-tests`** — The REST twin of `set-integration-tests.sh`.
+  The route resolves `project` as the script does, then calls
+  `pgai_agent_kanban.ops.write.set_integration_tests`, the function the
+  script reaches, in process. `level` is `off`, `standard` or `full`, in any
+  case; `show` prints the level in effect (after any change) in `stdout`,
+  one of `off`, `standard`, `full`, `standard (default)` or
+  `standard (invalid value '<v>')`; `dry_run` reports the planned change and
+  writes nothing. At least one of `show` and `level` is required. The exit
+  codes are the script's: `2` for a project with no `project.cfg` (`404`),
+  `1` for every other refusal. A level outside the three is refused `422`
+  with `set_integration_tests.invalid_level`, and a missing `project` `422`
+  before anything runs. The level is reported by the gated run, never
+  enforced (`docs/operator-commands.md`, "set-integration-tests").
 - **`remove-project`** — Unregisters only, unless `force` is given. The
   route calls `pgai_agent_kanban.ops.projects.remove_project`, the function
   `remove-project.sh` reaches, in process.
@@ -1597,6 +1791,20 @@ Notes on specific mutations:
   a stray POST becomes inert, and a future dashboard "Ship" button can
   echo the string verbatim without inventing new confirmation UX.
 
+  Past the confirm gate the route applies the approval gate as
+  `cm/release.sh` does: an RC whose approval gate (its current cut's
+  `HUMAN-APPROVE` task) is not `DONE` is refused before any branch or tag
+  changes, under `cm-release.approval-gate-not-done`, with the message and
+  remedy `ship-rc.sh` prints. The body carries `exit_code` 1 and the
+  `error`, `message` and `remedy` keys at `409`
+  ([The envelope](#the-envelope)). A `dry_run` reports the gate's state.
+  A `key` that is not the project's `## Active RC` while that field names
+  another version is refused the same way, `409`
+  `ship_rc.active_rc_mismatch` naming both versions, before any branch,
+  tag or state file changes; a `dry_run` reports that refusal too. The recovery path is
+  [cm-release-reference.md](cm-release-reference.md), "The approval gate's
+  dashboard surfaces".
+
   Example:
 
   ```bash
@@ -1614,21 +1822,25 @@ Notes on specific mutations:
   `cold-build-now.sh` is a named alias that execs
   `deep-verify.sh --project NAME`, so the handler launches it detached and
   returns `200` as soon as the child starts. **The response confirms the
-  run started; it never reports a verdict.** It needs the same server-side
-  `PGAI_CONTAINER_TIER=1` authorization as `deep-verify`, and takes the
-  same optional `image` field — a list of names declared in
-  `team/config/container-images.txt`, or `"all"` — passed as one
-  `--image <entry>` each and handed on to `deep-verify.sh` unchanged. An
-  undeclared name is refused `422` with `container_tier.unknown_image`
-  before anything is spawned, `dry_run` included. Omitting the field falls
-  back to `kanban.cfg [release] container_images`; only when neither
-  selects an image does the run list the images and build nothing. The
-  field never grants the authorization. A skipped or empty run exits 0 and
-  writes no record. Poll `GET /deep-verify-status` or `GET /verdicts` once
-  the run completes; a refusal the script raises after dispatch (an
-  unregistered project, say) lands in the captured log file the response
-  names and in the project's ledger, not in the response. `422` when
-  `project` is missing, or when `image` names an undeclared image.
+  run started; it never reports a verdict.** It keeps the optional `image`
+  field — a list of names of either kind, a flavor
+  `team/config/container-images.txt` declares or another
+  `docker/<flavor>/Dockerfile` named explicitly, or `"all"` for the declared
+  ones — passed as one `--image <entry>` each after a bare `--`, which
+  `cold-build-now.sh` hands on to `deep-verify.sh` after its own `--`, so
+  the entries reach the project's hook. A name of neither kind is refused
+  `422` with `container_tier.unknown_image` before anything is spawned,
+  `dry_run` included. Omitting the field leaves the selection to the hook:
+  the kanban's own falls back to `kanban.cfg [release] container_images`,
+  and with neither it runs no lane and the run is recorded `partial`, or
+  `failed` when a setup-matrix cell failed. The field never grants the
+  authorization, which is the server's
+  `PGAI_CONTAINER_TIER=1`, as for `deep-verify`; a project with no hook
+  runs nothing and writes no record. Poll `GET /deep-verify-status` or
+  `GET /verdicts` once the run completes; a refusal the script raises after
+  dispatch (an unregistered project, say) lands in the captured log file
+  the response names, not in the response. `422` when `project` is
+  missing, or when `image` names an unknown image.
 - **`cancel-rc`** — Confirmation and `force` are separate, as on
   `unwind-rc`; here the confirmation field is `yes`, after the CLI's
   `--yes`. The route calls `pgai_agent_kanban.cm.cancel.cancel_rc`, the
@@ -1651,9 +1863,10 @@ Notes on specific mutations:
 
   The function's other checks (version format, current branch, the
   idempotent already-cancelled no-op) propagate unchanged. They refuse with
-  plain stderr lines, so a refusal returns `500` with that text as
+  plain stderr lines, so a refusal returns `409` with that text as
   `message` under the stable key `cancel_rc.refused` (see "Refusals on
-  every action route" below).
+  every action route" below); a failed git step or state write
+  (`cancel_rc.git_failed`, `cancel_rc.write_failed`) is `500`.
 - **`release-locks`** — The verb's mutating `--release` mode; the
   read-only listing is `GET /release-locks`. `release` is required (a
   POST that names no lock has nothing to release — `422`,
@@ -1665,11 +1878,16 @@ Notes on specific mutations:
   (exit 4, naming the live holder's `holder`, `pid`, `op` and `task`; the
   lock is left in place; cleared by `force: true`). With
   `force: true` the live holder is signalled rather than its file
-  replaced, and the call waits up to `kill_grace_seconds` for it to let go;
+  replaced, and the call waits up to twice `kill_grace_seconds` plus 10
+  seconds for it to let go;
   a holder that
-  does not is `release_locks.holder_not_released` (exit 5), reaching the
-  caller the same way. Releasing a lock that is already gone succeeds and
-  says so, as on the CLI.
+  does not is `release_locks.holder_not_released` (exit 5), and a recorded
+  pid that cannot be verified as the holder is
+  `release_locks.holder_unverified` (exit 5, nobody signalled), reaching the
+  caller the same way. Releasing a lock whose emptied file is still in
+  place succeeds and says it is already gone; once the file has been
+  removed the name refuses `release_locks.not_found` (exit 3), as on the
+  CLI.
 
 - **`halt-after`** — Takes the CLI's own parameter set, minimal form
   included: `{"project": "my-app", "until": "v2.30.0"}` arms the same
@@ -1723,10 +1941,10 @@ Notes on specific mutations:
   | `archive.invalid_count` | `422` (exit 1) | `count` is not decimal digits. |
   | `archive.conflicting_options` | `422` (exit 1) | `restore` with `dry_run`, `count` or `reconcile_queues`, or `reconcile_queues` with `count`. |
   | `archive.project_missing` | `404` (exit 1) | The project has no directory to archive from. |
-  | `archive.restore_not_archived` | `500` (exit 1) | `restore` names an item the archive does not hold. |
-  | `archive.restore_live_exists` | `500` (exit 1) | `restore` names an item that already exists live. |
+  | `archive.restore_not_archived` | `409` (exit 1) | `restore` names an item the archive does not hold. |
+  | `archive.restore_live_exists` | `409` (exit 1) | `restore` names an item that already exists live. |
   | `archive.run_failed` | `500` (exit 2) | The run stopped at a failing item; items moved before it are in the ledger. |
-  | `archive.repo_lock_busy` | `500` (exit 3) | Another process holds the project's repo lock; nothing moved. |
+  | `archive.repo_lock_busy` | `409` (exit 3) | Another process holds the project's repo lock; nothing moved. |
 
   An unknown or ambiguous `project` is refused with the shared resolver's
   `project_resolve.not_found` or `project_resolve.ambiguous` (exit 1).
@@ -1787,8 +2005,8 @@ a `POST` route is what the hand-written table above states and the route
 enforces, not what the schema declares. The HTTP status convention is the
 one under [The envelope](#the-envelope): `200` on `exit_code` 0, `422` for
 an API-layer refusal, and on a non-zero exit the status the refusal's kind
-maps to — `422`, `404` or `409` — with `500` for a refusal that names none
-of them. The operator verb census names this shape
+maps to — `422`, `404` or `409` — with `500` for an I/O failure or a
+plain-text failure that carries no refusal key of its own. The operator verb census names this shape
 `DualChannelShellEnvelope` and declares it on every action row.
 
 ### The verb census — source of truth for the verb set
@@ -1891,15 +2109,15 @@ The launchers are declared, each with its reason, in
 | Verb | Why it is a launcher |
 |---|---|
 | `wake-now` | Fires `wake-batch.sh` for one agent or every pipeline agent and returns; after validating its flags it only starts the wake process. The work is the fired agent's wake cycle, not anything `wake-now` does in-process. |
-| `cold-build-now` | Validates `--project` and execs `deep-verify.sh --project NAME`; it owns no state change of its own. Its route starts that lane detached and returns before it finishes. What the lane does is `deep-verify`'s row. |
-| `deep-verify` | Starts the operator-only cold-build lane (`run-cold-build-tests.sh`), which builds images and runs containers for many minutes. Its route starts `deep-verify.sh` detached and returns before the lane finishes, and no in-process function can run the lane without starting a process. |
+| `cold-build-now` | Validates `--project` and execs `deep-verify.sh --project NAME`; it owns no state change of its own. Its route starts that run detached and returns before it finishes. What the run does is `deep-verify`'s row. |
+| `deep-verify` | Starts the project's own deep-verify hook at the commit under test, which may run up to its configured time limit (an hour by default). Its route starts `deep-verify.sh` detached and returns before the hook finishes, and no in-process function can run the hook without starting a process. |
 
-`deep-verify` is a launcher because starting the lane is the only work
+`deep-verify` is a launcher because starting the hook is the only work
 its script does itself. Every decision around the launch is a
 `pgai_agent_kanban.deep_verify` function the script reaches through
-`pp_run_ops`: the scheduled due-check (`schedule`), the ledger read and
-write (`ledger`), verdict classification (`classify`) and failure-path bug
-filing (`bug_filer`). The CLI and the route share those functions through
+`pp_run_ops`: the scheduled due-check (`schedule`), reading the hook's
+result (`hook_result`), the ledger read and write (`ledger`) and per-check
+bug filing (`bug_filer`). The CLI and the route share those functions through
 the script; neither re-implements them.
 
 `team/scripts/lint_api_route_impl.py` reads the launcher file on every run.
@@ -1942,7 +2160,7 @@ Generated from every active row of `team/config/operator_verbs.manifest` (parame
 | `halt-after` | action | `POST` | `/operations/halt-after` | `dry_run`, `key`, `project`, `until` | `HaltAfterBody` | `DualChannelShellEnvelope` | `scripts/halt-after.sh` | `module:pgai_agent_kanban.ops.write.halt_after` |
 | `defer` | action | `POST` | `/operations/defer` | `dry_run`, `project`, `until` | `DeferBody` | `DualChannelShellEnvelope` | `scripts/defer.sh` | `module:pgai_agent_kanban.ops.write.defer` |
 | `undefer` | action | `POST` | `/operations/undefer` | `dry_run`, `project` | `UndeferBody` | `DualChannelShellEnvelope` | `scripts/undefer.sh` | `module:pgai_agent_kanban.ops.write.undefer` |
-| `deep-verify` | action | `POST` | `/operations/deep-verify` | `dry_run`, `image`, `project`, `scheduled` | `DeepVerifyBody` | `DualChannelShellEnvelope` | `scripts/deep-verify.sh` | `shell` |
+| `deep-verify` | action | `POST` | `/operations/deep-verify` | `args`, `dry_run`, `project`, `scheduled` | `DeepVerifyBody` | `DualChannelShellEnvelope` | `scripts/deep-verify.sh` | `shell` |
 | `cold-build-now` | action | `POST` | `/operations/cold-build-now` | `dry_run`, `image`, `project` | `ColdBuildNowBody` | `DualChannelShellEnvelope` | `scripts/cold-build-now.sh` | `shell` |
 | `wake-now` | action | `POST` | `/operations/wake-now` | `agent`, `all`, `bg`, `dry_run` | `WakeNowBody` | `DualChannelShellEnvelope` | `scripts/wake-now.sh` | `shell` |
 | `show` | read | `GET` | `/show` | `project` (required), `key` (required), `file` | none | `ShellEnvelope` | `scripts/show.sh` | `module:pgai_agent_kanban.ops.read.get_task_status` |
@@ -1953,10 +2171,11 @@ Generated from every active row of `team/config/operator_verbs.manifest` (parame
 | `verify-rc-state` | read | `GET` | `/verify-rc-state` | `project` (required), `verbose` | none | `ShellEnvelope` | `scripts/verify-rc-state.sh` | `module:pgai_agent_kanban.ops.rc_state.verify_rc_state` |
 | `reset` | action | `POST` | `/operations/reset` | `agent`, `bug`, `discard_branch`, `dry_run`, `force`, `keep_artifacts`, `key`, `priority`, `project`, `requirement` | `ResetBody` | `DualChannelShellEnvelope` | `scripts/reset.sh` | `module:pgai_agent_kanban.ops.write.reset_item` |
 | `close` | action | `POST` | `/operations/close` | `dry_run`, `key`, `note`, `project`, `state` | `CloseBody` | `DualChannelShellEnvelope` | `scripts/close.sh` | `module:pgai_agent_kanban.ops.write.close_item` |
-| `wontdo` | action | `POST` | `/operations/wontdo` | `dry_run`, `key`, `project` | `WontdoBody` | `DualChannelShellEnvelope` | `scripts/wontdo.sh` | `module:pgai_agent_kanban.ops.write.wontdo_item` |
+| `wontdo` | action | `POST` | `/operations/wontdo` | `dry_run`, `key`, `note`, `project` | `WontdoBody` | `DualChannelShellEnvelope` | `scripts/wontdo.sh` | `module:pgai_agent_kanban.ops.write.wontdo_item` |
 | `delete` | action | `POST` | `/operations/delete` | `dry_run`, `force`, `key`, `project` | `DeleteBody` | `DualChannelShellEnvelope` | `scripts/delete.sh` | `module:pgai_agent_kanban.ops.write.delete_item` |
 | `intake` | action | `POST` | `/operations/intake` | `content`, `dry_run`, `filename`, `project` | `IntakeBody` | `DualChannelShellEnvelope` | `scripts/intake.sh` | `module:pgai_agent_kanban.ops.write.deposit_intake` |
-| `set-version-ceiling` | action | `POST` | `/operations/set-version-ceiling` | `dry_run`, `major`, `minor`, `no_major`, `no_minor`, `project`, `show` | `SetVersionCeilingBody` | `DualChannelShellEnvelope` | `scripts/set-version-ceiling.sh` | `module:pgai_agent_kanban.ops.write.set_version_ceiling` |
+| `set-version-ceiling` | action | `POST` | `/operations/set-version-ceiling` | `dry_run`, `major`, `minor`, `no_major`, `no_minor`, `no_patch`, `patch`, `project`, `show` | `SetVersionCeilingBody` | `DualChannelShellEnvelope` | `scripts/set-version-ceiling.sh` | `module:pgai_agent_kanban.ops.write.set_version_ceiling` |
+| `set-integration-tests` | action | `POST` | `/operations/set-integration-tests` | `dry_run`, `level`, `project`, `show` | `SetIntegrationTestsBody` | `DualChannelShellEnvelope` | `scripts/set-integration-tests.sh` | `module:pgai_agent_kanban.ops.write.set_integration_tests` |
 | `switch-provider` | action | `POST` | `/operations/switch-provider` | `dry_run`, `provider` | `SwitchProviderBody` | `DualChannelShellEnvelope` | `scripts/switch-provider.sh` | `module:pgai_agent_kanban.ops.write.switch_provider` |
 | `create-project` | action | `POST` | `/operations/create-project` | `color`, `dev_tree`, `dry_run`, `git_remote`, `git_repo`, `max_major`, `max_minor`, `max_patch`, `no_migrate`, `priority`, `project`, `workflow_type` | `CreateProjectBody` | `DualChannelShellEnvelope` | `scripts/create-project.sh` | `module:pgai_agent_kanban.ops.projects.create_project` |
 | `add-project` | action | `POST` | `/operations/add-project` | `color`, `dry_run`, `no_migrate`, `priority`, `project` | `AddProjectBody` | `DualChannelShellEnvelope` | `scripts/add-project.sh` | `module:pgai_agent_kanban.ops.projects.add_project` |
@@ -1970,6 +2189,9 @@ Generated from every active row of `team/config/operator_verbs.manifest` (parame
 | `archive` | action | `POST` | `/operations/archive` | `count`, `dry_run`, `project`, `reconcile_queues`, `restore` | `ArchiveBody` | `DualChannelShellEnvelope` | `scripts/archive.sh` | `module:pgai_agent_kanban.archive.run.run_archive` |
 | `inbox` | action | `POST` | `/operations/inbox-answer` | `answer`, `dry_run`, `id`, `project` | `InboxAnswerBody` | `DualChannelShellEnvelope` | `scripts/inbox.sh` | `module:pgai_agent_kanban.overwatch.inbox.answer_entry` |
 | `install-skills` | read | `GET` | `/skills` | none | none | `SkillsResponse` | `scripts/install-skills.sh` | `module:pgai_agent_kanban.lib.skills_install.list_skills` |
+| `install-agents` | read | `GET` | `/agents` | none | none | `AgentsResponse` | `scripts/install-agents.sh` | `module:pgai_agent_kanban.lib.agents_install.list_agents` |
+| `provider-status` | read | `GET` | `/providers` | none | none | `ProvidersResponse` | `scripts/provider-status.sh` | `module:pgai_agent_kanban.ops.provider_status.provider_status` |
+| `code-graph` | read | `GET` | `/projects/{name}/codegraph/status` | `name` (required), `root` | none | `CodeGraphResponse` | `scripts/code-graph.sh` | `module:pgai_agent_kanban.codegraph.query.status` |
 
 Every active census verb has a REST twin.
 <!-- OPERATOR-VERBS-GENERATED:END section=api-reference -->
@@ -2074,6 +2296,8 @@ Response:
   "service": "pgai-agent-kanban-api",
   "kanban_root": "/home/<user>/pgai_agent_kanban",
   "version": "v1.20.7",
+  "installed": "v1.20.7",
+  "running": "v1.20.7",
   "warnings": []
 }
 ```
@@ -2093,6 +2317,8 @@ Response:
   "service": "pgai-agent-kanban-api",
   "kanban_root": "/home/<user>/pgai_agent_kanban",
   "version": "v1.20.7",
+  "installed": "v1.20.7",
+  "running": "v1.20.7",
   "warnings": ["unknown parameter: bob"]
 }
 ```
@@ -2261,6 +2487,45 @@ curl -sS "http://127.0.0.1:8300/deep-verify-status?project=my-app"
 
 # The skill staging directory and each skill's state in the provider homes (installing is install-skills.sh)
 curl -sS "http://127.0.0.1:8300/skills"
+
+# The staged provider agent files and each one's state in the provider homes (deploying is install-agents.sh)
+curl -sS "http://127.0.0.1:8300/agents"
+
+# Each agent provider's CLI, login, model, effort and running sessions, as a wake sees them (provider-status.sh --json)
+curl -sS "http://127.0.0.1:8300/providers"
+
+# One project's code-graph state, coverage and size figures (code-graph.sh status --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/status"
+
+# One project's last code-graph health check, as recorded (code-graph.sh health --json; never runs the check)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/health"
+
+# The definitions whose name contains every word of a text, methods only, at most 5 (code-graph.sh search --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/search?q=rect%20area&kind=method&limit=5"
+
+# Where a symbol is defined, what calls it, what it calls (code-graph.sh where / callers / callees --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/where?symbol=main"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/callers?symbol=main&depth=2"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/callees?symbol=main"
+
+# The definitions in one file, and the tests that reach a symbol (code-graph.sh file / tests-for --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/file?path=src/app.py"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/tests-for?symbol=main"
+
+# What a change touches: changed symbols, their callers and covering tests (code-graph.sh impact --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/impact?changed=src/app.py&changed=src/util.py&depth=1"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/impact?base=main"
+
+# Which extractors read the checkout, and which languages none reads (code-graph.sh extractors --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/extractors"
+
+# The repo map, and the context pack of a symbol and a file (code-graph.sh map / pack --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/map?budget_lines=40"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/pack?symbol=main&file=src/app.py"
+
+# The docs that mention a symbol, and every path a doc names that no file has (code-graph.sh docs-for --json)
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/docs-for?symbol=main"
+curl -sS "http://127.0.0.1:8300/projects/my-app/codegraph/docs-for?unresolved=true"
 ```
 
 ### Halt-family example: halt a project, then unhalt
@@ -2357,7 +2622,7 @@ a string other than the typed phrase `unwind-rc my-app v1.2.0` is refused
 `unwind_rc.confirm_mismatch`. The `remedy` is a runnable `curl` line
 carrying `"confirm": true`. If HALT is not set, the unwind refuses with a
 guard message in `stderr` and a non-zero `exit_code`; the API returns HTTP
-500 with the envelope extended by the top-level `error`/`message`/`remedy`
+409 with the envelope extended by the top-level `error`/`message`/`remedy`
 keys every action route carries on a refusal (Section 5). Set the HALT
 first (`POST /operations/halt` or `POST /operations/halt-global`) and
 retry.
@@ -2378,7 +2643,7 @@ curl -sS -X POST http://127.0.0.1:8300/operations/archive \
 
 Run it when no wake chain is working the project: an archive that finds
 the project's repo lock held by another process moves nothing and returns
-`500` with `archive.repo_lock_busy`. The `archive` note under
+`409` with `archive.repo_lock_busy`. The `archive` note under
 [Mutations (POST)](#mutations-post) lists every refusal.
 
 ### Other mutation examples
@@ -2389,15 +2654,16 @@ curl -sS -X POST http://127.0.0.1:8300/operations/reset \
     -H 'Content-Type: application/json' \
     -d '{"project": "my-app", "key": "CODER-20260704-026-read-endpoints", "keep_artifacts": true}'
 
-# Close a task with a note
+# Close a bug as wont-do, recording why in its ## Close Note
+# (an agent task records the note too; state wont-do retires it as WONT-DO)
 curl -sS -X POST http://127.0.0.1:8300/operations/close \
     -H 'Content-Type: application/json' \
-    -d '{"project": "my-app", "key": "CODER-20260704-026-read-endpoints", "note": "Superseded by 027"}'
+    -d '{"project": "my-app", "key": "BUG-0400", "state": "wont-do", "note": "Subsumed by PRIORITY-0012"}'
 
-# Mark a task WONT-DO
+# Mark a task WONT-DO, recording why in its status.md (## Close Note)
 curl -sS -X POST http://127.0.0.1:8300/operations/wontdo \
     -H 'Content-Type: application/json' \
-    -d '{"project": "my-app", "key": "CODER-20260704-026-read-endpoints"}'
+    -d '{"project": "my-app", "key": "CODER-20260704-026-read-endpoints", "note": "Superseded by 027"}'
 
 # Dry-run a delete (preview, no mutation)
 curl -sS -X POST http://127.0.0.1:8300/operations/delete \
@@ -2419,10 +2685,15 @@ curl -sS -X POST http://127.0.0.1:8300/operations/inbox-answer \
     -H 'Content-Type: application/json' \
     -d '{"project": "my-app", "id": "INBOX-0001", "answer": "keep"}'
 
-# Start the cold-build lane (returns as soon as it STARTED — no verdict yet)
+# Run the project's deep-verify hook (returns as soon as it STARTED — no verdict yet)
 curl -sS -X POST http://127.0.0.1:8300/operations/deep-verify \
     -H 'Content-Type: application/json' \
     -d '{"project": "my-app"}'
+
+# The kanban's own hook with every declared image: args are the words after --
+curl -sS -X POST http://127.0.0.1:8300/operations/deep-verify \
+    -H 'Content-Type: application/json' \
+    -d '{"project": "pgai-agent-kanban", "args": ["--image", "all"]}'
 
 # Fire one agent's wake cycle in the background (recommended form over HTTP)
 curl -sS -X POST http://127.0.0.1:8300/operations/wake-now \
@@ -2461,6 +2732,11 @@ curl -sS -X POST http://127.0.0.1:8300/operations/set-version-ceiling \
     -H 'Content-Type: application/json' \
     -d '{"project": "my-app", "minor": 20, "show": true}'
 
+# Set the integration test level to full and show the level in effect
+curl -sS -X POST http://127.0.0.1:8300/operations/set-integration-tests \
+    -H 'Content-Type: application/json' \
+    -d '{"project": "my-app", "level": "full", "show": true}'
+
 # Preview switching the active provider (drop dry_run to switch; the
 # provider's CLI must be installed on the server's PATH)
 curl -sS -X POST http://127.0.0.1:8300/operations/switch-provider \
@@ -2491,12 +2767,13 @@ documented here so operators know not to look for them.
 
 ### Authentication
 
-There is no HTTP-layer auth. Any caller that reaches the loopback socket
-with a loopback `Host` header — and, for a mutating request, a
-`Content-Type: application/json` body — can call every endpoint; the bind,
-the `Host` allow-list, and the JSON-only rule are the whole of the access
-model (see [Section 3](#3-access-model)). This is why loopback binding is
-not optional. A future release will add an auth layer
+There is no HTTP-layer auth. Any caller that reaches the socket — with
+the defaults, the loopback socket with a loopback `Host` header — and, for
+a mutating request, sends a `Content-Type: application/json` body can call
+every endpoint; the bind, the `Host` allow-list, the CORS origins and the
+JSON-only rule are the whole of the access model (see
+[Section 3](#3-access-model)). This is why loopback binding is the
+default. A future release will add an auth layer
 (likely a shared-secret token in a header, or an OAuth-style flow for the
 UI project); until then, SSH is the authentication.
 
@@ -2504,10 +2781,10 @@ UI project); until then, SSH is the authentication.
 
 There is no TLS. Traffic on the loopback socket does not leave the box,
 so plaintext is the pragmatic choice for the localhost segment; the SSH
-tunnel encrypts the wire between operator and server. A future release
-that supports non-loopback binding will require TLS termination — either
-directly in the service or via a reverse proxy — before the bind guard
-relaxes.
+tunnel encrypts the wire between operator and server. With
+`localhost_only = false` requests and responses cross the network in
+plaintext; TLS there is the operator's to add, for example with a reverse
+proxy that terminates it in front of the API.
 
 ### Multi-user
 
@@ -2841,6 +3118,35 @@ runners record that drift as a finding and continue.
 | 1.21.3 | supported | v2.53.7 |
 | 1.22.0 | supported | v3.3.0 |
 | 1.23.0 | supported | v3.3.1 |
+| 1.23.1 | supported | v3.5.7 |
+| 1.24.0 | supported | v3.6.0 |
+| 1.25.0 | supported | v3.7.0 |
+| 1.26.0 | supported | v3.8.0 |
+| 1.27.0 | supported | v3.9.0 |
+| 1.28.0 | supported | v3.10.0 |
+| 1.29.0 | supported | v3.11.0 |
+| 1.30.0 | supported | v3.12.0 |
+| 1.31.0 | supported | v3.13.0 |
+| 1.32.0 | supported | v3.14.0 |
+| 1.32.1 | supported | v3.18.1 |
+| 1.33.0 | supported | v3.20.2 |
+| 1.33.1 | supported | v3.29.2 |
+| 1.34.0 | supported | v3.31.1 |
+| 1.34.1 | supported | v3.31.8 |
+| 1.35.0 | supported | v3.31.10 |
+| 1.36.0 | supported | v3.31.16 |
+| 1.37.0 | supported | v3.31.16 |
+| 1.38.0 | supported | v3.31.16 |
+| 1.39.0 | supported | v3.31.18 |
+| 1.39.1 | supported | v3.31.20 |
+| 1.39.2 | supported | v3.31.21 |
+| 1.39.3 | supported | v3.31.22 |
+| 1.40.0 | supported | v3.31.25 |
+| 1.41.0 | supported | v3.31.25 |
+| 1.42.0 | supported | v3.31.26 |
+| 1.42.1 | supported | v3.31.28 |
+| 1.43.0 | supported | v3.33.0 |
+| 1.43.1 | supported | v3.34.1 |
 
 Column meanings:
 

@@ -26,6 +26,13 @@ Coverage:
   - The status.md write's own outcome (byte content, no exception) is
     identical whether or not the ledger stamp succeeds -- the stamp rides
     beside the write, never gates it.
+  - ``close-block`` (close_ledger_block_for_status_file), the close the
+    wake's own render-based writes share: after a move out of BLOCKED it
+    writes one block-end, class any, with the reason_code it was given, and
+    a later terminal render leaves no open block; while status.md still
+    reads BLOCKED, or Needs Human yes on a non-terminal state, it writes
+    nothing; a path outside the task-folder layout and an unwritable
+    ledger exit 0 without touching status.md.
 
 All tests use tmp_path; no live filesystem paths. Function names describe
 behaviour under test, never bug/task IDs (roles/TESTER.md "Test Authoring
@@ -47,7 +54,8 @@ from pgai_agent_kanban.metrics.blocked_ledger import (
     blocked_minutes,
 )
 from pgai_agent_kanban.overwatch.block_record import load_block_record, write_block_record
-from pgai_agent_kanban.task_status import write_task_status
+from pgai_agent_kanban.task_status import main as task_status_main
+from pgai_agent_kanban.task_status import replace_sections, write_task_status
 
 _THIS_FILE = Path(__file__).resolve()
 _TEAM_DIR = _THIS_FILE.parent.parent.parent  # team/
@@ -471,3 +479,94 @@ def test_ledger_stamp_failure_leaves_status_write_byte_identical_to_success(
         fail_metrics_dir.chmod(0o755)
 
     assert ok_file.read_bytes() == fail_file.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# close-block: the close the wake's render-based status writes share
+# ---------------------------------------------------------------------------
+
+
+def _render(status_file: Path, **sections: str) -> None:
+    """Rewrite sections the way the wake's ``task_status render`` path does
+    (no status-writer tool, so no ledger stamp of its own)."""
+    text = status_file.read_text(encoding="utf-8")
+    updates = {heading.replace("_", " "): body for heading, body in sections.items()}
+    status_file.write_text(replace_sections(text, updates, skip_missing=True), encoding="utf-8")
+
+
+def _open_blocks(tmp_path: Path) -> list[dict]:
+    return [b for b in block_intervals(str(_ledger_path(tmp_path, "demo"))) if b["end"] is None]
+
+
+def test_close_block_after_a_render_out_of_blocked_writes_one_block_end(tmp_path: Path) -> None:
+    status_file = _make_status_file(tmp_path, project="demo", key="T-1")
+    _write_role(status_file)
+    _write_release_state(tmp_path, "demo", active_rc="v4.5.6")
+    write_task_status(status_file, state="BLOCKED", project="demo", key="T-1")
+    _render(status_file, State="BACKLOG", Needs_Human="no")
+
+    assert task_status_main(["close-block", str(status_file), "--reason-code", "promoted_to_backlog"]) == 0
+
+    records = _ledger_records(tmp_path, "demo")
+    assert [r["kind"] for r in records] == ["block-start", "block-end"]
+    end = records[1]
+    assert (end["version"], end["source"], end["class"], end["reason_code"]) == (
+        "v4.5.6",
+        "task:T-1",
+        "any",
+        "promoted_to_backlog",
+    )
+    # A later terminal write that is also a render finds nothing left open.
+    _render(status_file, State="DONE")
+    assert task_status_main(["close-block", str(status_file), "--reason-code", "moved_to_done"]) == 0
+    assert len(_ledger_records(tmp_path, "demo")) == 2
+    assert _open_blocks(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("state", "needs_human"),
+    [("BLOCKED", "yes"), ("BLOCKED", "no"), ("BACKLOG", "yes"), ("WORKING", "yes")],
+)
+def test_close_block_leaves_a_block_status_md_still_holds_open(
+    tmp_path: Path, state: str, needs_human: str
+) -> None:
+    status_file = _make_status_file(tmp_path, project="demo", key="T-1")
+    _write_role(status_file)
+    _write_release_state(tmp_path, "demo", active_rc="v4.5.6")
+    write_task_status(status_file, state="BLOCKED", project="demo", key="T-1")
+    _render(status_file, State=state, Needs_Human=needs_human)
+
+    assert task_status_main(["close-block", str(status_file), "--reason-code", "promoted_to_backlog"]) == 0
+
+    assert [r["kind"] for r in _ledger_records(tmp_path, "demo")] == ["block-start"]
+
+
+def test_close_block_on_a_path_outside_the_task_layout_writes_nothing(tmp_path: Path) -> None:
+    loose = tmp_path / "elsewhere" / "status.md"
+    loose.parent.mkdir(parents=True)
+    loose.write_text(_template_text(), encoding="utf-8")
+
+    assert task_status_main(["close-block", str(loose)]) == 0
+
+    assert not any(tmp_path.rglob("blocked-intervals.jsonl"))
+
+
+def test_close_block_with_an_unwritable_ledger_exits_0_and_leaves_status_untouched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status_file = _make_status_file(tmp_path, project="demo", key="T-1")
+    _write_role(status_file)
+    _write_release_state(tmp_path, "demo", active_rc="v4.5.6")
+    write_task_status(status_file, state="BLOCKED", project="demo", key="T-1")
+    _render(status_file, State="BACKLOG", Needs_Human="no")
+    before = status_file.read_bytes()
+    metrics_dir = _ledger_path(tmp_path, "demo").parent
+    metrics_dir.chmod(0o500)
+    try:
+        assert task_status_main(["close-block", str(status_file), "--reason-code", "promoted_to_backlog"]) == 0
+    finally:
+        metrics_dir.chmod(0o755)
+
+    assert status_file.read_bytes() == before
+    assert "[blocked-ledger] WARNING: block-end for task:T-1" in capsys.readouterr().err
+    assert [r["kind"] for r in _ledger_records(tmp_path, "demo")] == ["block-start"]

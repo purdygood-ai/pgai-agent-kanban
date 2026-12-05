@@ -9,6 +9,7 @@
 # Usage:
 #   window-census.sh --list
 #   window-census.sh --panes <tmux_index> [<variant>]
+#   window-census.sh --redraw <tmux_index> [<variant>]
 #   -h, --help    Show this help and exit
 #
 # Flags:
@@ -20,6 +21,13 @@
 #                              defaults to "-" (the only variant most
 #                              windows have; operator needs "merged" or
 #                              "split", drill-N "release" or "document").
+#   --redraw <tmux_index> [<variant>]
+#                              Print "<pane_seq> <redraw>" one pane per
+#                              line for the named window: when a visible
+#                              pane re-renders ("change", "change+slow",
+#                              "periodic"), or "-" for a pane with no
+#                              refresh loop. <variant> defaults as for
+#                              --panes.
 #
 # Exit codes:
 #   0  success
@@ -69,6 +77,21 @@ case "$1" in
     target_index="$2"
     target_variant="${3:-"-"}"
     lines="$(dwc_pane_scripts "$target_index" "$target_variant")"
+    if [[ -z "$lines" ]]; then
+      echo "ERROR: no panes found for tmux_index=${target_index} variant=${target_variant}" >&2
+      exit 2
+    fi
+    echo "$lines"
+    ;;
+  --redraw)
+    if [[ $# -lt 2 ]]; then
+      echo "ERROR: --redraw requires <tmux_index>" >&2
+      _usage
+      exit 1
+    fi
+    target_index="$2"
+    target_variant="${3:-"-"}"
+    lines="$(dwc_pane_redraw "$target_index" "$target_variant")"
     if [[ -z "$lines" ]]; then
       echo "ERROR: no panes found for tmux_index=${target_index} variant=${target_variant}" >&2
       exit 2

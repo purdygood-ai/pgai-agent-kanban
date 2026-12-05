@@ -55,6 +55,12 @@
 [[ -n "${_PGAI_ACTIVATION_HOOK_SH_LOADED:-}" ]] && return 0
 _PGAI_ACTIVATION_HOOK_SH_LOADED=1
 
+# dashboard_tmux_quote quotes the hook's shell command for tmux.
+if ! declare -F dashboard_tmux_quote >/dev/null 2>&1; then
+    # shellcheck source=../../lib/dashboard_constants.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/dashboard_constants.sh"
+fi
+
 # The tmux hook names this file's lifecycle manages. An array so create.sh's
 # install and kill.sh's remove iterate the exact same list and can never
 # drift apart from each other. Both are session-level hooks: set with
@@ -68,18 +74,20 @@ DASHBOARD_ACTIVATION_HOOK_NAMES=(session-window-changed client-attached)
 # Registers the sender as a session-scoped tmux hook (`-t <session_name>`,
 # never `-g`) for every name in DASHBOARD_ACTIVATION_HOOK_NAMES. Callers
 # MUST call this only after the all-armed handshake has already succeeded
-# for this session — see the header above.
+# for this session — see the header above. Each path and the session name
+# are shell-quoted (printf %q) and the command is tmux-quoted
+# (dashboard_tmux_quote), so a root holding a space reaches the sender whole.
 # ---------------------------------------------------------------------------
 dashboard_install_activation_hook() {
     local kanban_root="${1:?dashboard_install_activation_hook: kanban_root required}"
     local session_name="${2:?dashboard_install_activation_hook: session_name required}"
     local script_dir="${3:?dashboard_install_activation_hook: script_dir required}"
     local sender="${script_dir}/activation-hook-sender.sh"
-    local hook_name
+    local hook_name command
 
+    command="$(printf '%q --kanban-root %q --session %q' "$sender" "$kanban_root" "$session_name")"
     for hook_name in "${DASHBOARD_ACTIVATION_HOOK_NAMES[@]}"; do
-        tmux set-hook -t "$session_name" "$hook_name" \
-            "run-shell -b \"${sender} --kanban-root ${kanban_root} --session ${session_name}\""
+        tmux set-hook -t "$session_name" "$hook_name" "run-shell -b $(dashboard_tmux_quote "$command")"
     done
 }
 
@@ -91,7 +99,7 @@ dashboard_install_activation_hook() {
 # a session that no longer exists — every unset is individually swallowed
 # so one failure never skips the rest. kill.sh calls this before
 # `tmux kill-session`, mirroring its existing idempotent no-session exit
-# and its scoped pgai_temp_cleanup call: an explicit, verifiable removal
+# and its scoped dashboard_state_remove calls: an explicit, verifiable removal
 # step rather than relying solely on the hook vanishing as an incidental
 # side effect of the session object being destroyed.
 # ---------------------------------------------------------------------------

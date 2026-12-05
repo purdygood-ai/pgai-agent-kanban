@@ -42,9 +42,10 @@
 #     each narrates one "disabled in projects.cfg (enabled=false) — skipped"
 #     line per firing. `why` reports the project IDLE, and dashboards and
 #     GET /projects still list it.
-#     Only false disables (any case, surrounding spaces ignored). Any other
-#     value leaves the project enabled; a value other than true or false
-#     (for example enabled=no) also prints one warning.
+#     true and false are read in any case, surrounding spaces and an
+#     inline comment ignored (enabled = false  # parked reads as false).
+#     An absent or empty value reads as true. Any other value (for example
+#     enabled=no) leaves the project disabled and prints one warning.
 #     Optional. Default: true.
 #     Example: enabled=false
 #
@@ -63,8 +64,10 @@
 #
 #   dashboard_max_rows
 #     Integer. Maximum number of task rows displayed per visibility column
-#     for this project in the dashboard. When the task count exceeds this
-#     value, the last visible row is replaced with '... and N more'.
+#     for this project in the dashboard. Whenever a column shows fewer of
+#     the project's items than it has, cut by this cap or by the column's
+#     height, the last visible row reads '... and N more', N being the items
+#     not shown.
 #     Valid range: 5–100. Values outside this range are clamped (with a
 #     warning on the tmux dashboard); a non-integer value is ignored.
 #     Optional. Default: when absent, the DASHBOARD_MAX_ROWS environment
@@ -74,11 +77,13 @@
 #     Example: dashboard_max_rows=25
 #
 # -----------------------------------------------------------------------
-# Comments start with '#'. Blank lines are ignored.
+# Comments start with '#'. Blank lines are ignored. An inline comment after
+# a value (whitespace, then '#' or ';') is stripped; a value that begins
+# with '#' (dashboard_color=#378ADD) is kept.
 # Edit by hand or via the operator scripts:
-#   scripts/create-project.sh <name>      — bootstrap a new project directory
-#   scripts/add-project.sh <name>         — register an existing project directory
-#   scripts/remove-project.sh <name>      — unregister a project
+#   scripts/create-project.sh --project NAME  — bootstrap a new project directory
+#   scripts/add-project.sh --project NAME     — register an existing project directory
+#   scripts/remove-project.sh --project NAME  — unregister a project
 #
 # Restart the tmux dashboard session after editing this file to pick up
 # color or row-count changes.

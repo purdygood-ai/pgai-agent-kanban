@@ -4,38 +4,33 @@
 # (pre-upgrade checks, "upstream just changed, did our images survive it"
 # days).
 #
-# cold-build IS the DEEP-VERIFY tier's only member today (see
-# team/scripts/deep-verify.sh), so this script is a thin, named alias: it
-# accepts exactly the same --project flag (plus the container-tier flags
-# --image and --operator-approved, passed through unchanged), and delegates
-# the run and the ledger record to deep-verify.sh rather than
-# re-implementing any part of the lane invocation, the verdict
-# classification, the operator-only gate, or the ledger write.
-# When a second expensive suite joins the tier, deep-verify.sh gains a
-# second mode of its own; this script's contract (run the cold lane for
-# --project NAME) does not change underneath it.
+# A thin, named alias for deep-verify.sh: it takes --project NAME and the
+# container options --image NAME (repeatable; --image all) and
+# --operator-approved, and runs
+#     deep-verify.sh --project NAME -- [--operator-approved] [--image NAME...]
+# so the options reach the project's deep-verify hook after the bare --. The
+# kanban's own hook (harness/deep-verify-hook.sh) runs the setup matrix
+# first, then reads them and runs the cold-build lane; deep-verify.sh runs the
+# hook, records the verdict in the project's ledger and files one bug per
+# failed check. Nothing of the lane,
+# the container-tier gate, the verdict or the ledger is implemented here.
 #
-# Usage: PGAI_CONTAINER_TIER=1 cold-build-now.sh --project <name> --image <name|all> [--help|-h]
+# Usage: cold-build-now.sh --project <name> [--image <name|all>]... [--operator-approved] [--help|-h]
 #
-# Operator-only, like deep-verify.sh: without PGAI_CONTAINER_TIER=1 or
-# --operator-approved, or from inside an agent wake, deep-verify.sh prints
-# one SKIPPED line and exits 0 with no ledger record.
+# Operator-only through the hook: without PGAI_CONTAINER_TIER=1 or
+# --operator-approved, or from inside an agent wake, the kanban's hook runs
+# no lane and the run is recorded partial -- or failed when a setup-matrix
+# cell failed (the matrix runs first, on every run).
 #
-# Exit codes: identical to team/scripts/deep-verify.sh's own contract --
-#   0  = the run completed and the ledger records verdict=built or
-#        verdict=could-not-attempt, with no failing non-build cold test;
-#        or the run was SKIPPED or no image was selected (no record written)
-#   1  = the run completed and the ledger records verdict=failed-to-build,
-#        OR verdict=built but a non-build cold test failed (a bug naming
-#        the test is filed or cited), OR verdict=could-not-attempt but the
-#        lane exited 1 because a non-build cold test failed while no image
-#        could be built (a bug naming the test is filed or cited), OR
-#        --project did not resolve to a registered project (no record
-#        written in that case)
-#   3  = refused: an image name the manifest does not declare (no record)
+# Exit codes: deep-verify.sh's own --
+#   0  = verdict passed or partial, or no hook configured or the hook was
+#        skipped (no record written)
+#   1  = verdict failed or timed-out (one bug per failed check filed or
+#        cited), or the record could not be written, or refused (for
+#        example --project did not resolve to a registered project)
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 
 set -euo pipefail
 # --- Bootstrap: self-locate → source shell-env → fail loud ---
@@ -47,7 +42,7 @@ _CBN_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 _CBN_LIB_DIR="${_CBN_SCRIPT_DIR}/lib"
 
 # --- Source the container-tier flag handling (--image, --operator-approved
-# are passed through to deep-verify.sh, which owns the gate) ---
+# are passed after -- to deep-verify.sh, whose hook owns the gate) ---
 # shellcheck source=lib/container_tier.sh
 source "${_CBN_LIB_DIR}/container_tier.sh"
 
@@ -55,8 +50,8 @@ source "${_CBN_LIB_DIR}/container_tier.sh"
 # shellcheck source=lib/operator_args.sh
 source "${_CBN_LIB_DIR}/operator_args.sh"
 
-# --- Declare accepted flags for this script (identical vocabulary to
-# deep-verify.sh -- this is a named alias for exactly one of its calls). ---
+# --- Declare accepted flags for this script (the container options are taken
+# out first and handed to deep-verify.sh after a bare --). ---
 OPERATOR_VALID_FLAGS=(project help)
 
 # --- Parse arguments (container-tier flags separated out first) ---
@@ -68,34 +63,32 @@ if argparse_has help; then
     operator_args_render_help_for_flags "cold-build-now.sh" \
         "Run the cold-build lane on demand, outside any RC." \
         OPERATOR_VALID_FLAGS \
+        "  --image NAME       Passed to the project's deep-verify hook (repeatable): a" \
+        "                     flavor declared in team/config/container-images.txt," \
+        "                     any other docker/<flavor>/Dockerfile named explicitly," \
+        "                     or all (the declared images only). Default: kanban.cfg" \
+        "                     [release] container_images." \
+        "  --operator-approved  Passed to the hook: operator authorization, same as" \
+        "                     PGAI_CONTAINER_TIER=1." \
         "" \
-        "A thin, named alias for deep-verify.sh run with --project NAME -- cold-build" \
-        "is the DEEP-VERIFY tier's only member today, so this verb and that" \
-        "one do exactly the same work: run the cold lane, classify the" \
-        "outcome, and append one record to the named project's deep-verify" \
-        "ledger (\$KANBAN_ROOT/projects/<name>/deep-verify-ledger.md)." \
+        "A named alias for deep-verify.sh: it passes --project NAME on, with" \
+        "--image and --operator-approved after a bare --, so they reach the" \
+        "project's deep-verify hook. The kanban's own hook" \
+        "(harness/deep-verify-hook.sh) runs the setup matrix first, then the" \
+        "cold-build lane for the images named; deep-verify.sh records the verdict in" \
+        "\$KANBAN_ROOT/projects/<name>/deep-verify-ledger.md and files one bug per" \
+        "failed check. With no hook for the project nothing runs (exit 0)." \
         "" \
-        "Operator-only: without PGAI_CONTAINER_TIER=1 or --operator-approved," \
-        "or from inside an agent wake, the run prints one SKIPPED line and" \
-        "exits 0 with no ledger record. Operator form, e.g.:" \
+        "Operator-only: without PGAI_CONTAINER_TIER=1 or --operator-approved, or" \
+        "from inside an agent wake, the kanban's hook runs no lane and the run is" \
+        "recorded partial -- or failed when a setup-matrix cell failed, since the" \
+        "matrix runs first on every run. Operator form, e.g.:" \
         "  PGAI_CONTAINER_TIER=1 scripts/cold-build-now.sh --project pgai-agent-kanban --image all" \
         "" \
-        "  --image NAME       Passed to deep-verify.sh: an image from" \
-        "                     team/config/container-images.txt (repeatable), or all." \
-        "                     Default: kanban.cfg [release] container_images; with" \
-        "                     neither, the available images are listed and nothing runs." \
-        "  --operator-approved  Operator authorization, same as PGAI_CONTAINER_TIER=1." \
-        "" \
-        "Exit codes: 0 = verdict is built or could-not-attempt and no" \
-        "non-build cold test failed, or the run was SKIPPED or no image was" \
-        "selected (no record); 1 = verdict is failed-to-build, or verdict" \
-        "is built but a non-build cold test" \
-        "failed (a bug naming the test is filed or cited), or verdict is" \
-        "could-not-attempt but a non-build cold test failed (the lane exited" \
-        "1; a bug naming the test is filed or cited), or --project did" \
-        "not resolve to a registered project (no record is written in that" \
-        "case); 3 = refused, an image name the manifest does not declare" \
-        "(no record)."
+        "Exit codes: deep-verify.sh's own -- 0 = verdict passed or partial, or no" \
+        "hook configured or the hook skipped (no record); 1 = verdict failed or" \
+        "timed-out (a bug per failed check filed or cited), the record could not" \
+        "be written, or refused (e.g. --project not a registered project)."
     exit 0
 fi
 
@@ -111,7 +104,10 @@ if [[ -z "${_cbn_project}" ]]; then
     exit 1
 fi
 
-# --- Delegate the run, the classification, and the ledger write to
-# deep-verify.sh -- one implementation, two entry points. ---
+# --- Delegate the hook run, the verdict, the ledger record and the bugs to
+# deep-verify.sh -- one implementation, two entry points. The container
+# options go after the bare -- that hands them to the project's hook. ---
+_cbn_hook_args=()
+[[ ${#CONTAINER_TIER_PASSTHROUGH_ARGS[@]} -gt 0 ]] && _cbn_hook_args=(-- "${CONTAINER_TIER_PASSTHROUGH_ARGS[@]}")
 exec bash "${_CBN_SCRIPT_DIR}/deep-verify.sh" --project "${_cbn_project}" \
-    ${CONTAINER_TIER_PASSTHROUGH_ARGS[@]+"${CONTAINER_TIER_PASSTHROUGH_ARGS[@]}"}
+    ${_cbn_hook_args[@]+"${_cbn_hook_args[@]}"}

@@ -13,6 +13,8 @@ Readers covered:
       through release_state_section (lib/cm/common.sh), and its write
       through the release-state writer (cm/write_rc_state.py)
   scripts/cm/finalize.sh
+      _record_release_state, the publish's release-state write: Last
+      Released is raised to the published version, never lowered
       _requirement_field (``## Artifact Name`` / ``## Output Formats``),
       which also stops at a ``---`` horizontal rule
       _requirement_for_version, the requirements-dir ``## Target Version``
@@ -195,6 +197,47 @@ def test_open_doc_keeps_appended_event_blocks(tmp_path: pathlib.Path) -> None:
     )
     written = _open_doc_rewrite(tmp_path, before)
     assert written == before.replace("## Active RC\nnone\n", "## Active RC\nv1.5.0\n", 1), written
+
+
+# --- finalize.sh: _record_release_state never lowers ## Last Released --------
+
+
+def _finalize_record(tmp_path: pathlib.Path, last_released: str, version: str) -> tuple[str, str]:
+    """Run finalize.sh's _record_release_state publishing *version* over a
+    release-state.md holding *last_released*; return (file text, stdout)."""
+    rs_path = tmp_path / "release-state.md"
+    rs_path.write_text(
+        "# Release State\n\n## Active RC\nv9.9.9\n\n## RC Opened At\nnone\n\n"
+        f"## RC Opened By Task\nnone\n\n## Last Released\n{last_released}\n",
+        encoding="utf-8",
+    )
+    fn_file = _write_fn_file(tmp_path, _FINALIZE, "_record_release_state")
+    result = run_bash(
+        tmp_path,
+        f"set -euo pipefail\nsource '{_CM_COMMON}'\nsource '{fn_file}'\n_record_release_state '{rs_path}' '{version}'\n",
+    )
+    assert result.returncode == 0, _explain(result)
+    return rs_path.read_text(encoding="utf-8"), result.stdout
+
+
+def test_finalize_publish_below_recorded_last_released_leaves_it_unchanged(tmp_path: pathlib.Path) -> None:
+    written, out = _finalize_record(tmp_path, "v2.0.0", "v1.0.0")
+    assert _field(tmp_path, written, "Last Released") == "v2.0.0", written
+    assert _field(tmp_path, written, "Active RC") == "none", written
+    assert "Last Released kept at v2.0.0 (not lowered to v1.0.0)" in out, out
+    assert "Last Released -> v1.0.0" not in out, out
+
+
+@pytest.mark.parametrize(
+    "last_released",
+    ["v1.10.0", "v1.9.0", "none", ""],
+    ids=["lower-version", "higher-only-as-text", "none", "empty"],
+)
+def test_finalize_publish_above_recorded_last_released_raises_it(tmp_path: pathlib.Path, last_released: str) -> None:
+    written, out = _finalize_record(tmp_path, last_released, "v1.20.0")
+    assert _field(tmp_path, written, "Last Released") == "v1.20.0", written
+    assert _field(tmp_path, written, "Active RC") == "none", written
+    assert "Last Released -> v1.20.0" in out, out
 
 
 # --- finalize.sh: _requirement_field -------------------------------------------

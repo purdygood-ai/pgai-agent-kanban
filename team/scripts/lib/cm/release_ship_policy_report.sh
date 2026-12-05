@@ -46,26 +46,32 @@
 #   cm_non_functional_pattern_window_acknowledged <window>
 #   cm_record_non_functional_pattern_window <window>
 #       Step 4c's halted-window record (their own header doc below): the
-#       window a trigger-8 HALT fired on is recorded, the unhalt acknowledges
-#       it, and a re-run over the same three releases passes.
+#       window a trigger-8 HALT fired on is recorded -- by a full run and by a
+#       --decide-only run that reports the HALT alike -- and a re-run over the
+#       same three releases passes only once a HALT on it was in place and
+#       has been cleared.
 #
-#   read_ship_policy_tester_lookup <tasks_dir> <active_rc>
+#   read_ship_policy_tester_lookup <tasks_dir> <active_rc> [<release_state>]
 #       Locates the TESTER task for <active_rc> under <tasks_dir> in one
 #       pass and prints "key=value" lines:
 #         tester_task_dir=<absolute path, or empty>
 #         tester_task_id=<folder basename, or "none">
 #         tester_state=<status.md ## State, or "none">
 #         tester_report_path=<path to artifacts/report.md, or empty>
-#         tester_task_found=<yes|no>
+#         tester_task_found=<yes|no|unreadable>  (unreadable: the lookup
+#           failed, so whether a TESTER task exists is unknown)
 #         mismatch_field=<Role|Release Version>      (zero or more triples,
 #         mismatch_raw=<raw field text>                each triple in this
 #         mismatch_path=<README.md path>               order)
-#       Selection rule (unchanged from the original inline lookup): every
-#       task whose README ## Role is TESTER and ## Release Version is
-#       <active_rc> is a candidate; the most recently created DONE
-#       candidate wins, else the most recently created candidate of any
-#       state. Task IDs embed a zero-padded date+sequence, so ascending
-#       folder-name order is creation order.
+#       Selection rule: every task whose README ## Role is TESTER and
+#       ## Release Version is <active_rc> is a candidate; the most recently
+#       created DONE candidate wins, else the most recently created
+#       candidate of any state. Task IDs embed a zero-padded date+sequence,
+#       so ascending folder-name order is creation order. Given
+#       <release_state> (the project's release-state.md), candidates created
+#       before the RC's current open (its ## RC Opened By Task, else the day
+#       of ## RC Opened At) are left out, unless none dates from it; the
+#       full rule is the lookup module's docstring.
 #       Matching is by NORMALIZED token: bold markers, backticks, trailing
 #       annotations and letter case are ignored, and a bare "X.Y.Z" reads
 #       as "vX.Y.Z". A candidate that matched only after normalization is a
@@ -92,7 +98,9 @@
 #   and normalises Release Version through
 #   pgai_agent_kanban.cm.release_version; the release-notes reader
 #   carries its own. This file reads no shell globals, so it can be sourced
-#   on its own. release_ship_policy.sh sources it, so a caller that sources
+#   on its own. It also sources script_commit_marker.sh, whose
+#   script_commit_trailer marks Step 4e's release-notes stamp commit as a
+#   script commit. release_ship_policy.sh sources it, so a caller that sources
 #   only that file still resolves every function here.
 
 # Guard against double-sourcing.
@@ -104,6 +112,11 @@ if ! declare -F pp_pythonpath >/dev/null 2>&1; then
     # shellcheck source=../pp_run_ops.sh
     source "$(dirname "${BASH_SOURCE[0]}")/../pp_run_ops.sh"
 fi
+# script_commit_trailer, for Step 4e's release-notes stamp commit on the RC
+# branch (release_ship_policy.sh); sourced here to keep that file under the
+# size ceiling.
+# shellcheck source=../script_commit_marker.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../script_commit_marker.sh"
 
 # Helper: read the regression/integrity-damage dimensions cm_ship_policy
 # needs for a systemic_risk=high report. Usage: read_ship_policy_finding_dimensions <report_path>
@@ -181,15 +194,28 @@ read_ship_policy_report_values() {
 }
 
 # Helper: locate the TESTER task for a release version in one pass.
-# Usage: read_ship_policy_tester_lookup <tasks_dir> <active_rc>
-# Output shape and selection rule: see the file header. Never fails: a
+# Usage: read_ship_policy_tester_lookup <tasks_dir> <active_rc> [<release_state>]
+# Output shape and selection rule: see the file header. Without
+# <release_state> every candidate is considered. Never fails: a
 # missing <tasks_dir> prints tester_task_found=no with the "none"/empty
-# values. The lookup is
+# values. A lookup that exits non-zero or prints no tester_task_found= line
+# is narrated on stderr and ends with tester_task_found=unreadable, never
+# "no" (the no-TESTER-task row ships FUNCTIONAL). The lookup is
 # pgai_agent_kanban.cm.ship_policy_report_inputs.tester_task_lookup.
 read_ship_policy_tester_lookup() {
   local tasks_dir="$1"
   local active_rc="$2"
-  pp_run_ops pgai_agent_kanban.cm.ship_policy_report_inputs lookup -- "$tasks_dir" "$active_rc"
+  local release_state="${3:-}"
+  local out="" rc=0
+  local -a scope=()
+  [[ -n "$release_state" ]] && scope=(--release-state "$release_state")
+  out="$(pp_run_ops pgai_agent_kanban.cm.ship_policy_report_inputs lookup "${scope[@]}" -- "$tasks_dir" "$active_rc")" || rc=$?
+  [[ -n "$out" ]] && printf '%s\n' "$out"
+  if [[ $rc -ne 0 || $'\n'"$out" != *$'\n'"tester_task_found="* ]]; then
+    echo "the TESTER-task lookup over ${tasks_dir} failed (exit ${rc}), so whether ${active_rc} has a TESTER task is unknown" >&2
+    echo "tester_task_found=unreadable"
+  fi
+  return 0
 }
 
 # Helper: scan release-notes/ directory to detect the last-3-NON-FUNCTIONAL pattern.
@@ -213,10 +239,21 @@ check_last_three_non_functional() {
 }
 
 # Step 4c's halted-window record: once the trigger-8 guard halts on a window
-# of three NON-FUNCTIONAL releases, the window is written here, and the
-# operator's unhalt is the acknowledgment — a later run that reads the same
-# three releases passes, and a newer NON-FUNCTIONAL release forms a new
-# window that halts again. Per-install CM state beside release-state.md.
+# of three NON-FUNCTIONAL releases, the window is written here, and clearing
+# the HALT is the acknowledgment -- a later run that reads the same three
+# releases passes, and a newer NON-FUNCTIONAL release forms a new window that
+# halts again. Per-install CM state beside release-state.md.
+#
+# The record's first line is the window. A full run writes a second line,
+# "halt-written": its cm_halt writes the HALT right after, so the record alone
+# shows a HALT was in place, and any later absence of the HALT (unhalt.sh or
+# a removal by hand) clears it. A --decide-only run writes the window alone:
+# it writes no HALT -- CM writes that one by hand (roles/CM.md, "The HALT
+# procedure") and never makes the full run -- so its record is acknowledged
+# only once the sentinel-writes log shows the project HALT removed at or after
+# the record was written (unhalt.sh, OVERWATCH's chain-HALT clear; a by-hand
+# rm is not logged and leaves the window halting). A second decide-only run
+# with no HALT placed and cleared in between therefore reports the HALT again.
 cm_non_functional_pattern_window_file() {
   printf '%s\n' "${_CM_PROJECT_ROOT}/release-state/non-functional-pattern-halted-window"
 }
@@ -234,25 +271,48 @@ cm_non_functional_pattern_window() {
 }
 
 # Usage: cm_non_functional_pattern_window_acknowledged <window>
-# Status 0 when <window> is non-empty and is the window the guard last halted on.
+# Status 0 when <window> is non-empty, is the window the guard last halted on,
+# and a HALT on it was in place and has been cleared: the project HALT is
+# absent now, and either the record says its run wrote the HALT or the
+# sentinel-writes log records the HALT's removal at or after the record's
+# mtime. Status 1 otherwise; when the window is the recorded one but is not
+# acknowledged, one narration line says why. Reads only.
 cm_non_functional_pattern_window_acknowledged() {
-  local window="$1" file recorded=""
+  local window="$1" file recorded="" written_by="" halt_file since removed=""
   [[ -n "$window" ]] || return 1
   file="$(cm_non_functional_pattern_window_file)"
   [[ -f "$file" ]] || return 1
-  IFS= read -r recorded < "$file" || true
-  [[ "$recorded" == "$window" ]]
+  { IFS= read -r recorded; IFS= read -r written_by; } < "$file" || true
+  [[ "$recorded" == "$window" ]] || return 1
+  halt_file="${_CM_PROJECT_ROOT}/HALT"
+  if [[ -e "$halt_file" ]]; then
+    echo "  Pattern already reported on this window (${window}), but its HALT is still in place at ${halt_file}."
+    return 1
+  fi
+  [[ "$written_by" == "halt-written" ]] && return 0
+  since="$(stat -c %Y -- "$file" 2>/dev/null)" || since=""
+  if [[ -n "$since" ]]; then
+    removed="$(pp_run_ops pgai_agent_kanban.lib.sentinel_provenance removed-since "$halt_file" --since "$since" 2>/dev/null)" || removed=""
+  fi
+  [[ "$removed" == "yes" ]] && return 0
+  echo "  Pattern already reported on this window (${window}), but no HALT on it has been cleared since (no unhalt of ${halt_file} is logged after ${file} was written)."
+  return 1
 }
 
 # Usage: cm_record_non_functional_pattern_window <window>
-# Records <window> as the one the guard halts on. Writes nothing under a
-# decide-only run (which writes no state) or for an empty window; a failed
-# write is narrated and never stops the HALT that follows.
+# Records <window> as the one the guard halts on, under a full run and a
+# decide-only run alike; this record is the one write a decide-only run
+# makes. A full run (_CM_DECIDE_ONLY not "true") adds the "halt-written" line,
+# since its cm_halt writes the HALT next. Writes nothing for an empty window; a
+# failed write is narrated and never stops the HALT that follows (or the
+# decision a decide-only run prints).
 cm_record_non_functional_pattern_window() {
-  local window="$1" file
-  [[ -n "$window" && "${_CM_DECIDE_ONLY:-false}" != "true" ]] || return 0
+  local window="$1" file body
+  [[ -n "$window" ]] || return 0
   file="$(cm_non_functional_pattern_window_file)"
-  if mkdir -p "$(dirname "$file")" && printf '%s\n' "$window" > "${file}.tmp.$$" && mv -f "${file}.tmp.$$" "$file"; then
+  body="${window}"$'\n'
+  [[ "${_CM_DECIDE_ONLY:-false}" == "true" ]] || body+="halt-written"$'\n'
+  if mkdir -p "$(dirname "$file")" && printf '%s' "$body" > "${file}.tmp.$$" && mv -f "${file}.tmp.$$" "$file"; then
     return 0
   fi
   rm -f "${file}.tmp.$$" 2>/dev/null || true

@@ -16,7 +16,8 @@ What is proven here:
      block (error, message, remedy) on stderr; a refusal text with no
      house-shape block falls back to the shared key and remedy.
   2. ``render_deep_verify_status``: the never-run and populated-ledger
-     renderings (exit 0); a project with no directory refused with exit 2;
+     renderings (exit 0), a hook run's record with its hook fields beside
+     older records shown as written; a project with no directory refused with exit 2;
      a malformed ledger and an unrecognized ``deep_verify`` value refused
      with exit 3 and the refusal text verbatim on stderr.
   3. The ops CLI verbs print the render result and exit with its code; a
@@ -221,6 +222,75 @@ def test_deep_verify_status_prints_the_mode_latest_and_every_ledger_record(board
     output = ops_read.render_deep_verify_status(OpsContext(kanban_root=board), _PROJECT)
 
     assert output == ops_read.ReadOutput(exit_code=0, stdout=_LEDGER_STDOUT, stderr=""), _diagnostic(output)
+
+
+def test_deep_verify_status_prints_a_hook_run_record_and_an_older_record_as_written(board: pathlib.Path) -> None:
+    from pgai_agent_kanban.deep_verify.ledger import DeepVerifyRecord, append_record
+
+    ledger = _project(board) / "deep-verify-ledger.md"
+    ledger.write_text(
+        "# Deep-Verify Ledger\n\n"
+        f"## Deep-Verify Run: 2026-01-01T00:00:00+00:00 — {_PROJECT} — v1.0.0\n"
+        "- Commit: aaaaaaa\n"
+        "- Verdict: built\n"
+        "- Images: debian,rocky9\n"
+        "- Detail: docker/debian: built\n"
+        "\n"
+        f"## Deep-Verify Run: 2026-01-02T00:00:00+00:00 — {_PROJECT} — v1.0.1\n"
+        "- Commit: ccccccc\n"
+        "- Verdict: could-not-attempt\n",
+        encoding="utf-8",
+    )
+    append_record(
+        str(ledger),
+        DeepVerifyRecord(
+            timestamp="2026-01-08T00:00:00+00:00",
+            project=_PROJECT,
+            version="v1.1.0",
+            commit="bbbbbbb",
+            verdict="partial",
+            hook="/srv/hooks/deep-verify.sh",
+            hook_source="kanban-side",
+            hook_args=["--image", "two words"],
+            failed_checks=["alpha"],
+            partial_reasons=["container tier not authorized"],
+            notes=["docker/debian: built"],
+        ),
+    )
+
+    output = ops_read.render_deep_verify_status(OpsContext(kanban_root=board), _PROJECT)
+
+    assert output == ops_read.ReadOutput(
+        exit_code=0,
+        stdout=(
+            f"project: {_PROJECT}\n"
+            "mode: weekly\n"
+            "latest: partial (2026-01-08T00:00:00+00:00, v1.1.0, bbbbbbb)\n"
+            "\n"
+            "Ledger (3 entries):\n"
+            f"## Deep-Verify Run: 2026-01-01T00:00:00+00:00 — {_PROJECT} — v1.0.0\n"
+            "- Commit: aaaaaaa\n"
+            "- Verdict: built\n"
+            "- Images: debian,rocky9\n"
+            "- Detail: docker/debian: built\n"
+            "\n"
+            f"## Deep-Verify Run: 2026-01-02T00:00:00+00:00 — {_PROJECT} — v1.0.1\n"
+            "- Commit: ccccccc\n"
+            "- Verdict: could-not-attempt\n"
+            "\n"
+            f"## Deep-Verify Run: 2026-01-08T00:00:00+00:00 — {_PROJECT} — v1.1.0\n"
+            "- Commit: bbbbbbb\n"
+            "- Verdict: partial\n"
+            "- Hook: /srv/hooks/deep-verify.sh\n"
+            "- Hook Source: kanban-side\n"
+            '- Hook Arguments: ["--image", "two words"]\n'
+            "- Failed Check: alpha\n"
+            "- Partial: container tier not authorized\n"
+            "- Note: docker/debian: built\n"
+            "\n"
+        ),
+        stderr="",
+    ), _diagnostic(output)
 
 
 def test_deep_verify_status_refuses_a_project_with_no_directory_with_exit_2(board: pathlib.Path) -> None:

@@ -1,0 +1,3 @@
+doc docs/guide.md:16 restock -> function inventory.stock.restock inventory/stock.py:4
+docs: 5 files, 8 mentions, 1 unresolved
+coverage: python 100% bash 100%

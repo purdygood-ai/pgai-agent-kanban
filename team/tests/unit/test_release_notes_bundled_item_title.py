@@ -32,6 +32,15 @@ Covers:
   4. A deeper heading (``### Detail``) with no H1 above it also falls back to
      the file stem -- the fix is heading-level-general, not just an H2 special
      case.
+  5. A ``## Title`` line wins over the H1 (the one-line name a requirements
+     document gives the change).
+  6. An H1 that only repeats the file stem (``# v1.2.0-slug``) gives way to
+     the lead sentence of ``## Summary``; the PO template's unfilled
+     ``# Project: <name>`` heading gives way to ``## Overview`` the same way.
+  7. A slug H1 with no Summary or Overview still renders as the slug (the
+     stem), and a template H1 (``# Requirements: v1.2.0 — short title``) is
+     listed without its label and version (``short title``); one that is only
+     a label and a version gives way to ``## Summary``.
 
 All temp paths use pytest's tmp_path fixture (redirected to the framework
 temp root by conftest.py). No bare /tmp paths. No live kanban root is touched.
@@ -128,6 +137,63 @@ class TestBundledItemTitleH1Restriction:
                 None,
                 "- Detail",
                 id="deeper_heading_with_no_h1_falls_back_to_file_stem",
+            ),
+            pytest.param(
+                "v1.2.0-title-wins.md",
+                "# v1.2.0-title-wins\n\n## Title\nSpend ceiling on every build\n\n## Summary\nOther prose.\n",
+                "- Spend ceiling on every build",
+                "- v1.2.0-title-wins",
+                id="title_section_wins_over_h1",
+            ),
+            pytest.param(
+                "v1.2.0-slug-h1.md",
+                "# v1.2.0-slug-h1\n\n## Category\nRequirement\n\n## Summary\n"
+                "Builds stop before the spend ceiling. A second sentence.\n",
+                "- Builds stop before the spend ceiling.",
+                "- v1.2.0-slug-h1",
+                id="slug_h1_gives_way_to_summary_lead_sentence",
+            ),
+            pytest.param(
+                "v1.2.0-po-placeholder.md",
+                "# Project: my-app\n\n## Overview\nThe build refuses to spend past a ceiling. More.\n",
+                "- The build refuses to spend past a ceiling.",
+                "- Project: my-app",
+                id="po_project_placeholder_h1_gives_way_to_overview",
+            ),
+            pytest.param(
+                "v1.2.0-slug-only.md",
+                "# v1.2.0-slug-only\n\n## Deliverables\n1. A thing.\n",
+                None,  # no Title, Summary or Overview: the slug (stem) stands
+                None,
+                id="slug_h1_without_prose_sections_stays_the_slug",
+            ),
+            pytest.param(
+                "v1.2.0-template-h1.md",
+                "# Requirements: v1.2.0 — short title\n\n## Summary\nSomething else entirely.\n",
+                "- short title",
+                "Requirements: v1.2.0",
+                id="template_h1_lists_without_label_and_version",
+            ),
+            pytest.param(
+                "v1.2.0-dashed-h1.md",
+                "# v1.2.0 - short title\n\n## Summary\nSomething else entirely.\n",
+                "- short title",
+                "- v1.2.0",
+                id="version_and_spaced_dash_are_taken_off_the_h1",
+            ),
+            pytest.param(
+                "v1.2.0-label-only-h1.md",
+                "# Requirements: v1.2.0\n\n## Summary\nSpend stops at the ceiling. More.\n",
+                "- Spend stops at the ceiling.",
+                "Requirements:",
+                id="label_and_version_only_h1_gives_way_to_summary",
+            ),
+            pytest.param(
+                "v1.2.0-version-prose-h1.md",
+                "# v2.0 migration guide\n\n## Summary\nOther prose.\n",
+                "- v2.0 migration guide",
+                "- Other prose.",
+                id="version_without_separator_stays_in_the_h1",
             ),
         ],
     )

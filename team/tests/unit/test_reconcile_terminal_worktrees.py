@@ -54,6 +54,16 @@ Fixtures exercised:
       task id as a substring (the `bash -c "<text>"` shape) does NOT block
       reclaim of a terminal task's worktree — the exact false positive the
       retired `pgrep -f "$task_id"` guard produced.
+  (H) Several candidates' ## State is read in one section-reader start,
+      and each is decided as it would be alone.
+  (I) Under an override base (PGAI_WORKTREE_BASE) the sweep reaps a DONE
+      task's worktree in the project's own <base>/<project> folder and one
+      an earlier version left directly at <base>/<task id>, and never a
+      sibling project's <base>/<other>/<task id>.
+  (G) A `git worktree list` that fails (a stub git first on PATH exits 128,
+      as a safe.directory refusal does) is one WARNING naming the dev tree
+      and the exit code; the sweep returns 0 under set -euo pipefail and the
+      caller goes on. A list that succeeds empty returns quietly.
 
 Naming: function names describe behavior under test, never a bug ID or task
 ID (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -63,10 +73,12 @@ from __future__ import annotations
 
 import pathlib
 import re
+import shutil
 import subprocess
 import textwrap
 
 from tests.fixtures.log_stub import make_log_stub_fragment
+from tests.fixtures.section_reader_starts import install_start_log, section_reader_starts
 
 # ---------------------------------------------------------------------------
 # Paths (relative to team/, which is the CWD when run via run-unit-tests.sh)
@@ -181,7 +193,7 @@ def _script_header(
     BASH_SOURCE, so no extra sourcing is needed here), the faithful log()
     stub, and the real get_state / task_liveness_record_path /
     task_liveness_record / task_liveness_verdict / task_liveness_is_alive
-    (wake_task_state.sh) / _sweep_correct_terminal_marker / the finalize
+    (wake_task_state.sh) / _sweep_correct_marker / the finalize
     record and completion-gate helpers the sweep calls for a DONE task /
     reconcile_terminal_worktrees (wake_reconcile_sweeps.sh), extracted from
     their respective stage files. BACKLOG is deliberately left unset here,
@@ -216,7 +228,7 @@ def _script_header(
 
         {make_log_stub_fragment(log_file)}
 
-        {_extract_functions_snippet(["_status_section_re", "_read_status_section", "get_state", "task_liveness_record_path", "task_liveness_record", "task_liveness_verdict", "task_liveness_is_alive", "_sweep_correct_terminal_marker", "task_finalize_record_path", "task_finalize_record_present", "_sweep_gate_unfinalized_done", "_sweep_mark_gate_refused", "reconcile_terminal_worktrees"])}
+        {_extract_functions_snippet(["_status_section_re", "_read_status_section", "get_state", "task_liveness_record_path", "task_liveness_record", "task_liveness_verdict", "task_liveness_is_alive", "_sweep_queue_marker", "_sweep_correct_marker", "task_finalize_record_path", "task_finalize_record_present", "_sweep_gate_unfinalized_done", "_sweep_mark_gate_refused", "reconcile_terminal_worktrees"])}
     """)
 
 
@@ -468,3 +480,148 @@ def test_unrelated_process_mentioning_task_id_does_not_block_reclaim(tmp_path: p
         f"expected the worktree to be reclaimed despite an unrelated process's argv "
         f"mentioning the task id; found: {remaining}"
     )
+
+
+# ---------------------------------------------------------------------------
+# (H) Three candidates, one ## State read between them.
+# ---------------------------------------------------------------------------
+
+
+def test_every_candidate_state_is_read_in_one_section_reader_start(tmp_path: pathlib.Path) -> None:
+    dev_tree = tmp_path / "dev_tree"
+    tasks_root = tmp_path / "tasks"
+    log_file = tmp_path / "log.txt"
+    rc_branch = "rc/v1.0.0"
+    states = {
+        "coder-worktree-batch-wontdo": "WONT-DO",
+        "coder-worktree-batch-working": "WORKING",
+        "coder-worktree-batch-blocked": "BLOCKED",
+    }
+
+    _init_dev_tree(dev_tree, rc_branch)
+    setup = ""
+    for task_id, state in states.items():
+        _build_status_file(tasks_root, task_id, state)
+        setup += (
+            f'create_task_worktree "{task_id}" "{rc_branch}" "feature/{task_id}" "{dev_tree}" >/dev/null\n'
+            f'task_liveness_record "{task_id}" claude {_DEAD_PID} dispatch\n'
+        )
+    bin_dir, starts = install_start_log(tmp_path)
+
+    header = _script_header(log_file, tmp_path, tasks_root, dev_tree)
+    script = header + setup + f'PATH="{bin_dir}:$PATH"\nreconcile_terminal_worktrees\n'
+    result = _run(script, tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+    remaining = _registered_worktree_paths(dev_tree)
+    kept = sorted(task_id for task_id in states if any(p.endswith(f"/{task_id}") for p in remaining))
+    assert kept == ["coder-worktree-batch-blocked", "coder-worktree-batch-working"], remaining
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "coder-worktree-batch-wontdo is WONT-DO with a registered worktree" in log_text, log_text
+    assert "reaped 1 terminal-task worktree(s)" in log_text, log_text
+    assert section_reader_starts(starts) == 1, starts.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# (G) A failing `git worktree list` is one WARNING and the caller goes on; an
+#     empty list returns quietly.
+# ---------------------------------------------------------------------------
+
+
+def _write_git_stub(bin_dir: pathlib.Path, worktree_list: str) -> None:
+    """A git first on PATH: `worktree list` either exits 128 (`fail`) or
+    prints nothing and exits 0 (`empty`); every other call runs the real git."""
+    real_git = shutil.which("git")
+    assert real_git, "the real git must be on PATH for this fixture"
+    on_list = 'echo "fatal: detected dubious ownership" >&2; exit 128' if worktree_list == "fail" else "exit 0"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "git"
+    stub.write_text(
+        textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            if [[ " $* " == *" worktree list "* ]]; then {on_list}; fi
+            exec "{real_git}" "$@"
+        """),
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+
+def test_failing_worktree_list_warns_once_and_the_caller_goes_on(tmp_path: pathlib.Path) -> None:
+    dev_tree = tmp_path / "dev_tree"
+    tasks_root = tmp_path / "tasks"
+    log_file = tmp_path / "log.txt"
+    _init_dev_tree(dev_tree, "rc/v1.0.0")
+    _build_status_file(tasks_root, "coder-worktree-list-fails", "DONE")
+    (tmp_path / "worktrees").mkdir()
+    _write_git_stub(tmp_path / "bin", "fail")
+
+    header = _script_header(log_file, tmp_path, tasks_root, dev_tree)
+    script = header + textwrap.dedent(f"""\
+        export PATH="{tmp_path / 'bin'}:$PATH"
+        reconcile_terminal_worktrees
+        echo reached
+    """)
+    result = _run(script, tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert "reached" in result.stdout, f"the caller must go on after the sweep\nstdout={result.stdout}"
+
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    warnings = [line for line in log_text.splitlines() if "WARNING" in line]
+    assert len(warnings) == 1, f"expected exactly one WARNING line\n{log_text}"
+    assert str(dev_tree) in warnings[0] and "exit 128" in warnings[0], warnings[0]
+
+
+def test_empty_worktree_list_returns_quietly(tmp_path: pathlib.Path) -> None:
+    dev_tree = tmp_path / "dev_tree"
+    tasks_root = tmp_path / "tasks"
+    log_file = tmp_path / "log.txt"
+    _init_dev_tree(dev_tree, "rc/v1.0.0")
+    (tmp_path / "worktrees").mkdir()
+    _write_git_stub(tmp_path / "bin", "empty")
+
+    header = _script_header(log_file, tmp_path, tasks_root, dev_tree)
+    script = header + textwrap.dedent(f"""\
+        export PATH="{tmp_path / 'bin'}:$PATH"
+        reconcile_terminal_worktrees
+        echo reached
+    """)
+    result = _run(script, tmp_path)
+    assert result.returncode == 0 and "reached" in result.stdout, f"stdout={result.stdout}\nstderr={result.stderr}"
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    assert "reconcile-terminal-worktrees" not in log_text, f"an empty list must log nothing\n{log_text}"
+
+
+# ---------------------------------------------------------------------------
+# (I) Override base: the project's folder and the old layout are reaped.
+# ---------------------------------------------------------------------------
+
+
+def test_override_base_reaps_the_projects_own_and_old_layout_worktrees_but_no_siblings(tmp_path: pathlib.Path) -> None:
+    dev_tree = tmp_path / "dev_tree"
+    tasks_root = tmp_path / "tasks"
+    log_file = tmp_path / "log.txt"
+    rc_branch = "rc/v1.0.0"
+    base = tmp_path / "shared-base"
+    current, legacy, sibling = "coder-reap-current", "coder-reap-legacy", "coder-reap-sibling"
+    _init_dev_tree(dev_tree, rc_branch)
+    for task_id in (current, legacy, sibling):
+        _build_status_file(tasks_root, task_id, "DONE")
+    _git(dev_tree, "worktree", "add", "-q", "-b", f"feature/{legacy}", str(base / legacy), rc_branch)
+    _git(dev_tree, "worktree", "add", "-q", "-b", f"feature/{sibling}", str(base / "beta" / sibling), rc_branch)
+
+    header = _script_header(log_file, tmp_path, tasks_root, dev_tree)
+    script = header + textwrap.dedent(f"""\
+        export PGAI_WORKTREE_BASE="{base}" PP_project_name=alpha
+        create_task_worktree "{current}" "{rc_branch}" "feature/{current}" "{dev_tree}" >/dev/null
+        for task in {current} {legacy} {sibling}; do
+            task_liveness_record "$task" claude {_DEAD_PID} dispatch
+        done
+        reconcile_terminal_worktrees
+    """)
+    result = _run(script, tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+    remaining = _registered_worktree_paths(dev_tree)
+    assert not (base / "alpha" / current).exists() and not (base / legacy).exists(), remaining
+    assert str(base / "beta" / sibling) in remaining, f"a sibling project's worktree was reaped: {remaining}"

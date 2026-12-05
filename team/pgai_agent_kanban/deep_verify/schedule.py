@@ -9,7 +9,7 @@ docs/pseudocron.md) and fires the same command every hour that minute
 comes around. So the due-check has to live here, inside the dispatch path,
 not in either schedule file: a scheduled invocation asks "has a week
 elapsed since the last recorded run for this project, and are we in the
-off-hours window?", runs the cold-build lane when the answer is yes, and
+off-hours window?", runs the project's deep-verify hook when the answer is yes, and
 narrates one line and exits cleanly when it is not.
 
 This module is a pure decision layer -- it reads no files and starts no
@@ -56,6 +56,10 @@ Usage (CLI, consumed by deep-verify.sh via team/scripts/lib/pp_run_ops.sh):
     python3 -m pgai_agent_kanban.deep_verify.schedule \\
         <project> <mode> <last_run_iso_or_empty> <now_iso> <offhours_window_raw_or_empty>
     Prints exactly two lines: "due=true|false" then "narration=<text>".
+
+    python3 -m pgai_agent_kanban.deep_verify.schedule --split-args <raw>
+    Splits project.cfg [hooks] deep_verify_scheduled_args (split_scheduled_args)
+    and prints each word followed by a NUL byte, for bash's mapfile -d ''.
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ from __future__ import annotations
 import datetime
 import pathlib
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 
@@ -124,9 +129,9 @@ class InvalidDeepVerifyMode(ValueError):
 class DueDecision:
     """One scheduled-dispatch due-check outcome.
 
-    due        -- True when the scheduled invocation should run the cold
-                  lane now. False means "cost nothing this cycle": no lane
-                  invocation, no ledger write.
+    due        -- True when the scheduled invocation should run the
+                  project's deep-verify hook now. False means "cost nothing
+                  this cycle": no hook run, no ledger write.
     narration  -- a single human-readable line naming the project and
                   either what is happening (due) or when it next comes due
                   (not due). Always non-empty; the caller prints it
@@ -202,7 +207,7 @@ def evaluate_due(
     offhours_window_raw: str | None,
 ) -> DueDecision:
     """Decide whether a scheduled invocation for *project* should run the
-    cold lane now. *mode* must already be a validated 'weekly' or 'off'
+    project's deep-verify hook now. *mode* must already be a validated 'weekly' or 'off'
     (resolve_mode()) -- this function does not re-validate it, so an
     out-of-vocabulary mode is a caller bug, not a runtime refusal here.
 
@@ -254,6 +259,23 @@ def evaluate_due(
     )
 
 
+def split_scheduled_args(raw: str | None) -> list[str]:
+    """Split a [hooks] deep_verify_scheduled_args value into hook arguments.
+
+    The value is read as POSIX shell words (shlex, posix mode, no comment
+    handling): ``--image all 'two words'`` gives ``["--image", "all", "two
+    words"]``. Absent or blank gives no arguments. An unclosed quote or a
+    trailing backslash raises ValueError naming the value, so the caller can
+    refuse rather than run the hook with words it guessed at.
+    """
+    if raw is None or not raw.strip():
+        return []
+    try:
+        return shlex.split(raw, comments=False, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"cannot split {raw!r} into shell words: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -277,11 +299,16 @@ string for an "or_empty" value that is absent):
 
 Prints exactly two lines: due=true|false, then narration=<text>.
 
+usage: schedule.py --split-args <raw>
+
+Split a [hooks] deep_verify_scheduled_args value as POSIX shell words and
+print each word followed by a NUL byte (nothing for an empty value).
+
 Options:
   -h, --help                    print this help and exit 0
 
-Exit codes: 0 decided; 1 an invalid mode or an unparseable now_iso;
-2 wrong argument list.
+Exit codes: 0 decided (or split); 1 an invalid mode, an unparseable now_iso
+or a --split-args value that is not shell words; 2 wrong argument list.
 """
 
 
@@ -297,6 +324,17 @@ def main(argv: list | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("-h", "--help"):
         print(_CLI_HELP, end="")
+        return 0
+    if argv and argv[0] == "--split-args":
+        if len(argv) != 2:
+            print("usage: schedule.py --split-args <raw>", file=sys.stderr)
+            return 2
+        try:
+            words = split_scheduled_args(argv[1])
+        except ValueError as exc:
+            print(f"schedule.py: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.write("".join(f"{word}\0" for word in words))
         return 0
     if len(argv) != 5:
         print(

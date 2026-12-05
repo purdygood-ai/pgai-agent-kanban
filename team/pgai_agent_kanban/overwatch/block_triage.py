@@ -1490,7 +1490,7 @@ def render_diagnosis(
         f"{backup_text}. "
         f"Options: (1) {option}; (2) once the cause is resolved, return the task to BACKLOG with "
         f"`{tool} {target} --state BACKLOG --needs-human no`; (3) if the task is no longer wanted, close it with "
-        f"`{tool} {target} --state WONT-DO --needs-human yes --summary 'Closed after OVERWATCH diagnosis'`."
+        f"`{tool} {target} --state WONT-DO --needs-human no --summary 'Closed after OVERWATCH diagnosis'`."
     )
     return _clean(paragraph)
 

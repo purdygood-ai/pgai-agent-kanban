@@ -12,13 +12,12 @@ no existing one.
 Each fixture runs the real ship-policy stage (cm_release_apply_ship_policy,
 Steps 4c-4f) against a sandbox lane (tests/fixtures/ship_policy_sandbox.py):
 
-  - under the matrix posture it halts with the trigger's error key and
-    writes a project HALT file that OVERWATCH classifies as
-    "ship-policy-halt" -- proof that the fixture really reaches the stop
-    the row is about;
-  - under always -- set in project.cfg, or the default when the key is
-    absent from both config files of the push_to_remote = false lane -- it
-    ships, writes no HALT file in the project or at the kanban root, and the
+  - under the matrix posture -- set in project.cfg, or the key absent from
+    both config files, which has no built-in value and resolves to matrix --
+    it halts with the trigger's error key and writes a project HALT file
+    that OVERWATCH classifies as "ship-policy-halt" -- proof that the
+    fixture really reaches the stop the row is about;
+  - under always, set in project.cfg, it ships, writes no HALT file in the project or at the kanban root, and the
     trigger class OVERWATCH would read for the lane is "unknown", which no
     matrix row matches.
 
@@ -53,9 +52,9 @@ _SHIPPED_MATRIX = (
 )
 
 _TRIGGER_FIXTURES = {"trigger-2": KEY_T2, "trigger-3": KEY_T3, "trigger-8": KEY_T8}
-# The postures that resolve to always on the sandbox's local-only lane: set
-# explicitly, and the key left out of both config files (the default).
-_ALWAYS_POSTURES = {"always": "always", "key_absent": None}
+# The postures that resolve to matrix: set explicitly, and the key left out
+# of both config files (no built-in value).
+_MATRIX_POSTURES = {"matrix": "matrix", "key_absent": None}
 
 
 @pytest.fixture(autouse=True)
@@ -75,9 +74,10 @@ def _diag(result) -> str:
     return f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
 
 
+@pytest.mark.parametrize("posture_id", sorted(_MATRIX_POSTURES))
 @pytest.mark.parametrize("fixture", sorted(_TRIGGER_FIXTURES))
-def test_matrix_lane_leaves_a_ship_policy_halt_for_the_row(tmp_path, fixture):
-    lane = build_lane(tmp_path, fixture, "matrix")
+def test_matrix_lane_leaves_a_ship_policy_halt_for_the_row(tmp_path, fixture, posture_id):
+    lane = build_lane(tmp_path, fixture, _MATRIX_POSTURES[posture_id])
 
     result = run_ship_policy(tmp_path, lane)
 
@@ -88,10 +88,9 @@ def test_matrix_lane_leaves_a_ship_policy_halt_for_the_row(tmp_path, fixture):
     assert _trigger_class(lane.halt_file) == "ship-policy-halt"
 
 
-@pytest.mark.parametrize("posture_id", sorted(_ALWAYS_POSTURES))
 @pytest.mark.parametrize("fixture", sorted(_TRIGGER_FIXTURES))
-def test_always_lane_leaves_no_trigger_2_3_or_8_halt_for_the_row(tmp_path, fixture, posture_id):
-    lane = build_lane(tmp_path, fixture, _ALWAYS_POSTURES[posture_id])
+def test_always_lane_leaves_no_trigger_2_3_or_8_halt_for_the_row(tmp_path, fixture):
+    lane = build_lane(tmp_path, fixture, "always")
 
     result = run_ship_policy(tmp_path, lane, 'echo "decision=$_SHIP_DECISION"')
 

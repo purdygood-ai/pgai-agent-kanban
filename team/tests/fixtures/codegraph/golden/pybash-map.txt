@@ -1,0 +1,24 @@
+function shapes.geometry.area shapes/geometry.py:4 def area(width, height)
+class shapes.geometry.Rectangle shapes/geometry.py:14 class Rectangle
+function shapes.geometry.perimeter shapes/geometry.py:9 def perimeter(width, height)
+module shapes.geometry shapes/geometry.py:1
+method shapes.geometry.Rectangle.__init__ shapes/geometry.py:17 def __init__(self, width, height)
+method shapes.geometry.Rectangle.area shapes/geometry.py:21 def area(self)
+method shapes.geometry.Rectangle.perimeter shapes/geometry.py:24 def perimeter(self)
+function lib/common.sh::log_info lib/common.sh:4
+function lib/common.sh::greet lib/common.sh:8
+script lib/common.sh lib/common.sh:1
+function shapes.report.main shapes/report.py:11 def main()
+function shapes.report.describe shapes/report.py:6 def describe(rect)
+module shapes.report shapes/report.py:1
+function bin/run_report.sh::main bin/run_report.sh:7
+script bin/run_report.sh bin/run_report.sh:1
+script bin/cleanup.sh bin/cleanup.sh:1
+script lib/colors.sh lib/colors.sh:1
+module shapes shapes/__init__.py:1
+script tests/test_common.sh tests/test_common.sh:1
+test tests.test_geometry tests/test_geometry.py:1
+test tests.test_geometry.test_area tests/test_geometry.py:4 def test_area()
+test tests.test_geometry.test_rectangle_perimeter tests/test_geometry.py:8 def test_rectangle_perimeter()
+script themes/colors.sh themes/colors.sh:1
+coverage: python 100% bash 100%

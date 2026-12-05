@@ -50,6 +50,13 @@ git_remote_name = origin
 
 # dev_tree_path: absolute path of this project's local git repository. Task
 # worktrees are made from it, and CM's release and push steps need it.
+# Make it a clone no one works in. The kanban checks out its own branches
+# there: before a dispatch the wake moves the tree off the task's source or
+# feature branch (and puts it back after), and files that appear in a tree
+# the wake watches are moved to <temp root>/pollution/. A tree on a branch
+# the kanban did not create, or with uncommitted changes, is left alone, but
+# CM's release steps still check out branches in it. Do your own work in a
+# separate clone.
 # Accepted: an absolute path; no ~ or $VARIABLES.
 # Example: /srv/checkouts/<project_name>
 # Default: empty. Where project.cfg leaves it empty the PGAI_DEV_TREE_PATH
@@ -101,6 +108,17 @@ push_to_remote = true
 # Default: projects/<project_name>
 # temp_dir = projects/<project_name>
 
+# verify_project: whether OVERWATCH checks this project's README.md on each
+# sweep: it reports a README that is missing or still holds a template
+# placeholder in the operator inbox, and never stops any work over it.
+# OVERWATCH sets this to false once the README passes; set it back to true
+# to have the README checked again (after editing it, say). This key is
+# per-project only: kanban.cfg has no [project] tier for it. Any value
+# other than true or false reads as true, with a warning on the sweep line.
+# Accepted: true|false
+# Default: true
+verify_project = true
+
 
 # ---------------------------------------------------------------------------
 # [versioning] — version ceilings and priority intake
@@ -114,7 +132,7 @@ push_to_remote = true
 # The three ceilings read alike. An absent or empty key (or no project.cfg at
 # all) is the default below, so deleting the line restores the default; it
 # never removes the cap. To remove a cap, write none (set-version-ceiling.sh
-# --no-minor / --no-major write it for max_minor / max_major). Any other value
+# --no-patch / --no-minor / --no-major write it). Any other value
 # is refused: discovery and pm-agent treat the project as ceiling-blocked and
 # print one line naming this file, the key and the value.
 # Accepted: a non-negative whole number, or none (no ceiling).
@@ -243,26 +261,17 @@ max_priorities_per_run = 1
 # ship_posture: how CM answers a ship-policy trigger that would otherwise
 # HALT. matrix applies the ship-policy matrix as written; always ships
 # through the triggers the posture covers and records what they would have
-# stopped on (kanban.cfg_example describes both in full). Blank counts as
-# absent; an unrecognized value resolves to matrix with one warning line.
-# On a push_to_remote = true lane always also needs
-# ship_posture_confirm_remote = true, else it resolves to matrix.
+# stopped on (kanban.cfg_example describes both in full). The one posture
+# key: the value takes effect as set, whatever push_to_remote says.
+# Commented out, the kanban.cfg value applies (the shipped kanban.cfg sets
+# always); blank counts as absent. There is no built-in value: absent from
+# both files, or an unrecognized value, resolves to matrix with one warning
+# line and one operator inbox entry naming the file to edit.
 # Accepted: matrix|always
 # Example (lane that stops on every HALT row): ship_posture = matrix
-# Inherits: project.cfg > kanban.cfg > always
-# Default: always
+# Inherits: project.cfg > kanban.cfg
+# No in-code default: absent from both resolves to matrix.
 # ship_posture = always
-
-# ship_posture_confirm_remote: required alongside ship_posture = always when
-# push_to_remote is true, the built-in default always included; without it
-# the posture resolves to matrix (with one warning line when a cfg file set
-# always), so a lane that publishes to a remote never slips into always by
-# accident. Not consulted when push_to_remote is false.
-# Accepted: true|false
-# Example (remote lane deliberately opting in): ship_posture_confirm_remote = true
-# Inherits: project.cfg > kanban.cfg > false
-# Default: false
-# ship_posture_confirm_remote = false
 
 # overwatch_resolve: this project's override of whether OVERWATCH's
 # resolution stage may run its lanes on a CM ship-policy HALT its matrix
@@ -383,6 +392,91 @@ max_priorities_per_run = 1
 
 
 # ---------------------------------------------------------------------------
+# [codegraph] — when this project's code graph may be offered
+# ---------------------------------------------------------------------------
+# Each code-graph build decides a state: available, partial (some source
+# files not read; their symbols answer "not indexed") or unavailable
+# (nothing is built or answered). See kanban.cfg_example [codegraph] for the
+# rules. An enabled or min_coverage_pct value the key does not accept is
+# refused naming this file, and the graph is unavailable for this project
+# until it is fixed; a bad line budget or doc-link value only warns and
+# uses the default.
+[codegraph]
+
+# enabled: whether the code graph may be offered. auto and true apply the
+# state rules; false makes the graph unavailable. Case is ignored.
+# Accepted: auto|true|false
+# Inherits: project.cfg > kanban.cfg [codegraph] > auto
+# Default: auto
+# enabled = auto
+
+# min_coverage_pct: the least share of source files, in percent, the graph
+# must read to be offered; below it the graph is unavailable. A fraction
+# and a trailing % are accepted.
+# Accepted: a number from 0 to 100.
+# Inherits: project.cfg > kanban.cfg [codegraph] > 80
+# Default: 80
+# min_coverage_pct = 80
+
+# map_budget_lines: the most lines of the repo map a PM task prompt for this
+# project carries. 0 turns the dispatched map off. Read by resolve_budgets()
+# (team/pgai_agent_kanban/codegraph/census.py). Anything that is not a whole
+# number uses the default, with one warning naming this key and this file.
+# Accepted: a non-negative whole number.
+# Inherits: project.cfg > kanban.cfg [codegraph] > 200
+# Default: 200
+# map_budget_lines = 200
+
+# pack_budget_lines: the most lines of the context pack a CODER task prompt
+# for this project carries. 0 turns the dispatched pack off. Read by
+# resolve_budgets() (team/pgai_agent_kanban/codegraph/census.py). Anything
+# that is not a whole number uses the default, with one warning naming this
+# key and this file.
+# Accepted: a non-negative whole number.
+# Inherits: project.cfg > kanban.cfg [codegraph] > 150
+# Default: 150
+# pack_budget_lines = 150
+
+# doc_list_budget_lines: the most lines of the doc list (the docs that
+# mention what the release candidate changed) a WRITER or TESTER task prompt
+# for this project carries. 0 turns the dispatched doc list off. Read by
+# resolve_budgets() (team/pgai_agent_kanban/codegraph/census.py). Anything
+# that is not a whole number uses the default, with one warning naming this
+# key and this file.
+# Accepted: a non-negative whole number.
+# Inherits: project.cfg > kanban.cfg [codegraph] > 60
+# Default: 60
+# doc_list_budget_lines = 60
+
+# doc_links: whether a build reads this project's doc files and records
+# where each names an indexed definition or file; false skips the doc pass.
+# Case is ignored. Read by resolve_doc_links() (team/pgai_agent_kanban/
+# codegraph/census.py). Any other value uses the default, with one warning
+# naming this key and this file.
+# Accepted: true|false
+# Inherits: project.cfg > kanban.cfg [codegraph] > true
+# Default: true
+# doc_links = true
+
+# doc_paths: which files are doc files, as comma-separated shell-style
+# patterns matched against the root-relative path (* matches across /). A
+# blank entry or a pattern with an unclosed [ uses the default, with one
+# warning naming this key and this file.
+# Accepted: comma-separated shell-style patterns.
+# Inherits: project.cfg > kanban.cfg [codegraph] > *.md
+# Default: *.md
+# doc_paths = *.md
+
+# doc_exclude: files doc_paths names that are not read as docs, as patterns
+# in the same form; invalid as for doc_paths. Blanks around each comma are
+# optional.
+# Accepted: comma-separated shell-style patterns.
+# Inherits: project.cfg > kanban.cfg [codegraph] > CHANGELOG.md, release-notes/*
+# Default: CHANGELOG.md, release-notes/*
+# doc_exclude = CHANGELOG.md,release-notes/*
+
+
+# ---------------------------------------------------------------------------
 # [hooks] — optional CM release lifecycle hooks
 # ---------------------------------------------------------------------------
 # CM's release and ship-rc steps run a hook at three phases: pre-squash
@@ -391,14 +485,39 @@ max_priorities_per_run = 1
 # found at the first of:
 #   (a) the cm_release_<phase>_hook key below (explicit path)
 #   (b) $PGAI_AGENT_KANBAN_ROOT_PATH/projects/<project_name>/hooks/cm-release-<phase>.sh
-#   (c) <dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh (travels with the repo)
+#   (c) <dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh (travels with the
+#       repo; used only when allow_in_repo_hooks = true, below)
 # A path in (a) with a leading / is absolute; otherwise it is relative to
 # dev_tree_path. A pre-squash or pre-tag hook that fails blocks the release;
-# a post-tag failure is logged only. A non-executable hook at (c) is an
-# error. Every release prints one resolution line per phase, e.g.
-# "pre-squash hook: none configured". docs/OPERATIONS.md, "Release
-# Lifecycle Hooks", has the hook environment.
+# a post-tag failure is logged only. A non-executable hook at an allowed (c)
+# is an error. Every release prints one resolution line per phase, e.g.
+# "pre-squash hook: none configured". A hook used from (a) or (b) is
+# followed by one "also found, not used" line per copy of it at a lower
+# tier, which is never run; a (c) copy that is not allowed is named on the
+# resolution line instead.
+# docs/OPERATIONS.md, "Release Lifecycle Hooks", has the hook environment.
+# Which files belong in the repository's .pgai/ folder and which in the
+# project folder: docs/OPERATIONS.md, "What lives where: the repository's
+# `.pgai/` folder and the project folder".
+#
+# The project's deep-verify hook, which scripts/deep-verify.sh runs against
+# the commit under test, is found the same way: (a) deep_verify_hook below,
+# (b) projects/<project_name>/hooks/deep-verify.sh, (c)
+# <dev_tree_path>/.pgai/hooks/deep-verify.sh when allow_in_repo_hooks = true.
+# Each run prints its resolution line, e.g. "deep-verify hook: none
+# configured", and the same "also found, not used" lines. It has no
+# _required key: a project with no hook is skipped, never refused.
 [hooks]
+
+# allow_in_repo_hooks: when true, a hook committed in the project's own
+# repository at (c) runs at its phase, with the release's environment; its
+# resolution line names the repository path and git blob id. When false, a
+# hook found at (c) is not run and the resolution line says it was found and
+# not allowed. Hooks at (a) and (b) are unaffected. Case is ignored; any
+# value other than true is false.
+# Accepted: true|false
+# Default: false
+# allow_in_repo_hooks = false
 
 # cm_release_pre_squash_hook: hook run before the RC branch is squashed to
 # main; its commits become part of the squash. Failure blocks the release.
@@ -440,6 +559,30 @@ cm_release_post_tag_hook =
 # Default: false
 cm_release_post_tag_hook_required = false
 
+# deep_verify_hook: the project's deep-verify hook, an executable that runs
+# the project's own checks. Tier (a) of the search above.
+# Accepted: a path, absolute or relative to dev_tree_path, or empty.
+# Example: scripts/deep-verify-checks.sh
+# Default: empty (falls through to (b), then (c); none found prints
+# "deep-verify hook: none configured")
+# deep_verify_hook =
+
+# deep_verify_hook_timeout_seconds: how long one deep-verify hook run may
+# take; past it the hook's process group is stopped and the run counts as
+# timed-out.
+# Accepted: a positive whole number of seconds; anything else warns and
+# takes the default.
+# Default: 3600
+# deep_verify_hook_timeout_seconds = 3600
+
+# deep_verify_scheduled_args: the arguments a scheduled deep-verify run
+# passes to the hook, split as POSIX shell words (quote a word holding
+# spaces). A run by hand passes the words after a bare -- instead.
+# Accepted: shell words, or empty.
+# Example: --image all
+# Default: empty (no arguments)
+# deep_verify_scheduled_args =
+
 
 # ---------------------------------------------------------------------------
 # [debug] — diagnostic output
@@ -461,36 +604,40 @@ verbose_agents = pm,coder,writer,tester,cm
 
 
 # ---------------------------------------------------------------------------
-# [training] — training corpus and reasoning traces
+# [training] — task notes (documentation feedback)
 # ---------------------------------------------------------------------------
 [training]
 
-# reasoning_trace: when true, the roles in training_agents write a reasoning
-# trace (task context, decisions and notes) to this project's training
-# corpus at
+# Task notes switch. When true, each role listed in training_agents writes a
+# short documentation-feedback file (task-notes.md) while it works a task:
+# what the task asked, which documents it used, where they did not say what
+# to do, and what in them was unclear or wrong.
+# A copy of each finished task's notes is kept at
 # $PGAI_AGENT_KANBAN_ROOT_PATH/projects/<project_name>/logs/training/<agent>/<timestamp>-<task-id>.md
+# The operator reads the notes to improve the role files and task READMEs.
 # Only the exact value true turns it on.
 # Accepted: true|false
 # Default: false
 reasoning_trace = false
 
-# training_agents: the roles that write reasoning traces when
-# reasoning_trace is true, comma-separated. Empty means none: tracing is
-# opt-in per role.
+# training_agents: the roles that write task notes when the switch above is
+# true, comma-separated. Empty means none: notes are opt-in per role.
 # Accepted: any of pm, coder, writer, tester, cm, po, overwatch.
-# Default: empty (no roles)
-training_agents =
+# Default: scaffolded as pm,coder,writer,tester,cm; absent or empty means no roles.
+training_agents = pm,coder,writer,tester,cm
 
 
 # ---------------------------------------------------------------------------
-# [testing] — the project's own test-runner commands
+# [testing] — the project's own test-runner commands and integration level
 # ---------------------------------------------------------------------------
-# Read by the PM materializer (resolve_test_runner_config in
-# pm-agent/pm_materialize.py; pp_targeted_test_command and
-# pp_pre_merge_command in scripts/lib/project_paths.sh) when it writes this
-# project's CODER and WRITER tickets. Each key is optional: empty adds no
-# criterion, and nothing falls back to kanban.cfg, whose [testing] keys are
-# a different, kanban-wide set.
+# The two runner commands are read by the PM materializer
+# (resolve_test_runner_config in pm-agent/pm_materialize.py;
+# pp_targeted_test_command and pp_pre_merge_command in
+# scripts/lib/project_paths.sh) when it writes this project's CODER and
+# WRITER tickets; empty adds no criterion. integration_tests is read by
+# pp_integration_tests (scripts/lib/project_paths.sh) for the project's
+# gated test run and its TESTER. Each key is optional, and nothing falls
+# back to kanban.cfg, whose [testing] keys are a different, kanban-wide set.
 [testing]
 
 # targeted_test_command: the command that runs only the named test files.
@@ -499,11 +646,30 @@ training_agents =
 # criterion naming this runner without its targeted option (with no file
 # list, for a runner that has no option) is rewritten to it. {files} marks
 # where the test files go (at the end when absent); the option written
-# just before {files} is the targeted option. Join several
+# just before {files}, with any {tests_for_changes} between them skipped,
+# is the targeted option. Join several
 # runners that take files the same way with &&, each with its own {files}.
+# {tests_for_changes} is resolved by the wake at each CODER and WRITER
+# dispatch: it becomes the test files the code graph finds covering the
+# task worktree's changes since the RC branch's merge base (the list
+# `code-graph.sh impact --tests-only` prints), and the agent's prompt
+# carries the resolved command. When that list is empty (no covering
+# tests, no changes, or the graph unavailable) the placeholder is removed
+# and the command is otherwise as written. Ticket criteria keep the template.
+# The graph counts every indexed file under a tests/ directory as a test
+# file, not only test modules, so the list can hold integration tests,
+# fixtures (shell scripts among them) and conftest.py beside unit tests.
+# It is not filtered, so {tests_for_changes} suits only a runner that
+# accepts every such path; a runner that takes only its own test roots
+# refuses the whole run on the first other path and needs the list
+# filtered to its own paths first (run-unit-tests.sh --files takes
+# only tests/unit/ and pgai_agent_kanban/api/tests/, so it cannot take the
+# list as written).
 # Examples:
 #   scripts/run-unit-tests.sh {files}
 #   bash team/scripts/run-unit-tests.sh --files {files} && bash team/scripts/run-integration-tests.sh --files {files}
+#   pytest {tests_for_changes} {files}
+#     (for a project whose tests/ directories hold only files pytest collects)
 # Accepted: a command template, or empty.
 # Default: empty (no targeted-run criterion, constraint or rewrite)
 targeted_test_command =
@@ -515,3 +681,20 @@ targeted_test_command =
 # Accepted: a command, or empty.
 # Default: empty (no pre-merge criterion)
 pre_merge_command =
+
+# integration_tests: how much of the integration suite the project's gated
+# test run includes.
+#   off       unit tests only; the integration suite is not run and its
+#             worker goes to the unit suite -- the fastest run, for speed
+#             over a few release candidates.
+#   standard  the integration suite without its slow tier (tests marked
+#             slow) -- the every-release-candidate run.
+#   full      everything, the slow tier included -- the longest run, and
+#             the level for the verification before a public release.
+# Every level below full is reported with the count of tests it left out.
+# Reporting only: no level refuses a release, a merge, a ship or a
+# dispatch. Any other value, or an unreadable project.cfg, reads standard
+# with one warning line.
+# Accepted: off|standard|full
+# Default: standard
+integration_tests = standard

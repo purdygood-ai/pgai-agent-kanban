@@ -59,15 +59,16 @@ absence resolves to True, the shipped default.
 
 ``resolve_ship_posture()`` is the Python counterpart of ``pp_ship_posture()``
 — the project's ship posture (``"matrix"`` or ``"always"``) through the
-same project.cfg-then-kanban.cfg chain, ``"always"`` when neither sets it,
-with a remote-lane guard that keeps a ``push_to_remote`` lane on
-``"matrix"`` unless ``ship_posture_confirm_remote = true``. It never
-raises: an unrecognized value and a cfg-set ``always`` on an unconfirmed
-remote lane both resolve to ``"matrix"`` with one warning line.
+same project.cfg-then-kanban.cfg chain. The one key has no built-in value:
+absent or unrecognized resolves to ``"matrix"`` with one warning line and
+one operator inbox entry per project, and a cfg still carrying the retired
+``ship_posture_confirm_remote`` draws one NOTE line. It never raises.
 
 Usage (CLI):
     python3 resolution_matrix.py resolve <evidence.json> [--matrix <path>] [--kanban-root <path>]
     python3 resolution_matrix.py match <facts.json> [--matrix <path>] [--kanban-root <path>]
+    python3 resolution_matrix.py ship-posture-inbox --kanban-root <path> --project <name> \
+        [--raw <value>] [--source <file>]
 
 Usage (import):
     from pgai_agent_kanban.overwatch.resolution_matrix import (
@@ -88,6 +89,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, fields
@@ -112,6 +114,7 @@ from pgai_agent_kanban.reports.tester_report import TesterReport, parse_report  
 from pgai_agent_kanban.lib import ini, project_cfg  # noqa: E402
 from pgai_agent_kanban.lib.branch_prefix import release_tag_name  # noqa: E402
 from pgai_agent_kanban.lib.dataclass_records import from_known_fields  # noqa: E402
+from pgai_agent_kanban.ops.errors import ContractError  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -1040,21 +1043,14 @@ def findings_all_filed(findings: list) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _cfg_key_chain(
-    kanban_root: str,
-    project_root: str | None,
-    section: str,
-    key: str,
-    *,
-    legacy: bool = True,
-) -> tuple:
+def _cfg_key_chain(kanban_root: str, project_root: str | None, section: str, key: str) -> tuple:
     """Return ``(raw, source)`` for ``[section] key``, the project tier first.
 
     The walk is the shared resolver,
     :func:`pgai_agent_kanban.lib.project_cfg.resolve_tiered_cfg_value` (bash
     twin ``pp_resolve_tiered_cfg_value``): the project's own config under
-    *project_root* (``project.cfg``, or a legacy ``PROJECT.cfg`` unless
-    *legacy* is False), then ``<kanban_root>/kanban.cfg``, the first
+    *project_root* (``project.cfg``, or a legacy ``PROJECT.cfg`` when that
+    is absent), then ``<kanban_root>/kanban.cfg``, the first
     non-blank value winning, both read by the bash ``read_ini`` rules.
     *project_root* ``None`` skips the project tier.
 
@@ -1063,7 +1059,7 @@ def _cfg_key_chain(
     names. ``("", "")`` when neither file carries a non-blank value. No
     validation here: each resolver validates the winning value itself.
     """
-    found = project_cfg.resolve_tiered_cfg_value(kanban_root, project_root, section, key, legacy=legacy)
+    found = project_cfg.resolve_tiered_cfg_value(kanban_root, project_root, section, key)
     if found.tier == project_cfg.TIER_PROJECT_CFG:
         return found.value, os.path.join(project_root, os.path.basename(found.source))
     if found.tier == project_cfg.TIER_KANBAN_CFG:
@@ -1093,7 +1089,8 @@ def _switch_key_chain(project_name: str, kanban_root: str, section: str, key: st
     """Return ``(raw, source)`` for an autonomy switch's ``[section] key``.
 
     The tier walk over ``<kanban_root>/projects/<project_name>/project.cfg``
-    (never a legacy ``PROJECT.cfg``) and kanban.cfg, where a file that
+    (or, when that is absent, a legacy ``PROJECT.cfg`` -- as the bash
+    accessors read) and kanban.cfg, where a project.cfg or kanban.cfg that
     cannot be parsed reads as absent: a switch falls back to its own
     documented default rather than erroring on an unreadable file.
     ``("", "")`` when no readable file carries a non-blank value.
@@ -1102,7 +1099,7 @@ def _switch_key_chain(project_name: str, kanban_root: str, section: str, key: st
     kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
     if _ini_parse_error(os.path.join(project_root, "project.cfg")) is not None:
         project_root = None
-    raw, source = _cfg_key_chain(kanban_root, project_root, section, key, legacy=False)
+    raw, source = _cfg_key_chain(kanban_root, project_root, section, key)
     if source == kanban_cfg and _ini_parse_error(kanban_cfg) is not None:
         return "", ""
     return raw, source
@@ -1119,20 +1116,27 @@ def resolve_max_rc_retries(project_name: str, kanban_root: str) -> int:
     Resolution order (first non-empty source wins), walked by the shared
     resolver (``_cfg_key_chain``):
       1. <kanban_root>/projects/<project_name>/project.cfg [release] max_rc_retries
+         (or a legacy PROJECT.cfg's bare key when project.cfg is absent, as
+         the bash resolver reads)
       2. <kanban_root>/kanban.cfg [release] max_rc_retries (shipped default: 3)
 
     Raises CeilingConfigError, naming both file paths checked, when the key
     is absent from BOTH sources or when either source's value is not a
-    valid non-negative integer, and naming the file when a source the walk
-    consulted cannot be parsed. Never silently substitutes a hardcoded
-    default — see this module's docstring above.
+    valid non-negative integer, and naming the file when a project.cfg or
+    kanban.cfg the walk consulted cannot be parsed. Never silently
+    substitutes a hardcoded default — see this module's docstring above.
     """
     project_root = os.path.join(kanban_root, "projects", project_name)
     project_cfg_path = os.path.join(project_root, "project.cfg")
     kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
 
-    raw, source = _cfg_key_chain(kanban_root, project_root, "release", "max_rc_retries", legacy=False)
-    consulted = (project_cfg_path,) if source == project_cfg_path else (project_cfg_path, kanban_cfg)
+    raw, source = _cfg_key_chain(kanban_root, project_root, "release", "max_rc_retries")
+    # A legacy PROJECT.cfg has no sections, so it is never put through the
+    # INI parse check; the walk stopped there, so kanban.cfg was not consulted.
+    if source and source != kanban_cfg:
+        consulted: tuple = (source,) if source == project_cfg_path else ()
+    else:
+        consulted = (project_cfg_path, kanban_cfg)
     for cfg_path in consulted:
         exc = _ini_parse_error(cfg_path)
         if exc is not None:
@@ -1164,6 +1168,7 @@ def resolve_overwatch_resolve(project_name: str, kanban_root: str) -> bool:
     Resolution order (first non-blank source wins), the same project.cfg-
     overrides-kanban.cfg precedence resolve_max_rc_retries() uses:
       1. <kanban_root>/projects/<project_name>/project.cfg [release] overwatch_resolve
+         (or a legacy PROJECT.cfg's bare key when project.cfg is absent)
       2. <kanban_root>/kanban.cfg [release] overwatch_resolve
 
     Absent from both sources, or a config file that cannot be read or
@@ -1207,6 +1212,7 @@ def resolve_block_triage(project_name: str, kanban_root: str) -> bool:
     Resolution order (first non-blank source wins), the same project.cfg-
     overrides-kanban.cfg precedence resolve_overwatch_resolve() uses:
       1. <kanban_root>/projects/<project_name>/project.cfg [overwatch] block_triage
+         (or a legacy PROJECT.cfg's bare key when project.cfg is absent)
       2. <kanban_root>/kanban.cfg [overwatch] block_triage
 
     Absent from both sources, or a config file that cannot be read or
@@ -1236,26 +1242,96 @@ def resolve_block_triage(project_name: str, kanban_root: str) -> bool:
 # Ship posture (Python counterpart of pp_ship_posture)
 # ---------------------------------------------------------------------------
 
+# The [release] key an earlier kanban.cfg_example paired with ship_posture.
+# Nothing reads its value any more; a cfg still carrying it draws one NOTE.
+RETIRED_SHIP_POSTURE_CONFIRM_KEY = "ship_posture_confirm_remote"
 
-def _project_pushes_to_remote(project_cfg_path: str | None) -> bool:
-    """Whether the project is configured to publish to origin (the posture guard's rule).
+# The Source of the operator inbox entry an absent or unrecognized
+# ship_posture leaves: one open entry per project, however often it resolves.
+SHIP_POSTURE_INBOX_SOURCE = "config:ship_posture"
 
-    This is the configured intent bash ``pp_ship_posture`` reads through
-    ``_pp_push_to_remote_configured``, not the push decision itself (that is
-    :mod:`pgai_agent_kanban.lib.push_decision`): the remote-lane guard fails
-    safe, so an unresolved project still counts as a publishing lane here.
 
-    Only the exact value ``false`` in ``[project] push_to_remote`` (one
-    surrounding double quote stripped from each side) is False; an absent
-    config file, an absent or blank key, and any other value are True.
+def _shown_project_cfg(project_root: str) -> str:
+    """The project's config file path as messages name it, ``project.cfg`` when there is none yet."""
+    found = project_cfg.project_cfg_file(pathlib.Path(project_root))
+    return os.path.join(project_root, found.name if found is not None else "project.cfg")
+
+
+def _files_carrying_retired_confirm_key(kanban_root: str, project_root: str) -> list[str]:
+    """Each cfg file (project tier first) with a non-blank retired confirm key; ``[]`` when none."""
+    carriers: list[str] = []
+    for tier_root in (project_root, None):
+        raw, source = _cfg_key_chain(kanban_root, tier_root, "release", RETIRED_SHIP_POSTURE_CONFIRM_KEY)
+        if raw and source not in carriers:
+            carriers.append(source)
+    return carriers
+
+
+def ship_posture_inbox_fields(project_name: str, kanban_root: str, *, raw: str, source: str) -> dict[str, str]:
+    """The operator inbox entry for a project whose ship posture is unset or unrecognized.
+
+    *raw* is the winning ``[release] ship_posture`` value (``""`` when it is
+    absent or blank in both files) and *source* the file it came from
+    (``""`` when absent). Returns the ``source``, ``question``,
+    ``meanwhile`` and ``how_to_answer`` fields for
+    :func:`pgai_agent_kanban.overwatch.inbox.write_entry`. The source and
+    question depend only on the project, so ``once`` keeps one open entry
+    per project whichever case wrote it first.
     """
-    if not project_cfg_path:
-        return True
-    raw = project_cfg.read_cfg_key(pathlib.Path(project_cfg_path), "project", "push_to_remote")
-    return project_cfg.strip_one_quote_each_side(raw, '"') != "false"
+    project_root = os.path.join(kanban_root, "projects", project_name)
+    kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
+    inbox_sh = shlex.quote(os.path.join(kanban_root, "scripts", "inbox.sh"))
+    if raw:
+        cause = f"ship_posture is '{raw}' in {source}, which is not an accepted value"
+        edit = f"Change ship_posture under [release] in {source} to matrix or always (accepted: matrix|always)."
+    else:
+        shown = _shown_project_cfg(project_root)
+        cause = f"ship_posture is absent from {shown} and {kanban_cfg}"
+        edit = (
+            "Set ship_posture = matrix or ship_posture = always (accepted: matrix|always) under [release] in "
+            f"{shown}, or in {kanban_cfg} for every project."
+        )
+    return {
+        "source": SHIP_POSTURE_INBOX_SOURCE,
+        "question": (
+            f"Project '{project_name}' has no valid [release] ship_posture, so its releases run under 'matrix'. "
+            "Which posture should it run under: matrix or always?"
+        ),
+        "meanwhile": (
+            f"Resolved the ship posture to 'matrix': {cause}. Under matrix, ship-policy triggers 2, 3 and 8 "
+            "halt a release instead of shipping it NON-FUNCTIONAL."
+        ),
+        "how_to_answer": (
+            f"{edit} Then close this entry: {inbox_sh} --project {shlex.quote(project_name)} close --id "
+            "followed by this entry's INBOX ID."
+        ),
+    }
 
 
-def resolve_ship_posture(project_name: str, kanban_root: str, *, stream=None) -> str:
+def write_ship_posture_inbox_entry(project_name: str, kanban_root: str, *, raw: str, source: str) -> str:
+    """Leave the unset-posture question in *project_name*'s operator inbox, once; return its entry ID.
+
+    Written with ``once``: an open entry with the same source and question
+    is returned instead, so every resolution after the first adds nothing.
+    Raises :class:`pgai_agent_kanban.overwatch.inbox.InboxError` (or
+    ``OSError``) when the entry cannot be written; the caller narrates it.
+    """
+    from pgai_agent_kanban.ops.context import OpsContext
+    from pgai_agent_kanban.overwatch import inbox
+
+    fields_ = ship_posture_inbox_fields(project_name, kanban_root, raw=raw, source=source)
+    entry = inbox.write_entry(OpsContext(kanban_root=pathlib.Path(kanban_root)), project_name, once=True, **fields_)
+    return entry.entry_id
+
+
+def _inbox_failure_detail(exc: Exception) -> str:
+    """One line saying why the inbox entry was not written: ``<error key>: <message>`` for a refusal."""
+    error = getattr(exc, "error", "")
+    message = getattr(exc, "message", "") or str(exc)
+    return " ".join((f"{error}: {message}" if error else message).split())
+
+
+def resolve_ship_posture(project_name: str, kanban_root: str, *, stream=None, inbox: bool = True) -> str:
     """Python counterpart of pp_ship_posture() (team/scripts/lib/project_paths.sh).
 
     Returns the project's ship posture, exactly ``"matrix"`` or
@@ -1269,75 +1345,84 @@ def resolve_ship_posture(project_name: str, kanban_root: str, *, stream=None) ->
       1. <kanban_root>/projects/<project_name>/project.cfg [release] ship_posture
          (or a legacy PROJECT.cfg, as the bash resolver reads)
       2. <kanban_root>/kanban.cfg [release] ship_posture
-      3. ``"always"``, the built-in default, when both are absent or blank
 
-    Any value other than ``matrix`` or ``always`` resolves to ``"matrix"``
-    and writes ONE warning line to *stream* (default ``sys.stderr``) naming
-    the file and the raw value.
+    ``matrix`` and ``always`` take effect as set, silently, whatever the
+    project's ``push_to_remote``. The key has no built-in value: absent or
+    blank in both files, or any other value, resolves to ``"matrix"``,
+    writes ONE warning line to *stream* (default ``sys.stderr``) naming the
+    file(s) and the accepted values, and leaves one operator inbox entry
+    for the project (:func:`write_ship_posture_inbox_entry`; a second
+    resolution adds none). An inbox write that fails adds one more warning
+    line naming why, and the posture is still ``"matrix"``. *inbox* False
+    prints the same warning but writes no entry (bash: ``--no-inbox``).
 
-    Remote-lane guard: when the project's ``[project] push_to_remote`` is
-    not ``false``, ``"always"`` takes effect only if ``[release]
-    ship_posture_confirm_remote`` is exactly ``true`` through the same
-    chain, the built-in default included. Anything short of that resolves
-    to ``"matrix"``: with ONE warning line when a cfg file set ``always``,
-    silently when ``always`` is only the built-in default (nobody chose a
-    posture for the warning to correct). On a ``push_to_remote = false``
-    lane the confirm key is not consulted.
+    A cfg file still carrying the retired ``ship_posture_confirm_remote``
+    draws ONE ``NOTE`` line naming each such file; its value changes
+    nothing.
 
-    Neither the fallback nor the guard raises: the caller always gets a
-    posture back and carries on. The warning text after its
-    ``resolution_matrix: resolve_ship_posture: `` prefix is the same text
-    the bash resolver prints after its own prefix.
+    Never raises and never refuses: the caller always gets a posture back
+    and carries on. Every line after its ``resolution_matrix:
+    resolve_ship_posture: `` prefix is the same text the bash resolver
+    prints after its own prefix.
     """
     out = stream if stream is not None else sys.stderr
     kanban_cfg = os.path.join(kanban_root, "kanban.cfg")
     project_root = os.path.join(kanban_root, "projects", project_name)
-    found = project_cfg.project_cfg_file(pathlib.Path(project_root))
-    project_cfg_path = os.path.join(project_root, found.name) if found is not None else None
     prefix = "resolution_matrix: resolve_ship_posture: "
 
+    carriers = _files_carrying_retired_confirm_key(kanban_root, project_root)
+    if carriers:
+        files = " and ".join(carriers)
+        print(
+            f"{prefix}NOTE: [release] {RETIRED_SHIP_POSTURE_CONFIRM_KEY} in {files} is retired and no longer "
+            f"read; [release] ship_posture alone sets the ship posture of project '{project_name}'. "
+            f"Delete the line from {files}.",
+            file=out,
+        )
+
     raw, source = _cfg_key_chain(kanban_root, project_root, "release", "ship_posture")
-    if raw == SHIP_POSTURE_MATRIX:
-        return SHIP_POSTURE_MATRIX
-    if raw not in ("", SHIP_POSTURE_ALWAYS):
+    if raw in (SHIP_POSTURE_MATRIX, SHIP_POSTURE_ALWAYS):
+        return raw
+    if raw:
         print(
             f"{prefix}WARNING: unrecognized value '{raw}' for project "
             f"'{project_name}' in {source} [release] ship_posture "
             f"(accepted: matrix|always); resolving to 'matrix'.",
             file=out,
         )
-        return SHIP_POSTURE_MATRIX
-
-    if not _project_pushes_to_remote(project_cfg_path):
-        return SHIP_POSTURE_ALWAYS
-
-    confirm_raw, confirm_source = _cfg_key_chain(kanban_root, project_root, "release", "ship_posture_confirm_remote")
-    if confirm_raw == "true":
-        return SHIP_POSTURE_ALWAYS
-
-    # "always" came from the built-in default, not a cfg file: the guard
-    # still keeps the remote lane on matrix, with nothing to warn about.
-    if not source:
-        return SHIP_POSTURE_MATRIX
-
-    # The remedy names the file whose confirm value wins the chain: the one
-    # already carrying a non-true value, else the one that set "always".
-    if confirm_raw:
-        confirm_desc = f"'{confirm_raw}' in {confirm_source}"
-        confirm_target = confirm_source
     else:
-        shown_project_cfg = project_cfg_path or os.path.join(project_root, "project.cfg")
-        confirm_desc = f"absent from {shown_project_cfg} and {kanban_cfg}"
-        confirm_target = source
-    print(
-        f"{prefix}WARNING: ship_posture 'always' for project '{project_name}' "
-        f"in {source} is not confirmed for a push_to_remote = true lane "
-        f"([release] ship_posture_confirm_remote is {confirm_desc}); "
-        f"resolving to 'matrix'. Set ship_posture_confirm_remote = true under "
-        f"[release] in {confirm_target} to confirm.",
-        file=out,
-    )
+        shown = _shown_project_cfg(project_root)
+        print(
+            f"{prefix}WARNING: [release] ship_posture is not set for project '{project_name}' "
+            f"(absent from {shown} and {kanban_cfg}; accepted: matrix|always); resolving to 'matrix'. "
+            f"Set ship_posture under [release] in {shown}, or in {kanban_cfg} for every project.",
+            file=out,
+        )
+    if not inbox:
+        return SHIP_POSTURE_MATRIX
+    try:
+        write_ship_posture_inbox_entry(project_name, kanban_root, raw=raw, source=source)
+    except (ContractError, OSError) as exc:
+        # CONVERT: the question is not parked, but the posture is already
+        # the fail-safe matrix and the caller carries on; the warning above
+        # still names the fix, and the next resolution tries the write again.
+        print(
+            f"{prefix}WARNING: could not write the operator inbox entry for project '{project_name}' "
+            f"({_inbox_failure_detail(exc)}); resolving to 'matrix' regardless.",
+            file=out,
+        )
     return SHIP_POSTURE_MATRIX
+
+
+def _ship_posture_inbox_cli(args: argparse.Namespace) -> int:
+    """``ship-posture-inbox``: the bash resolver's inbox write; exit 0 with the entry ID, else 1 and why."""
+    try:
+        entry_id = write_ship_posture_inbox_entry(args.project, args.kanban_root, raw=args.raw, source=args.source)
+    except (ContractError, OSError) as exc:
+        sys.stdout.write(_inbox_failure_detail(exc) + "\n")
+        return 1
+    sys.stdout.write(entry_id + "\n")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1374,31 +1459,54 @@ def git_tag_exists(dev_tree_path: str, tag: str) -> bool:
     return tag in stdout.split()
 
 
+# The git trailer key the kanban's own scripts write on every commit they
+# make directly on an RC branch (team/scripts/lib/script_commit_marker.sh,
+# which holds the same string): "Kanban-Script-Commit: <step>".
+SCRIPT_COMMIT_TRAILER_KEY = "Kanban-Script-Commit"
+
+
 def operator_commit_in_rc_lineage(dev_tree_path: str, rc_branch: str, base_branch: str) -> bool:
-    """True when the RC branch's mainline carries a non-merge commit.
+    """True when the RC branch's mainline carries a non-merge commit that no
+    kanban script made.
 
     Walks --first-parent of *rc_branch* since it diverged from *base_branch*
-    (git log --first-parent --pretty=%P <rc_branch> --not <base_branch>).
-    Every legitimate contribution to an RC branch under this kanban's
-    workflow (roles/CM.md "The release lifecycle" / roles/CODER.md "Git
-    Operates Locally for CODER") lands as a --no-ff merge commit of a feature/<TASK-ID>
-    branch — a commit with exactly two parents. A commit with any other
-    parent count (one, for a direct commit; more than two only in
-    pathological octopus-merge cases this kanban never produces) sitting
-    directly on the RC branch's mainline is the deterministic signal that
-    something bypassed the feature-branch-and-merge convention — i.e. an
-    operator commit.
+    (git log --first-parent <rc_branch> --not <base_branch>), reading each
+    commit's parents and its SCRIPT_COMMIT_TRAILER_KEY trailer. Every
+    task's contribution to an RC branch under this kanban's workflow
+    (roles/CM.md "The release lifecycle" / roles/CODER.md "Git Operates
+    Locally for CODER") lands as a --no-ff merge commit of a feature/<TASK-ID>
+    branch — a commit with exactly two parents. The kanban's own scripts
+    also commit directly on the RC branch (the measured-pace refresh at RC
+    open, the release-notes Status stamp), and each such commit carries the
+    script-commit trailer. Any other commit with a parent count other than
+    two (one, for a direct commit; more than two only in pathological
+    octopus-merge cases this kanban never produces) sitting directly on the
+    RC branch's mainline is the deterministic signal that something
+    bypassed the feature-branch-and-merge convention — i.e. an operator
+    commit.
+
+    The trailer is read by git's own trailer parser, so it counts only in
+    the message's closing trailer block, with a non-empty value; the key
+    mentioned anywhere else in a message does not mark the commit.
 
     Raises EvidenceError if the git command fails (bad path, unknown ref).
     """
     stdout = _run_git(
         dev_tree_path,
-        ["log", "--first-parent", "--pretty=%P", rc_branch, "--not", base_branch],
+        [
+            "log",
+            "--first-parent",
+            f"--format=%x1e%P%x1f%(trailers:key={SCRIPT_COMMIT_TRAILER_KEY},valueonly,separator=%x2C)",
+            rc_branch,
+            "--not",
+            base_branch,
+        ],
     )
-    for line in stdout.splitlines():
-        parent_count = len(line.split())
-        if parent_count != 2:
-            return True
+    for record in stdout.split("\x1e")[1:]:
+        parents, _, script_step = record.partition("\x1f")
+        if len(parents.split()) == 2 or script_step.strip():
+            continue
+        return True
     return False
 
 
@@ -1627,7 +1735,10 @@ def _facts_from_dict(data: dict) -> BlockFacts:
 
 def main() -> None:
     """CLI entry point: 'resolve' (evidence -> resolution) or 'match'
-    (pre-extracted facts -> resolution). Both print a JSON result to stdout.
+    (pre-extracted facts -> resolution), both printing a JSON result to
+    stdout; or 'ship-posture-inbox', the bash pp_ship_posture's write of the
+    unset-posture inbox entry (prints the entry ID, or why it was not
+    written with exit status 1).
     """
     parser = argparse.ArgumentParser(
         description=(
@@ -1648,7 +1759,19 @@ def main() -> None:
     p_match.add_argument("--matrix", default=None, help="Explicit matrix YAML path.")
     p_match.add_argument("--kanban-root", default=None, help="Kanban root path.")
 
+    p_inbox = subparsers.add_parser(
+        "ship-posture-inbox",
+        help="Leave the unset-posture operator inbox entry for a project, once.",
+    )
+    p_inbox.add_argument("--kanban-root", required=True, help="Kanban root path.")
+    p_inbox.add_argument("--project", required=True, help="Project name, e.g. pgai-agent-kanban.")
+    p_inbox.add_argument("--raw", default="", help="The unrecognized ship_posture value; empty when absent.")
+    p_inbox.add_argument("--source", default="", help="The file the unrecognized value came from.")
+
     args = parser.parse_args()
+
+    if args.command == "ship-posture-inbox":
+        sys.exit(_ship_posture_inbox_cli(args))
 
     if args.command == "resolve":
         data = json.loads(open(args.evidence_json, encoding="utf-8").read())

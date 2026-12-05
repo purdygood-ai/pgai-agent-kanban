@@ -767,8 +767,9 @@ _HALT_CASES = [
 ]
 
 
-#: Layouts that set sentinels at both scopes; the project's own wins, and a
-#: kanban-wide HALT-AFTER shows only where nothing outranks it.
+#: Layouts that set sentinels at both scopes; the project's own wins, except
+#: that a kanban-wide HALT halts a draining project too, and a kanban-wide
+#: HALT-AFTER shows only where nothing outranks it.
 _HALT_PRECEDENCE_CASES = [
     pytest.param(
         {"HALT-AFTER": "rc\n"},
@@ -782,8 +783,8 @@ _HALT_PRECEDENCE_CASES = [
     ),
     pytest.param(
         {"HALT": "halted\n", f"projects/{_PROJECT_ALPHA}/HALT-AFTER": "rc\n"},
-        {_PROJECT_ALPHA: (False, "HALT-AFTER rc"), _PROJECT_BETA: (True, "HALT")},
-        id="project-halt-after-beats-kanban-wide-halt",
+        {_PROJECT_ALPHA: (True, "HALT, HALT-AFTER rc"), _PROJECT_BETA: (True, "HALT")},
+        id="kanban-wide-halt-halts-a-draining-project",
     ),
     pytest.param(
         {"HALT-AFTER": "rc\n", f"projects/{_PROJECT_ALPHA}/HALT": "halted\n"},
@@ -851,6 +852,20 @@ class TestBoardHaltState:
             flag, text = effective_halt_flag_and_text(two_project_root / "projects" / name, two_project_root)
             assert (by_name[name]["halt"], by_name[name]["halt_text"]) == (halt, halt_text), name
             assert (by_name[name]["halt"], by_name[name]["halt_text"]) == (flag == "yes", text), name
+
+    def test_a_project_halt_that_is_not_utf8_still_answers_halted(
+        self, board_client: TestClient, two_project_root: pathlib.Path
+    ) -> None:
+        """A project HALT whose bytes are not UTF-8 halts that project; /board still answers."""
+        halt = two_project_root / "projects" / _PROJECT_ALPHA / "HALT"
+        halt.parent.mkdir(parents=True, exist_ok=True)
+        halt.write_bytes(b"\xff\xfe stop")
+
+        resp = board_client.get("/board")
+        assert resp.status_code == 200
+        by_name = {p["name"]: p for p in resp.json()["projects"]}
+        assert (by_name[_PROJECT_ALPHA]["halt"], by_name[_PROJECT_ALPHA]["halt_text"]) == (True, "HALT")
+        assert (by_name[_PROJECT_BETA]["halt"], by_name[_PROJECT_BETA]["halt_text"]) == (False, "")
 
     @pytest.mark.parametrize("sentinels, expected", HEADER_HALT_CASES)
     def test_projects_halt_matches_the_dashboard_header(

@@ -26,7 +26,7 @@ rationale:
       Excluding it from the scan is correct by definition.
 
   team/scripts/generate-icd.sh
-      The ICD wrapper invokes ``python3 -m pgai_agent_kanban.api.generate_icd``
+      The ICD wrapper invokes ``python3 -P -m pgai_agent_kanban.api.generate_icd``
       directly with ``PYTHONPATH`` pre-set to the dev-tree ``team/`` directory.
       Routing through pp_run_ops would allow KANBAN_ROOT to override the
       caller-set PYTHONPATH entry (pp_run_ops prepends its own-tree root, which
@@ -34,12 +34,24 @@ rationale:
       Keeping the direct invocation preserves the correct import precedence for
       a script that explicitly requires the dev-tree package.
 
+  team/scripts/lib/md_field.sh
+      The section readers (read_md_field, read_md_fields) start python3
+      straight from the calling shell, so a call starts one process and
+      re-sources nothing. They compose the same cwd-independent PYTHONPATH
+      pp_run_ops composes, from the tree root md_field.sh resolves once at
+      load.
+
 HOW THE GATE WORKS
 ------------------
-Pattern: ``python3 -m pgai_agent_kanban``
+Pattern: ``python3 [options] -m pgai_agent_kanban``
+
+A second check covers every file, the exempt ones included: each
+``python3 -m`` start of a kanban module carries ``-P``, so the working
+directory never supplies the package, and a verb run from a directory
+holding a decoy package still runs its own tree's.
 
 Scope: all files under team/scripts/, recursively.
-Exemptions: the two files named above are excluded from the scan.
+Exemptions: the three files named above are excluded from the scan.
 
 Negative proof: a temp file containing a synthetic bare invocation is confirmed
 to match the pattern, showing the gate can catch new violations if they appear.
@@ -82,12 +94,29 @@ def _require_git() -> None:
 #
 # team/scripts/generate-icd.sh — ICD wrapper: routes directly to avoid
 # KANBAN_ROOT overriding the pre-set dev-tree PYTHONPATH.
+#
+# team/scripts/lib/md_field.sh — the section readers start python3 straight
+# from the calling shell, one process per call, with the cwd-independent
+# PYTHONPATH composed by pp_run_ops' own precedence contract from the tree
+# root md_field.sh resolves once at load (_md_field_pythonpath_into).
 _EXEMPT_SUFFIXES: tuple[str, ...] = (
     "team/scripts/lib/pp_run_ops.sh",
     "team/scripts/generate-icd.sh",
+    "team/scripts/lib/md_field.sh",
 )
 
-_BARE_INVOCATION_PATTERN = re.compile(r"python3\s+-m\s+pgai_agent_kanban")
+# Interpreter options between ``python3`` and ``-m`` (``-P`` in particular)
+# do not make an invocation any less bare: it still bypasses the helper.
+_BARE_INVOCATION_PATTERN = re.compile(r"python3(?:\s+-[A-Za-z]+)*\s+-m\s+pgai_agent_kanban")
+
+# A python3 -m start of a kanban module, named literally or through a quoted
+# variable (``"${_module}"``), that lacks -P (safe path). Without -P,
+# ``python3 -m`` puts the working directory first on sys.path, so a
+# pgai_agent_kanban/ folder in the caller's directory shadows the package
+# PYTHONPATH names.
+_UNSAFE_PATH_PATTERN = re.compile(r"python3\s+-m\s+(?:pgai_agent_kanban|\"\$)")
+
+_SCRIPTS_LIB = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib"
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +273,7 @@ def test_bare_invocation_pattern_does_not_match_pp_run_ops_call(
 
 
 def test_exempt_suffixes_cover_expected_files() -> None:
-    """The exemption list names exactly the two expected files.
+    """The exemption list names exactly the three expected files.
 
     Verifies the exemption list has not silently grown or shrunk.  If a new
     exemption is added without rationale, or an existing exemption is
@@ -254,6 +283,7 @@ def test_exempt_suffixes_cover_expected_files() -> None:
         {
             "team/scripts/lib/pp_run_ops.sh",
             "team/scripts/generate-icd.sh",
+            "team/scripts/lib/md_field.sh",
         }
     )
     actual = frozenset(_EXEMPT_SUFFIXES)
@@ -265,3 +295,79 @@ def test_exempt_suffixes_cover_expected_files() -> None:
         "in this file with a rationale comment.  Removing an exemption requires "
         "confirming that the file no longer contains bare invocations."
     )
+
+
+# ---------------------------------------------------------------------------
+# Safe path: the working directory never supplies the package
+# ---------------------------------------------------------------------------
+
+
+def _scripts_files() -> list[pathlib.Path]:
+    """Every file under team/scripts/ outside team/scripts/harness/."""
+    scripts_dir = _repo_root() / "team" / "scripts"
+    harness = scripts_dir / "harness"
+    return [p for p in scripts_dir.rglob("*") if p.is_file() and harness not in p.parents]
+
+
+def test_every_kanban_module_start_under_scripts_uses_the_safe_path_option() -> None:
+    """Every python3 -m start of a kanban module under team/scripts runs with -P.
+
+    The exempt files are included: they are the call sites the exemption
+    list exists for, and each must keep the working directory off sys.path.
+    """
+    unsafe: list[str] = []
+    for path in _scripts_files():
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, start=1):
+            if _UNSAFE_PATH_PATTERN.search(line):
+                unsafe.append(f"{path}:{lineno}:{line.strip()}")
+    assert not unsafe, "python3 -m without -P puts the working directory first on sys.path; add -P:\n" + "\n".join(
+        unsafe
+    )
+
+
+@pytest.fixture()
+def decoy_cwd(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A working directory holding a pgai_agent_kanban package that raises on import."""
+    decoy = tmp_path / "decoy"
+    (decoy / "pgai_agent_kanban").mkdir(parents=True)
+    (decoy / "pgai_agent_kanban" / "__init__.py").write_text(
+        'raise RuntimeError("decoy pgai_agent_kanban imported from the working directory")\n', encoding="utf-8"
+    )
+    (decoy / "status.md").write_text("# Status\n\n## State\nBACKLOG\n", encoding="utf-8")
+    return decoy
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            ["bash", str(_SCRIPTS_LIB / "pp_run_ops.sh"), "pgai_agent_kanban.task_status", "--read-state", "status.md"],
+            id="exec-style",
+        ),
+        pytest.param(
+            [
+                "bash",
+                "-c",
+                f'source "{_SCRIPTS_LIB / "pp_run_ops.sh"}" && '
+                "pp_run_ops pgai_agent_kanban.task_status --read-state status.md",
+            ],
+            id="sourced",
+        ),
+        pytest.param(
+            ["bash", "-c", f'source "{_SCRIPTS_LIB / "md_field.sh"}" && read_md_field status.md State'],
+            id="md-field-reader",
+        ),
+    ],
+)
+def test_verb_runs_its_own_package_from_a_working_directory_holding_a_decoy(
+    decoy_cwd: pathlib.Path, command: list[str]
+) -> None:
+    """A verb started from a directory holding a decoy package runs its own tree's package."""
+    result = subprocess.run(command, cwd=decoy_cwd, capture_output=True, text=True, timeout=60)
+    assert "decoy" not in result.stderr, result.stderr
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "BACKLOG"

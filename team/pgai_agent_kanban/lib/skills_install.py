@@ -11,7 +11,9 @@ with the agent-wrapper deploy):
 
     claude  $CLAUDE_CONFIG_DIR/skills when CLAUDE_CONFIG_DIR is set and
             non-empty, otherwise $HOME/.claude/skills
-    codex   $HOME/.codex/skills (any other provider: $HOME/.<provider>/skills)
+    codex   $CODEX_HOME/skills when CODEX_HOME is set and non-empty,
+            otherwise $HOME/.codex/skills
+            (any other provider: $HOME/.<provider>/skills)
 
 This is the one implementation of skill listing, comparison and install
 (the byte comparison itself is ``pgai_agent_kanban.lib.tree_compare``'s):
@@ -32,7 +34,13 @@ A source directory is either
   provider (not ``all``) is named.
 
 Only directories holding a ``SKILL.md`` are skills; anything else, and any
-entry whose name starts with ``.``, is ignored.
+entry whose name starts with ``.``, is ignored. A source path, or an entry
+beneath it, that cannot be checked because a directory above it cannot be
+searched is refused (``skills_install.source_unsearchable``) with or without
+``--missing-ok``, never read as absent. Any other filesystem error while
+listing -- a source directory that cannot be read, a home copy that cannot
+be compared -- is refused (``skills_install.path_unreadable``) naming the
+path the operating system reported, never raised as a traceback.
 
 States
 ------
@@ -110,12 +118,14 @@ install only:
     --force                 overwrite a changed skill in a provider home
     --dry-run               print the install plan; write nothing
     --rerun-command CMD     the command that re-runs the caller, used in the
-                            remedy printed when a changed skill is left
+                            remedy printed when a changed skill is left or
+                            nothing was installed
 
 Exit codes: 0 everything installed or already the same (``list`` and
 ``home`` always, after a usage check); 1 a file could not be written; 2
 usage error; 3 a changed skill was left unwritten because ``--force`` was
-not given (``--dry-run`` predicts the same code). An invalid skill is
+not given (``--dry-run`` predicts the same code), or ``--skip-missing-cli``
+skipped every requested provider, so nothing was installed. An invalid skill is
 reported on stderr and in the output, is not installed, and does not change
 the exit code.
 
@@ -146,11 +156,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib.util
-import json
 import os
 import pathlib
-import shlex
 import shutil
+import stat
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -168,8 +177,17 @@ if not __package__:
 import yaml  # noqa: E402
 
 from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
-from pgai_agent_kanban.lib.error_contract import emit_error_contract, module_file_command  # noqa: E402
+from pgai_agent_kanban.lib.error_contract import emit_error_contract, module_file_command, shell_quote  # noqa: E402
 from pgai_agent_kanban.lib.provider_home import provider_home_dir  # noqa: E402
+from pgai_agent_kanban.lib.provider_install import (  # noqa: E402
+    absolute_path,
+    emit_usage,
+    oserror_refusal,
+    probe_path,
+    providers_missing_cli,
+    render_list_json,
+    unsearchable_refusal,
+)
 from pgai_agent_kanban.lib.subcommand_cli import subcommand_main  # noqa: E402
 from pgai_agent_kanban.lib.tree_compare import tree_differing_paths, tree_entries  # noqa: E402
 
@@ -181,6 +199,7 @@ __all__ = [
     "ACTION_UNCHANGED",
     "DESCRIPTION_LIMIT",
     "EXIT_CHANGED_LEFT",
+    "EXIT_NOTHING_INSTALLED",
     "EXIT_OK",
     "EXIT_USAGE",
     "EXIT_WRITE_FAILED",
@@ -257,6 +276,8 @@ EXIT_OK = 0
 EXIT_WRITE_FAILED = 1
 EXIT_USAGE = 2
 EXIT_CHANGED_LEFT = 3
+#: Every requested provider was skipped for its missing CLI binary, so nothing was installed.
+EXIT_NOTHING_INSTALLED = 3
 
 ACTION_INSTALLED = "installed"
 ACTION_OVERWRITTEN = "overwritten"
@@ -446,8 +467,10 @@ def provider_skills_home(provider: str, env: Mapping[str, str] | None = None) ->
     :func:`pgai_agent_kanban.lib.provider_home.provider_home_dir` with kind
     ``skills`` -- the rule the agent-wrapper deploy resolves through too:
     claude reads ``$CLAUDE_CONFIG_DIR/skills`` when ``CLAUDE_CONFIG_DIR`` is
-    set and non-empty, otherwise ``$HOME/.claude/skills``; every other
-    provider reads ``$HOME/.<provider>/skills``.
+    set and non-empty, otherwise ``$HOME/.claude/skills``; codex reads
+    ``$CODEX_HOME/skills`` when ``CODEX_HOME`` is set and non-empty,
+    otherwise ``$HOME/.codex/skills``; every other provider reads
+    ``$HOME/.<provider>/skills``.
 
     Args:
         provider: provider name, e.g. ``claude`` or ``codex``.
@@ -455,12 +478,6 @@ def provider_skills_home(provider: str, env: Mapping[str, str] | None = None) ->
                   falls back to the account's home directory when unset.
     """
     return provider_home_dir(provider, "skills", env)
-
-
-def providers_missing_cli(providers: Iterable[str], path: str | None = None) -> list[str]:
-    """Return the providers in *providers* whose CLI binary (named for the
-    provider) is not found on *path* (default ``$PATH``)."""
-    return [p for p in providers if shutil.which(p, path=path) is None]
 
 
 def _requested_providers(provider: str) -> tuple[str, ...]:
@@ -620,13 +637,54 @@ def validate_shipped_skill(skill_dir: str | os.PathLike[str]) -> Skill:
 # ---------------------------------------------------------------------------
 
 
-def _skill_children(directory: pathlib.Path) -> list[pathlib.Path]:
+def _probe_source(path: pathlib.Path, source_dir: pathlib.Path) -> os.stat_result | None:
+    """``stat`` *path* (the source directory or an entry beneath it): its
+    result, or ``None`` when nothing is there. Unlike ``Path.exists()`` and
+    ``Path.is_dir()``, an error that does not mean absence is refused rather
+    than raised raw.
+
+    Raises:
+        SkillsUsageError: *path* cannot be checked -- most often because a
+            directory above it cannot be searched
+            (``skills_install.source_unsearchable``).
+    """
+    refusal = unsearchable_refusal(
+        SkillsUsageError,
+        "skills_install.source_unsearchable",
+        f"the skills source directory {source_dir}",
+        "no skills can be listed",
+    )
+    return probe_path(path, refusal)
+
+
+def _is_dir(path: pathlib.Path, source_dir: pathlib.Path) -> bool:
+    """``Path.is_dir()`` that refuses, through :func:`_probe_source`, what it cannot check."""
+    found = _probe_source(path, source_dir)
+    return found is not None and stat.S_ISDIR(found.st_mode)
+
+
+def _is_file(path: pathlib.Path, source_dir: pathlib.Path) -> bool:
+    """``Path.is_file()`` that refuses, through :func:`_probe_source`, what it cannot check."""
+    found = _probe_source(path, source_dir)
+    return found is not None and stat.S_ISREG(found.st_mode)
+
+
+def _skill_children(directory: pathlib.Path, source_dir: pathlib.Path) -> list[pathlib.Path]:
     """The directories directly under *directory* that hold a SKILL.md,
-    sorted by name; dot-named entries are skipped."""
-    if not directory.is_dir():
+    sorted by name; dot-named entries are skipped.
+
+    Raises:
+        SkillsUsageError: *directory* or an entry in it cannot be checked
+            (``skills_install.source_unsearchable``).
+    """
+    if not _is_dir(directory, source_dir):
         return []
     return sorted(
-        (c for c in directory.iterdir() if not c.name.startswith(".") and c.is_dir() and (c / SKILL_FILE).is_file()),
+        (
+            c
+            for c in directory.iterdir()
+            if not c.name.startswith(".") and _is_dir(c, source_dir) and _is_file(c / SKILL_FILE, source_dir)
+        ),
         key=lambda c: c.name,
     )
 
@@ -638,18 +696,20 @@ def source_skill_dirs(source_dir: str | os.PathLike[str], providers: Sequence[st
 
     Raises:
         SkillsUsageError: the source is not a directory
-            (``skills_install.source_missing``), or it is flat and not
-            exactly one provider was requested
+            (``skills_install.source_missing``), the source or an entry
+            beneath it cannot be checked because a directory above it cannot
+            be searched (``skills_install.source_unsearchable``), or it is
+            flat and not exactly one provider was requested
             (``skills_install.flat_needs_one_provider``).
     """
     source = pathlib.Path(source_dir)
-    if not source.is_dir():
+    if not _is_dir(source, source):
         raise SkillsUsageError(
             "skills_install.source_missing",
             f"the skills source directory {source} does not exist or is not a directory.",
-            f"ls -ld {shlex.quote(str(source))}",
+            f"ls -ld {shell_quote(str(source))}",
         )
-    flat = _skill_children(source)
+    flat = _skill_children(source, source)
     if flat:
         if len(providers) != 1:
             names = ", ".join(c.name for c in flat[:3])
@@ -660,7 +720,7 @@ def source_skill_dirs(source_dir: str | os.PathLike[str], providers: Sequence[st
                 module_file_command(_OWN_FILE, "list", "--dir", str(source), "--provider", PROVIDERS[0]),
             )
         return {providers[0]: flat}
-    return {p: _skill_children(source / p) for p in providers}
+    return {p: _skill_children(source / p, source) for p in providers}
 
 
 def read_shipped_manifest(path: str | os.PathLike[str], *, missing_ok: bool = False) -> dict[str, frozenset[str]]:
@@ -672,19 +732,27 @@ def read_shipped_manifest(path: str | os.PathLike[str], *, missing_ok: bool = Fa
     recorded as shipped, so every listed skill is operator-added).
 
     Raises:
-        SkillsUsageError: the file cannot be read
-            (``skills_install.shipped_manifest_unreadable``).
+        SkillsUsageError: the file cannot be read, or with *missing_ok*
+            cannot be checked because a directory above it cannot be
+            searched (``skills_install.shipped_manifest_unreadable``).
     """
     path = pathlib.Path(path)
-    if missing_ok and not path.exists() and not path.is_symlink():
-        return {}
+    if missing_ok:
+        refusal = unsearchable_refusal(
+            SkillsUsageError,
+            "skills_install.shipped_manifest_unreadable",
+            f"the shipped-skills manifest {path}",
+            "no skill can be marked shipped",
+        )
+        if probe_path(path, refusal) is None and not path.is_symlink():
+            return {}
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise SkillsUsageError(
             "skills_install.shipped_manifest_unreadable",
             f"the shipped-skills manifest {path} could not be read ({exc}).",
-            f"ls -l {shlex.quote(str(path))}",
+            f"ls -l {shell_quote(str(path))}",
         ) from exc
     shipped: dict[str, set[str]] = {}
     for raw in text.splitlines():
@@ -732,12 +800,6 @@ def compare_skill_dir(source: str | os.PathLike[str], installed: str | os.PathLi
     return STATE_SAME if not tree_differing_paths(source, installed) else STATE_CHANGED
 
 
-def _absolute(path: str | os.PathLike[str]) -> pathlib.Path:
-    """*path* made absolute against the working directory, without
-    resolving symlinks, so output and remedies read the same from anywhere."""
-    return pathlib.Path(os.path.abspath(path))
-
-
 def list_skills(
     source_dir: str | os.PathLike[str],
     *,
@@ -768,35 +830,46 @@ def list_skills(
                     requested provider with no skills instead of refusing.
 
     Raises:
-        SkillsUsageError: an unknown provider, a missing source (unless
-            *missing_ok*), or a flat source with more than one provider
-            requested.
+        SkillsUsageError: an unknown provider
+            (``skills_install.unknown_provider``), a missing source unless
+            *missing_ok* (``skills_install.source_missing``), a source that
+            cannot be checked because a directory above it cannot be
+            searched, with or without *missing_ok*
+            (``skills_install.source_unsearchable``), a flat source with
+            more than one provider requested
+            (``skills_install.flat_needs_one_provider``), or any other
+            ``OSError`` raised while listing -- a source directory that
+            cannot be read, a home copy that cannot be compared -- naming the
+            path the operating system reported, or *source_dir* when it
+            reports none (``skills_install.path_unreadable``). No
+            ``OSError`` leaves raw.
     """
-    requested = _requested_providers(provider)
-    source_dir = _absolute(source_dir)
-    if missing_ok and not source_dir.exists() and not source_dir.is_symlink():
-        by_provider: dict[str, list[pathlib.Path]] = {}
-    else:
-        by_provider = source_skill_dirs(source_dir, requested)
-    excluded = set(exclude)
-    homes = homes or {}
-    listings = []
-    for prov in requested:
-        if prov in excluded:
-            continue
-        home = _absolute(homes[prov] if homes.get(prov) else provider_skills_home(prov, env))
-        entries = []
-        for src in by_provider.get(prov, []):
-            dest = home / src.name
-            origin = _origin(shipped, prov, src.name)
-            try:
-                load_skill(src)
-            except SkillInvalid as exc:
-                entries.append(SkillEntry(prov, src.name, src, dest, STATE_INVALID, origin, exc.rule, exc.detail))
+    with oserror_refusal(SkillsUsageError, "skills_install.path_unreadable", source_dir, "no skills can be listed"):
+        requested = _requested_providers(provider)
+        source_dir = absolute_path(source_dir)
+        if missing_ok and _probe_source(source_dir, source_dir) is None and not source_dir.is_symlink():
+            by_provider: dict[str, list[pathlib.Path]] = {}
+        else:
+            by_provider = source_skill_dirs(source_dir, requested)
+        excluded = set(exclude)
+        homes = homes or {}
+        listings = []
+        for prov in requested:
+            if prov in excluded:
                 continue
-            entries.append(SkillEntry(prov, src.name, src, dest, compare_skill_dir(src, dest), origin))
-        listings.append(ProviderListing(prov, home, tuple(entries)))
-    return SkillsListing(source_dir, tuple(listings))
+            home = absolute_path(homes[prov] if homes.get(prov) else provider_skills_home(prov, env))
+            entries = []
+            for src in by_provider.get(prov, []):
+                dest = home / src.name
+                origin = _origin(shipped, prov, src.name)
+                try:
+                    load_skill(src)
+                except SkillInvalid as exc:
+                    entries.append(SkillEntry(prov, src.name, src, dest, STATE_INVALID, origin, exc.rule, exc.detail))
+                    continue
+                entries.append(SkillEntry(prov, src.name, src, dest, compare_skill_dir(src, dest), origin))
+            listings.append(ProviderListing(prov, home, tuple(entries)))
+        return SkillsListing(source_dir, tuple(listings))
 
 
 # ---------------------------------------------------------------------------
@@ -884,11 +957,6 @@ def install_skills(listing: SkillsListing, *, force: bool = False, dry_run: bool
 # ---------------------------------------------------------------------------
 
 
-def render_list_json(listing: SkillsListing) -> str:
-    """The list as JSON: keys sorted, two-space indent, trailing newline."""
-    return json.dumps(listing.to_dict(), indent=2, sort_keys=True) + "\n"
-
-
 def _entry_suffix(entry: SkillEntry) -> str:
     parts = []
     if entry.origin is not None:
@@ -954,9 +1022,10 @@ def _homes_from_args(args: argparse.Namespace) -> dict[str, str]:
     return {p: v for p, v in (("claude", args.claude_home), ("codex", args.codex_home)) if v}
 
 
-def _listing_from_args(args: argparse.Namespace) -> SkillsListing:
+def _listing_from_args(args: argparse.Namespace) -> tuple[SkillsListing, list[str]]:
     """Build the listing a list or install run asks for, narrating each
-    provider skipped for a missing CLI binary on stderr."""
+    provider skipped for a missing CLI binary on stderr; return it with the
+    skipped providers."""
     if args.dir:
         source = args.dir
     else:
@@ -976,7 +1045,7 @@ def _listing_from_args(args: argparse.Namespace) -> SkillsListing:
         exclude = providers_missing_cli(_requested_providers(args.provider))
         for prov in exclude:
             print(f"skills: skipping {prov}: CLI binary not found on PATH", file=sys.stderr)
-    return list_skills(
+    listing = list_skills(
         source,
         provider=args.provider,
         homes=_homes_from_args(args),
@@ -984,14 +1053,7 @@ def _listing_from_args(args: argparse.Namespace) -> SkillsListing:
         exclude=exclude,
         missing_ok=args.missing_ok,
     )
-
-
-def _emit_usage(exc: SkillsUsageError) -> int:
-    # BLOCK-WORTHY: the request names no source or providers the module can
-    # act on; acting anyway would install into the wrong home or nowhere.
-    emit_error_contract(exc.error, exc.message, exc.remedy)
-    # CENSUS-ANCHOR: skills-install-usage-01
-    return EXIT_USAGE
+    return listing, exclude
 
 
 def _narrate_invalid(entries: Iterable[SkillEntry]) -> None:
@@ -1001,9 +1063,9 @@ def _narrate_invalid(entries: Iterable[SkillEntry]) -> None:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     try:
-        listing = _listing_from_args(args)
+        listing, _skipped = _listing_from_args(args)
     except SkillsUsageError as exc:
-        return _emit_usage(exc)
+        return emit_usage(exc)
     if args.json:
         sys.stdout.write(render_list_json(listing))
     else:
@@ -1012,12 +1074,14 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _force_remedy(args: argparse.Namespace, source: pathlib.Path) -> str:
-    """The command that re-runs this install with --force: the caller's own
-    command when it passed one, else this module by file path with the same
-    source, providers, homes and options."""
+def _force_remedy(args: argparse.Namespace, source: pathlib.Path, force: bool = True) -> str:
+    """The command that re-runs this install with --force (without it when
+    *force* is false): the caller's own command when it passed one, else
+    this module by file path with the same source, providers, homes and
+    options. Never --dry-run, so the remedy really installs."""
+    tail = ("--force",) if force else ()
     if args.rerun_command:
-        return f"{args.rerun_command} --force"
+        return " ".join((args.rerun_command, *tail))
     cmd = ["install", "--dir", str(source), "--provider", args.provider]
     for flag, value in (
         ("--claude-home", args.claude_home),
@@ -1030,14 +1094,26 @@ def _force_remedy(args: argparse.Namespace, source: pathlib.Path) -> str:
         cmd.append("--skip-missing-cli")
     if args.missing_ok:
         cmd.append("--missing-ok")
-    return module_file_command(_OWN_FILE, *cmd, "--force")
+    return module_file_command(_OWN_FILE, *cmd, *tail)
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
     try:
-        listing = _listing_from_args(args)
+        listing, skipped = _listing_from_args(args)
     except SkillsUsageError as exc:
-        return _emit_usage(exc)
+        return emit_usage(exc)
+    if skipped and set(skipped) >= set(_requested_providers(args.provider)):
+        # BLOCK-WORTHY: every requested provider was skipped, so no skill
+        # home holds the source's skills; a success exit would tell a caller
+        # they were installed.
+        emit_error_contract(
+            "skills_install.nothing_installed",
+            f"Nothing was installed: the CLI binary of every requested provider ({', '.join(skipped)}) "
+            "is not on PATH. Put the provider CLI on PATH, then re-run.",
+            _force_remedy(args, listing.source, force=False),
+        )
+        # CENSUS-ANCHOR: skills-install-nothing-installed-01
+        return EXIT_NOTHING_INSTALLED
     try:
         report = install_skills(listing, force=args.force, dry_run=args.dry_run)
     except SkillsWriteError as exc:
@@ -1046,7 +1122,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         emit_error_contract(
             "skills_install.write_failed",
             f"{exc}; skills earlier in the run may already be written, and nothing was removed.",
-            f"ls -ld {shlex.quote(str(exc.path.parent))}",
+            f"ls -ld {shell_quote(str(exc.path.parent))}",
         )
         # CENSUS-ANCHOR: skills-install-write-01
         return EXIT_WRITE_FAILED
@@ -1114,7 +1190,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="skills_install",
         description="List and install provider CLI skills (directories holding a SKILL.md) into the "
         "provider skill homes. Exit codes: 0 done or already the same, 1 write failed, 2 usage error, "
-        "3 a changed skill was left because --force was not given.",
+        "3 a changed skill was left because --force was not given, or every requested provider was skipped "
+        "for its missing CLI binary so nothing was installed.",
     )
     sub = parser.add_subparsers(dest="verb", metavar="VERB", required=True)
 
@@ -1135,7 +1212,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rerun-command",
         metavar="CMD",
         default="",
-        help="The command that re-runs the caller; the changed-skill remedy appends --force to it.",
+        help="The command that re-runs the caller: the nothing-installed remedy as given, the changed-skill "
+        "remedy with --force appended.",
     )
     p_install.set_defaults(func=_cmd_install)
 

@@ -155,7 +155,7 @@ def test_promote_waiting_fills_empty_sections_and_keeps_the_rest(tmp_path: pathl
     _run_writer_calls(tmp_path, status_file, [f'promote_waiting_to_backlog CODER-20260101-001-demo "{status_file}"'])
     assert status_file.read_text(encoding="utf-8") == (
         "## State\nBACKLOG\n\n"
-        "## Summary\nPromoted from WAITING to BACKLOG by wake script: prerequisites satisfied.\n\n"
+        "## Summary\n[wake] Promoted from WAITING to BACKLOG by wake script: prerequisites satisfied.\n\n"
         "## Blockers\nnone\n\n## Needs Human\nno\n\n## Next Recommended Step\ngo\n"
     )
 
@@ -172,7 +172,7 @@ def test_promote_blocked_fills_empty_sections_and_keeps_the_rest(tmp_path: pathl
     )
     assert status_file.read_text(encoding="utf-8") == (
         "## State\nBACKLOG\n\n"
-        "## Summary\nPromoted from BLOCKED to BACKLOG by wake script: blocker cleared (cleared).\n\n"
+        "## Summary\nold\n\n[wake] Promoted from BLOCKED to BACKLOG by wake script: blocker cleared (cleared).\n\n"
         "## Blockers\nnone\n\n## Needs Human\nno\n\n## Blocked Reason\nnone\n\n"
         "## Next Recommended Step\ngo\n"
     )

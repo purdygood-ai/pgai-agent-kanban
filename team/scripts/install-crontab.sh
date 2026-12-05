@@ -9,7 +9,16 @@
 #      - large:  every-minute with pipeline-ordered stagger, 8+ core hosts
 #      Default tier on Enter / no-TTY / timeout = small (see NOTE below).
 #   2. Loads the corresponding template from team/templates/install/crontab-{tier}.example.
-#   3. Substitutes __KANBAN_ROOT__ and __CLAUDE_PATH__ placeholders.
+#   3. Substitutes the __KANBAN_ROOT__, __PYTHON_PATH__ and __CLAUDE_PATH__
+#      placeholders. __PYTHON_PATH__ is the folder of the python3 this script
+#      finds on its own PATH, when that python3 is 3.12+; it leads the crontab
+#      PATH line, so every cron job -- the wake, overwatch-sweep.sh and the
+#      cleanup scripts alike -- runs that interpreter. Run this script with
+#      the interpreter the wake uses active: without a preset
+#      PGAI_AGENT_KANBAN_ROOT_PATH it reads <root>/shell-env itself (through
+#      lib/env_bootstrap.sh); with one preset (install.sh, upgrade.sh) it uses
+#      the caller's PATH. With no 3.12+ python3 on that PATH it warns and
+#      writes the PATH line without an interpreter folder.
 #   4. Passes the resolved template to safe_overwrite_crontab, which handles
 #      backup, confirmation prompts, and atomic install.
 #
@@ -20,15 +29,20 @@
 #   hardware.  Operators who know their hardware should always answer explicitly.
 #
 # NOTE on existing-crontab preservation:
-#   Without --wake-tier: if a PGAI crontab already exists the replacement prompt
-#   defaults to N (conservative).  The existing schedule is preserved unless
-#   the operator explicitly answers Y.
+#   Without --wake-tier: if a PGAI crontab already exists the update prompt
+#   says what will change and defaults to N (conservative).  The existing
+#   schedule is preserved unless the operator explicitly answers Y; a Y
+#   applies the same merge as --wake-tier (below), so the operator's own
+#   jobs are kept.
 #   With --wake-tier=<tier>: the named tier is applied without a prompt, after
 #   a backup, by rewriting only the kanban-managed lines — a marked
-#   "# BEGIN/END pgai-agent-kanban managed block: <root>" block and any line
-#   naming this install root (see merge_kanban_crontab in
-#   lib/safe_overwrite.sh).  Every other line — the operator's own jobs,
-#   MAILTO/PATH settings, another install's block — is kept.
+#   "# BEGIN/END pgai-agent-kanban managed block: <root>" block and, outside
+#   it, the lines the shipped templates carry for this install root (see
+#   merge_kanban_crontab in lib/safe_overwrite.sh).  Every other line — the
+#   operator's own jobs, even one naming the root, MAILTO/PATH settings,
+#   another install's block — is kept; an opt-in line the operator
+#   uncommented stays uncommented; each line dropped is listed with the
+#   backup path.
 #   Use --dry-run first if you want to preview the kanban block.
 #
 # Idempotency:
@@ -36,8 +50,9 @@
 #   as running it once because safe_overwrite_crontab handles backup-then-write.
 #
 # Requirements:
-#     or the kanban must be installed at the canonical default path
-#     ($HOME/pgai_agent_kanban).
+#   - PGAI_AGENT_KANBAN_ROOT_PATH must be set in the environment,
+#     or this script must run from an installed root whose shell-env sets it;
+#     there is no default root at run time.
 #   - team/scripts/lib/safe_overwrite.sh must be present (defines _prompt_tty,
 #     safe_overwrite_crontab, warn_if_empty_crontab).
 #   - team/templates/install/crontab-small.example, crontab-medium.example,
@@ -54,8 +69,9 @@
 #                          tier without prompting, after a backup — only the
 #                          kanban-managed lines are rewritten; every other
 #                          crontab line is kept.
-#                          Without this flag, the replacement prompt defaults to N
-#                          when a crontab already exists.
+#                          Without this flag, the update prompt defaults to N
+#                          when a crontab already exists; a Y applies the same
+#                          merge.
 #                          Also accepted as --wake-tier=small|medium|large.
 #   --no-system-cron       Skip crontab installation entirely — the OS crontab is
 #                          left exactly as-is (no writes, no probes).  Use for
@@ -147,10 +163,12 @@ Options:
   --wake-tier small|medium|large
                          Skip the interactive tier prompt and apply the selected tier
                          without prompting, after a backup. Only kanban-managed lines
-                         (the marked pgai-agent-kanban block and lines naming this
-                         install root) are rewritten; every other line is kept.
-                         Without this flag, the replacement prompt defaults to N when
-                         a crontab already exists.
+                         (the marked pgai-agent-kanban block and the template's own
+                         lines for this install root) are rewritten; every other line
+                         is kept, an opt-in you uncommented stays uncommented, and
+                         each line dropped is listed with the backup path.
+                         Without this flag, the update prompt defaults to N when
+                         a crontab already exists; a Y applies the same merge.
                          Also accepted as --wake-tier=small|medium|large.
   --no-system-cron       Skip crontab installation entirely — the OS crontab is left
                          exactly as-is (no writes, no probes).  For cron-less / Docker /
@@ -162,7 +180,8 @@ Options:
   --help                 Print this usage and exit 0.
 
 Existing-crontab behavior:
-  Without --wake-tier: if a PGAI crontab already exists the replacement prompt defaults to N.
+  Without --wake-tier: if a PGAI crontab already exists the update prompt says what will
+                        change and defaults to N; a Y rewrites only the kanban-managed lines.
   With    --wake-tier:  the named tier replaces only the kanban-managed lines (after
                         backup); the operator's own cron jobs are kept.
   With --no-system-cron: the crontab is left completely untouched regardless of existing state.
@@ -175,7 +194,8 @@ Deprecated flags (still accepted; emit a deprecation notice to stderr):
 
 Environment:
   PGAI_AGENT_KANBAN_ROOT_PATH          Kanban root — canonical name
-                                        Default (fresh install): $HOME/pgai_agent_kanban
+                                        No default: when unset it is read from the
+                                        shell-env of the root this script is installed in
 USAGE
 )"
 
@@ -290,6 +310,8 @@ if [[ ! -f "$_TEMP_SH" ]]; then
 fi
 source "$_TEMP_SH"
 unset _TEMP_SH
+# shellcheck source=team/scripts/lib/python_version_guard.sh
+source "${_SCRIPT_DIR}/lib/python_version_guard.sh"
 
 # ---------------------------------------------------------------------------
 # Resolve kanban root
@@ -299,7 +321,7 @@ KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 # Validate kanban root
 if [[ ! -d "$KANBAN_ROOT" ]]; then
   die "Kanban root not found: $KANBAN_ROOT
-  Set PGAI_AGENT_KANBAN_ROOT_PATH or install to the default location."
+  Set PGAI_AGENT_KANBAN_ROOT_PATH to the kanban root and re-run."
 fi
 
 # Resolve absolute path for kanban root (for placeholder substitution in cron entries).
@@ -319,6 +341,29 @@ else
   warn "claude binary not found in PATH; defaulting __CLAUDE_PATH__ to $CLAUDE_DIR in crontab"
 fi
 unset _claude_bin
+
+# ---------------------------------------------------------------------------
+# Resolve __PYTHON_PATH__: the folder of the python3 on this script's PATH
+# when it is 3.12+ (pgai_python_dir, lib/python_version_guard.sh). It leads
+# the crontab PATH line; cron exports PGAI_AGENT_KANBAN_ROOT_PATH, so no cron
+# job but the wake reads shell-env, and this folder is how the others reach
+# the interpreter. Left off the line (with a warning) when no 3.12+ python3
+# is on PATH, or when it is the claude folder that follows it anyway.
+# ---------------------------------------------------------------------------
+if PYTHON_DIR="$(pgai_python_dir 2>/dev/null)"; then
+  info "Python 3.12+ interpreter folder for the crontab PATH line: $PYTHON_DIR"
+else
+  PYTHON_DIR=""
+  warn "No Python 3.12+ python3 on this PATH (python3 here: $(type -P python3 || echo 'none')); the crontab PATH line gets no interpreter folder, and cron jobs that find an older python3 refuse to start."
+  warn "To fix: activate the 3.12+ interpreter the wake uses and re-run, e.g. source $(printf '%q' "$KANBAN_ROOT_ABS/shell-env") && $(printf '%q' "$KANBAN_ROOT_ABS/scripts/install-crontab.sh") --wake-tier=small --yes"
+fi
+# What replaces "__PYTHON_PATH__:" on the PATH line: the folder and its
+# separator, or nothing, so the line never carries an empty PATH entry.
+if [[ -n "$PYTHON_DIR" && "$PYTHON_DIR" != "$CLAUDE_DIR" ]]; then
+  _PYTHON_PATH_PREFIX="${PYTHON_DIR}:"
+else
+  _PYTHON_PATH_PREFIX=""
+fi
 
 # ---------------------------------------------------------------------------
 # Pre-flight: "Install crontab?" yes/no
@@ -342,7 +387,7 @@ unset _claude_bin
 # Detect TTY using the same exec 3<>/dev/tty test used by _prompt_tty and
 # safe_overwrite_crontab, so all three components agree on "no TTY."
 _preflight_tty_ok=false
-if exec 3<>/dev/tty 2>/dev/null; then
+if { exec 3<>/dev/tty; } 2>/dev/null; then
     exec 3>&-
     _preflight_tty_ok=true
 fi
@@ -424,7 +469,8 @@ if [[ ! -f "$TIER_TEMPLATE" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Substitute __KANBAN_ROOT__ and __CLAUDE_PATH__ placeholders into a temp file.
+# Substitute __KANBAN_ROOT__, __PYTHON_PATH__ and __CLAUDE_PATH__ placeholders
+# into a temp file.
 # The temp file is removed on EXIT (success or failure).
 # pgai_mktemp routes under the resolved framework temp root (via temp.sh resolver)
 # rather than landing directly in /tmp.
@@ -433,13 +479,15 @@ _RESOLVED_TEMPLATE="$(pgai_mktemp crontab_resolved)"
 trap 'rm -f "$_RESOLVED_TEMPLATE"' EXIT
 
 if ! sed -e "s|__KANBAN_ROOT__|${KANBAN_ROOT_ABS}|g" \
+         -e "s|__PYTHON_PATH__:|${_PYTHON_PATH_PREFIX}|g" \
+         -e "s|__PYTHON_PATH__|${PYTHON_DIR}|g" \
          -e "s|__CLAUDE_PATH__|${CLAUDE_DIR}|g" \
      "$TIER_TEMPLATE" > "$_RESOLVED_TEMPLATE"; then
   die "Failed to substitute placeholders in template: $TIER_TEMPLATE"
 fi
 
 # Sanity check: no unresolved placeholder tokens remain.
-if grep -qE '__KANBAN_ROOT__|__CLAUDE_PATH__' "$_RESOLVED_TEMPLATE" 2>/dev/null; then
+if grep -qE '__KANBAN_ROOT__|__PYTHON_PATH__|__CLAUDE_PATH__' "$_RESOLVED_TEMPLATE" 2>/dev/null; then
   die "Resolved template still contains placeholder tokens — substitution failed."
 fi
 
@@ -460,7 +508,8 @@ fi
 # Hand off to safe_overwrite_crontab.
 # It handles:
 #   (a) No existing crontab  — install prompt, default Y
-#   (b) PGAI entries present — upgrade prompt, default N
+#   (b) PGAI entries present — update prompt, default N; a yes merges as
+#       --wake-tier does (only kanban-managed lines change)
 #   (c) Non-PGAI entries     — replace prompt, default N
 # Returns 0 on success, 1 on backup failure, 2 on operator decline.
 #
@@ -490,15 +539,14 @@ case "$_overwrite_result" in
   0)
     ok "Crontab installed successfully (tier: $SELECTED_TIER)."
     # Post-install sanity check: warn loudly if crontab is empty after operation.
-    warn_if_empty_crontab || true
+    warn_if_empty_crontab "$SELECTED_TIER" "$KANBAN_ROOT_ABS" || true
     ;;
   2)
     # Operator declined — safe_overwrite_crontab already printed recovery instructions.
     warn "Crontab not installed (operator declined)."
-    warn "To install manually (tier: $SELECTED_TIER):"
-    warn "  sed -e \"s|__KANBAN_ROOT__|${KANBAN_ROOT_ABS}|g\" \\"
-    warn "      -e \"s|__CLAUDE_PATH__|${CLAUDE_DIR}|g\" \\"
-    warn "    ${TIER_TEMPLATE} | crontab -"
+    warn "To apply tier $SELECTED_TIER without the prompt (only the kanban-managed lines change;"
+    warn "your other cron jobs are kept), or add --dry-run first to preview the kanban block:"
+    warn "  $(printf '%q' "${_SCRIPT_DIR}/install-crontab.sh") --wake-tier=${SELECTED_TIER} --yes"
     ;;
   *)
     die "Crontab installation failed (safe_overwrite_crontab exited $_overwrite_result)."

@@ -12,9 +12,17 @@ there is anything to stamp and whether the placeholder survived the stamp.
 
 What counts as the section:
 
-- A ``## Status`` heading (any run of spaces or tabs after ``##``, trailing
-  whitespace allowed) that is not inside an HTML comment. A heading quoted
+- A ``## Status`` heading (the word in any letter case -- ``## status`` and
+  ``## STATUS`` count -- any run of spaces or tabs after ``##``, trailing
+  whitespace allowed) that is not inside an HTML comment. The stamp
+  rewrites only the value, so the heading keeps the spelling it was written
+  with. A heading quoted
   inside a ``<!-- ... -->`` block is guidance text, not a heading.
+- The heading may carry the value on its own line, ``## Status: <value>``
+  (the one-line form ``status_value`` reads too); the text after the colon
+  is then the section's first line. The release-notes template writes the
+  two-line form -- the heading, then the value on a line of its own -- and
+  the stamp rewrites the value in whichever form the file uses.
 - Its body runs from the line after the heading to the next level-1 or
   level-2 heading outside a comment, or to the end of the file.
 - A file may carry more than one ``## Status`` heading; every one of them is
@@ -44,7 +52,9 @@ What counts as the value:
   template keeps a one-line guidance comment between the heading and the
   placeholder on purpose.
 - The value of a Status section is its first non-blank line once comments
-  are removed. Blank and comment-only lines before it are passed over.
+  are removed -- the text after the colon of a one-line heading when there
+  is any, else the first such body line. Blank and comment-only lines
+  before it are passed over.
 
 What counts as the placeholder -- one rule for the check and the stamp:
 
@@ -60,13 +70,24 @@ guidance comment, in a Bugs Skipped rationale that quotes an error message,
 in any authored prose -- is outside every Status section and is never
 counted.
 
+What a concrete value is compared by -- notes a WRITER stamped by hand:
+
+- With no placeholder visible, the first Status section's value is compared
+  with the ship decision by its leading status token (``status_value_token``:
+  emphasis, code markers and a ``Status:`` label ignored, case ignored).
+  ``restamp_status_value`` replaces a value whose token differs, keeping the
+  line's comments, and fills an empty section; a value whose token matches
+  is left as written.
+
 Usage (import):
     from pgai_agent_kanban.cm.notes_status_section import (
-        has_status_section, stamp_status_placeholder, status_section_has_placeholder,
+        has_status_section, restamp_status_value, stamp_status_placeholder, status_section_has_placeholder,
     )
     new_text = stamp_status_placeholder(text, "KNOWN-BUGS")   # None when no placeholder is visible
+    restamped = restamp_status_value(text, "KNOWN-BUGS")      # (new text, value replaced), or None
     present = status_section_has_placeholder(text)
     found = has_status_section(text)   # False when no ## Status heading outside a comment
+    shape = status_heading(text)       # "heading", "hidden" or "none"
 
 Usage (CLI, the trigger-8 pattern read by release_ship_policy_report.sh's
 check_last_three_non_functional):
@@ -88,6 +109,27 @@ cm_release_notes_status_has_placeholder):
     ``## Status`` heading outside a comment. Exits 0 for all three. Exits
     1 when the file cannot be read (the reason on stderr), 2 on a usage
     error.
+
+Usage (CLI, consumed by release_known_issue.sh's
+cm_release_notes_has_status_heading and cm_release_notes_status_has_placeholder):
+    python3 -m pgai_agent_kanban.cm.notes_status_section status-heading <notes_file>
+    Prints ``heading`` when the file has a ``## Status`` heading outside a
+    comment (the rule above), ``hidden`` when it has none but a line shaped
+    like one sits inside a comment, and ``none`` when no line is shaped like
+    one at all. Exits 0 for all three, 1 when the file cannot be read, 2 on
+    a usage error. The shell checks ask this instead of matching the heading
+    themselves, so every check shares the one heading rule.
+
+Usage (CLI, consumed by release_known_issue.sh's
+cm_release_notes_status_needs_stamp):
+    python3 -m pgai_agent_kanban.cm.notes_status_section compare-status <notes_file> <status>
+    Prints one verdict line -- ``placeholder`` when a Status section shows
+    PENDING-RELEASE, ``matches`` when the first Status value's leading token
+    is <status>'s, ``differs`` when it is anything else (an empty section
+    included), ``no-section`` when there is no ``## Status`` heading outside
+    a comment -- and, after ``differs``, a second line holding the value as
+    written (comments removed; empty for an empty section). Exits 0 for all
+    four, 1 when the file cannot be read, 2 on a usage error.
 """
 
 from __future__ import annotations
@@ -119,7 +161,10 @@ __all__ = [
     "PLACEHOLDER",
     "PatternResult",
     "has_status_section",
+    "status_heading",
     "non_functional_pattern",
+    "compare_status",
+    "restamp_status_value",
     "status_value",
     "status_value_token",
     "status_sections",
@@ -131,7 +176,10 @@ __all__ = [
 PLACEHOLDER = "PENDING-RELEASE"
 NON_FUNCTIONAL = "NON-FUNCTIONAL"
 
-_STATUS_HEADING_RE = re.compile(r"^##[ \t]+Status[ \t]*$")
+# A ``## Status`` heading in any letter case (``## status``, ``## STATUS``), bare
+# or in the one-line form ``## Status: <value>``, as ``status_value``'s section
+# reader finds it; an inline value begins after the ``colon`` group.
+_STATUS_HEADING_RE = re.compile(r"^##[ \t]+Status(?:[ \t]*(?P<colon>:).*)?[ \t]*$", re.IGNORECASE)
 _SECTION_END_RE = re.compile(r"^#{1,2}[ \t]+\S")
 # The placeholder word with any Markdown emphasis or code markers wrapped
 # directly around it (``**PENDING-RELEASE**``, ``_PENDING-RELEASE_``,
@@ -202,17 +250,23 @@ def _visible_lines(lines: Sequence[str]) -> list[str]:
     return ["".join(text for text, is_comment in segments if not is_comment) for segments in _line_segments(lines)]
 
 
-def status_sections(lines: Sequence[str]) -> Iterator[tuple[int, int]]:
-    """Yield ``(start, end)`` line-index ranges of every Status section body.
+def _status_value_lines(visible: Sequence[str]) -> Iterator[list[tuple[int, int]]]:
+    """Yield, per Status section, the lines that may hold its value.
 
-    *lines* are as ``str.splitlines(keepends=True)`` gives them. *start* is
-    the line after the ``## Status`` heading and *end* is the index of the
-    next level-1 or level-2 heading (or ``len(lines)``), both judged on
-    comment-free text, so the body is ``lines[start:end]``. A ``<!--``
-    quoted in prose or inside an inline code span is text, not a comment
-    opener, so it never hides a heading (see the module docstring).
+    *visible* are a file's lines with comments removed (``_visible_lines``).
+    Each entry is ``(line index, offset)``: the value text of that line is
+    ``visible[index][offset:]``. A one-line ``## Status: <value>`` heading
+    comes first, its offset just past the colon; every body line follows
+    with offset 0. A bare ``## Status`` heading contributes no entry.
     """
-    visible = _visible_lines(lines)
+    for start, end in _section_ranges(visible):
+        heading = _STATUS_HEADING_RE.match(visible[start - 1].rstrip("\r\n"))
+        entries = [(start - 1, heading.end("colon"))] if heading and heading.group("colon") else []
+        yield entries + [(index, 0) for index in range(start, end)]
+
+
+def _section_ranges(visible: Sequence[str]) -> Iterator[tuple[int, int]]:
+    """``status_sections`` over lines whose comments are already removed."""
     index = 0
     while index < len(visible):
         if _STATUS_HEADING_RE.match(visible[index].rstrip("\r\n")):
@@ -224,6 +278,21 @@ def status_sections(lines: Sequence[str]) -> Iterator[tuple[int, int]]:
             index = end
         else:
             index += 1
+
+
+def status_sections(lines: Sequence[str]) -> Iterator[tuple[int, int]]:
+    """Yield ``(start, end)`` line-index ranges of every Status section body.
+
+    *lines* are as ``str.splitlines(keepends=True)`` gives them. *start* is
+    the line after the ``## Status`` heading -- bare or one-line
+    ``## Status: <value>`` -- and *end* is the index of the next level-1 or
+    level-2 heading (or ``len(lines)``), both judged on comment-free text,
+    so the body is ``lines[start:end]``; a one-line heading's own value is
+    not part of the body. A ``<!--`` quoted in prose or inside an inline
+    code span is text, not a comment opener, so it never hides a heading
+    (see the module docstring).
+    """
+    yield from _section_ranges(_visible_lines(lines))
 
 
 def _replace_visible_placeholder(line: str, segments: Sequence[Segment], target_status: str) -> str:
@@ -261,7 +330,9 @@ def stamp_status_placeholder(text: str, target_status: str) -> str | None:
     any emphasis wrapped around it replaced, keeping the rest of the line
     and its comments. Blank and comment-only lines are kept as they are.
     Only that first occurrence is stamped, so a second visible placeholder
-    in a Status section survives for the post-stamp check to report.
+    in a Status section survives for the post-stamp check to report. A
+    one-line ``## Status: PENDING-RELEASE`` heading is stamped in place and
+    stays one line.
 
     Returns None, leaving the caller's text unchanged, when no Status
     section shows the placeholder -- an already-stamped file, a concrete
@@ -272,18 +343,122 @@ def stamp_status_placeholder(text: str, target_status: str) -> str | None:
     lines = text.splitlines(keepends=True)
     line_segments = _line_segments(lines)
     visible = _visible_lines(lines)
-    for start, end in status_sections(lines):
-        for index in range(start, end):
-            if PLACEHOLDER not in visible[index]:
+    for value_lines in _status_value_lines(visible):
+        for index, offset in value_lines:
+            if PLACEHOLDER not in visible[index][offset:]:
                 continue
             lines[index] = _replace_visible_placeholder(lines[index], line_segments[index], target_status)
             return "".join(lines)
     return None
 
 
+def _value_token(value: str) -> str | None:
+    """The leading status token of a Status *value*, upper-cased (see ``status_value_token``)."""
+    match = _VALUE_TOKEN_RE.match(value)
+    return match.group(1).upper() if match else None
+
+
+def _replace_visible_value(line: str, segments: Sequence[Segment], target_status: str, keep: int = 0) -> str:
+    """Rewrite the value *line* to read *target_status*, keeping its comments.
+
+    The first *keep* visible characters -- a one-line heading's
+    ``## Status:`` label -- are kept as written. After them, the first
+    visible segment holding text becomes *target_status* (its surrounding
+    whitespace kept); any later visible text on the line -- decoration or
+    an annotation of the old value -- is dropped, and comment segments are
+    kept in place.
+    """
+    rebuilt = []
+    placed = False
+    for text, is_comment in segments:
+        if keep and not is_comment:
+            kept, text = text[:keep], text[keep:]
+            rebuilt.append(kept)
+            keep -= len(kept)
+        if is_comment or not text.strip():
+            rebuilt.append(text)
+        elif not placed:
+            stripped = text.strip()
+            start = text.index(stripped)
+            rebuilt.append(text[:start] + target_status + text[start + len(stripped) :])
+            placed = True
+    return "".join(rebuilt).rstrip() + "\n"
+
+
+def restamp_status_value(text: str, target_status: str) -> tuple[str, str] | None:
+    """Return *text* with its first Status value replaced by *target_status*, and the value replaced.
+
+    For notes whose Status already holds a concrete value: the value -- the
+    first Status section's first visible line, or the text after the colon
+    of a one-line ``## Status: <value>`` heading -- is rewritten to
+    *target_status* when its leading token (``status_value_token``) is not
+    *target_status*'s, keeping the line's comments and, on a one-line
+    heading, the heading; an empty section gets *target_status* as its
+    first line and an empty replaced value. Every other line is kept byte
+    for byte.
+
+    Returns None, leaving the caller's text unchanged, when the value's
+    token already matches, when a Status section shows the placeholder
+    (``stamp_status_placeholder`` stamps that), or when there is no
+    ``## Status`` heading outside a comment.
+    """
+    if status_section_has_placeholder(text):
+        return None
+    lines = text.splitlines(keepends=True)
+    visible = _visible_lines(lines)
+    first = next(iter(_status_value_lines(visible)), None)
+    if first is None:
+        return None
+    start = next(_section_ranges(visible))[0]
+    for index, offset in first:
+        value = visible[index][offset:].strip()
+        if not value:
+            continue
+        if _value_token(value) == _value_token(target_status):
+            return None
+        lines[index] = _replace_visible_value(lines[index], _line_segments(lines)[index], target_status, offset)
+        return "".join(lines), value
+    if not lines[start - 1].endswith(("\n", "\r")):
+        lines[start - 1] += "\n"
+    lines.insert(start, f"{target_status}\n")
+    return "".join(lines), ""
+
+
+def compare_status(text: str, target_status: str) -> tuple[str, str]:
+    """``(verdict, value)`` for the ``compare-status`` command (module docstring).
+
+    ``differs`` exactly when ``restamp_status_value`` would rewrite *text*, so
+    the check and the restamp never disagree; *value* is then the value it
+    replaces, else ``""``.
+    """
+    if status_section_has_placeholder(text):
+        return "placeholder", ""
+    if not has_status_section(text):
+        return "no-section", ""
+    restamped = restamp_status_value(text, target_status)
+    if restamped is None:
+        return "matches", ""
+    return "differs", restamped[1]
+
+
 def has_status_section(text: str) -> bool:
     """Whether *text* has at least one ``## Status`` heading outside a comment."""
     return any(True for _ in status_sections(text.splitlines(keepends=True)))
+
+
+def status_heading(text: str) -> str:
+    """``heading``, ``hidden`` or ``none`` for the ``status-heading`` command (module docstring).
+
+    ``heading`` exactly when ``has_status_section`` is true. Otherwise
+    ``hidden`` when some line of *text*, comments left in place, matches the
+    same heading rule -- a ``## Status`` heading inside an HTML comment --
+    and ``none`` when no line does.
+    """
+    if has_status_section(text):
+        return "heading"
+    if any(_STATUS_HEADING_RE.match(line) for line in text.splitlines()):
+        return "hidden"
+    return "none"
 
 
 def status_section_has_placeholder(text: str) -> bool:
@@ -293,9 +468,12 @@ def status_section_has_placeholder(text: str) -> bool:
     a ``<!--`` quoted in prose or inline code is text, so the Status section
     below it is still read.
     """
-    lines = text.splitlines(keepends=True)
-    visible = _visible_lines(lines)
-    return any(PLACEHOLDER in visible[index] for start, end in status_sections(lines) for index in range(start, end))
+    visible = _visible_lines(text.splitlines(keepends=True))
+    return any(
+        PLACEHOLDER in visible[index][offset:]
+        for value_lines in _status_value_lines(visible)
+        for index, offset in value_lines
+    )
 
 
 def status_value(text: str) -> str | None:
@@ -327,8 +505,7 @@ def status_value_token(text: str) -> str | None:
     value = status_value(text)
     if value is None:
         return None
-    match = _VALUE_TOKEN_RE.match(value)
-    return match.group(1).upper() if match else None
+    return _value_token(value)
 
 
 class PatternResult:
@@ -436,6 +613,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="version of the RC being released (vX.Y.Z); its own notes are not a shipped release",
     )
+    compare = subparsers.add_parser(
+        "compare-status",
+        help=(
+            "print 'placeholder', 'matches', 'differs' (then the value as written) or 'no-section' "
+            "for the first '## Status' value against STATUS"
+        ),
+    )
+    compare.add_argument("notes_file", help="path to a release-notes markdown file")
+    compare.add_argument("status", help="the ship decision's status value, e.g. NON-FUNCTIONAL")
+    heading = subparsers.add_parser(
+        "status-heading",
+        help=(
+            "print 'heading' when the file has a '## Status' heading outside an HTML comment, "
+            "'hidden' when the only Status-shaped lines sit inside a comment, 'none' when there are none"
+        ),
+    )
+    heading.add_argument("notes_file", help="path to a release-notes markdown file")
     args = parser.parse_args(argv)
 
     if args.command == "non-functional-pattern":
@@ -458,6 +652,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: cannot read release notes {notes_path}: {exc}", file=sys.stderr)
         return 1
+    if args.command == "compare-status":
+        verdict, value = compare_status(text, args.status)
+        print(verdict)
+        if verdict == "differs":
+            print(value)
+        return 0
+    if args.command == "status-heading":
+        print(status_heading(text))
+        return 0
     if status_section_has_placeholder(text):
         print("present")
     elif has_status_section(text):

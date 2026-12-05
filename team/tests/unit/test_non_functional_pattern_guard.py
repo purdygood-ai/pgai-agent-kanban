@@ -20,7 +20,12 @@ Coverage:
     naming the installed unhalt script, and record the window; after the
     HALT is cleared a re-run over the same three releases does not halt; a
     newer NON-FUNCTIONAL release forms a new window that halts again.
-  - The window record writes nothing under a decide-only run.
+  - The window record is written under a decide-only run too, where CM
+    writes the HALT by hand, and nothing is written for an empty window. A
+    full run's record (it writes the HALT next) is acknowledged once the
+    HALT is gone; a decide-only record only once the sentinel-writes log
+    records the project HALT's removal at or after the record; neither while
+    the HALT is still in place.
 
 Every path is under pytest's tmp_path; the sandbox lane has no remote and a
 throwaway kanban root (tests/fixtures/ship_policy_sandbox.py).
@@ -28,6 +33,7 @@ throwaway kanban root (tests/fixtures/ship_policy_sandbox.py).
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 
@@ -165,7 +171,7 @@ def test_step_4c_halts_once_per_window_and_again_on_a_new_window(tmp_path, _git)
     # The remedy lifts the HALT through the installed script under the kanban root.
     unhalt = f"{lane.root / 'scripts' / 'unhalt.sh'} --project {lane.project_root.name}"
     assert f"then run: {unhalt} (the next release" in halt_text, halt_text
-    assert _window_file(lane).read_text(encoding="utf-8").strip() == "v1.0.0.md,v1.1.0.md,v1.2.0.md"
+    assert _window_file(lane).read_text(encoding="utf-8") == "v1.0.0.md,v1.1.0.md,v1.2.0.md\nhalt-written\n"
 
     # The operator clears the HALT; the same three releases now pass.
     lane.halt_file.unlink()
@@ -182,15 +188,88 @@ def test_step_4c_halts_once_per_window_and_again_on_a_new_window(tmp_path, _git)
     assert third.returncode != 0, _diag(third)
     assert lane.halt_file.is_file(), _diag(third)
     assert KEY_T8 in lane.halt_file.read_text(encoding="utf-8")
-    assert _window_file(lane).read_text(encoding="utf-8").strip() == "v1.1.0.md,v1.2.0.md,v1.3.0.md"
+    assert _window_file(lane).read_text(encoding="utf-8").splitlines()[0] == "v1.1.0.md,v1.2.0.md,v1.3.0.md"
 
 
-def test_window_record_writes_nothing_under_a_decide_only_run(tmp_path):
+_WINDOW = "v1.0.0.md,v1.1.0.md,v1.2.0.md"
+
+
+def _acknowledged(tmp_path: pathlib.Path, project_root: pathlib.Path):
+    return run_bash(
+        tmp_path,
+        "source scripts/lib/pp_run_ops.sh && source scripts/lib/cm/release_ship_policy_report.sh && "
+        f"_CM_PROJECT_ROOT='{project_root}' cm_non_functional_pattern_window_acknowledged {_WINDOW} "
+        "&& echo acknowledged || echo not-acknowledged",
+    )
+
+
+@pytest.mark.parametrize(
+    "decide_only, record",
+    [("true", f"{_WINDOW}\n"), ("false", f"{_WINDOW}\nhalt-written\n")],
+    ids=["decide_only", "full_run"],
+)
+def test_window_record_is_written_under_a_decide_only_run_and_a_full_run(tmp_path, decide_only, record):
+    project_root = tmp_path / "kanban" / "projects" / "demo"
+    script = (
+        "source scripts/lib/pp_run_ops.sh && source scripts/lib/cm/release_ship_policy_report.sh && "
+        f"_CM_PROJECT_ROOT='{project_root}' _CM_DECIDE_ONLY={decide_only} "
+        f"cm_record_non_functional_pattern_window {_WINDOW} && echo recorded-ok"
+    )
+
+    result = run_bash(tmp_path, script)
+
+    assert "recorded-ok" in result.stdout, _diag(result)
+    window_file = project_root / "release-state" / "non-functional-pattern-halted-window"
+    assert window_file.read_text(encoding="utf-8") == record
+    assert sorted(p.name for p in project_root.rglob("*")) == ["non-functional-pattern-halted-window", "release-state"]
+
+    # A HALT still in place acknowledges nothing, under either run.
+    halt = project_root / "HALT"
+    halt.write_text("error: cm-release.trigger-8.last-3-rcs-non-functional\n", encoding="utf-8")
+    still = _acknowledged(tmp_path, project_root)
+    assert "not-acknowledged" in still.stdout and "its HALT is still in place" in still.stdout, _diag(still)
+
+    # Removed by hand: the full run wrote that HALT, so its window is
+    # acknowledged; a decide-only run wrote none, and a by-hand removal is
+    # not logged, so its window is not.
+    halt.unlink()
+    by_hand = _acknowledged(tmp_path, project_root)
+    if decide_only == "false":
+        assert "acknowledged" in by_hand.stdout and "not-acknowledged" not in by_hand.stdout, _diag(by_hand)
+    else:
+        assert "not-acknowledged" in by_hand.stdout, _diag(by_hand)
+        assert "no HALT on it has been cleared since" in by_hand.stdout, _diag(by_hand)
+
+
+def test_a_decide_only_record_is_acknowledged_by_a_logged_removal_after_it(tmp_path):
+    from pgai_agent_kanban.lib.sentinel_provenance import record_sentinel_write
+
+    kanban_root = tmp_path / "kanban"
+    project_root = kanban_root / "projects" / "demo"
+    window_file = project_root / "release-state" / "non-functional-pattern-halted-window"
+    window_file.parent.mkdir(parents=True)
+    window_file.write_text(f"{_WINDOW}\n", encoding="utf-8")
+    halt = project_root / "HALT"
+
+    # A removal logged before the record was written does not count.
+    record_sentinel_write(kanban_root, halt, "unhalt")
+    stamp = int(window_file.stat().st_mtime) + 5
+    os.utime(window_file, (stamp, stamp))
+    early = _acknowledged(tmp_path, project_root)
+    assert "not-acknowledged" in early.stdout, _diag(early)
+
+    # One logged at or after it does.
+    os.utime(window_file, (stamp - 10, stamp - 10))
+    late = _acknowledged(tmp_path, project_root)
+    assert "acknowledged" in late.stdout and "not-acknowledged" not in late.stdout, _diag(late)
+
+
+def test_an_empty_window_records_nothing(tmp_path):
     project_root = tmp_path / "project"
     script = (
         "source scripts/lib/pp_run_ops.sh && source scripts/lib/cm/release_ship_policy_report.sh && "
         f"_CM_PROJECT_ROOT='{project_root}' _CM_DECIDE_ONLY=true "
-        "cm_record_non_functional_pattern_window v1.0.0.md,v1.1.0.md,v1.2.0.md && echo recorded-ok"
+        "cm_record_non_functional_pattern_window '' && echo recorded-ok"
     )
 
     result = run_bash(tmp_path, script)

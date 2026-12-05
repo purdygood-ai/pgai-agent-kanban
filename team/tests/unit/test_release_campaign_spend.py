@@ -26,6 +26,11 @@ Acceptance criteria exercised:
       until= value) is left in place and treated as a warning, never a
       crash — the function still returns 0. Same for a release-state.md
       that does not exist at audit-append time.
+  (7) Spent twice for the same version, the file is removed once and the
+      audit entry appended once: a second call that finds this version's
+      "## Campaign Spend Event" leaves a campaign file in place and appends
+      nothing. An earlier version's spend event does not stop this
+      version's spend.
 
 Tests invoke release_campaign_spend.sh via subprocess (bash -c "source ...
 && ..."), matching the pattern in test_defer_posture_resolver.py, so the
@@ -266,3 +271,39 @@ def test_no_campaign_file_is_a_silent_no_op(tmp_path: pathlib.Path) -> None:
     assert result.returncode == 0
     assert "nothing to spend" in result.stdout
     assert "## Campaign Spend Event" not in release_state.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# (7) A second spend for the same version removes and appends nothing; an
+#     earlier version's spend event does not count.
+# ---------------------------------------------------------------------------
+
+
+def test_a_second_spend_for_the_same_version_removes_and_appends_nothing(tmp_path: pathlib.Path) -> None:
+    project_root = tmp_path / "projects" / "demo"
+    campaign_file = project_root / "DEFER-LOW-BUGS"
+    release_state = project_root / "release-state.md"
+    _write_campaign_file(campaign_file, "until=v2.14.0\n")
+    _write_release_state(release_state, last_released="v2.14.0")
+    with release_state.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\n## Campaign Spend Event\n- Timestamp: 2026-01-01T00:00:00+00:00\n"
+            "- Trigger: DEFER-LOW-BUGS campaign spend at ship of v2.13.0\n"
+            "- Until target satisfied: v2.13.0\n"
+        )
+
+    first = _spend("demo", "v2.14.0", project_root, release_state)
+    assert first.returncode == 0, first.stderr
+    assert not campaign_file.exists(), "an earlier version's spend event does not stop this version's spend"
+    after_first = release_state.read_text(encoding="utf-8")
+    assert after_first.count("## Campaign Spend Event") == 2, after_first
+    assert after_first.count("campaign spend at ship of v2.14.0") == 1, after_first
+
+    # The step runs again for v2.14.0 and finds a campaign file once more.
+    _write_campaign_file(campaign_file, "until=v2.14.0\n")
+    second = _spend("demo", "v2.14.0", project_root, release_state)
+
+    assert second.returncode == 0, second.stderr
+    assert campaign_file.exists(), "this version's promise was already spent; the file is left alone"
+    assert release_state.read_text(encoding="utf-8") == after_first, "no second audit entry"
+    assert "not appended again" in second.stdout, second.stdout

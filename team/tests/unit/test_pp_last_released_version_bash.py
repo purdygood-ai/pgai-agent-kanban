@@ -17,6 +17,18 @@ Fixtures exercised:
        ``## Last Released`` is the answer when it is a valid vX.Y.Z; with the
        file absent, the heading absent, or the value ``none``, the v0.0.0
        sentinel. A matching tag still wins over a state value.
+  (e)  The fetch in the wake's own pass (PGAI_WAKE_OWN_PASS, an unexported
+       shell variable the wake sets around PM discovery): only a --minting
+       lookup fetches, unless FETCH_EVERY_PASS=true; outside that pass every
+       lookup fetches as it always has. A wake-pass fetch whose remote never
+       answers is given up after REMOTE_TIMEOUT_SECONDS with one log line and
+       the version still resolves from local tags; outside the pass the same
+       slow fetch is not given up.
+  (f)  A release tag on local main that never reached the remote (the remote,
+       a bare repository under tmp_path, holds ai_v1.2.0; local ai_main carries
+       ai_v1.3.0) is the answer, with push_to_remote true and false: the higher
+       of the remote-tracking and local main floors wins. With the remote
+       level with or ahead of local main the remote floor is the answer.
 
 These tests use the bash harness with synthetic git repos in tmp_path so they
 never touch the live kanban root or any real dev tree.
@@ -31,6 +43,9 @@ import pytest
 
 from tests.unit.shell_harness import run_bash
 from tests.fixtures.binary_guard import require_binary
+from tests.fixtures.git_network_stub import install_git_network_stub
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.unpushed_release_tree import UNPUSHED_RELEASE, build_unpushed_release_tree, git as _tree_git
 
 
 @pytest.fixture(autouse=True)
@@ -458,3 +473,165 @@ def test_matching_tag_wins_over_release_state_value(tmp_path: pathlib.Path) -> N
     result = _run(tmp_path, kanban_root, "pp_last_released_version untagged", PGAI_GIT_LOCAL_ONLY="1")
     assert result.returncode == 0
     assert result.stdout.strip() == "v1.5.0", result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Fixture (e) — the fetch inside and outside the wake's own pass
+# ---------------------------------------------------------------------------
+
+_GAVE_UP = "remote contact gave up after"
+
+
+def _fetching_project(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """A project whose dev tree has tag v2.0.0 and an origin remote; returns (kanban root, stub bin dir)."""
+    kanban_root = tmp_path / "kanban"
+    dev_tree = tmp_path / "dev"
+    _make_git_repo(dev_tree)
+    _make_tag(dev_tree, "v2.0.0")
+    _git(dev_tree, "remote", "add", "origin", "git@example.invalid:org/repo.git")
+    proj_dir = kanban_root / "projects" / "fetcher"
+    proj_dir.mkdir(parents=True)
+    _make_project_cfg(proj_dir, dev_tree)
+    return kanban_root, tmp_path / "stub-bin"
+
+
+def _lookup(
+    tmp_path: pathlib.Path, kanban_root: pathlib.Path, stub_bin: pathlib.Path, call: str, wake_pass: bool, **env: str
+):
+    """Run *call* after sourcing project_paths.sh, with an explicit environment.
+
+    No role, no local-only flag and no wake variable is inherited from the
+    invoking shell; *wake_pass* sets PGAI_WAKE_OWN_PASS as the wake does --
+    an unexported shell variable -- and *env* adds the rest.
+    """
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    base = build_scrubbed_env(
+        home_dir=home,
+        extra_path_dirs=[stub_bin],
+        extra_env={"KANBAN_ROOT": str(kanban_root), "GIT_CONFIG_NOSYSTEM": "1", **env},
+    )
+    marker = "PGAI_WAKE_OWN_PASS=1; " if wake_pass else ""
+    return run_bash(tmp_path, f"source {_LIB} && {marker}{call}", base_env=base, timeout=60)
+
+
+@pytest.mark.parametrize(
+    ("wake_pass", "minting", "fetch_every_pass", "fetches"),
+    [
+        pytest.param(False, False, None, True, id="outside-wake-pass"),
+        pytest.param(False, True, None, True, id="outside-wake-pass-minting"),
+        pytest.param(False, False, "false", True, id="outside-wake-pass-key-false"),
+        pytest.param(True, False, None, False, id="wake-pass"),
+        pytest.param(True, False, "false", False, id="wake-pass-key-false"),
+        pytest.param(True, False, "true", True, id="wake-pass-fetch-every-pass"),
+        pytest.param(True, True, None, True, id="wake-pass-minting"),
+    ],
+)
+def test_wake_pass_fetches_only_for_a_minting_lookup(
+    tmp_path: pathlib.Path, wake_pass: bool, minting: bool, fetch_every_pass: str | None, fetches: bool
+) -> None:
+    """(e) Only a --minting lookup fetches inside the wake's own pass (or every one under
+    FETCH_EVERY_PASS=true); every lookup outside it fetches, and the answer never changes."""
+    kanban_root, stub_bin = _fetching_project(tmp_path)
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(stub_bin, net_log)
+    env = {} if fetch_every_pass is None else {"FETCH_EVERY_PASS": fetch_every_pass}
+    call = "pp_last_released_version --minting fetcher" if minting else "pp_last_released_version fetcher"
+
+    result = _lookup(tmp_path, kanban_root, stub_bin, call, wake_pass, **env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v2.0.0", result.stderr
+    calls = net_log.read_text(encoding="utf-8") if net_log.exists() else ""
+    if fetches:
+        assert calls.count("fetch origin --tags --quiet") == 1, calls
+    else:
+        assert calls == "", f"no remote contact expected; the stub logged:\n{calls}"
+
+
+def test_wake_pass_fetch_that_never_answers_is_given_up_after_the_timeout(tmp_path: pathlib.Path) -> None:
+    """(e) A minting lookup in the wake's own pass whose remote never answers: the fetch is
+    stopped at REMOTE_TIMEOUT_SECONDS, logged once, and local tags still answer."""
+    kanban_root, stub_bin = _fetching_project(tmp_path)
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(stub_bin, net_log, hang_verbs=("fetch",), hang_seconds=90)
+
+    result = _lookup(
+        tmp_path, kanban_root, stub_bin, "pp_last_released_version --minting fetcher", True, REMOTE_TIMEOUT_SECONDS="1"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v2.0.0", result.stderr
+    calls = net_log.read_text(encoding="utf-8")
+    assert calls.count("fetch origin --tags --quiet") == 1, calls
+    assert "answered after" not in calls, f"the fetch must be stopped, not waited out:\n{calls}"
+    gave_up = [line for line in result.stderr.splitlines() if _GAVE_UP in line]
+    assert len(gave_up) == 1, result.stderr
+    assert "after 1s" in gave_up[0] and "fetch origin --tags --quiet" in gave_up[0], gave_up[0]
+
+
+def test_fetch_outside_the_wake_pass_is_not_bounded(tmp_path: pathlib.Path) -> None:
+    """(e) Outside the wake's own pass (a CM script, an operator's shell) REMOTE_TIMEOUT_SECONDS
+    bounds nothing: a fetch that answers after 3 seconds is waited for."""
+    kanban_root, stub_bin = _fetching_project(tmp_path)
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(stub_bin, net_log, hang_verbs=("fetch",), hang_seconds=3)
+
+    result = _lookup(
+        tmp_path, kanban_root, stub_bin, "pp_last_released_version fetcher", False, REMOTE_TIMEOUT_SECONDS="1"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v2.0.0", result.stderr
+    assert "answered after 3s: git" in net_log.read_text(encoding="utf-8")
+    assert _GAVE_UP not in result.stderr, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Fixture (f) — a release tag on local main that never reached the remote
+# ---------------------------------------------------------------------------
+
+
+def _unpushed_release_project(tmp_path: pathlib.Path, push_to_remote: str) -> tuple[pathlib.Path, pathlib.Path]:
+    """A project on an ai_-prefixed tree whose ai_v1.3.0 is on local ai_main only; returns (kanban root, tree)."""
+    kanban_root = tmp_path / "kanban"
+    tree, _origin = build_unpushed_release_tree(tmp_path)
+    proj_dir = kanban_root / "projects" / "unpushed"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "project.cfg").write_text(
+        f"[project]\nproject_name = unpushed\ndev_tree_path = {tree}\nbranch_prefix = ai_\n"
+        f"git_remote_name = origin\npush_to_remote = {push_to_remote}\n",
+        encoding="utf-8",
+    )
+    return kanban_root, tree
+
+
+@pytest.mark.parametrize("push_to_remote", ["true", "false"])
+@pytest.mark.parametrize("minting", [True, False], ids=["minting", "plain"])
+def test_unpushed_release_tag_on_local_main_is_the_last_release(
+    tmp_path: pathlib.Path, push_to_remote: str, minting: bool
+) -> None:
+    """(f) origin/ai_main holds ai_v1.2.0 and local ai_main ai_v1.3.0: the answer is v1.3.0."""
+    kanban_root, _tree = _unpushed_release_project(tmp_path, push_to_remote)
+    call = "pp_last_released_version --minting unpushed" if minting else "pp_last_released_version unpushed"
+
+    result = _run(tmp_path, kanban_root, call)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == UNPUSHED_RELEASE, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("remote_position", ["level", "ahead"])
+def test_remote_level_with_or_ahead_of_local_main_answers_the_remote_floor(
+    tmp_path: pathlib.Path, remote_position: str
+) -> None:
+    """(f) Once ai_v1.3.0 is pushed the remote floor is v1.3.0, also when local ai_main is behind it."""
+    kanban_root, tree = _unpushed_release_project(tmp_path, "true")
+    _tree_git(tree, "push", "-q", "origin", "ai_main", f"ai_{UNPUSHED_RELEASE}")
+    if remote_position == "ahead":
+        _tree_git(tree, "reset", "-q", "--hard", "ai_v1.2.0")
+
+    result = _run(tmp_path, kanban_root, "pp_last_released_version --minting unpushed")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == UNPUSHED_RELEASE, result.stdout + result.stderr

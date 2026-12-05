@@ -38,6 +38,7 @@ from pgai_agent_kanban.ops.locks import (
     LockProvenanceIncomplete,
     acquire_lock,
     pid_in_own_ancestry,
+    proc_start_time,
     read_provenance,
     repo_lock_path,
 )
@@ -72,12 +73,13 @@ def test_repo_lock_path_matches_pp_repo_lock_path(tmp_path) -> None:
     assert result.stdout.strip() == str(repo_lock_path(root, "demo-project"))
 
 
-def test_acquire_writes_the_five_provenance_lines_and_release_removes_the_file(lock_file) -> None:
+def test_acquire_writes_the_provenance_lines_and_release_removes_the_file(lock_file) -> None:
     held = acquire_lock(lock_file, holder="archive", pid=os.getpid(), op="archive-apply", task="none")
 
     lines = lock_file.read_text(encoding="utf-8").splitlines()
     assert lines[:4] == ["holder=archive", f"pid={os.getpid()}", "op=archive-apply", "task=none"]
-    assert len(lines) == 5 and lines[4].startswith("acquired_at=") and lines[4].endswith("Z")
+    assert len(lines) == 6 and lines[4].startswith("acquired_at=") and lines[4].endswith("Z")
+    assert lines[5] == f"pid_start={proc_start_time(str(os.getpid()))}"
     assert held.owns_path()
 
     assert held.release() is True

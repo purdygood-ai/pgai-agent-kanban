@@ -39,10 +39,12 @@
 #           (operator_inbox_notice, --once: a re-run meeting the same
 #           failure adds no second entry).
 #       A render that changes nothing narrates "already current" and commits
-#       nothing.
+#       nothing. The commit carries the script-commit trailer
+#       (script_commit_marker.sh), so it never reads as an operator commit
+#       on the RC branch.
 #
-# Dependencies: git and python3 on PATH; operator_inbox_notice.sh, sourced
-# from beside this lib directory. Safe under the caller's
+# Dependencies: git and python3 on PATH; operator_inbox_notice.sh and
+# script_commit_marker.sh, sourced from beside this lib directory. Safe under the caller's
 # `set -euo pipefail`; every failing command is caught here.
 
 # Guard against double-sourcing.
@@ -60,6 +62,8 @@ _CM_MEASURED_PACE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && 
 
 # shellcheck source=../operator_inbox_notice.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../operator_inbox_notice.sh"
+# shellcheck source=../script_commit_marker.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../script_commit_marker.sh"
 
 # Restore README.md and HOW_TO.md in <repo_root> to HEAD. Best-effort.
 _cm_measured_pace_restore() {
@@ -161,6 +165,7 @@ cm_refresh_measured_pace_docs() {
   local commit_rc=0 commit_out=""
   commit_out="$(git -C "$repo_root" commit -q \
     -m "Regenerate the measured-pace blocks from the shipped rollups" \
+    -m "$(script_commit_trailer measured-pace-refresh)" \
     -- README.md HOW_TO.md 2>&1)" || commit_rc=$?
   if [[ -n "$commit_out" ]]; then
     printf '%s\n' "$commit_out" | sed "s/^/${tag} /"

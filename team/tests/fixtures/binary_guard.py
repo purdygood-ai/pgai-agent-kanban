@@ -87,6 +87,14 @@ file behind otherwise:
         finally:
             teardown_private_tmux(guard, socket_name, env=env)
 
+The server's ``TMUX_TMPDIR`` comes from short_tmux_tmpdir(), a context
+manager yielding a fresh private (0700) directory under the fixed
+framework root ``/tmp/pgai_kanban_tmp`` (FALLBACK_TEMP_ROOT), whatever
+PGAI_AGENT_KANBAN_TEMP_DIR says: a socket path has a 107-byte limit, and a
+directory under a long temp root pushes the socket past it. On exit it
+stops any server still listening in the directory and removes it. The
+tests conftest's ``short_tmux_tmpdir`` fixture wraps it.
+
 DOCKER'S SECOND FAILURE MODE: AN UNREACHABLE DAEMON
 ----------------------------------------------------
 A container-engine binary being on PATH does not mean the engine is usable
@@ -134,10 +142,13 @@ asked to collect the module:
 
 from __future__ import annotations
 
+import contextlib
 import os
+import pathlib
 import shutil
 import subprocess
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import NoReturn
 from collections.abc import Callable
@@ -394,3 +405,37 @@ def teardown_private_tmux(
             socket_path(socket_name, env).unlink(missing_ok=True)
 
     guard.teardown(_kill_and_unlink)
+
+
+@contextlib.contextmanager
+def short_tmux_tmpdir() -> Iterator[pathlib.Path]:
+    """Yield a fresh private directory to use as a test's ``TMUX_TMPDIR``.
+
+    A unix socket path is limited to 107 bytes, and tmux puts its socket at
+    ``$TMUX_TMPDIR/tmux-<uid>/<name>``. The directory is therefore made
+    (mode 0700, by tempfile.mkdtemp) directly under the fixed framework root
+    FALLBACK_TEMP_ROOT (``/tmp/pgai_kanban_tmp``), never under
+    PGAI_AGENT_KANBAN_TEMP_DIR or the pytest tmp_path, whose length is the
+    host's choice. A socket in it stays near 70 bytes.
+
+    On exit, whatever the outcome, every server still listening on a socket
+    in the directory is stopped (``tmux -S <socket> kill-server``) and the
+    directory is removed, so nothing the test started outlives it. Stop the
+    test's own server first (teardown_private_tmux); this is the backstop.
+    """
+    from pgai_agent_kanban.lib.temp_root import FALLBACK_TEMP_ROOT
+
+    base = pathlib.Path(FALLBACK_TEMP_ROOT)
+    base.mkdir(parents=True, exist_ok=True)
+    directory = pathlib.Path(tempfile.mkdtemp(prefix="tmx-", dir=str(base)))
+    try:
+        yield directory
+    finally:
+        try:
+            tmux = shutil.which("tmux")
+            if tmux is not None:
+                for leftover in directory.rglob("*"):
+                    if leftover.is_socket():
+                        subprocess.run([tmux, "-S", str(leftover), "kill-server"], capture_output=True, timeout=10)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)

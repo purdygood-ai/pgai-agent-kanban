@@ -21,6 +21,15 @@ activation-hook-sender.sh, lib/activation_hook.sh):
   * A loop registers its pid for its pane only after its wake handler is
     installed; the sender wakes only a registered, still-running
     cadence-loop.sh -- a stale registration never signals another process.
+  * The rule's cost, measured: the full dashboard create.sh builds, over
+    cron logs of about 30 MB each, uses under 5% of one core in total over
+    30 seconds once its arrival renders are done and nobody is attached.
+    With a client attached, for the main window and then the schedule
+    window (whose bands read the cron logs), the panes of every other
+    window together use under 2% and the active window's under 20%. CPU
+    is utime+stime from /proc of every process carrying the test's socket
+    marker; a failure lists the costliest panes, their CPU seconds and
+    what each runs.
 
 The tmux tests run every pane through the real pane preamble
 (lib/pane_readiness.sh dashboard_pane_wrap_cmd), the real cadence-loop.sh,
@@ -33,13 +42,17 @@ tmux is not on PATH.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import pathlib
 import pty
 import select
 import shlex
+import shutil
 import signal
+import struct
 import subprocess
+import termios
 import threading
 import time
 import uuid
@@ -53,6 +66,17 @@ from tests.fixtures.binary_guard import (
     teardown_private_tmux,
     try_resolve_binary,
 )
+from tests.fixtures.dashboard_redraw_harness import build_redraw_fixture
+from tests.fixtures.local_timestamps import local_at, shift
+from tests.fixtures.process_progress import (
+    proc_cpu_ticks,
+    proc_stat_fields,
+    processes_carrying_env,
+    reap_processes_carrying_env,
+    require_procfs,
+    wait_while_progressing,
+)
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _DASHBOARD = _TEAM_DIR / "scripts" / "dashboard"
@@ -211,10 +235,14 @@ def _pending_wait_seconds(fx: Fixture, window: str) -> str | None:
 
 
 @contextlib.contextmanager
-def _attached(fx: Fixture) -> Iterator[None]:
+def _attached(fx: Fixture, size: tuple[int, int] | None = None) -> Iterator[None]:
+    """A tmux client attached to the fixture's session on a pseudo-terminal
+    of *size* (columns, rows) when given, else the pty's default."""
     pid, fd = pty.fork()
     if pid == 0:  # pragma: no cover - child process
         os.environ["TERM"] = "xterm-256color"
+        if size is not None:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
         os.execv(fx.tmux, [fx.tmux, "-L", fx.socket, "attach-session", "-t", fx.session])
     stop = threading.Event()
 
@@ -289,6 +317,456 @@ def test_attach_renders_the_active_window_and_a_switch_moves_rendering_with_it(d
     after_detach = fx.renders("winA")
     time.sleep(_INTERVAL * 2)
     assert fx.renders("winA") == after_detach
+
+
+# ---------------------------------------------------------------------------
+# CPU cost of a full dashboard on reproduction-size cron logs
+# ---------------------------------------------------------------------------
+
+_CRON_AGENTS = ("pm", "coder", "writer", "tester", "cm")
+
+# Each cron log: several hundred thousand prior-day wake lines, then a day
+# of today's wakes several times the event band's read bound -- about
+# 28 MB per log, the size of the logs that made the event band's loop spend
+# a whole core.
+_CRON_LOG_PRIOR_DAY_LINES = 300_000
+_CRON_LOG_TODAY_LINES = 60_000
+
+# The measurement window, and the share of one core the dashboard's
+# processes may use over it.
+_MEASURE_SECONDS = 30.0
+_DETACHED_SHARE_BOUND = 0.05
+_HIDDEN_WINDOWS_SHARE_BOUND = 0.02
+_ACTIVE_WINDOW_SHARE_BOUND = 0.20
+
+# The windows the attached client looks at, in turn: the one create.sh
+# selects last, which an operator sees on attach (it streams the cron
+# logs), and the one whose bands read the cron logs on every tick.
+_ACTIVE_WINDOWS = ("main", "schedule")
+
+# The size create.sh builds the session at; the attached client's terminal
+# matches it, so attaching starts no resize.
+_CLIENT_SIZE = (220, 50)
+
+# Every process the dashboard starts inherits this variable (the tmux
+# server takes create.sh's environment, the panes the server's): it is how
+# the measurement finds the dashboard's processes, and how teardown reaps
+# the ones create.sh starts outside tmux.
+_SOCKET_MARKER_ENV = "PGAI_TEST_DASHBOARD_SOCKET"
+
+# create.sh's all-armed handshake refuses when no pane arms for this long;
+# set far above a contended build, so only a pane that never arms trips it.
+_ARM_STALL_BACKSTOP_SECONDS = 600
+
+_CREATE_SH = _DASHBOARD / "create.sh"
+_CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+# How many of the costliest panes a failure message lists.
+_REPORTED_PANES = 12
+
+
+def _write_reproduction_cron_logs(folder: pathlib.Path) -> None:
+    """Five cron logs the size of a live host's after several days of
+    wakes: _CRON_LOG_PRIOR_DAY_LINES prior-day lines, then
+    _CRON_LOG_TODAY_LINES of today's from midnight, one a second. Every
+    twenty lines a firing closes as a real wake's does (its project's
+    "done: completed=..." line, then "done: iterated ..."); between those,
+    today's lines mix boilerplate with the signal lines the event band
+    shows (task transitions, finished tasks, sweep-census skips, a
+    dual-channel error block)."""
+    prior_anchor = local_at(days_ago=1, hour=0)
+    today_anchor = local_at(0, 0, 0, 0)
+    prior_stamps = [
+        shift(prior_anchor, seconds=i // 4).isoformat(timespec="seconds") for i in range(_CRON_LOG_PRIOR_DAY_LINES)
+    ]
+    today_stamps = [shift(today_anchor, seconds=k).isoformat(timespec="seconds") for k in range(_CRON_LOG_TODAY_LINES)]
+    for agent in _CRON_AGENTS:
+        closing = (
+            f"wake({agent}): project project-a: done: completed=0 project_elapsed=7s batch_elapsed=8s "
+            f'reason="no more BACKLOG tasks in {agent} queue"\n'
+        )
+        with (folder / f"cron-{agent}.log").open("w", encoding="utf-8") as log:
+            for i, stamp in enumerate(prior_stamps):
+                if i % 20 == 18:
+                    log.write(f"[{stamp}] {closing}")
+                elif i % 20 == 19:
+                    log.write(f"[{stamp}] wake({agent}): done: iterated 1 project(s), total elapsed=8s\n")
+                else:
+                    log.write(f"[{stamp}] wake({agent}): no WAITING tasks to re-check (pass {i})\n")
+            for k, stamp in enumerate(today_stamps):
+                slot = k % 20
+                if slot == 3:
+                    log.write(f"[{stamp}] wake({agent}): task {agent.upper()}-{k:05d}: transitioned to WORKING [A]\n")
+                elif slot == 9:
+                    log.write(f"[{stamp}] wake({agent}): finished task {agent.upper()}-{k:05d} with state DONE\n")
+                elif slot == 13:
+                    log.write(
+                        f"[{stamp}] wake({agent}): sweep-census: skipped — "
+                        f"/p/req/v3.{(k // 20) % 7}-bundle.md: finalize=tag — not report\n"
+                    )
+                elif slot == 15 and k % 500 == 15:
+                    log.write(f"[{stamp}] wake({agent}): gate refused CODER-{k:05d}\n")
+                    log.write(f"error:   gate.refusal.example-{k}\n")
+                    log.write(f"message: the gate refused probe {k}\n")
+                    log.write("remedy:  bash scripts/example.sh --project pgai-agent-kanban\n")
+                elif slot == 18:
+                    log.write(f"[{stamp}] {closing}")
+                elif slot == 19:
+                    log.write(f"[{stamp}] wake({agent}): done: iterated 1 project(s), total elapsed=8s\n")
+                else:
+                    log.write(f"[{stamp}] wake({agent}): re-checking BLOCKED tasks for cleared blockers...\n")
+
+
+@pytest.fixture(scope="module")
+def reproduction_cron_logs(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """The reproduction-size cron logs (_write_reproduction_cron_logs),
+    built once per module; each dashboard links them into its own root."""
+    folder = tmp_path_factory.mktemp("cron-logs")
+    _write_reproduction_cron_logs(folder)
+    return folder
+
+
+class _ProcessCost(NamedTuple):
+    start: str  # kernel start time: a recycled pid is a different process
+    ppid: int
+    ticks: int  # own CPU plus that of the children it has reaped
+    cmd: str
+
+
+def _dashboard_processes(fx: Fixture) -> dict[int, _ProcessCost]:
+    """Every live process the dashboard started (it carries the socket
+    marker), with the CPU it and its reaped children have used."""
+    found: dict[int, _ProcessCost] = {}
+    for pid, cmd in processes_carrying_env(_SOCKET_MARKER_ENV, fx.socket):
+        fields = proc_stat_fields(pid)
+        if fields is not None:
+            found[pid] = _ProcessCost(fields[19], int(fields[1]), sum(int(v) for v in fields[11:15]), cmd)
+    return found
+
+
+def _create_full_dashboard(fx: Fixture) -> str:
+    """Run create.sh to completion against the fixture's root and session;
+    return its output. It ends by attaching, which fails without a
+    terminal once the session is built, armed and hooked."""
+    log_path = fx.root / f"create-{fx.session}.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            ["bash", str(_CREATE_SH), "--kanban-root", fx.env["PGAI_AGENT_KANBAN_ROOT_PATH"], "--session", fx.session],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=fx.env,
+        )
+        try:
+            # Progress: create.sh's own CPU (with the tmux commands it has
+            # reaped), the panes it has built and the output it has written.
+            wait_while_progressing(
+                lambda: proc.poll() is not None,
+                lambda: (
+                    proc_cpu_ticks(proc.pid),
+                    len(fx.run("list-panes", "-a", "-F", "#{pane_id}").stdout.split()),
+                    log_path.stat().st_size,
+                ),
+                what="create.sh building the full dashboard",
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    return log_path.read_text(encoding="utf-8", errors="replace")
+
+
+def _session_panes(fx: Fixture) -> list[tuple[str, int, str, bool]]:
+    """(pane id, pane pid, "<window>.<pane index>", window active) for every
+    pane of the session."""
+    listed = fx.run(
+        "list-panes",
+        "-s",
+        "-t",
+        fx.session,
+        "-F",
+        "#{pane_id}\t#{pane_pid}\t#{window_name}.#{pane_index}\t#{window_active}",
+    )
+    assert listed.returncode == 0, listed.stderr
+    panes = []
+    for line in listed.stdout.splitlines():
+        pane_id, pid, label, active = line.split("\t")
+        panes.append((pane_id, int(pid), label, active == "1"))
+    return panes
+
+
+def _loop_registry(fx: Fixture, pane_ids: list[str]) -> dict[str, pathlib.Path]:
+    """{pane id: the file a cadence loop in that pane registers its pid in}."""
+    script = f"source {shlex.quote(str(_CADENCE_LIB))}; for p in " + " ".join(shlex.quote(p) for p in pane_ids)
+    script += '; do dashboard_cadence_loop_registry_path "$p"; done'
+    paths = _bash(fx.env, script).split("\n")
+    return {pane_id: pathlib.Path(path) for pane_id, path in zip(pane_ids, paths, strict=False)}
+
+
+def _owning_pane(pid: int, procs: dict[int, _ProcessCost], pane_pids: dict[int, str]) -> str | None:
+    seen = set()
+    while pid not in pane_pids:
+        if pid in seen or pid not in procs:
+            return None
+        seen.add(pid)
+        pid = procs[pid].ppid
+    return pane_pids[pid]
+
+
+def _waiting_loop_sleeps(
+    fx: Fixture, registry: dict[str, pathlib.Path], panes: list[str]
+) -> tuple[dict[str, int | None], int]:
+    """{pane id: pid of the interval sleep its cadence loop is waiting in,
+    or None while the loop is not waiting (mid-render, or not registered
+    yet)} for the panes in *panes* that run a cadence loop, and the CPU
+    ticks those panes' processes have used so far."""
+    procs = _dashboard_processes(fx)
+    pane_pids = {pid: pane_id for pane_id, pid, _label, _active in _session_panes(fx) if pane_id in panes}
+    ticks = sum(p.ticks for pid, p in procs.items() if _owning_pane(pid, procs, pane_pids) is not None)
+    sleeps: dict[str, int | None] = {}
+    for pane_id in panes:
+        try:
+            text = registry[pane_id].read_text(encoding="utf-8").strip()
+        except OSError:
+            sleeps[pane_id] = None
+            continue
+        loop = int(text) if text.isdigit() else None
+        sleeps[pane_id] = next(
+            (pid for pid, p in procs.items() if p.ppid == loop and p.cmd.split(" ")[0].endswith("sleep")), None
+        )
+    return sleeps, ticks
+
+
+def _cadence_panes(fx: Fixture) -> list[str]:
+    """Pane ids whose processes include a cadence loop."""
+    procs = _dashboard_processes(fx)
+    panes = _session_panes(fx)
+    pane_pids = {pid: pane_id for pane_id, pid, _label, _active in panes}
+    return sorted(
+        {
+            owner
+            for pid, p in procs.items()
+            if "cadence-loop.sh" in p.cmd and (owner := _owning_pane(pid, procs, pane_pids)) is not None
+        }
+    )
+
+
+def _wait_for_loops_to_wait(
+    fx: Fixture, panes: list[str], what: str, previous: dict[str, int | None] | None = None
+) -> dict[str, int | None]:
+    """Wait until every cadence loop in *panes* is waiting in an interval
+    sleep -- a new one when *previous* names the sleep it was in before --
+    so the renders it was doing are over; return the sleeps. Progress is
+    those loops' sleeps and their panes' CPU, so a loop that is never woken
+    fails the wait as stalled, naming its pane."""
+    registry = _loop_registry(fx, panes)
+    state: dict[str, tuple[dict[str, int | None], int]] = {}
+
+    def _done() -> bool:
+        state["now"] = _waiting_loop_sleeps(fx, registry, panes)
+        return all(
+            sleep is not None and (previous is None or sleep != previous.get(pane_id))
+            for pane_id, sleep in state["now"][0].items()
+        )
+
+    wait_while_progressing(_done, lambda: state.get("now"), what=what)
+    return state["now"][0]
+
+
+class _Measurement(NamedTuple):
+    seconds: float
+    by_label: dict[str, float]  # "<window>.<pane>" (or a non-pane group) -> CPU seconds
+    command: dict[str, str]  # label -> what the pane runs (a cadence loop's renderer argv)
+    active: frozenset[str]  # labels of the active window's panes
+    processes: int  # dashboard processes alive at the end of the window
+
+
+def _measure_cpu(fx: Fixture, seconds: float) -> _Measurement:
+    """The CPU each pane's processes use over *seconds*, read from /proc:
+    for every process alive at the end, the growth of its own and its
+    reaped children's utime+stime (all of it for a process started in the
+    window). A child that exits in the window counts once its parent reaps
+    it; one alive at the start counts whole, so the figure errs high.
+    The tmux server and processes outside every pane are grouped apart."""
+    panes = _session_panes(fx)
+    pane_pids = {pid: label for _pane_id, pid, label, _active in panes}
+    active = frozenset(label for _pane_id, _pid, label, is_active in panes if is_active)
+    server = fx.run("display-message", "-p", "#{pid}").stdout.strip()
+    before = _dashboard_processes(fx)
+    started = time.monotonic()
+    time.sleep(seconds)
+    after = _dashboard_processes(fx)
+    elapsed = time.monotonic() - started
+
+    by_label: dict[str, float] = {}
+    command: dict[str, str] = {}
+    for pid, p in sorted(after.items()):
+        label = _owning_pane(pid, after, pane_pids)
+        if label is None:
+            label = "(tmux server)" if str(pid) == server else "(outside the panes)"
+        if label not in command or ("cadence-loop.sh" in p.cmd and " -- " in p.cmd):
+            command[label] = p.cmd.split(" -- ", 1)[-1].replace(f"{_DASHBOARD}/", "")
+        prior = before.get(pid)
+        ticks = p.ticks - (prior.ticks if prior is not None and prior.start == p.start else 0)
+        if ticks > 0:
+            by_label[label] = by_label.get(label, 0.0) + ticks / _CLOCK_TICKS
+    return _Measurement(elapsed, by_label, command, active, len(after))
+
+
+def _cost_report(m: _Measurement, labels: set[str] | frozenset[str], heading: str) -> str:
+    """*heading*, then the costliest of *labels* with their CPU seconds and
+    what each runs."""
+    ranked = sorted(((m.by_label.get(label, 0.0), label) for label in labels), reverse=True)
+    lines = [heading]
+    for cpu, label in ranked[:_REPORTED_PANES]:
+        if cpu <= 0:
+            break
+        lines.append(f"  {label:<24} {cpu:6.2f}s CPU  {m.command.get(label, '')[:120]}")
+    return "\n".join(lines)
+
+
+@pytest.fixture
+def full_dashboard(tmp_path: pathlib.Path, reproduction_cron_logs: pathlib.Path) -> Iterator[Fixture]:
+    """The real dashboard -- every window create.sh builds -- on a private
+    tmux socket, over the redraw harness's two-project kanban root (its
+    board content, dev trees and cron roster, so every pane renders real
+    content) holding the reproduction-size cron logs; left detached once
+    every cadence loop has done its arrival render and is waiting.
+    Teardown stops the server and reaps every process that carries the
+    socket marker."""
+    require_procfs("dashboard idle CPU")
+    guard = try_resolve_binary("tmux")
+    socket = f"pgai-cpu-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    try:
+        if not guard.resolved:
+            narrate_binary_skip("tmux", label="dashboard-idle-cpu")
+        board = build_redraw_fixture(tmp_path)
+        root = board.kanban_root
+        (root / "logs").mkdir(parents=True, exist_ok=True)
+        for log in reproduction_cron_logs.iterdir():
+            (root / "logs" / log.name).unlink(missing_ok=True)
+            try:
+                os.link(log, root / "logs" / log.name)
+            except OSError:
+                shutil.copyfile(log, root / "logs" / log.name)
+        # Only tmux is shimmed: the harness's own bin folder (counting
+        # shims, a refusing tmux) stays off PATH, so no python3 or git start
+        # pays for a wrapper.
+        shim = tmp_path / "bin"
+        shim.mkdir()
+        (shim / "tmux").write_text(
+            f'#!/usr/bin/env bash\nexec {shlex.quote(guard.path)} -L {shlex.quote(socket)} "$@"\n', encoding="utf-8"
+        )
+        (shim / "tmux").chmod(0o755)
+        extra = {
+            "KANBAN_ROOT": str(root),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(board.new_temp_root()),
+            "PGAI_CRONTAB_CMD": str(board.crontab_cmd),
+            "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": str(_ARM_STALL_BACKSTOP_SECONDS),
+            "TERM": "xterm-256color",
+            _SOCKET_MARKER_ENV: socket,
+        }
+        if os.environ.get("TMUX_TMPDIR"):
+            # Fixture.run and the attached client reach the server through
+            # this process's TMUX_TMPDIR; create.sh must start it there too.
+            extra["TMUX_TMPDIR"] = os.environ["TMUX_TMPDIR"]
+        env = build_scrubbed_env(home_dir=board.home, extra_path_dirs=[shim], extra_env=extra)
+        fx = Fixture(guard.path, socket, f"cpu-{uuid.uuid4().hex[:6]}", tmp_path, env)
+        # The server starts first, from the same environment without the
+        # shim, and stays up with no session. Its panes take that PATH and
+        # reach it through the TMUX variable tmux gives them, as on a real
+        # host, so no pane's tmux call pays for a wrapper; create.sh and the
+        # status loop it starts outside tmux reach it through the shim.
+        subprocess.run(
+            [guard.path, "-L", socket, "start-server", ";", "set-option", "-g", "exit-empty", "off"],
+            env=build_scrubbed_env(home_dir=board.home, extra_env=extra),
+            check=True,
+            timeout=15,
+        )
+
+        output = _create_full_dashboard(fx)
+        assert fx.run("has-session", "-t", f"={fx.session}").returncode == 0, f"create.sh built no session:\n{output}"
+        assert "dashboard_create.pane_arm_timeout" not in output, output
+        _wait_for_loops_to_wait(fx, _cadence_panes(fx), "every cadence loop to finish its arrival render")
+        yield fx
+    finally:
+
+        def _stop(path: str) -> None:
+            try:
+                subprocess.run([path, "-L", socket, "kill-server"], capture_output=True, timeout=10)
+            finally:
+                reap_processes_carrying_env(_SOCKET_MARKER_ENV, socket)
+
+        teardown_private_tmux(guard, socket, kill=_stop)
+
+
+def test_detached_full_dashboard_uses_under_five_percent_of_a_core(full_dashboard: Fixture) -> None:
+    """With nobody attached, every pane is hidden: after the arrival
+    renders, the whole dashboard -- panes, tmux server, the status loop
+    create.sh starts beside it -- stays under _DETACHED_SHARE_BOUND of one
+    core over the measurement window."""
+    fx = full_dashboard
+    m = _measure_cpu(fx, _MEASURE_SECONDS)
+    total = sum(m.by_label.values())
+    share = total / m.seconds
+    report = _cost_report(
+        m,
+        set(m.by_label),
+        f"detached dashboard, {m.processes} processes: {total:.2f}s CPU over {m.seconds:.1f}s = "
+        f"{share:.1%} of one core (bound {_DETACHED_SHARE_BOUND:.0%}); costliest:",
+    )
+    print(report)
+    assert share < _DETACHED_SHARE_BOUND, report
+
+
+def _assert_window_costs(fx: Fixture, m: _Measurement, window: str) -> None:
+    """The panes outside *window* together under _HIDDEN_WINDOWS_SHARE_BOUND
+    of one core, and *window*'s own under _ACTIVE_WINDOW_SHARE_BOUND."""
+    pane_labels = {label for _pane_id, _pid, label, _active in _session_panes(fx)}
+    hidden = pane_labels - m.active
+    hidden_cpu = sum(m.by_label.get(label, 0.0) for label in hidden)
+    active_cpu = sum(m.by_label.get(label, 0.0) for label in m.active)
+    hidden_report = _cost_report(
+        m,
+        hidden,
+        f"{window} active, every other window: {hidden_cpu:.2f}s CPU over {m.seconds:.1f}s = "
+        f"{hidden_cpu / m.seconds:.1%} of one core (bound {_HIDDEN_WINDOWS_SHARE_BOUND:.0%}); costliest panes:",
+    )
+    active_report = _cost_report(
+        m,
+        m.active,
+        f"{window} active, its own panes: {active_cpu:.2f}s CPU over {m.seconds:.1f}s = "
+        f"{active_cpu / m.seconds:.1%} of one core (bound {_ACTIVE_WINDOW_SHARE_BOUND:.0%}); costliest panes:",
+    )
+    other = _cost_report(m, set(m.by_label) - pane_labels, "outside the panes (not bounded):")
+    print(f"{hidden_report}\n{active_report}\n{other}")
+    assert hidden_cpu / m.seconds < _HIDDEN_WINDOWS_SHARE_BOUND, hidden_report
+    assert active_cpu / m.seconds < _ACTIVE_WINDOW_SHARE_BOUND, active_report
+
+
+def test_attached_full_dashboard_spends_its_cpu_on_the_active_window(full_dashboard: Fixture) -> None:
+    """With a client attached, for each of _ACTIVE_WINDOWS in turn: once
+    that window's loops have done the render its activation wakes them for,
+    the panes of every other window together stay under
+    _HIDDEN_WINDOWS_SHARE_BOUND of one core and the active window's panes
+    under _ACTIVE_WINDOW_SHARE_BOUND over the measurement window."""
+    fx = full_dashboard
+    cadence = _cadence_panes(fx)
+    with contextlib.ExitStack() as client:
+        for window in _ACTIVE_WINDOWS:
+            in_window = {pane_id for pane_id, _pid, label, _act in _session_panes(fx) if label.split(".")[0] == window}
+            loops = [pane_id for pane_id in cadence if pane_id in in_window]
+            waiting = _wait_for_loops_to_wait(fx, loops, f"the {window} window's loops to wait")
+            if window == _ACTIVE_WINDOWS[0]:
+                # create.sh left this window active; attaching is what wakes it.
+                client.enter_context(_attached(fx, size=_CLIENT_SIZE))
+            else:
+                assert fx.run("select-window", "-t", f"{fx.session}:{window}").returncode == 0
+            _wait_for_loops_to_wait(fx, loops, f"the {window} window's activation renders", previous=waiting)
+            m = _measure_cpu(fx, _MEASURE_SECONDS)
+            assert {label.split(".")[0] for label in m.active} == {window}, sorted(m.active)
+            _assert_window_costs(fx, m, window)
 
 
 # ---------------------------------------------------------------------------

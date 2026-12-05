@@ -15,15 +15,18 @@ scripts/container-down.sh soft-stops the kanban container:
   * --now stops and removes at once, naming the session it ends;
   * neither mode writes or removes a HALT file;
   * a stopped container is removed, an absent one is reported (exit 0);
-  * inside an agent wake it prints SKIPPED and calls no engine;
+  * typing the command authorizes it: it runs with no PGAI_CONTAINER_TIER
+    and no flag, and the variable and --operator-approved change nothing;
+    inside an agent wake it prints SKIPPED and calls no engine, with or
+    without the variable;
   * a malformed timeout, an unknown argument or a failed engine query is
     refused dual-channel before anything is stopped.
 
 No test reaches a real engine. Every subprocess runs with an environment
 built from an explicit set (tests.fixtures.scrubbed_subprocess_env), a
 throwaway kanban root and HOME, and a fake engine
-(tests.fixtures.fake_container_engine) first on PATH. The authorized runs
-carry PGAI_CONTAINER_TIER=1 and no PGAI_AGENT_WAKE_ACTIVE, which
+(tests.fixtures.fake_container_engine) first on PATH. The operator runs
+carry neither PGAI_CONTAINER_TIER nor PGAI_AGENT_WAKE_ACTIVE, which
 build_scrubbed_env never inherits. The fake engine's agent processes leave
 the process table after a fixed number of 'ps' polls, and the waits run
 with --progress-interval 1 and a timeout of a few seconds, so no test
@@ -83,9 +86,9 @@ class _Sandbox:
     """A throwaway kanban root, HOME and temp dir, with a fake engine first
     on PATH and no container until a test describes one."""
 
-    def __init__(self, tmp_path: pathlib.Path) -> None:
+    def __init__(self, tmp_path: pathlib.Path, root_name: str = "kanban_root") -> None:
         self.tmp = tmp_path
-        self.root = (tmp_path / "kanban_root").resolve()
+        self.root = (tmp_path / root_name).resolve()
         self.root.mkdir()
         self.home = (tmp_path / "home").resolve()
         self.home.mkdir()
@@ -146,15 +149,15 @@ class _Sandbox:
     def write_cfg(self, text: str) -> None:
         (self.root / "kanban.cfg").write_text(text, encoding="utf-8")
 
-    def env(self, *, wake: bool = False) -> dict:
+    def env(self, *, wake: bool = False, tier: str | None = None) -> dict:
         extra = {
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp),
         }
         if wake:
             extra["PGAI_AGENT_WAKE_ACTIVE"] = "1"
-        else:
-            extra["PGAI_CONTAINER_TIER"] = "1"
+        if tier is not None:
+            extra["PGAI_CONTAINER_TIER"] = tier
         env = build_scrubbed_env(
             home_dir=self.home,
             extra_path_dirs=(self.engine.bin_dir, self.py_bin),
@@ -162,14 +165,16 @@ class _Sandbox:
         )
         if not wake:
             assert "PGAI_AGENT_WAKE_ACTIVE" not in env
+        if tier is None:
+            assert "PGAI_CONTAINER_TIER" not in env
         return env
 
-    def down(self, *args: str, wake: bool = False) -> subprocess.CompletedProcess:
+    def down(self, *args: str, wake: bool = False, tier: str | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             ["bash", str(_DOWN_SH), *args],
             capture_output=True,
             text=True,
-            env=self.env(wake=wake),
+            env=self.env(wake=wake, tier=tier),
             cwd=str(self.tmp),
             timeout=60,
         )
@@ -513,14 +518,30 @@ def test_kanban_cfg_names_the_container_and_name_flag_overrides_it(sandbox):
 # ---------------------------------------------------------------------------
 
 
-def test_agent_wake_prints_skipped_and_calls_no_engine(sandbox):
+@pytest.mark.parametrize("tier", [None, "1"], ids=["no-variable", "variable-set"])
+def test_agent_wake_prints_skipped_and_calls_no_engine(sandbox, tier):
     sandbox.running(agent_polls=None)
-    result = sandbox.down(wake=True)
+    result = sandbox.down(wake=True, tier=tier)
 
     assert result.returncode == 0, _diagnostic(result)
     assert "SKIPPED" in result.stdout and _SKIP_KEY in result.stdout, _diagnostic(result)
+    assert "inside an agent wake" in result.stdout, _diagnostic(result)
+    assert f'operator_command="bash {_DOWN_SH}"' in result.stdout, _diagnostic(result)
     assert sandbox.engine.records() == []
     assert sandbox.container_exists()
+
+
+@pytest.mark.parametrize(
+    "args,tier", [(("--now",), "1"), (("--now", "--operator-approved"), None)], ids=["variable-set", "operator-approved"]
+)
+def test_the_old_authorization_is_still_accepted_and_changes_nothing(sandbox, args, tier):
+    sandbox.running(agent_polls=None)
+    result = sandbox.down(*args, tier=tier)
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert "SKIPPED" not in result.stdout, _diagnostic(result)
+    assert ["stop", _NAME] in sandbox.engine.calls(), sandbox.commands()
+    assert not sandbox.container_exists()
 
 
 def test_unknown_argument_is_a_usage_refusal(sandbox):
@@ -568,3 +589,14 @@ def test_failed_process_listing_refuses_without_stopping_the_container(sandbox):
     assert "permission denied" in fields["message"]
     assert sandbox.calls_named("stop") == [] and sandbox.calls_named("rm") == [], sandbox.commands()
     assert sandbox.container_exists()
+
+
+def test_root_with_a_space_has_its_scheduler_signalled(tmp_path):
+    sb = _Sandbox(tmp_path, root_name="my kanban root")
+    sb.running(with_agent=False)
+    result = sb.down()
+
+    assert result.returncode == 0, _diagnostic(result)
+    kill = _index_of_call(sb, lambda a: a[:3] == ["exec", _NAME, "kill"])
+    assert sb.engine.calls()[kill][3:] == [str(_SCHEDULER_PID)], sb.engine.calls()
+    _assert_stopped_then_removed(sb)

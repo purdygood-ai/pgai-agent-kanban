@@ -18,11 +18,11 @@
 # pane records appear in tmux pane-index order directly after it.
 #
 # Parse rule: a line is a DATA line only when its first tab-delimited field
-# is exactly "W" or "P". Every other line — blank, or starting with
+# is exactly "W", "P" or "C". Every other line — blank, or starting with
 # anything else, including this header block — is a comment and MUST be
 # ignored by readers. '#' is used for comments here purely by convention
 # (matching team/config/default_palette.txt); readers must not special-case
-# '#' itself, only the "first field is W or P" rule.
+# '#' itself, only the "first field is W, P or C" rule.
 #
 # W (window) record — 5 fields after the sigil:
 #   W  <tmux_index>  <name>  <variant>  <pane_count>
@@ -80,9 +80,9 @@
 #                 reproduce the pane's output once, outside tmux. "N/A --
 #                 ..." for panes with no standalone equivalent.
 #
-# C (cadence) record — 5 fields after the sigil, directly after the P
+# C (cadence) record — 6 fields after the sigil, directly after the P
 # record it describes; every P record has exactly one:
-#   C  <tmux_index>  <variant>  <pane_seq>  <cadence>  <when_hidden>
+#   C  <tmux_index>  <variant>  <pane_seq>  <cadence>  <when_hidden>  <redraw>
 #
 #   tmux_index,   Identify the pane, exactly as in its P record.
 #   variant,
@@ -100,20 +100,36 @@
 #                 reserved for the one status surface in window 0 and is
 #                 accepted nowhere else. A pane with no refresh loop
 #                 declares "pause": it does nothing on its own.
+#   redraw        When a visible refresh pane re-runs its renderer
+#                 (cadence-loop.sh --redraw):
+#                 "change" -- only when a file in the pane's input sets
+#                 changed since its last render;
+#                 "change+slow" -- on a change, and also once every
+#                 [dashboard] slow_refresh_seconds (default 30) since the
+#                 last render, for panes that print elapsed or countdown
+#                 times;
+#                 "periodic" -- every tick, for a pane whose inputs cannot
+#                 be watched by modification time.
+#                 A pane with no refresh loop ("stream" or "-" cadence)
+#                 declares "-".
 #   team/scripts/dashboard/lint_pane_refresh_cadence.py checks that every
-#   pane declares one of the two (via window_census.py's
+#   pane declares one of the two when_hidden values (via window_census.py's
 #   pane_hidden_declaration_findings), and lib/cadence.sh is what makes a
-#   "pause" pane pause.
+#   "pause" pane pause. window_census.py's pane_redraw_findings checks the
+#   redraw field: one of the three classes on a refresh pane, "-" on a
+#   stream or shell pane.
 #
 # Reading in bash:
 #   while IFS=$'\t' read -r kind a b c d e f; do
-#       [[ "$kind" == "W" || "$kind" == "P" ]] || continue
+#       [[ "$kind" == "W" || "$kind" == "P" || "$kind" == "C" ]] || continue
 #       # W: a=tmux_index b=name       c=variant d=pane_count
 #       # P: a=tmux_index b=variant    c=pane_seq d=position e=script f=standalone_cmd
+#       # C: a=tmux_index b=variant    c=pane_seq d=cadence  e=when_hidden f=redraw
 #   done < team/config/dashboard_windows.census
 #
 # Reading in Python: see team/pgai_agent_kanban/dashboard/window_census.py
-# (load_census()) -- do not hand-parse this file a second time.
+# (load_census() and load_pane_cadence()) -- do not hand-parse this file a
+# second time.
 #
 # Do not duplicate this list elsewhere. Consumers read this file; they do
 # not hand-transcribe the window/pane list into create.sh comments, docs, or
@@ -122,144 +138,144 @@
 
 W	0	main	-	4
 P	0	-	0	Top (HEADER, ~11%, floored to fit the full cron roster)	show-multi.sh	show-multi.sh --mode header --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	0	-	0	refresh	pause
-P	0	-	1	Bottom (LOGS, ~40%)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	0	-	1	stream	pause
-P	0	-	2	Middle (PROGRESS, full width of left column)	show-multi.sh	show-multi.sh --mode progress --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	0	-	2	refresh	pause
+C	0	-	0	refresh	pause	change+slow
+P	0	-	1	Middle (LOGS, ~40%, full width of left column)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
+C	0	-	1	stream	pause	-
+P	0	-	2	Bottom (PROGRESS, remaining height, full width of left column)	show-multi.sh	show-multi.sh --mode progress --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
+C	0	-	2	refresh	pause	change+slow
 P	0	-	3	Right (QUEUES, ~25% of window, full height)	show-multi.sh	show-multi.sh --mode queues --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	0	-	3	refresh	pause
+C	0	-	3	refresh	pause	change+slow
 
 W	1	operator	merged	7
 P	1	merged	0	Top-left, board input col 0 of 3 (BUGS)	column-render.sh	column-render.sh input none none 21 29 --label BUGS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	merged	0	refresh	pause
+C	1	merged	0	refresh	pause	change
 P	1	merged	1	Top-left, board input col 1 of 3 (PRIORITIES)	column-render.sh	column-render.sh input none none 21 29 --label PRIORITIES --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	merged	1	refresh	pause
+C	1	merged	1	refresh	pause	change
 P	1	merged	2	Top-left, board input col 2 of 3 (REQUIREMENTS)	column-render.sh	column-render.sh input none none 21 29 --label REQUIREMENTS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	merged	2	refresh	pause
+C	1	merged	2	refresh	pause	change
 P	1	merged	3	Top-right, board agents col (AGENTS) — every task of the five role backlogs, grouped by project, newest first	column-render.sh	column-render.sh queue none 21 30 --label AGENTS --column-type agents --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	merged	3	refresh	pause
+C	1	merged	3	refresh	pause	change
 P	1	merged	4	Middle (15% height, floor, min 3 rows, board width, between board and legend) — interactive cmdline shell	(interactive bash, kanban shell-env sourced)	N/A -- interactive shell (cd $PGAI_AGENT_KANBAN_ROOT_PATH; source shell-env if present)
-C	1	merged	4	-	pause
+C	1	merged	4	-	pause	-
 P	1	merged	5	Far right (operator_workbench_pct of window width, default 40; board and cmdline height) — interactive workbench shell; absent when operator_workbench_pct is 0, the window is narrower than operator_workbench_min_cols (default 160), or a board column would get under 15 columns beside it (re-checked whenever the window is resized; a built workbench waits in its own window named workbench while absent), and the legend is then pane 5	none (interactive shell)	N/A -- interactive shell (cd $PGAI_AGENT_KANBAN_ROOT_PATH; source shell-env if present)
-C	1	merged	5	-	pause
+C	1	merged	5	-	pause	-
 P	1	merged	6	Bottom (LEGEND, 1 row)	legend-render.sh	legend-render.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	1	merged	6	refresh	pause
+C	1	merged	6	refresh	pause	change
 
 W	1	operator	split	11
 P	1	split	0	Top-left, board input col 0 of 3 (BUGS)	column-render.sh	column-render.sh input none none 21 29 --label BUGS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	0	refresh	pause
+C	1	split	0	refresh	pause	change
 P	1	split	1	Top-left, board input col 1 of 3 (PRIORITIES)	column-render.sh	column-render.sh input none none 21 29 --label PRIORITIES --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	1	refresh	pause
+C	1	split	1	refresh	pause	change
 P	1	split	2	Top-left, board input col 2 of 3 (REQUIREMENTS)	column-render.sh	column-render.sh input none none 21 29 --label REQUIREMENTS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	2	refresh	pause
+C	1	split	2	refresh	pause	change
 P	1	split	3	Top-right, board queue col 0 of 5 (PM)	column-render.sh	column-render.sh queue none 21 26 --label PM --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	3	refresh	pause
+C	1	split	3	refresh	pause	change
 P	1	split	4	Top-right, board queue col 1 of 5 (CODER)	column-render.sh	column-render.sh queue none 21 26 --label CODER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	4	refresh	pause
+C	1	split	4	refresh	pause	change
 P	1	split	5	Top-right, board queue col 2 of 5 (WRITER)	column-render.sh	column-render.sh queue none 21 26 --label WRITER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	5	refresh	pause
+C	1	split	5	refresh	pause	change
 P	1	split	6	Top-right, board queue col 3 of 5 (TESTER)	column-render.sh	column-render.sh queue none 21 26 --label TESTER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	6	refresh	pause
+C	1	split	6	refresh	pause	change
 P	1	split	7	Top-right, board queue col 4 of 5 (CM)	column-render.sh	column-render.sh queue none 21 26 --label CM --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	1	split	7	refresh	pause
+C	1	split	7	refresh	pause	change
 P	1	split	8	Middle (15% height, floor, min 3 rows, board width, between board and legend) — interactive cmdline shell	(interactive bash, kanban shell-env sourced)	N/A -- interactive shell (cd $PGAI_AGENT_KANBAN_ROOT_PATH; source shell-env if present)
-C	1	split	8	-	pause
+C	1	split	8	-	pause	-
 P	1	split	9	Far right (operator_workbench_pct of window width, default 40; board and cmdline height) — interactive workbench shell; absent when operator_workbench_pct is 0, the window is narrower than operator_workbench_min_cols (default 160), or a board column would get under 15 columns beside it (re-checked whenever the window is resized; a built workbench waits in its own window named workbench while absent), and the legend is then pane 9	none (interactive shell)	N/A -- interactive shell (cd $PGAI_AGENT_KANBAN_ROOT_PATH; source shell-env if present)
-C	1	split	9	-	pause
+C	1	split	9	-	pause	-
 P	1	split	10	Bottom (LEGEND, 1 row)	legend-render.sh	legend-render.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	1	split	10	refresh	pause
+C	1	split	10	refresh	pause	change
 
 W	2	visibility	-	9
 P	2	-	0	left-col-0 (BUGS)	column-render.sh	column-render.sh input none none 21 29 --label BUGS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	0	refresh	pause
+C	2	-	0	refresh	pause	change
 P	2	-	1	left-col-1 (PRIORITIES)	column-render.sh	column-render.sh input none none 21 29 --label PRIORITIES --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	1	refresh	pause
+C	2	-	1	refresh	pause	change
 P	2	-	2	left-col-2 (REQUIREMENTS)	column-render.sh	column-render.sh input none none 21 29 --label REQUIREMENTS --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	2	refresh	pause
+C	2	-	2	refresh	pause	change
 P	2	-	3	right-col-0 (PM queue)	column-render.sh	column-render.sh queue none 21 26 --label PM --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	3	refresh	pause
+C	2	-	3	refresh	pause	change
 P	2	-	4	right-col-1 (CODER queue)	column-render.sh	column-render.sh queue none 21 26 --label CODER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	4	refresh	pause
+C	2	-	4	refresh	pause	change
 P	2	-	5	right-col-2 (WRITER queue)	column-render.sh	column-render.sh queue none 21 26 --label WRITER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	5	refresh	pause
+C	2	-	5	refresh	pause	change
 P	2	-	6	right-col-3 (TESTER queue)	column-render.sh	column-render.sh queue none 21 26 --label TESTER --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	6	refresh	pause
+C	2	-	6	refresh	pause	change
 P	2	-	7	right-col-4 (CM queue)	column-render.sh	column-render.sh queue none 21 26 --label CM --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --all-projects
-C	2	-	7	refresh	pause
+C	2	-	7	refresh	pause	change
 P	2	-	8	Bottom (LEGEND, 1 row)	legend-render.sh	legend-render.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	2	-	8	refresh	pause
+C	2	-	8	refresh	pause	change
 
 W	3	attention	-	1
 P	3	-	0	single	attention.sh	attention.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	3	-	0	refresh	pause
+C	3	-	0	refresh	pause	change+slow
 
 W	4	schedule	-	2
 P	4	-	0	Top band (full width, one row per roster agent plus its header, re-applied on resize and client attach) — per-agent LAST FIRED / LAST RESULT / NEXT status	status-band.sh	status-band.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	4	-	0	refresh	pause
+C	4	-	0	refresh	pause	change+slow
 P	4	-	1	Bottom band (full width, remaining height; shrinks first when the window is short) — merged, chronologic, signal-only wake-log event stream across every agent	event-band.sh	event-band.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	4	-	1	refresh	pause
+C	4	-	1	refresh	pause	change+slow
 
 W	5	git	-	2
 P	5	-	0	Left (~65%, git status)	git-status.sh	PGAI_DEV_TREE_PATH=$PGAI_DEV_TREE_PATH git-status.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	5	-	0	10	pause
+C	5	-	0	10	pause	periodic
 P	5	-	1	Right (~35%, recent tags)	git-recent-tags.sh	PGAI_DEV_TREE_PATH=$PGAI_DEV_TREE_PATH git-recent-tags.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	5	-	1	10	pause
+C	5	-	1	10	pause	change
 
 W	6	metadata	-	1
 P	6	-	0	single	metadata.sh	metadata.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	6	-	0	10	pause
+C	6	-	0	10	pause	change+slow
 
 W	7	rc-metrics	-	2
 P	7	-	0	Left (today + current RC + reliability)	metrics.sh	metrics.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	7	-	0	refresh	pause
+C	7	-	0	refresh	pause	change+slow
 P	7	-	1	Right (history.csv)	show-metrics.sh	show-metrics.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	7	-	1	refresh	pause
+C	7	-	1	refresh	pause	change+slow
 
 W	8	agent-metrics	-	2
 P	8	-	0	Left (~50%, live table: newest 10 shipped RCs)	agent-metrics.sh	agent-metrics.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	8	-	0	refresh	pause
+C	8	-	0	refresh	pause	change+slow
 P	8	-	1	Right (~50%, full-history report: every shipped RC)	agent-metrics.sh	agent-metrics.sh --all --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	8	-	1	refresh	pause
+C	8	-	1	refresh	pause	change+slow
 
 W	9	logs	-	1
 P	9	-	0	single	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	9	-	0	stream	pause
+C	9	-	0	stream	pause	-
 
 W	10	debug-logs	-	1
 P	10	-	0	single	debug-logs.sh	debug-logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	10	-	0	stream	pause
+C	10	-	0	stream	pause	-
 
 W	11	training-logs	-	1
 P	11	-	0	single	training-logs.sh	PGAI_REASONING_TRACE=1 training-logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	11	-	0	30	pause
+C	11	-	0	30	pause	change
 
 W	12	terminal	-	2
-P	12	-	0	Left (~40%, live logs)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	12	-	0	stream	pause
-P	12	-	1	Right (~60%, interactive shell at $KANBAN_ROOT)	(interactive bash)	N/A -- interactive shell
-C	12	-	1	-	pause
+P	12	-	0	Left (~60%, live logs)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
+C	12	-	0	stream	pause	-
+P	12	-	1	Right (~40%, interactive shell at $KANBAN_ROOT)	(interactive bash)	N/A -- interactive shell
+C	12	-	1	-	pause	-
 
 W	13	human-review	-	2
 P	13	-	0	Left (~65%, Approvals)	human-review.sh	human-review.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	13	-	0	refresh	pause
+C	13	-	0	refresh	pause	change+slow
 P	13	-	1	Right (~35%, Auto-Resolutions)	auto-resolutions.sh	auto-resolutions.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	13	-	1	refresh	pause
+C	13	-	1	refresh	pause	change+slow
 
 W	14	drill-N	release	5
 P	14	release	0	Top (HEADER, ~11%)	show-header.sh	show-header.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	14	release	0	refresh	pause
-P	14	release	1	Bottom (LOGS, ~40%)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	14	release	1	stream	pause
-P	14	release	2	Middle-left (QUEUES, ~30% of middle row)	show-queues.sh	show-queues.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	14	release	2	refresh	pause
-P	14	release	3	Middle-center (PROGRESS, ~45% of middle row)	show-progress.sh	show-progress.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	14	release	3	refresh	pause
-P	14	release	4	Middle-right (CRON, ~25% of middle row)	next-cron-firings.sh	next-cron-firings.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	14	release	4	refresh	pause
+C	14	release	0	refresh	pause	change+slow
+P	14	release	1	Middle (LOGS, ~49%, full width)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
+C	14	release	1	stream	pause	-
+P	14	release	2	Bottom-left (QUEUES, ~30% of bottom row, ~40% height)	show-queues.sh	show-queues.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
+C	14	release	2	refresh	pause	change+slow
+P	14	release	3	Bottom-center (PROGRESS, ~45% of bottom row)	show-progress.sh	show-progress.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
+C	14	release	3	refresh	pause	change+slow
+P	14	release	4	Bottom-right (CRON, ~25% of bottom row)	next-cron-firings.sh	next-cron-firings.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
+C	14	release	4	refresh	pause	change+slow
 
 W	14	drill-N	document	2
 P	14	document	0	Top (~55%, artifact library + pipeline progress)	show-document-drill.sh	show-document-drill.sh --project <name> --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH
-C	14	document	0	refresh	pause
+C	14	document	0	refresh	pause	change+slow
 P	14	document	1	Bottom (~45%, shared log stream)	logs.sh	logs.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH --stdout
-C	14	document	1	stream	pause
+C	14	document	1	stream	pause	-

@@ -23,8 +23,14 @@ Coverage:
   - Every decision is driven by an injected `now` datetime, never
     datetime.datetime.now() -- the clock is a parameter, matching the
     project's established pattern (schedule.py's evaluate_due).
+  - A built record whose images name no declared flavor (condition 5):
+    RESULT_STALE; a record naming a declared flavor, or no images, passes.
+  - A hook run's record: "passed" for the target version inside the
+    window is fresh; "failed", "partial" and "timed-out" are each their
+    own refusing result whatever the version and age; a passed record for
+    another version or older than the window is stale.
   - The CLI (main()) round-trips the same decisions through its
-    result=/age=/reason= stdout contract.
+    result=/age=/reason= stdout contract, --images/--declared included.
 
 Test names describe behaviour under test, never bug/task IDs (team/roles/TESTER.md,
 Test Authoring Guidelines, anti-pattern 6).
@@ -38,11 +44,15 @@ import pytest
 
 from pgai_agent_kanban.deep_verify.freshness import (
     DEFAULT_FRESHNESS_WINDOW_DAYS,
+    FreshnessDecision,
     RESULT_COULD_NOT_ATTEMPT,
+    RESULT_FAILED,
     RESULT_FAILED_TO_BUILD,
     RESULT_FRESH,
     RESULT_NEVER_RUN,
+    RESULT_PARTIAL,
     RESULT_STALE,
+    RESULT_TIMED_OUT,
     VALID_RESULTS,
     evaluate_freshness,
     main,
@@ -62,6 +72,25 @@ def _built_record(*, version: str = "v2.9.12", timestamp: str = "2026-09-01T03:1
         "commit": "e240ee1",
         "verdict": "built",
         "detail": "docker/claude-code: built; podman/claude-code: built",
+    }
+
+
+def _hook_record(
+    *, verdict: str = "passed", version: str = "v2.9.12", timestamp: str = "2026-09-01T03:15:00+00:00"
+) -> dict:
+    return {
+        "timestamp": timestamp,
+        "version": version,
+        "commit": "e240ee1",
+        "verdict": verdict,
+        "detail": None,
+        "images": None,
+        "hook": "/srv/kanban/projects/demo/hooks/deep-verify.sh",
+        "hook_source": "kanban-side",
+        "hook_args": ["--image", "all"],
+        "failed_checks": [],
+        "partial_reasons": [],
+        "notes": [],
     }
 
 
@@ -242,18 +271,143 @@ def test_window_days_parameter_changes_the_verdict_for_a_fixed_record() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Condition 5 -- the images a run covered
+# ---------------------------------------------------------------------------
+
+_DECLARED = ("debian", "rocky9")
+
+
+@pytest.mark.parametrize(
+    ("images", "declared", "expected"),
+    [
+        ("claude-abliterated", _DECLARED, RESULT_STALE),
+        ("claude-abliterated, other", _DECLARED, RESULT_STALE),
+        ("rocky9,claude-abliterated", _DECLARED, RESULT_FRESH),
+        ("debian,rocky9", _DECLARED, RESULT_FRESH),
+        ("", _DECLARED, RESULT_FRESH),
+        ("claude-abliterated", None, RESULT_FRESH),
+    ],
+    ids=["undeclared-only", "two-undeclared", "mixed", "declared", "no-images-field", "no-declared-list"],
+)
+def test_a_run_of_only_undeclared_flavors_is_stale(images: str, declared, expected: str) -> None:
+    record = {**_built_record(), "images": images}
+    decision = evaluate_freshness(
+        target_version="v2.9.12", record=record, now=_dt("2026-09-03T12:00:00+00:00"), declared_images=declared
+    )
+    assert decision.result == expected
+    if expected == RESULT_STALE:
+        assert decision.reasons == (
+            f"record covered only {', '.join(n.strip() for n in images.split(','))}, none of the declared "
+            "images (debian, rocky9)",
+        )
+
+
+def test_undeclared_only_reason_joins_the_other_stale_reasons() -> None:
+    record = {**_built_record(version="v2.9.9", timestamp="2026-07-01T00:00:00+00:00"), "images": "claude-abliterated"}
+    decision = evaluate_freshness(
+        target_version="v2.9.12", record=record, now=_dt("2026-09-03T12:00:00+00:00"), declared_images=_DECLARED
+    )
+    assert decision.result == RESULT_STALE
+    assert len(decision.reasons) == 3
+
+
+# ---------------------------------------------------------------------------
 # VALID_RESULTS vocabulary
 # ---------------------------------------------------------------------------
 
 
-def test_valid_results_names_exactly_the_five_outcomes() -> None:
+def test_valid_results_names_exactly_the_eight_outcomes() -> None:
     assert set(VALID_RESULTS) == {
         RESULT_FRESH,
         RESULT_NEVER_RUN,
         RESULT_FAILED_TO_BUILD,
         RESULT_COULD_NOT_ATTEMPT,
         RESULT_STALE,
+        RESULT_FAILED,
+        RESULT_PARTIAL,
+        RESULT_TIMED_OUT,
     }
+    assert len(set(VALID_RESULTS)) == len(VALID_RESULTS)
+
+
+# ---------------------------------------------------------------------------
+# Hook-run records
+# ---------------------------------------------------------------------------
+
+
+def test_passed_hook_record_for_target_version_within_window_is_fresh() -> None:
+    decision = evaluate_freshness(target_version="v2.9.12", record=_hook_record(), now=_dt("2026-09-03T12:00:00+00:00"))
+
+    assert decision == FreshnessDecision(RESULT_FRESH, (), "2d8h")
+
+
+def test_passed_hook_record_with_no_images_satisfies_the_declared_image_condition() -> None:
+    decision = evaluate_freshness(
+        target_version="v2.9.12",
+        record=_hook_record(),
+        now=_dt("2026-09-03T12:00:00+00:00"),
+        declared_images=("debian", "rocky9"),
+    )
+
+    assert decision.result == RESULT_FRESH
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [("failed", RESULT_FAILED), ("partial", RESULT_PARTIAL), ("timed-out", RESULT_TIMED_OUT)],
+)
+def test_a_hook_run_that_did_not_pass_is_its_own_refusing_result(verdict: str, expected: str) -> None:
+    now = _dt("2026-09-03T12:00:00+00:00")
+
+    current = evaluate_freshness(target_version="v2.9.12", record=_hook_record(verdict=verdict), now=now)
+    old_and_other_version = evaluate_freshness(
+        target_version="v2.9.12",
+        record=_hook_record(verdict=verdict, version="v0.0.1", timestamp="2020-01-01T00:00:00+00:00"),
+        now=now,
+    )
+
+    assert current == FreshnessDecision(expected)
+    assert old_and_other_version == FreshnessDecision(expected)
+
+
+def test_failed_partial_and_timed_out_never_collapse_together() -> None:
+    now = _dt("2026-09-03T12:00:00+00:00")
+    results = {
+        evaluate_freshness(target_version="v2.9.12", record=_hook_record(verdict=verdict), now=now).result
+        for verdict in ("failed", "partial", "timed-out")
+    }
+
+    assert len(results) == 3
+    assert RESULT_FRESH not in results
+
+
+def test_passed_hook_record_for_a_different_version_is_stale_naming_the_mismatch() -> None:
+    decision = evaluate_freshness(
+        target_version="v2.9.12", record=_hook_record(version="v2.9.11"), now=_dt("2026-09-03T12:00:00+00:00")
+    )
+
+    assert decision.result == RESULT_STALE
+    assert decision.reasons == ("record is for version 'v2.9.11', promotion target is 'v2.9.12'",)
+
+
+def test_passed_hook_record_older_than_the_window_is_stale_naming_the_age() -> None:
+    decision = evaluate_freshness(
+        target_version="v2.9.12",
+        record=_hook_record(timestamp="2026-08-20T00:00:00+00:00"),
+        now=_dt("2026-09-03T12:00:00+00:00"),
+    )
+
+    assert decision.result == RESULT_STALE
+    assert decision.reasons == ("record is 14d12h old, older than the 7-day freshness window",)
+
+
+def test_a_verdict_outside_both_vocabularies_is_stale_never_fresh() -> None:
+    decision = evaluate_freshness(
+        target_version="v2.9.12", record=_hook_record(verdict="unheard-of"), now=_dt("2026-09-03T12:00:00+00:00")
+    )
+
+    assert decision.result == RESULT_STALE
+    assert decision.reasons == ("record verdict 'unheard-of' is not one that can satisfy promotion",)
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +476,46 @@ def test_cli_accepts_optional_window_days_argument(capsys: pytest.CaptureFixture
 
     assert rc == 0
     assert "result=fresh" in out
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--images", "claude-abliterated", "--declared", "debian,rocky9"], "result=stale"),
+        (["--images=debian", "--declared=debian,rocky9"], "result=fresh"),
+        (["--images", "", "--declared", "debian,rocky9"], "result=fresh"),
+        (["--images", "claude-abliterated"], "result=fresh"),
+    ],
+    ids=["undeclared-only", "declared", "no-images", "no-declared-list"],
+)
+def test_cli_images_and_declared_flags_drive_condition_five(
+    capsys: pytest.CaptureFixture, flags: list[str], expected: str
+) -> None:
+    rc = main(
+        [*flags, "v2.9.12", "true", "2026-09-01T00:00:00+00:00", "v2.9.12", "built", "2026-09-03T08:00:00+00:00"]
+    )
+    assert rc == 0
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [
+        ("passed", "result=fresh"),
+        ("failed", "result=failed"),
+        ("partial", "result=partial"),
+        ("timed-out", "result=timed_out"),
+    ],
+)
+def test_cli_classifies_hook_run_verdicts(capsys: pytest.CaptureFixture, verdict: str, expected: str) -> None:
+    rc = main(["v2.9.12", "true", "2026-09-01T00:00:00+00:00", "v2.9.12", verdict, "2026-09-03T08:00:00+00:00"])
+
+    assert rc == 0
+    assert capsys.readouterr().out.splitlines()[0] == expected
+
+
+def test_cli_refuses_an_images_flag_with_no_value() -> None:
+    assert main(["v2.9.12", "true", "t", "v2.9.12", "built", "2026-09-03T08:00:00+00:00", "--images"]) == 2
 
 
 def test_cli_rejects_wrong_argument_count() -> None:

@@ -17,12 +17,14 @@ HOW A CASE RUNS
 ---------------
 Each row gets its own sandbox (pytest ``tmp_path``) laid out by
 ``set_up_case``. Both resolvers are copied into ``<sandbox>/install`` as
-install.sh lays them out -- temp.sh and ini_parser.sh under
+install.sh lays them out -- temp.sh, ini_parser.sh and path_builtins.sh under
 ``scripts/lib/``, the Python resolver under ``pgai_agent_kanban/`` -- so the
 self-locate step of each reads ``<sandbox>/install/kanban.cfg`` and nothing
 next to this checkout. Each runs in its own subprocess whose environment is
 built from an explicit set (``build_scrubbed_env``) plus the row's own
-PGAI_AGENT_KANBAN_TEMP_DIR / PGAI_AGENT_KANBAN_ROOT_PATH.
+PGAI_AGENT_KANBAN_TEMP_DIR / PGAI_AGENT_KANBAN_ROOT_PATH and its
+PGAI_TEST_TEMP_PARENT (blank when the row leaves it unset, so the test run's
+own scratch root never decides a row).
 
 A row that names an explicit kanban root is driven, on the bash side, by
 exporting that root as PGAI_AGENT_KANBAN_ROOT_PATH -- the table guarantees
@@ -65,10 +67,11 @@ _CONFIG_LOADER = _LIB_DIR / "config_loader.sh"
 # The Python resolver and everything it imports, relative to the package
 # root, is _RESOLVER_FILES: one set shared with test_temp_root_resolver.py,
 # whose import-closure test names any first-party module the set misses.
-# The bash wrapper and the one sibling it sources.
-_WRAPPER_FILES = ("temp.sh", "ini_parser.sh")
+# The bash wrapper and the siblings it sources: the INI parser and the path
+# helpers it finds its own directory with.
+_WRAPPER_FILES = ("temp.sh", "ini_parser.sh", "path_builtins.sh")
 
-_KANBAN_VARS = ("PGAI_AGENT_KANBAN_TEMP_DIR", "PGAI_AGENT_KANBAN_ROOT_PATH")
+_KANBAN_VARS = ("PGAI_AGENT_KANBAN_TEMP_DIR", "PGAI_AGENT_KANBAN_ROOT_PATH", "PGAI_TEST_TEMP_PARENT")
 
 # Runs inside the Python subprocess: import the copied resolver from argv[1]
 # and print, as JSON, its answers for the row's own kanban root (argv[2], JSON

@@ -5,7 +5,10 @@
 # Renders <renderer> once on arrival, then every <active_interval> seconds
 # while the pane is visible -- its window is the active one AND a client is
 # attached (lib/cadence.sh dashboard_pane_visible, the one visibility
-# decision). While hidden it does not render at all: it only re-checks
+# decision). Under --redraw change or change+slow a visible tick renders
+# only when something the pane shows changed since its last render (or,
+# for change+slow, when a slow tick is due), and otherwise writes nothing
+# (lib/cadence_redraw.sh). While hidden it does not render at all: it only re-checks
 # visibility every PGAI_DASHBOARD_HIDDEN_MULTIPLIER x <active_interval>
 # seconds, and renders at once on the dashboard's activation-hook signal
 # when its window becomes visible. Applies a bounded,
@@ -20,17 +23,22 @@
 #
 # <renderer>'s STDERR is never left connected to the pane's display: it is
 # appended to a pane-scoped debug log file under
-# $(pgai_temp_subdir dashboard)/logs/<pane-label>.log (resolved once per
+# $(dashboard_state_dir logs)/<pane-label>.log, in the dashboard state
+# folder <kanban root>/logs/dashboard (lib/state_dir.sh; resolved once per
 # loop invocation; falls back to /dev/null if that target cannot be
 # written, so a pane still renders its columns even then). This keeps
 # quality-class narration a renderer writes to stderr -- e.g.
 # lib/snapshot.sh's cooperative-cache cache-miss lines -- off the rendered
 # columns, which is what stdout painting a tmux pane otherwise stamps it
 # onto (see lib/cadence.sh's "WHY RENDER STDERR IS CAPTURED HERE" header).
+# The loop keeps that log under [dashboard] pane_debug_log_max_bytes: at
+# most once a minute, a log over the cap is copied to <pane-label>.log.1
+# (one copy kept) and truncated in place, so a renderer holding it open
+# goes on appending to it (lib/debug_log_cap.sh).
 #
 # Usage:
-#   cadence-loop.sh --interval N [--stream] [--hidden-multiplier N] \
-#       [--jitter-bound N] -- <renderer> [args...]
+#   cadence-loop.sh --interval N [--stream] [--redraw CLASS] \
+#       [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]
 #
 # Flags:
 #   --interval           Visible refresh interval in seconds (required;
@@ -40,6 +48,28 @@
 #                          --stream, how often visibility is re-checked.
 #   --stream             <renderer> never returns: run it once and stop/
 #                          continue it with the pane's visibility
+#   --redraw CLASS       When a visible tick renders (default: periodic):
+#                          periodic     every tick
+#                          change       only when the pane's input sets
+#                                       changed since its last render
+#                                       (lib/pane_inputs.sh)
+#                          change+slow  as change, and also once
+#                                       PGAI_DASHBOARD_SLOW_REFRESH_SECONDS
+#                                       have passed since the last render
+#                          Not with --stream, except periodic.
+#                          change and change+slow also render once
+#                          PGAI_DASHBOARD_FULL_REPAINT_SECONDS have passed
+#                          since the last render; every class renders at
+#                          once on the activation signal and on a resize
+#                          (SIGWINCH), and again on the tick after a failed
+#                          render. A render that exits non-zero or prints
+#                          nothing leaves the last good frame with its last
+#                          line replaced by a footer (exit status, time,
+#                          debug log), cut to the pane width, and does not
+#                          advance the gather stamp. Under
+#                          redraw_on_change = false the class is ignored:
+#                          every tick renders, painted line by line, with
+#                          none of the above (lib/cadence_redraw.sh).
 #   --hidden-multiplier   Overrides PGAI_DASHBOARD_HIDDEN_MULTIPLIER (testing only)
 #   --jitter-bound        Overrides PGAI_DASHBOARD_JITTER_MAX_SECONDS (testing only)
 #   -h, --help            Show this help and exit
@@ -52,6 +82,31 @@
 #                                            <path> on every check); bypasses
 #                                            the real tmux visibility query
 #                                            (see lib/cadence.sh)
+#   PGAI_DASHBOARD_SLOW_REFRESH_SECONDS    change+slow only: the slow tick in
+#                                            whole seconds (default: [dashboard]
+#                                            slow_refresh_seconds in kanban.cfg,
+#                                            else 30)
+#   PGAI_DASHBOARD_FULL_REPAINT_SECONDS    change and change+slow: whole seconds
+#                                            after which a render runs whatever
+#                                            changed (default: [dashboard]
+#                                            full_repaint_seconds in kanban.cfg,
+#                                            else 60)
+#   PGAI_DASHBOARD_REDRAW_ON_CHANGE        true or false (default: [dashboard]
+#                                            redraw_on_change in kanban.cfg,
+#                                            else true); false renders every
+#                                            tick, painted line by line
+#   PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES  The debug log's size cap in bytes
+#                                            (default: [dashboard]
+#                                            pane_debug_log_max_bytes in
+#                                            kanban.cfg, else 1048576)
+#   PGAI_DASHBOARD_DEBUG_LOG_CHECK_SECONDS Test-only: seconds between two
+#                                            size checks of the debug log
+#                                            (default: 60)
+#   PGAI_DASHBOARD_GATHER_STAMP            Exported to <renderer>: the path of
+#                                            this loop's gather stamp, a file
+#                                            whose modification time is set
+#                                            just before each render starts
+#                                            (see lib/cadence_redraw.sh)
 
 # -h/--help prints the header comment above and exits 0 before anything
 # else runs: no kanban root is resolved and no argument is read as data.
@@ -61,7 +116,7 @@ header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 set -uo pipefail
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=../lib/dashboard_constants.sh
@@ -71,6 +126,7 @@ source "${SCRIPT_DIR}/lib/cadence.sh"
 
 INTERVAL=""
 STREAM=false
+REDRAW="periodic"
 HIDDEN_MULTIPLIER="${PGAI_DASHBOARD_HIDDEN_MULTIPLIER}"
 JITTER_BOUND="${PGAI_DASHBOARD_JITTER_MAX_SECONDS}"
 
@@ -83,6 +139,10 @@ while [[ $# -gt 0 ]]; do
         --stream)
             STREAM=true
             shift
+            ;;
+        --redraw)
+            REDRAW="${2:-}"
+            shift 2
             ;;
         --hidden-multiplier)
             HIDDEN_MULTIPLIER="${2:-}"
@@ -98,7 +158,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "ERROR: Unknown argument: $1" >&2
-            echo "Usage: $0 --interval N [--stream] [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]" >&2
+            echo "Usage: $0 --interval N [--stream] [--redraw CLASS] [--hidden-multiplier N] [--jitter-bound N] -- <renderer> [args...]" >&2
             exit 1
             ;;
     esac
@@ -114,8 +174,26 @@ if [[ $# -eq 0 ]]; then
     exit 1
 fi
 
+if ! dashboard_cadence_redraw_class_valid "$REDRAW"; then
+    echo "ERROR: --redraw '${REDRAW}' is not a redraw class; use one of: ${PGAI_DASHBOARD_REDRAW_CLASSES}" >&2
+    exit 1
+fi
+
+if [[ "$STREAM" == "true" && "$REDRAW" != "periodic" ]]; then
+    echo "ERROR: --redraw ${REDRAW} needs a render loop; a --stream pane renders once and never re-renders" >&2
+    exit 1
+fi
+
+if [[ "$REDRAW" != "periodic" ]] && dashboard_cadence_redraw_on_change; then
+    # The change test and the pane's input sets (sourced only for the
+    # classes that use them, so a periodic pane -- and every pane under
+    # redraw_on_change = false -- pays nothing for them).
+    # shellcheck source=lib/pane_inputs.sh
+    source "${SCRIPT_DIR}/lib/pane_inputs.sh"
+fi
+
 if [[ "$STREAM" == "true" ]]; then
     dashboard_cadence_run_stream "$INTERVAL" "$HIDDEN_MULTIPLIER" -- "$@"
 else
-    dashboard_cadence_run_loop "$INTERVAL" "$HIDDEN_MULTIPLIER" "$JITTER_BOUND" -- "$@"
+    dashboard_cadence_run_loop "$INTERVAL" "$HIDDEN_MULTIPLIER" "$JITTER_BOUND" "$REDRAW" -- "$@"
 fi

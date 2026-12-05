@@ -27,11 +27,23 @@ Coverage:
   - cm_release_notes_status_has_placeholder answers from the Status section
     alone, and falls back to a whole-file search, saying so, when the
     section reader cannot run or finds no heading where the file has a
-    ``## Status`` line.
+    ``## Status`` line in any letter case. cm_release_notes_has_status_heading
+    and status_heading read a heading by the section reader's rule, and the
+    former answers no when the reader cannot run.
   - The check and the stamp agree: a placeholder the check reports present
     -- bare, bold, in a code span, annotated, or below a concrete line -- is
     one the stamp replaces, and a file the check reports absent is one the
     stamp leaves alone.
+  - A concrete Status value is compared with the decision by its leading
+    token: restamp_status_value replaces one that differs (comments on its
+    line kept, an empty section filled) and leaves one that matches, a
+    placeholder or no section to the paths above; compare_status agrees
+    with it, and cm_stamp_release_notes_status replaces a concrete value
+    only under replace-concrete.
+  - A one-line ``## Status: <value>`` heading is read like the two-line
+    form: its placeholder is checked and stamped in place, its concrete
+    value compared and replaced in place, and one inside a comment is not
+    a heading.
   - A stamp step that fails under set -e reaches the trigger-9
     cm-release.trigger-9.stamp-step-failed HALT instead of ending the shell.
   - Step 4e, through the real cm_release_apply_ship_policy on a sandbox
@@ -40,11 +52,19 @@ Coverage:
     notes that quote ``<!--`` above ``## Status``; a placeholder that
     genuinely survives under ``## Status`` still halts with
     cm-release.trigger-9.placeholder-survived, quoted opener or not; a
+    heading in another letter case, after a tab, or in the one-line upper-case
+    form is stamped and committed with no halt; a
     concrete Status with the word elsewhere, and an already-stamped re-run,
-    take the already-complete path untouched; a file with no ``## Status``
+    take the already-complete path untouched; a concrete Status other than
+    the decision's is replaced, the log naming the value, and committed;
+    a file with no ``## Status``
     heading still halts; and a file whose only ``## Status`` line sits
     inside a comment above a placeholder stops rather than taking the
-    already-complete path.
+    already-complete path. One-line notes ship the decision's value: a
+    differing value is replaced and a placeholder stamped. Notes whose
+    Status already reads the decision keep it as written but still get the
+    Bugs Skipped table and, under ship_posture=always, the auto-ship line,
+    and a second run leaves them byte-identical.
 
 Every path is under pytest's tmp_path; the sandbox lane's repository has no
 remote and its kanban root is a throwaway (tests/fixtures/ship_policy_sandbox.py).
@@ -59,11 +79,19 @@ import subprocess
 import pytest
 
 from pgai_agent_kanban.cm.notes_status_section import (
+    compare_status,
+    has_status_section,
+    restamp_status_value,
     stamp_status_placeholder,
     status_section_has_placeholder,
+    status_heading,
+    status_sections,
+    status_value,
+    status_value_token,
 )
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.ship_policy_sandbox import (
+    KEY_T8,
     TESTER_TASK,
     VERSION,
     build_lane,
@@ -79,6 +107,7 @@ _PLACEHOLDER = "PENDING-RELEASE"
 _SURVIVED_KEY = "cm-release.trigger-9.placeholder-survived"
 _STAMP_FAILED_KEY = "cm-release.trigger-9.stamp-step-failed"
 _MISSING_HEADING_KEY = "cm-release.trigger-9.notes-missing-status-heading"
+_UNCHANGED_TREE_FOOTER = "The dev tree, branches, and RC state are unchanged for operator inspection."
 
 
 def _diag(result) -> str:
@@ -248,6 +277,157 @@ def test_check_and_stamp_agree_when_no_placeholder_is_visible(text):
     assert stamp_status_placeholder(text, "KNOWN-BUGS") is None
 
 
+@pytest.mark.parametrize(
+    ("text", "expected", "replaced"),
+    [
+        ("## Status\nFUNCTIONAL\n\n## Summary\nText.\n", "## Status\nKNOWN-BUGS\n\n## Summary\nText.\n", "FUNCTIONAL"),
+        (
+            "## Status\n<!-- stamped by hand -->\n**FUNCTIONAL** <!-- keep -->\n",
+            "## Status\n<!-- stamped by hand -->\nKNOWN-BUGS <!-- keep -->\n",
+            "**FUNCTIONAL**",
+        ),
+        ("## Status\nFUNCTIONAL (all green)\r\n", "## Status\nKNOWN-BUGS\n", "FUNCTIONAL (all green)"),
+        ("## Status\n\n## Summary\nText.\n", "## Status\nKNOWN-BUGS\n\n## Summary\nText.\n", ""),
+        ("## status\nFUNCTIONAL\n\n## Summary\nText.\n", "## status\nKNOWN-BUGS\n\n## Summary\nText.\n", "FUNCTIONAL"),
+        ("## STATUS\nFUNCTIONAL\n", "## STATUS\nKNOWN-BUGS\n", "FUNCTIONAL"),
+    ],
+    ids=["bare", "decorated-with-comments", "annotated", "empty-section", "lower-case-heading", "upper-case-heading"],
+)
+def test_restamp_replaces_a_concrete_value_other_than_the_decision(text, expected, replaced):
+    assert restamp_status_value(text, "KNOWN-BUGS") == (expected, replaced)
+    assert compare_status(text, "KNOWN-BUGS") == ("differs", replaced)
+
+
+@pytest.mark.parametrize(
+    ("text", "verdict"),
+    [
+        ("## Status\nKNOWN-BUGS\n", "matches"),
+        ("## Status\n<!-- x -->\n`known-bugs` (see below)\n", "matches"),
+        ("## Status\nPENDING-RELEASE\n", "placeholder"),
+        ("<!--\n## Status\nFUNCTIONAL\n-->\n# Notes\n", "no-section"),
+    ],
+    ids=["same-value", "same-token-decorated", "placeholder", "no-section"],
+)
+def test_restamp_leaves_a_matching_value_a_placeholder_or_no_section_alone(text, verdict):
+    assert restamp_status_value(text, "KNOWN-BUGS") is None
+    assert compare_status(text, "KNOWN-BUGS") == (verdict, "")
+
+
+def test_stamp_helper_replaces_a_concrete_value_only_under_replace_concrete(tmp_path):
+    original = "# Notes\n\n## Status\nFUNCTIONAL\n\n## Known Issues\nNone.\n"
+    notes = tmp_path / "notes.md"
+    notes.write_text(original, encoding="utf-8")
+
+    stamp = f"source {_LIB} && cm_stamp_release_notes_status '{notes}' 'NON-FUNCTIONAL' 'Broken.' ''"
+    plain = run_bash(tmp_path, stamp)
+    assert plain.returncode == 1, _diag(plain)
+    assert notes.read_text(encoding="utf-8") == original
+
+    result = run_bash(tmp_path, f"{stamp} replace-concrete")
+    assert result.returncode == 0, _diag(result)
+    assert "Stamped ## Status: NON-FUNCTIONAL (replaced 'FUNCTIONAL')" in result.stdout
+    expected = "# Notes\n\n## Status\nNON-FUNCTIONAL\n\n## Known Issues\n\nBroken.\n\n"
+    assert notes.read_text(encoding="utf-8") == expected
+
+
+# ---------------------------------------------------------------------------
+# The one-line "## Status: <value>" heading
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "stamped"),
+    [
+        ("## Status: PENDING-RELEASE\n\n## Summary\nText.\n", "## Status: NON-FUNCTIONAL\n\n## Summary\nText.\n"),
+        ("## Status: **PENDING-RELEASE** <!-- CM stamps -->\n", "## Status: NON-FUNCTIONAL <!-- CM stamps -->\n"),
+        ("## status: PENDING-RELEASE\n\n## Summary\nText.\n", "## status: NON-FUNCTIONAL\n\n## Summary\nText.\n"),
+        ("## STATUS: PENDING-RELEASE\n", "## STATUS: NON-FUNCTIONAL\n"),
+    ],
+    ids=["bare", "decorated-with-comment", "lower-case-heading", "upper-case-heading"],
+)
+def test_one_line_placeholder_is_checked_and_stamped_in_place(text, stamped):
+    assert has_status_section(text) is True
+    assert status_section_has_placeholder(text) is True
+    assert compare_status(text, "NON-FUNCTIONAL") == ("placeholder", "")
+
+    assert stamp_status_placeholder(text, "NON-FUNCTIONAL") == stamped
+    assert status_section_has_placeholder(stamped) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "replaced"),
+    [
+        ("## Status: FUNCTIONAL\n\n## Summary\nText.\n", "## Status: NON-FUNCTIONAL\n\n## Summary\nText.\n", "FUNCTIONAL"),
+        ("##\tStatus : **FUNCTIONAL** <!-- keep -->\n", "##\tStatus : NON-FUNCTIONAL <!-- keep -->\n", "**FUNCTIONAL**"),
+        ("## Status:\nFUNCTIONAL\n", "## Status:\nNON-FUNCTIONAL\n", "FUNCTIONAL"),
+        ("## status: FUNCTIONAL\n", "## status: NON-FUNCTIONAL\n", "FUNCTIONAL"),
+        ("## STATUS: FUNCTIONAL\n\n## Summary\nText.\n", "## STATUS: NON-FUNCTIONAL\n\n## Summary\nText.\n", "FUNCTIONAL"),
+    ],
+    ids=["bare", "decorated-with-comment", "empty-after-colon", "lower-case-heading", "upper-case-heading"],
+)
+def test_one_line_value_is_compared_and_replaced_in_place(text, expected, replaced):
+    assert has_status_section(text) is True
+    assert compare_status(text, "NON-FUNCTIONAL") == ("differs", replaced)
+    assert restamp_status_value(text, "NON-FUNCTIONAL") == (expected, replaced)
+    assert status_value_token(expected) == "NON-FUNCTIONAL"
+
+
+def test_one_line_value_matching_the_decision_is_left_alone():
+    text = "## Status: **NON-FUNCTIONAL**\n\n## Summary\nText.\n"
+    assert compare_status(text, "NON-FUNCTIONAL") == ("matches", "")
+    assert restamp_status_value(text, "NON-FUNCTIONAL") is None
+    assert stamp_status_placeholder(text, "NON-FUNCTIONAL") is None
+
+
+def test_one_line_heading_inside_a_comment_is_not_a_heading():
+    text = "<!--\n## Status: PENDING-RELEASE\n-->\n# Notes\n"
+    assert has_status_section(text) is False
+    assert status_section_has_placeholder(text) is False
+    assert compare_status(text, "FUNCTIONAL") == ("no-section", "")
+
+
+# ---------------------------------------------------------------------------
+# The Status heading in any letter case
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("heading", "one_line"),
+    [
+        ("## status", False),
+        ("## STATUS", False),
+        ("## sTaTuS", False),
+        ("## status", True),
+        ("## STATUS", True),
+    ],
+    ids=["lower-two-line", "upper-two-line", "mixed-two-line", "lower-one-line", "upper-one-line"],
+)
+def test_status_heading_in_any_case_is_found_by_every_reader(heading, one_line):
+    head = f"{heading}: " if one_line else f"{heading}\n"
+    text = f"# Notes\n\n{head}PENDING-RELEASE\n\n## Summary\nText.\n"
+    lines = text.splitlines(keepends=True)
+
+    assert status_value(text) == _PLACEHOLDER
+    assert has_status_section(text) is True
+    assert status_heading(text) == "heading"
+    assert status_section_has_placeholder(text) is True
+    assert compare_status(text, "NON-FUNCTIONAL") == ("placeholder", "")
+    ranges = list(status_sections(lines))
+    assert len(ranges) == 1
+    assert lines[ranges[0][0] - 1].startswith(heading)
+
+    stamped = stamp_status_placeholder(text, "NON-FUNCTIONAL")
+    assert stamped == text.replace(_PLACEHOLDER, "NON-FUNCTIONAL", 1)
+    assert stamped.splitlines()[2].startswith(heading)
+    assert status_value(stamped) == "NON-FUNCTIONAL"
+    assert compare_status(stamped, "NON-FUNCTIONAL") == ("matches", "")
+
+    restamped, replaced = restamp_status_value(stamped, "KNOWN-BUGS")
+    assert replaced == "NON-FUNCTIONAL"
+    assert restamped.splitlines()[2].startswith(heading)
+    assert status_value(restamped) == "KNOWN-BUGS"
+
+
 # ---------------------------------------------------------------------------
 # A quoted comment opener above ## Status
 # ---------------------------------------------------------------------------
@@ -308,6 +488,8 @@ def test_line_start_comment_stays_a_comment_after_a_stray_backtick():
     ("body", "expected"),
     [
         ("## Status\nPENDING-RELEASE\n\n## Summary\nText.\n", "present"),
+        ("## Status: PENDING-RELEASE\n\n## Summary\nText.\n", "present"),
+        ("## Status: FUNCTIONAL\n\n## Bugs Skipped\nPENDING-RELEASE quoted\n", "absent"),
         ("## Status\n<!-- note -->\n\nPENDING-RELEASE\n", "present"),
         ("## Status\nKNOWN-BUGS\nstill PENDING-RELEASE here\n\n## Summary\n", "present"),
         ("<!-- write PENDING-RELEASE under Status -->\n## Status\nFUNCTIONAL\n", "absent"),
@@ -320,6 +502,8 @@ def test_line_start_comment_stays_a_comment_after_a_stray_backtick():
     ],
     ids=[
         "bare-placeholder",
+        "one-line-placeholder",
+        "one-line-concrete",
         "after-comment",
         "inside-status-body",
         "only-in-top-comment",
@@ -370,8 +554,19 @@ def test_placeholder_check_falls_back_to_the_whole_file_when_the_reader_cannot_r
     [
         ("<!--\n## Status\nPENDING-RELEASE\n-->\n# Notes\n", "present"),
         ("<!--\n## Status\nFUNCTIONAL\n-->\n# Notes\n", "absent"),
+        ("<!--\n## Status: PENDING-RELEASE\n-->\n# Notes\n", "present"),
+        ("<!--\n## status\nPENDING-RELEASE\n-->\n# Notes\n", "present"),
+        ("<!--\n## STATUS\nFUNCTIONAL\n-->\n# Notes\n", "absent"),
+        ("<!--\n##\tSTATUS: PENDING-RELEASE\n-->\n# Notes\n", "present"),
     ],
-    ids=["placeholder-word-in-file", "no-placeholder-word"],
+    ids=[
+        "placeholder-word-in-file",
+        "no-placeholder-word",
+        "one-line-placeholder-word-in-file",
+        "lower-case-placeholder-word-in-file",
+        "upper-case-no-placeholder-word",
+        "tab-upper-one-line-placeholder-word-in-file",
+    ],
 )
 def test_placeholder_check_searches_the_whole_file_when_the_reader_finds_no_status_heading(
     tmp_path,
@@ -390,6 +585,58 @@ def test_placeholder_check_searches_the_whole_file_when_the_reader_finds_no_stat
     assert f"verdict={expected}" in result.stdout, _diag(result)
     assert "did not read as a heading" in result.stderr, _diag(result)
     assert "searching the whole file for PENDING-RELEASE instead" in result.stderr, _diag(result)
+
+
+def _has_heading(tmp_path: pathlib.Path, notes: pathlib.Path, extra_env=None, cwd=None):
+    return run_bash(
+        tmp_path,
+        f"source '{_TEAM_DIR / _LIB}' && if cm_release_notes_has_status_heading '{notes}'; "
+        "then echo heading=yes; else echo heading=no; fi",
+        extra_env=extra_env,
+        cwd=cwd,
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "shape"),
+    [
+        ("# Notes\n\n## Status\nKNOWN-BUGS\n", "heading"),
+        ("# Notes\n\n## status\nKNOWN-BUGS\n", "heading"),
+        ("# Notes\n\n## STATUS\nKNOWN-BUGS\n", "heading"),
+        ("# Notes\n\n##\tStatus\nKNOWN-BUGS\n", "heading"),
+        ("# Notes\n\n## STATUS: KNOWN-BUGS\n", "heading"),
+        ("<!--\n## status\nKNOWN-BUGS\n-->\n# Notes\n", "hidden"),
+        ("# Notes\n\n## Summary\nText.\n", "none"),
+        ("# Notes\n\n## Statuses\nText.\n", "none"),
+    ],
+    ids=["exact", "lower", "upper", "tab", "upper-one-line", "inside-comment", "no-status-line", "other-word"],
+)
+def test_status_heading_check_follows_the_section_reader_rule(tmp_path, body, shape):
+    notes = tmp_path / "notes.md"
+    notes.write_text(body, encoding="utf-8")
+
+    result = _has_heading(tmp_path, notes)
+
+    assert status_heading(body) == shape
+    assert result.returncode == 0, _diag(result)
+    assert f"heading={'yes' if shape == 'heading' else 'no'}" in result.stdout, _diag(result)
+    assert result.stderr == "", _diag(result)
+
+
+def test_status_heading_check_answers_no_when_the_reader_cannot_run(tmp_path):
+    shadow = tmp_path / "shadow"
+    (shadow / "pgai_agent_kanban").mkdir(parents=True)
+    (shadow / "pgai_agent_kanban" / "__init__.py").write_text(
+        "raise ImportError('section reader unavailable in this fixture')\n",
+        encoding="utf-8",
+    )
+    notes = tmp_path / "notes.md"
+    notes.write_text("## Status\nFUNCTIONAL\n", encoding="utf-8")
+
+    result = _has_heading(tmp_path, notes, extra_env={"PYTHONPATH": str(shadow)}, cwd=tmp_path)
+
+    assert "heading=no" in result.stdout, _diag(result)
+    assert "could not check" in result.stderr and "treating it as missing" in result.stderr, _diag(result)
 
 
 # ---------------------------------------------------------------------------
@@ -412,14 +659,24 @@ def _git() -> None:
     require_binary("git", label="release-notes-status-section-scope")
 
 
-def _lane_with_notes(tmp_path: pathlib.Path, notes: str, *, quoting_finding: bool = False):
-    """A SHIP-WITH-CONCERNS lane (ships KNOWN-BUGS) whose RC branch carries *notes*."""
-    lane = build_lane(tmp_path, "concerns", None)
+def _lane_with_notes(
+    tmp_path: pathlib.Path,
+    notes: str,
+    *,
+    quoting_finding: bool = False,
+    fixture: str = "concerns",
+    posture: str | None = None,
+):
+    """A lane for *fixture* (default SHIP-WITH-CONCERNS, which ships KNOWN-BUGS) whose RC branch carries *notes*.
+
+    With *quoting_finding* the TESTER report carries one low-risk finding
+    filed as a fixture bug, which the release renders as a Bugs Skipped row.
+    """
+    lane = build_lane(tmp_path, fixture, posture)
     if quoting_finding:
         report = lane.project_root / "tasks" / TESTER_TASK / "artifacts" / "report.md"
         report.write_text(
-            f"# Verification Report: {VERSION}\n\n## Recommendation\nSHIP-WITH-CONCERNS\n\n"
-            f"## Systemic Risk\nlow\n\n## Findings\n\n{_QUOTING_FINDING}",
+            report.read_text(encoding="utf-8").replace("No findings.", _QUOTING_FINDING.rstrip("\n")),
             encoding="utf-8",
         )
         (lane.project_root / "bugs" / "BUG-0101-fixture.md").write_text(
@@ -484,6 +741,23 @@ def test_step_4e_still_halts_when_the_placeholder_survives_under_status(tmp_path
     assert lane.halt_file.is_file(), _diag(result)
     assert _SURVIVED_KEY in lane.halt_file.read_text(encoding="utf-8"), _diag(result)
     assert _SURVIVED_KEY in result.stderr, _diag(result)
+    _assert_footer_names_the_uncommitted_notes(lane, result)
+
+
+def _assert_footer_names_the_uncommitted_notes(lane, result) -> None:
+    """The HALT after the stamp names the rewritten, uncommitted notes, never an unchanged tree."""
+    assert _UNCHANGED_TREE_FOOTER not in result.stderr, _diag(result)
+    assert (
+        f"the dev tree is not: {lane.notes_file} was modified by the release and is left uncommitted."
+        in result.stderr
+    ), _diag(result)
+    porcelain = subprocess.run(
+        ["git", "-C", str(lane.repo), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert f" M release-notes/{VERSION}.md" in porcelain, porcelain
 
 
 @pytest.mark.parametrize(
@@ -509,6 +783,24 @@ def test_step_4e_takes_the_already_complete_path_for_a_concrete_status(tmp_path,
     assert _head_subject(lane) == head_before, "nothing is stamped or committed"
 
 
+def test_step_4e_replaces_a_concrete_status_other_than_the_decision_and_commits_it(tmp_path, _git):
+    notes = "# Release Notes\n\n## Status\n<!-- stamped by hand -->\nFUNCTIONAL\n\n## Summary\nText.\n"
+    lane = _lane_with_notes(tmp_path, notes)
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode == 0, _diag(result)
+    assert not lane.halt_file.exists(), _diag(result)
+    assert (
+        f"release-notes/{VERSION}.md ## Status reads 'FUNCTIONAL', not the ship decision KNOWN-BUGS: "
+        "replacing the value with KNOWN-BUGS." in result.stdout
+    ), _diag(result)
+    assert "already complete, continuing — release-notes" not in result.stdout, _diag(result)
+    stamped = lane.notes_file.read_text(encoding="utf-8")
+    assert stamped == notes.replace("\nFUNCTIONAL\n", "\nKNOWN-BUGS\n", 1), stamped
+    assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: KNOWN-BUGS"
+
+
 def test_step_4e_still_halts_on_notes_with_no_status_heading(tmp_path, _git):
     lane = _lane_with_notes(tmp_path, "# Release Notes\n\n## Summary\nText.\n")
 
@@ -517,6 +809,9 @@ def test_step_4e_still_halts_on_notes_with_no_status_heading(tmp_path, _git):
     assert result.returncode != 0, _diag(result)
     assert lane.halt_file.is_file(), _diag(result)
     assert _MISSING_HEADING_KEY in lane.halt_file.read_text(encoding="utf-8"), _diag(result)
+    # Raised before anything is written: the footer still calls the tree unchanged.
+    assert _UNCHANGED_TREE_FOOTER in result.stderr, _diag(result)
+    assert "left uncommitted" not in result.stderr, _diag(result)
 
 
 @pytest.mark.parametrize(
@@ -555,6 +850,7 @@ def test_step_4e_still_halts_when_the_placeholder_survives_below_a_quoted_opener
     assert lane.halt_file.is_file(), _diag(result)
     assert _SURVIVED_KEY in lane.halt_file.read_text(encoding="utf-8"), _diag(result)
     assert _SURVIVED_KEY in result.stderr, _diag(result)
+    _assert_footer_names_the_uncommitted_notes(lane, result)
 
 
 def test_step_4e_stops_when_the_only_status_line_sits_inside_a_comment_above_a_placeholder(tmp_path, _git):
@@ -619,3 +915,129 @@ def test_step_4e_stamps_a_decorated_placeholder_without_halting(tmp_path, _git, 
     body = _status_body(lane.notes_file.read_text(encoding="utf-8"))
     assert "KNOWN-BUGS" in body and _PLACEHOLDER not in body, body
     assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: KNOWN-BUGS"
+
+
+# ---------------------------------------------------------------------------
+# Step 4e: the one-line form and notes that already read the decision
+# ---------------------------------------------------------------------------
+
+
+def test_step_4e_replaces_a_one_line_value_other_than_the_decision(tmp_path, _git):
+    notes = "# Release Notes\n\n## Status: FUNCTIONAL\n\n## Summary\nText.\n"
+    lane = _lane_with_notes(tmp_path, notes, fixture="serious-small")
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode == 0, _diag(result)
+    assert not lane.halt_file.exists(), _diag(result)
+    assert "## Status reads 'FUNCTIONAL', not the ship decision NON-FUNCTIONAL" in result.stdout, _diag(result)
+    assert "already reads" not in result.stdout, _diag(result)
+    assert lane.notes_file.read_text(encoding="utf-8") == notes.replace("FUNCTIONAL", "NON-FUNCTIONAL")
+    assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: NON-FUNCTIONAL"
+
+
+def test_step_4e_stamps_a_one_line_placeholder(tmp_path, _git):
+    notes = "# Release Notes\n\n## Status: PENDING-RELEASE\n\n## Summary\nText.\n"
+    lane = _lane_with_notes(tmp_path, notes, fixture="serious-small")
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode == 0, _diag(result)
+    assert not lane.halt_file.exists(), _diag(result)
+    assert "already reads" not in result.stdout, _diag(result)
+    stamped = lane.notes_file.read_text(encoding="utf-8")
+    assert stamped == notes.replace(_PLACEHOLDER, "NON-FUNCTIONAL")
+    assert _PLACEHOLDER not in stamped
+    assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: NON-FUNCTIONAL"
+
+
+@pytest.mark.parametrize(
+    "head",
+    ["## status\n", "## STATUS\n", "##\tStatus\n", "## STATUS: "],
+    ids=["lower", "upper", "tab", "upper-one-line"],
+)
+def test_step_4e_stamps_a_status_heading_in_any_case_or_after_a_tab(tmp_path, _git, head):
+    notes = f"# Release Notes\n\n{head}PENDING-RELEASE\n"
+    lane = _lane_with_notes(tmp_path, notes)
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode == 0, _diag(result)
+    assert not lane.halt_file.exists(), _diag(result)
+    assert "trigger-9" not in result.stdout + result.stderr, _diag(result)
+    assert lane.notes_file.read_text(encoding="utf-8") == notes.replace(_PLACEHOLDER, "KNOWN-BUGS")
+    assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: KNOWN-BUGS"
+
+
+def test_step_4e_halts_when_the_only_one_line_status_sits_inside_a_comment(tmp_path, _git):
+    # No Status section outside the comment and no placeholder word to fall
+    # back on: the notes cannot state the decision, so the stage stops
+    # instead of saying the Status already reads it.
+    notes = "<!--\n## Status: FUNCTIONAL\n-->\n# Release Notes\n\n## Summary\nText.\n"
+    lane = _lane_with_notes(tmp_path, notes)
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode != 0, _diag(result)
+    assert "already reads" not in result.stdout, _diag(result)
+    assert _MISSING_HEADING_KEY in lane.halt_file.read_text(encoding="utf-8"), _diag(result)
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["## Status\nKNOWN-BUGS\n", "## Status: KNOWN-BUGS\n"],
+    ids=["two-line", "one-line"],
+)
+def test_step_4e_adds_the_bugs_skipped_table_to_notes_that_already_read_the_decision(tmp_path, _git, status):
+    notes = f"# Release Notes\n\n{status}\n## Summary\nText.\n"
+    lane = _lane_with_notes(tmp_path, notes, quoting_finding=True)
+
+    first = run_ship_policy(tmp_path, lane)
+
+    assert first.returncode == 0, _diag(first)
+    assert "## Status already reads the ship decision's KNOWN-BUGS; left as written" in first.stdout, _diag(first)
+    shipped = lane.notes_file.read_text(encoding="utf-8")
+    assert shipped.startswith(notes.rstrip("\n")), "the Status and the authored text are kept as written"
+    skipped = shipped.split("\n## Bugs Skipped\n", 1)[1]
+    assert 'prints "PENDING-RELEASE placeholder not found"' in skipped, shipped
+    assert _head_subject(lane) == f"Stamp release-notes/{VERSION}.md ## Status: KNOWN-BUGS"
+    head_after_first = subprocess.run(
+        ["git", "-C", str(lane.repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout
+
+    second = run_ship_policy(tmp_path, lane)
+
+    assert second.returncode == 0, _diag(second)
+    assert lane.notes_file.read_text(encoding="utf-8") == shipped, "a second run adds nothing"
+    assert (
+        subprocess.run(
+            ["git", "-C", str(lane.repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout
+        == head_after_first
+    )
+
+
+def test_step_4e_adds_the_auto_ship_line_to_notes_that_already_read_the_decision(tmp_path, _git):
+    # Under ship_posture=always the trigger-8 stop ships FUNCTIONAL; notes
+    # the WRITER already stamped FUNCTIONAL still name the stop, as notes
+    # that started with the placeholder do, and carry the Bugs Skipped table.
+    notes = "# Release Notes\n\n## Status\nFUNCTIONAL\n\n## Known Issues\nNone.\n"
+    lane = _lane_with_notes(tmp_path, notes, quoting_finding=True, fixture="trigger-8", posture="always")
+    auto_ship = f"Auto-shipped under ship_posture=always (would have halted: trigger 8 — {KEY_T8})"
+
+    first = run_ship_policy(tmp_path, lane)
+
+    assert first.returncode == 0, _diag(first)
+    assert not lane.halt_file.exists(), _diag(first)
+    shipped = lane.notes_file.read_text(encoding="utf-8")
+    assert "\n## Status\nFUNCTIONAL\n" in shipped, shipped
+    known = shipped.split("\n## Known Issues\n", 1)[1].split("\n## ", 1)[0]
+    assert known.strip() == auto_ship, shipped
+    assert "\n## Bugs Skipped\n" in shipped, shipped
+
+    second = run_ship_policy(tmp_path, lane)
+
+    assert second.returncode == 0, _diag(second)
+    rerun = lane.notes_file.read_text(encoding="utf-8")
+    assert rerun == shipped, "a second run adds neither the auto-ship line nor the table again"
+    assert rerun.count(auto_ship) == 1 and rerun.count("## Bugs Skipped") == 1

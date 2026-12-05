@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-promote_bundled_items.py — Step 16b helper for scripts/cm/release.sh
+promote_bundled_items.py — Step 13c helper for scripts/cm/release.sh
                            and document-workflow finalize helper.
 
 Promotes each BUG-*.md (or PRIORITY-*.md) file referenced in the shipping
@@ -63,7 +63,7 @@ that cannot be auto-promoted (still at 'running' but not derivable from
 either path) are listed in a clearly-labeled post-ship report section of
 stdout.
 
-Usage (called by scripts/cm/release.sh Step 16b):
+Usage (called by scripts/cm/release.sh Step 13c):
     python3 promote_bundled_items.py <bundle_file> <version> [<tasks_dir> <bugs_dir>]
 
     version    — the release being shipped (vX.Y.Z; a bare X.Y.Z or a
@@ -132,7 +132,7 @@ import sys
 import pathlib
 
 # Each tree finds itself. Run by file path (``python3 .../promote_bundled_items.py``,
-# as lib/cm/release_finalize.sh and an operator's --help both do) this script
+# as lib/cm/release_close.sh and an operator's --help both do) this script
 # has no parent package and only its own directory is on sys.path. Put this
 # file's own package root -- the directory holding the pgai_agent_kanban/ this
 # tree ships, two levels above cm/: team/ in the repository, the kanban root
@@ -518,7 +518,7 @@ def emit_post_ship_report(
     version: str,
 ) -> None:
     """Emit a labeled post-ship report for {version}, always emitted (even
-    when both lists are empty) so Step 16b output is consistent.
+    when both lists are empty) so Step 13c output is consistent.
 
     Two sections:
       1. carried_items       — enumerated ## Bundled Items entries left at
@@ -532,7 +532,7 @@ def emit_post_ship_report(
                                 derivation path could not confirm shipped.
     """
     print(
-        f"\n--- Step 16b post-ship report: bugs still at 'running' for {version} ---",
+        f"\n--- Step 13c post-ship report: bugs still at 'running' for {version} ---",
         flush=True,
     )
     print(f"  Carried (not closed): {len(carried_items)} item(s)", flush=True)
@@ -970,7 +970,7 @@ def main() -> int:
 
     # -----------------------------------------------------------------------
     # Standard mode: <bundle_file> <version> [<tasks_dir> <bugs_dir>]
-    # Step 16b for cm/release.sh.
+    # Step 13c for cm/release.sh.
     # -----------------------------------------------------------------------
     if len(sys.argv) < 3:
         print(

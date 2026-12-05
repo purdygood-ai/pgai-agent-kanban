@@ -44,7 +44,7 @@ source "${_HALT_GLOBAL_LIB_DIR}/error_contract.sh"
 OPERATOR_VALID_FLAGS=(help)
 
 # --- Resolve KANBAN_ROOT via standard env-var / default fallback ---
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 export KANBAN_ROOT
 
 # --- Parse arguments ---

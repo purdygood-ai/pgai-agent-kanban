@@ -3,7 +3,9 @@
 # Emits the 'Next Agent Wake (incl. stagger)' pane content for the pgai kanban
 # dashboard.
 #
-# Reads crontab -l, parses agent-targeted cron lines, computes next work-start
+# Reads crontab -l (or, on a host with no kanban crontab entries, the kanban
+# root's pseudocron.cfg -- lib/schedule_text.sh), parses agent-targeted cron
+# lines, computes next work-start
 # time per agent (cron fire delta + --sleep=N stagger offset, using
 # team/pm-agent/lib/cron_parser.py), and prints the rendered pane content in
 # roster order -- each agent's first-seen position in the crontab, pm first.
@@ -20,6 +22,15 @@
 #   TESTER :36 (in 1:28) · CM :48 (in 1:04) · OVERWATCH Thu 3am · CLEANUP Sun 4am
 #
 #   (HALT: on — firings will skip work)    <- only when HALT marker is set
+#
+# One footer line per halt scope the status bar shows (status-bottom.sh's
+# own reader, lib/halt_scope.sh dashboard_halt_rows, over the same project
+# list), after the roster:
+#   (HALT: on — firings will skip work)                  kanban-root HALT
+#   (HALT <project>: on — its firings will skip work)    a project's HALT
+#   (HALT-AFTER <scope> <event> — draining; firings still run until it
+#    converts to HALT)                                    a HALT-AFTER
+#   (HALT: unknown — halt state could not be read)        a failed read
 #
 # Each sub-hour entry carries its fire mark (":MM", the minute-of-hour it
 # next fires at) and a live M:SS countdown (e.g. "0:42", "4:32"). Entries
@@ -57,10 +68,14 @@
 # --no-tmux one-shot mode, a plain terminal), the band is treated as
 # unconstrained and every entry renders untruncated.
 #
-# When no agent cron entries are found:
+# When neither the crontab nor a pseudocron.cfg has an agent entry:
 #   === Next Cron Firings ===
 #
 #   no cron entries found — manual mode only
+#
+# When roster_entries.py fails (exits non-zero), the roster was not read and
+# the pane says so instead of "manual mode only":
+#   roster could not be read (roster_entries.py failed)
 #
 # Usage:
 #   next-cron-firings.sh [--kanban-root <path>] [--no-color]
@@ -83,6 +98,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -108,11 +124,20 @@ source "${SCRIPT_DIR}/lib/next_fire_viewport.sh"
 # back to the vertical list, also used by show-header.sh's window-0 tile.
 # shellcheck source=lib/roster_band.sh
 source "${SCRIPT_DIR}/lib/roster_band.sh"
+# The schedule text every schedule reader parses: the crontab, or on a
+# pseudocron host its pseudocron.cfg written as crontab lines.
+# shellcheck source=lib/schedule_text.sh
+source "${SCRIPT_DIR}/lib/schedule_text.sh"
 # Source shared dashboard layout constants (PGAI_ROSTER_BAND_MAX_ROWS,
 # PGAI_ROSTER_BAND_SEPARATOR) — single source of truth, never hardcoded
 # independently here.
 # shellcheck source=../lib/dashboard_constants.sh
 source "${SCRIPT_DIR}/../lib/dashboard_constants.sh"
+# Source the shared halt-scope helper: dashboard_halt_rows is the status
+# bar's own halt reader (one status_line facts call over the same project
+# list), so this footer shows every scope the bar shows.
+# shellcheck source=lib/halt_scope.sh
+source "${SCRIPT_DIR}/lib/halt_scope.sh"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -150,6 +175,7 @@ BOLD="$(ansi_code bold)"
 DIM="$(ansi_code dim)"
 CYAN="$(ansi_code cyan)"
 RED="$(ansi_code red)"
+YELLOW="$(ansi_code yellow)"
 
 # ---------------------------------------------------------------------------
 # Print section header
@@ -174,10 +200,11 @@ if [[ ! -f "$CRON_PARSER_LIB" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Read crontab (non-zero exit means no crontab installed — treat as empty)
+# Read the schedule: the crontab (none installed reads as empty), or, when it
+# schedules no kanban entry and the kanban root has a pseudocron.cfg, that
+# schedule (lib/schedule_text.sh).
 # ---------------------------------------------------------------------------
-CRONTAB_TEXT=""
-CRONTAB_TEXT=$("${PGAI_CRONTAB_CMD:-crontab}" -l 2>/dev/null) || CRONTAB_TEXT=""
+CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "$CRON_PARSER_LIB")"
 
 # ---------------------------------------------------------------------------
 # Capture a single reference timestamp so all per-agent computations in this
@@ -197,24 +224,48 @@ NOW_TS="$(date +%s)"
 roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER_LIB" "$CRONTAB_TEXT" "$NOW_TS"
 
 ROW_LINES=("${ROSTER_BAND_DISPLAY[@]}")
-if [[ ${#ROW_LINES[@]} -eq 0 ]]; then
+if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then
+  # The roster was not read: never report that as "manual mode only".
+  ROW_LINES=("$(printf '%sroster could not be read (roster_entries.py failed)%s' "${RED}" "$RESET")")
+elif [[ ${#ROW_LINES[@]} -eq 0 ]]; then
   ROW_LINES+=("$(printf '%sno cron entries found \xe2\x80\x94 manual mode only%s' "${DIM}" "$RESET")")
 fi
 
 # ---------------------------------------------------------------------------
-# HALT footer — shown at the bottom when the HALT marker file exists.
-# Displayed even when agents are listed so operators know firings will skip.
-# Reserved out of the fit budget below (2 header lines always, +2 more when
-# this footer will print) so the footer itself is never what pushes a
-# roster row off the bottom uncounted.
+# HALT footer — one line per halt scope the status bar shows, read by the
+# bar's own reader (dashboard_halt_rows): a halted scope says its firings
+# will skip work; a draining HALT-AFTER gets its own notice, since firings
+# still run until it converts; a failed read says the state is unknown.
+# Displayed even when agents are listed. Reserved out of the fit budget
+# below (2 header lines always, +1 blank and +1 per footer line when the
+# footer will print) so the footer itself is never what pushes a roster row
+# off the bottom uncounted.
 # ---------------------------------------------------------------------------
-HALT_FILE="${KANBAN_ROOT}/HALT"
-HALT_ACTIVE=false
-[[ -f "$HALT_FILE" ]] && HALT_ACTIVE=true
+HALT_FOOTER_LINES=()
+while IFS=$'\t' read -r _halt_state _halt_scope _halt_described; do
+  case "$_halt_state" in
+    halted)
+      if [[ "$_halt_scope" == "GLOBAL" ]]; then
+        HALT_FOOTER_LINES+=("$(printf '%s(HALT: on \xe2\x80\x94 firings will skip work)%s' "${RED}" "$RESET")")
+      else
+        HALT_FOOTER_LINES+=("$(printf '%s(HALT %s: on \xe2\x80\x94 its firings will skip work)%s' \
+          "${RED}" "$_halt_scope" "$RESET")")
+      fi
+      ;;
+    draining)
+      HALT_FOOTER_LINES+=("$(printf '%s(%s \xe2\x80\x94 draining; firings still run until it converts to HALT)%s' \
+        "${YELLOW}" "$(dashboard_halt_row_text draining "$_halt_scope" "$_halt_described")" "$RESET")")
+      ;;
+    unknown)
+      HALT_FOOTER_LINES+=("$(printf '%s(HALT: unknown \xe2\x80\x94 halt state could not be read)%s' "${RED}" "$RESET")")
+      ;;
+  esac
+done < <(dashboard_halt_rows "$KANBAN_ROOT")
+unset _halt_state _halt_scope _halt_described
 
 RESERVED_ROWS=2  # "=== ... ===" title + the blank line already printed above
-if [[ "$HALT_ACTIVE" == "true" ]]; then
-  RESERVED_ROWS=$(( RESERVED_ROWS + 2 ))  # blank + halt line
+if [[ ${#HALT_FOOTER_LINES[@]} -gt 0 ]]; then
+  RESERVED_ROWS=$(( RESERVED_ROWS + 1 + ${#HALT_FOOTER_LINES[@]} ))  # blank + footer lines
 fi
 
 PANE_HEIGHT="$(next_fire_pane_height)"
@@ -236,7 +287,7 @@ PANE_WIDTH="$(next_fire_pane_width)"
 roster_band_render "$PANE_WIDTH" "$PGAI_ROSTER_BAND_MAX_ROWS" \
   "$PGAI_ROSTER_BAND_SEPARATOR" "$BUDGET" "${ROW_LINES[@]}"
 
-if [[ "$HALT_ACTIVE" == "true" ]]; then
+if [[ ${#HALT_FOOTER_LINES[@]} -gt 0 ]]; then
   printf '\n'
-  printf '%s(HALT: on \xe2\x80\x94 firings will skip work)%s\n' "${RED}" "$RESET"
+  printf '%s\n' "${HALT_FOOTER_LINES[@]}"
 fi

@@ -20,6 +20,8 @@ Coverage:
   - Document workflow: project is registered in projects.cfg after creation
   - Release workflow: project is registered in projects.cfg after creation
   - Script refuses to create a project whose directory already exists
+  - A new project carries hooks/deep-verify.sh.example, and deep-verify.sh for it
+    still prints "deep-verify hook: none configured"
 
 Design notes:
   - All tests use tmp_path for scratch.  No bare /tmp paths appear in this file.
@@ -40,6 +42,7 @@ import re
 import subprocess
 
 import pytest
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 # ---------------------------------------------------------------------------
 # Path to the dev tree (resolves from this file's own location).
@@ -1171,3 +1174,37 @@ class TestCreateProjectOverwatchResolveScaffolding:
             f"Expected no OVERWATCH queue file at {backlog_path}.\n" f"stdout: {result.stdout}\nstderr: {result.stderr}"
         )
         assert "overwatch_backlog" not in result.stdout, result.stdout
+
+
+class TestCreateProjectDeepVerifyHookExample:
+    """create-project.sh seeds the worked deep-verify hook as an example that never runs."""
+
+    def test_new_project_has_the_hook_example_and_deep_verify_still_finds_no_hook(self, tmp_path: pathlib.Path) -> None:
+        """hooks/deep-verify.sh.example is the template's bytes; deep-verify.sh prints none configured."""
+        root = _build_minimal_kanban_root(tmp_path)
+        dev_tree = tmp_path / "dev_tree"
+        dev_tree.mkdir()
+        result = _run_create_project(root, "hooked", extra_args=["--dev-tree", str(dev_tree)])
+        assert result.returncode == 0, f"create-project.sh failed.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+
+        project = _project_dir(root, "hooked")
+        example = project / "hooks" / "deep-verify.sh.example"
+        template = _TEAM_DIR / "templates" / "project" / "hooks" / "deep-verify.sh.example"
+        assert example.read_bytes() == template.read_bytes()
+        assert not (project / "hooks" / "deep-verify.sh").exists()
+
+        home = tmp_path / "home"
+        home.mkdir()
+        run = subprocess.run(
+            ["bash", str(_SCRIPTS_DIR / "deep-verify.sh"), "--project", "hooked"],
+            capture_output=True,
+            text=True,
+            env=build_scrubbed_env(home_dir=home, extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)}),
+            stdin=subprocess.DEVNULL,
+            timeout=90,
+        )
+
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert run.stdout.splitlines()[0] == "deep-verify hook: none configured"
+        assert not (project / "deep-verify-ledger.md").exists()
+        assert not (project / "logs" / "deep-verify").exists()

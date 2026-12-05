@@ -19,10 +19,8 @@ from __future__ import annotations
 
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
 
 from pgai_agent_kanban.testing.tmux_sockets import socket_path, tmux_socket_dir
@@ -107,21 +105,13 @@ def test_socket_path_follows_tmux_tmpdir() -> None:
 
 
 def test_passing_failing_and_erroring_uses_leave_no_socket(
-    tmp_path: pathlib.Path, pgai_tests_temp_dir: pathlib.Path
+    tmp_path: pathlib.Path, short_tmux_tmpdir: pathlib.Path
 ) -> None:
-    guard = require_binary("tmux", label="private-tmux-teardown")
-    # Short on purpose: a long TMUX_TMPDIR can push the socket path past the
-    # kernel's unix-socket length limit.
-    tmux_tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="tmx", dir=str(pgai_tests_temp_dir)))
-    try:
-        _run_inner_session_and_check(tmp_path, tmux_tmpdir)
-    finally:
-        # Whatever the verdict, stop any server still on a socket here and
-        # remove the directory, so a regression in the helper leaks nothing.
-        for leftover in tmux_tmpdir.rglob("*"):
-            if leftover.is_socket():
-                subprocess.run([guard.path, "-S", str(leftover), "kill-server"], capture_output=True, timeout=10)
-        shutil.rmtree(tmux_tmpdir, ignore_errors=True)
+    require_binary("tmux", label="private-tmux-teardown")
+    # Whatever the verdict, the short_tmux_tmpdir fixture stops any server
+    # still on a socket in it and removes it, so a regression in the
+    # teardown under test leaks nothing.
+    _run_inner_session_and_check(tmp_path, short_tmux_tmpdir)
 
 
 def _run_inner_session_and_check(tmp_path: pathlib.Path, tmux_tmpdir: pathlib.Path) -> None:

@@ -77,7 +77,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -109,9 +108,24 @@ _SNAPSHOT_LIB_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "snapshot.sh"
 _TS_RE = re.compile(r"\d{10}\.\d+")
 
 
-def _base_env() -> dict[str, str]:
+def _base_env(kanban_root: pathlib.Path) -> dict[str, str]:
+    """The loop's environment, with *kanban_root* (created here) as the
+    kanban root: the dashboard state folder is <kanban root>/logs/dashboard.
+
+    The loop cannot reach the host's tmux server: TMUX (which names a
+    server socket outright) and TMUX_PANE are removed, and TMUX_TMPDIR
+    points at an empty folder beside *kanban_root*, so every tmux call the
+    loop makes finds no server. Its pane identity is then unresolved and
+    its debug log is unknown-pane.log, whether or not the operator has a
+    tmux session running."""
+    kanban_root.mkdir(parents=True, exist_ok=True)
+    tmux_dir = kanban_root.parent / "no-tmux-server"
+    tmux_dir.mkdir(exist_ok=True)
     env = dict(os.environ)
-    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(_REPO_ROOT)
+    for name in ("TMUX", "TMUX_PANE"):
+        env.pop(name, None)
+    env["TMUX_TMPDIR"] = str(tmux_dir)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env["TERM"] = "xterm-256color"
     return env
 
@@ -192,9 +206,11 @@ _CADENCE_LOOP_PANE_DISPATCHES = 40
 # a renderer, as opposed to a bare mention of the script's name.
 _CADENCE_LOOP_DISPATCH_RE = re.compile(r"cadence-loop\.sh\b.*?\s--interval\s")
 
-# The `${SCRIPT_DIR}/cadence-loop.sh [--stream] --interval N -- ` prefix
+# The `${Q_SCRIPT_DIR}/cadence-loop.sh [--stream] --interval N [--redraw CLASS] -- ` prefix
 # that wraps a renderer in a pane command.
-_CADENCE_LOOP_PREFIX_RE = re.compile(r"\$\{SCRIPT_DIR\}/cadence-loop\.sh\s+(?:--stream\s+)?--interval\s+\S+\s+--\s+")
+_CADENCE_LOOP_PREFIX_RE = re.compile(
+    r"\$\{Q_SCRIPT_DIR\}/cadence-loop\.sh\s+(?:--stream\s+)?--interval\s+\S+\s+(?:--redraw\s+\S+\s+)?--\s+"
+)
 
 
 def _is_comment_line(line: str) -> bool:
@@ -277,9 +293,9 @@ def test_agent_metrics_window_runs_live_and_full_history_panes_under_cadence_loo
     the live default span (no span flag), pane 1 runs the --all report.
     Neither introduces its own refresh mechanism."""
     text = _CREATE_SH.read_text()
-    loop = "${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- "
-    live = 'AGENT_METRICS_CMD="' + loop + '${SCRIPT_DIR}/agent-metrics.sh --kanban-root ${KANBAN_ROOT}"'
-    full = 'AGENT_METRICS_ALL_CMD="' + loop + '${SCRIPT_DIR}/agent-metrics.sh --all --kanban-root ${KANBAN_ROOT}"'
+    loop = "${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- "
+    live = 'AGENT_METRICS_CMD="' + loop + '${Q_SCRIPT_DIR}/agent-metrics.sh --kanban-root ${Q_KANBAN_ROOT}"'
+    full = 'AGENT_METRICS_ALL_CMD="' + loop + '${Q_SCRIPT_DIR}/agent-metrics.sh --all --kanban-root ${Q_KANBAN_ROOT}"'
     assert live in text, "agent-metrics live-table pane command changed or lost its cadence-loop.sh wrap"
     assert full in text, "agent-metrics full-history pane is missing or not under cadence-loop.sh"
     assert 'dashboard_send_armed_keys "agent-metrics.0" "${AGENT_METRICS_CMD}"' in text
@@ -448,7 +464,8 @@ class CadenceHarness(NamedTuple):
 def _cadence_harness(work_dir: pathlib.Path, state: str) -> CadenceHarness:
     """Environment for one cadence loop pinned to <state>: the recording
     `sleep` double first on PATH, an event log, and a private framework
-    temp root so the loop's pane debug log stays inside <work_dir>."""
+    temp root and kanban root so the loop's pane debug log stays inside
+    <work_dir>."""
     real_sleep = shutil.which("sleep")
     assert real_sleep, "no `sleep` on PATH -- cadence-loop.sh cannot run without one"
     bin_dir = work_dir / "shim-bin"
@@ -459,7 +476,7 @@ def _cadence_harness(work_dir: pathlib.Path, state: str) -> CadenceHarness:
     event_log = work_dir / "cadence-events.log"
     event_log.touch()
 
-    env = _base_env()
+    env = _base_env(work_dir / "kanban")
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["PGAI_DASHBOARD_CADENCE_FORCE_STATE"] = state
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(work_dir / "pgai_tmp")
@@ -849,14 +866,14 @@ def test_cadence_loop_keeps_snapshot_miss_narration_off_the_display_and_in_the_d
     must never reach that merged display stream -- it must land in
     cadence-loop.sh's pane-scoped debug log instead, and remain
     recoverable there for inspection. Exercised against a genuine cache
-    miss: a snapshot key never written under a fresh, isolated temp root.
+    miss: a snapshot key never written under a fresh, isolated kanban root.
     The loop is stopped once the render's content has reached the display
     and its narration has reached either the log or (a failure) the
     display.
     """
     temp_root = tmp_path / "pgai_tmp"
-    debug_log_dir = temp_root / "dashboard" / "logs"
-    env = _base_env()
+    debug_log_dir = tmp_path / "kanban" / "logs" / "dashboard" / "logs"
+    env = _base_env(tmp_path / "kanban")
     env["PGAI_DASHBOARD_CADENCE_FORCE_STATE"] = "active"
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
 
@@ -899,7 +916,7 @@ def test_cadence_loop_panes_keep_rendering_cleanly_after_the_snapshot_cache_dire
     keep any re-triggered miss narration off their displays, even when the
     shared cache directory disappears out from under them mid-session (a
     teardown race, a disk-pressure eviction, or an operator clearing the
-    temp root by hand). Runs two real cadence-loop.sh processes -- the
+    state folder by hand). Runs two real cadence-loop.sh processes -- the
     twin-pane shape the shared snapshot cache exists to serve -- against
     the SAME snapshot key, removes the snapshot directory partway through
     the run, and asserts across the WHOLE run (spanning both before and
@@ -919,11 +936,12 @@ def test_cadence_loop_panes_keep_rendering_cleanly_after_the_snapshot_cache_dire
     removal fail) and then deleted.
     """
     temp_root = tmp_path / "pgai_tmp"
-    env = _base_env()
+    env = _base_env(tmp_path / "kanban")
     env["PGAI_DASHBOARD_CADENCE_FORCE_STATE"] = "active"
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_root)
-    snapshot_dir = temp_root / "dashboard" / "snapshots"
-    debug_log_dir = temp_root / "dashboard" / "logs"
+    state_dir = tmp_path / "kanban" / "logs" / "dashboard"
+    snapshot_dir = state_dir / "snapshots"
+    debug_log_dir = state_dir / "logs"
 
     renderer_script = tmp_path / "twin_renderer.sh"
     renderer_script.write_text(
@@ -963,7 +981,7 @@ def test_cadence_loop_panes_keep_rendering_cleanly_after_the_snapshot_cache_dire
         assert snapshot_dir.exists(), f"expected a snapshot cache directory at {snapshot_dir} before removal\n{diag()}"
         misses_before = _debug_log_text(debug_log_dir).count(_MISS_NARRATION)
 
-        removed = temp_root / "dashboard" / "snapshots.removed"
+        removed = state_dir / "snapshots.removed"
         deletion_time = time.time()
         snapshot_dir.rename(removed)
         shutil.rmtree(removed)
@@ -1005,6 +1023,184 @@ def test_cadence_loop_panes_keep_rendering_cleanly_after_the_snapshot_cache_dire
     assert "[dashboard-snapshot]" in log_after, (
         f"expected the re-triggered miss to be recoverable from the pane " f"debug log; got: {log_after!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Group 2c -- The pane debug log's size cap (lib/debug_log_cap.sh)
+#
+# Bytes are written straight into the log to push it past the cap; nothing
+# generates load to fill it.
+# ---------------------------------------------------------------------------
+
+_DEBUG_LOG_CAP_LIB_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "debug_log_cap.sh"
+
+
+def _run_cap_script(body: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run <body> in bash with lib/debug_log_cap.sh sourced and no kanban root."""
+    env = {k: v for k, v in os.environ.items() if k not in ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT")}
+    env.pop("PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES", None)
+    env.update(env_extra or {})
+    return subprocess.run(
+        ["bash", "-c", f"set -u; source {shlex.quote(str(_DEBUG_LOG_CAP_LIB_SH))}\n{body}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+
+
+def test_debug_log_cap_copies_and_truncates_in_place_once_a_minute_for_an_open_append_writer(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A log past the cap, held open in append mode by a writer, is left
+    alone until its check is due (59 seconds after the first check), then
+    copied to <name>.log.1 and truncated in place: same inode, and the
+    writer's next line lands at the truncated file's new end, with no hole
+    of NUL bytes before it. A second overflow replaces the .1 copy and no
+    .2 is ever made."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log = log_dir / "visibility.0.log"
+    script = f"""
+log={shlex.quote(str(log))}
+exec 3>>"$log"
+printf 'writer-open\\n' >&3
+dashboard_debug_log_cap_init "$log"
+printf -v t0 '%(%s)T' -1
+inode_before="$(stat -c %i "$log")"
+head -c 300 /dev/zero | tr '\\0' 'a' >&3; printf '\\nFILLER-ONE\\n' >&3
+dashboard_debug_log_cap_tick "$(( t0 + 30 ))"
+[[ -e "$log.1" ]] && echo "early-copy"
+dashboard_debug_log_cap_tick "$(( t0 + 61 ))"
+[[ "$(stat -c %i "$log")" == "$inode_before" ]] && echo "same-inode"
+printf 'after-truncate\\n' >&3
+head -c 300 /dev/zero | tr '\\0' 'b' >&3; printf '\\nFILLER-TWO\\n' >&3
+dashboard_debug_log_cap_tick "$(( t0 + 62 ))"
+grep -q FILLER-TWO "$log.1" && echo "second-copied-too-soon"
+dashboard_debug_log_cap_tick "$(( t0 + 122 ))"
+printf 'after-second\\n' >&3
+"""
+    result = _run_cap_script(script, {"PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES": "200"})
+    assert result.returncode == 0, result.stderr
+    assert "early-copy" not in result.stdout, "the log was copied before its once-a-minute check was due"
+    assert "second-copied-too-soon" not in result.stdout, "a second check ran within a minute of the first"
+    assert "same-inode" in result.stdout, f"the log was replaced, not truncated in place: {result.stdout!r}"
+
+    copy = log_dir / "visibility.0.log.1"
+    assert copy.exists(), f"no .1 copy was made: {sorted(p.name for p in log_dir.iterdir())}"
+    copy_text = copy.read_text(encoding="utf-8")
+    assert "FILLER-TWO" in copy_text and "after-truncate" in copy_text, copy_text
+    assert "FILLER-ONE" not in copy_text, "the second overflow did not replace the older .1 copy"
+    assert sorted(p.name for p in log_dir.iterdir()) == ["visibility.0.log", "visibility.0.log.1"]
+
+    data = log.read_bytes()
+    assert b"\0" not in data, f"the writer wrote past a hole, not at the truncated end: {data!r}"
+    text = data.decode()
+    assert text.endswith("after-second\n"), text
+    assert "FILLER" not in text and len(data) < 200, text
+    assert "copied to visibility.0.log.1 and truncated it" in text, text
+
+
+@pytest.mark.parametrize(
+    ("value", "narrated"),
+    [
+        pytest.param("", False, id="blank"),
+        pytest.param("lots", True, id="not-a-number"),
+        pytest.param("0", True, id="zero"),
+    ],
+)
+def test_debug_log_cap_falls_back_to_its_default_for_a_blank_or_invalid_value(
+    tmp_path: pathlib.Path, value: str, narrated: bool
+) -> None:
+    log = tmp_path / "pane.log"
+    result = _run_cap_script(
+        f"dashboard_debug_log_max_bytes {shlex.quote(str(log))}",
+        {"PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES": value},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1048576", result.stdout
+    note = log.read_text(encoding="utf-8") if log.exists() else ""
+    if narrated:
+        assert f"pane_debug_log_max_bytes {value} is not a whole number of bytes >= 1; using 1048576" in note, note
+    else:
+        assert note == "", note
+
+
+def test_debug_log_cap_reads_the_kanban_cfg_key_when_no_environment_override_is_set(tmp_path: pathlib.Path) -> None:
+    root = tmp_path / "kanban"
+    root.mkdir()
+    (root / "kanban.cfg").write_text("[dashboard]\npane_debug_log_max_bytes = 4096\n", encoding="utf-8")
+    result = _run_cap_script("dashboard_debug_log_max_bytes /dev/null", {"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "4096", result.stdout
+
+
+def test_stream_pane_debug_log_is_capped_while_its_renderer_keeps_appending(tmp_path: pathlib.Path) -> None:
+    """A --stream pane's renderer holds the pane debug log open in append
+    mode for its whole life. Fed past the cap, the log is copied to
+    <name>.log.1 and truncated, and the renderer's next lines land in the
+    same, truncated file. A second overflow replaces the .1 copy; no .2 is
+    made."""
+    debug_log_dir = tmp_path / "kanban" / "logs" / "dashboard" / "logs"
+    log = debug_log_dir / "unknown-pane.log"
+    copy = debug_log_dir / "unknown-pane.log.1"
+    env = _base_env(tmp_path / "kanban")
+    for name in ("TMUX", "TMUX_PANE"):
+        env.pop(name, None)
+    # The log is named unknown-pane only while the loop cannot reach any
+    # tmux server, so its tmux location must be private to this test.
+    assert pathlib.Path(env["TMUX_TMPDIR"]).is_relative_to(tmp_path), env["TMUX_TMPDIR"]
+    assert not any(pathlib.Path(env["TMUX_TMPDIR"]).iterdir()), "the private tmux folder is not empty"
+    env["PGAI_DASHBOARD_CADENCE_FORCE_STATE"] = "active"
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "pgai_tmp")
+    env["PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES"] = "4096"
+    env["PGAI_DASHBOARD_DEBUG_LOG_CHECK_SECONDS"] = "1"
+    renderer = 'printf "renderer-started\\n" >&2; n=0; while :; do sleep 0.5; n=$((n+1)); printf "renderer-alive %s\\n" "$n" >&2; done'
+    args = ["bash", str(_CADENCE_LOOP_SH), "--interval", "0.5", "--stream", "--", "bash", "-c", renderer]
+    proc = subprocess.Popen(
+        args,
+        env=env,
+        cwd=str(_REPO_ROOT),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    display = LoopDisplay(proc)
+
+    def read(path: pathlib.Path) -> str:
+        return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+
+    def diag() -> str:
+        names = sorted(p.name for p in debug_log_dir.iterdir()) if debug_log_dir.exists() else []
+        return f"files: {names}\n--- log ---\n{read(log)!r}\n--- .1 ---\n{read(copy)[-400:]!r}"
+
+    def overflow(marker: str) -> None:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write("x" * 5000 + f"\n{marker}\n")
+
+    try:
+        _wait_for(lambda: "renderer-started" in read(log), "the stream renderer's first line", [display], diag)
+        inode = log.stat().st_ino
+
+        overflow("FILLER-ONE")
+        _wait_for(lambda: "FILLER-ONE" in read(copy), "the over-size log's .1 copy", [display], diag)
+        _wait_for(
+            lambda: "FILLER-ONE" not in read(log) and "renderer-alive" in read(log),
+            "the renderer's lines in the truncated log",
+            [display],
+            diag,
+        )
+        assert log.stat().st_ino == inode, "the live log was replaced instead of truncated in place"
+        data = log.read_bytes()
+        assert b"\0" not in data and len(data) < 4096, diag()
+
+        overflow("FILLER-TWO")
+        _wait_for(lambda: "FILLER-TWO" in read(copy), "the second overflow's .1 copy", [display], diag)
+        assert "FILLER-ONE" not in read(copy), f"the older .1 copy was kept\n{diag()}"
+        assert sorted(p.name for p in debug_log_dir.iterdir()) == ["unknown-pane.log", "unknown-pane.log.1"], diag()
+    finally:
+        display.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -1426,7 +1622,7 @@ def _require_unshare_pid_namespace(unshare: str) -> None:
     ],
 )
 def test_pane_loop_leaves_no_zombie_under_a_non_reaping_pid_1(
-    tmp_path: pathlib.Path, pgai_tests_temp_dir: pathlib.Path, pane_args: list[str]
+    tmp_path: pathlib.Path, short_tmux_tmpdir: pathlib.Path, pane_args: list[str]
 ) -> None:
     """
     Under a PID 1 that never reaps (`sleep`, in a user+PID namespace), a
@@ -1445,9 +1641,9 @@ def test_pane_loop_leaves_no_zombie_under_a_non_reaping_pid_1(
     # A throwaway kanban root: all five live-install names set or cleared.
     sandbox = tmp_path / "kanban-root"
     (sandbox / "tmp").mkdir(parents=True)
-    # Short on purpose: a long TMUX_TMPDIR can push the socket path past the
-    # kernel's unix-socket length limit.
-    tmux_dir = pathlib.Path(tempfile.mkdtemp(prefix="tmx", dir=str(pgai_tests_temp_dir)))
+    # TMUX_TMPDIR at a short fixed path: one under a long temp root pushes the
+    # socket path past the kernel's unix-socket length limit.
+    tmux_dir = short_tmux_tmpdir
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     logger = bin_dir / "tmux"

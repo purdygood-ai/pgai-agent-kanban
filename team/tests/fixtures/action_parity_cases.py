@@ -234,7 +234,7 @@ def seed_root_halt(root: pathlib.Path, project_dir: pathlib.Path) -> None:
 def seed_project_cfg(root: pathlib.Path, project_dir: pathlib.Path) -> None:
     """Give the golden project a project.cfg (the shipped template verbatim).
 
-    set-version-ceiling.sh edits it in place; unwind-rc.sh and cancel-rc.sh
+    set-version-ceiling.sh and set-integration-tests.sh edit it in place; unwind-rc.sh and cancel-rc.sh
     load it before validating anything else, so a refusal case for either
     needs it present to reach the parameter check under test.
     """
@@ -422,6 +422,15 @@ ACTION_PARITY_CASES: tuple = (
         error_key="halt-after.until_malformed",
         note="a malformed --until is refused at write time, before any sentinel is written",
     ),
+    RefusalParityCase(
+        verb="halt-after",
+        script="halt-after.sh",
+        cli_args=_args("--project", _P, "--key", "rcc"),
+        rest_route="/operations/halt-after",
+        rest_body={"project": _P, "key": "rcc"},
+        error_key="halt-after.token_invalid",
+        note="a drain token the wake's reader would not accept is refused before any sentinel is written",
+    ),
     # The CLI's minimal form: --key is optional on the command line (it
     # defaults to rc), so the REST body must arm the same sentinel with the
     # same two values and no key -- the route omits --key from the argv and
@@ -592,9 +601,9 @@ ACTION_PARITY_CASES: tuple = (
     EffectParityCase(
         verb="wontdo",
         script="wontdo.sh",
-        cli_args=_args("--project", _P, "--key", _TASKS["BACKLOG"]),
+        cli_args=_args("--project", _P, "--key", _TASKS["BACKLOG"], "--note", "superseded by the next ticket"),
         rest_route="/operations/wontdo",
-        rest_body={"project": _P, "key": _TASKS["BACKLOG"]},
+        rest_body={"project": _P, "key": _TASKS["BACKLOG"], "note": "superseded by the next ticket"},
         expect_changed=(f"{_GOLDEN_PROJECT_REL}/tasks/{_TASKS['BACKLOG']}/status.md",),
     ),
     EffectParityCase(
@@ -678,6 +687,25 @@ ACTION_PARITY_CASES: tuple = (
         rest_body={"project": GHOST_PROJECT, "minor": 5},
         error_key="project_resolve.not_found",
         note="project resolution is the script's first refusal; the route lifts it to top-level keys",
+    ),
+    EffectParityCase(
+        verb="set-integration-tests",
+        script="set-integration-tests.sh",
+        cli_args=_args("--project", _P, "--level", "full"),
+        rest_route="/operations/set-integration-tests",
+        rest_body={"project": _P, "level": "full"},
+        expect_changed=(f"{_GOLDEN_PROJECT_REL}/project.cfg",),
+        seed=seed_project_cfg,
+    ),
+    RefusalParityCase(
+        verb="set-integration-tests",
+        script="set-integration-tests.sh",
+        cli_args=_args("--project", _P, "--level", "fast"),
+        rest_route="/operations/set-integration-tests",
+        rest_body={"project": _P, "level": "fast"},
+        error_key="set_integration_tests.invalid_level",
+        seed=seed_project_cfg,
+        note="a level outside off|standard|full is refused by the shared function before project.cfg is touched",
     ),
     EffectParityCase(
         verb="switch-provider",

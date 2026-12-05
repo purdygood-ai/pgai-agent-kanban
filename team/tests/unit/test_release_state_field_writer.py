@@ -11,6 +11,12 @@ Released — and keep every block appended after them (``## HALT Event``,
 ``## Operator Override``, ...) byte-for-byte. After every step the file
 still passes the release-state loader.
 
+Raising Last Released (``write_rc_state.py release-state --raise-last-released``
+/ ``raise_last_released``) sets it only when the field holds no version or a
+lower one, compared as semver, reading the field from the field region only
+(a heading-shaped line inside an event never counts), and refuses to be
+combined with ``--last-released``.
+
 Appending an Auto-Ship Event (``write_rc_state.py auto-ship-event`` /
 ``append_auto_ship_event``) adds one ``## Auto-Ship Event`` block after
 everything already in the file, keeps every existing byte, never overwrites
@@ -47,7 +53,9 @@ from tests.fixtures.section_reader_modules import copy_section_reader_modules
 from pgai_agent_kanban.cm.read_state_field import load_release_state
 from pgai_agent_kanban.cm.write_rc_state import (
     append_auto_ship_event,
+    raise_last_released,
     render_release_state,
+    restore_release_state_fields,
     update_release_state_fields,
 )
 
@@ -208,6 +216,176 @@ def test_cli_refuses_an_empty_value_and_leaves_the_file_untouched(tmp_path: path
     assert result.returncode == 2, _diagnostic(result.returncode, result.stdout, result.stderr)
     assert "use 'none' for an unset field" in result.stderr
     assert path.read_text(encoding="utf-8") == _FIELDS_IDLE + _EVENT_BLOCKS
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        pytest.param("v0.0.8", "v0.0.9", id="lower-version-keeps-the-field"),
+        pytest.param("v0.0.9", "v0.0.9", id="same-version-keeps-the-field"),
+        pytest.param("v0.0.10", "v0.0.10", id="higher-version-raises-it-as-semver"),
+    ],
+)
+def test_raise_last_released_never_lowers_and_keeps_the_events(
+    tmp_path: pathlib.Path, version: str, expected: str
+) -> None:
+    """The event tail's own '## Last Released / v9.9.9' lines are never read as the field."""
+    path = tmp_path / "release-state.md"
+    path.write_text(_FIELDS_IDLE + _EVENT_BLOCKS, encoding="utf-8")
+
+    kept = raise_last_released(str(path), version, {"Active RC": "none"})
+
+    assert kept == expected
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE.replace("v0.0.9", expected) + _EVENT_BLOCKS
+
+
+def _writer_cli(tmp_path: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(_WRITER), "release-state", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(tmp_path),
+    )
+
+
+def test_cli_raise_last_released_prints_the_value_it_leaves(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "release-state.md"
+    path.write_text(_FIELDS_IDLE, encoding="utf-8")
+
+    lower = _writer_cli(tmp_path, str(path), "--raise-last-released", "v0.0.8")
+    higher = _writer_cli(tmp_path, str(path), "--raise-last-released", "v0.1.0")
+
+    assert lower.returncode == 0, _diagnostic(lower.returncode, lower.stdout, lower.stderr)
+    assert lower.stdout == "  Last Released kept at v0.0.9 (not lowered to v0.0.8)\n"
+    assert higher.returncode == 0, _diagnostic(higher.returncode, higher.stdout, higher.stderr)
+    assert higher.stdout == "  Last Released -> v0.1.0\n"
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE.replace("v0.0.9", "v0.1.0")
+
+
+def test_cli_refuses_raise_last_released_with_last_released(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "release-state.md"
+    path.write_text(_FIELDS_IDLE, encoding="utf-8")
+
+    result = _writer_cli(tmp_path, str(path), "--last-released", "v0.1.0", "--raise-last-released", "v0.1.0")
+
+    assert result.returncode == 2, _diagnostic(result.returncode, result.stdout, result.stderr)
+    assert "pass one of them" in result.stderr, result.stderr
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE
+
+
+# ---------------------------------------------------------------------------
+# Field rollback (``restore_release_state_fields`` / ``restore-fields``)
+# ---------------------------------------------------------------------------
+
+# A block another writer appends while an RC opens, shaped as HALT-AFTER
+# promotion appends it (a leading blank line, then the heading).
+_HALT_EVENT = (
+    "\n"
+    "## HALT Event\n"
+    "- Timestamp: 2026-01-03T00:00:00Z\n"
+    "- Trigger: HALT-AFTER rc auto-promotion\n"
+    "- Event drained: rc (v0.0.9 shipped)\n"
+    "- Promoted: HALT-AFTER \u2192 HALT\n"
+)
+
+_OPEN_FIELDS = {
+    "Active RC": "v0.1.0",
+    "RC Opened At": "2026-01-03T00:00:00+00:00",
+    "RC Opened By Task": "CM-fixture-open-1",
+    "Last Released": "v0.0.9",
+}
+
+# Run-start files the rollback must put back: the idle fields alone, with
+# events already appended, without a final newline, and a fresh project's
+# file that has no Last Released heading (the open inserts one).
+_RUN_START_FILES = [
+    pytest.param(_FIELDS_IDLE, id="fields-only"),
+    pytest.param(_FIELDS_IDLE + _EVENT_BLOCKS, id="with-events"),
+    pytest.param(_FIELDS_IDLE.rstrip("\n"), id="no-final-newline"),
+    pytest.param(_FIELDS_IDLE.split("\n\n## Last Released")[0] + "\n", id="no-last-released"),
+]
+
+
+@pytest.mark.parametrize("run_start", _RUN_START_FILES)
+def test_restore_puts_the_fields_back_and_keeps_a_block_appended_since(tmp_path: pathlib.Path, run_start: str) -> None:
+    """Open's field write, another writer's append, then the rollback: the
+    file is the run-start file with the appended block after it."""
+    path = tmp_path / "release-state.md"
+    path.write_text(run_start, encoding="utf-8")
+    update_release_state_fields(str(path), _OPEN_FIELDS)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(_HALT_EVENT)
+
+    restore_release_state_fields(str(path), run_start)
+
+    separator = "" if run_start.endswith("\n") else "\n"
+    assert path.read_text(encoding="utf-8") == run_start + separator + _HALT_EVENT
+
+
+@pytest.mark.parametrize("run_start", _RUN_START_FILES)
+def test_restore_with_nothing_appended_is_the_run_start_file_byte_for_byte(
+    tmp_path: pathlib.Path, run_start: str
+) -> None:
+    path = tmp_path / "release-state.md"
+    path.write_text(run_start, encoding="utf-8")
+    path.chmod(0o640)
+    update_release_state_fields(str(path), _OPEN_FIELDS)
+
+    restore_release_state_fields(str(path), run_start)
+
+    assert path.read_bytes() == run_start.encode("utf-8")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert not list(tmp_path.glob(".release-state.*")), "a scratch file was left beside the file"
+
+
+def test_restore_recreates_a_missing_file_from_the_snapshot(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "release-state.md"
+
+    restore_release_state_fields(str(path), _FIELDS_IDLE + _EVENT_BLOCKS)
+
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE + _EVENT_BLOCKS
+
+
+@pytest.mark.parametrize("source", ["stdin", "file"])
+def test_cli_restore_fields_takes_the_snapshot_from_stdin_or_a_file(tmp_path: pathlib.Path, source: str) -> None:
+    path = tmp_path / "release-state.md"
+    path.write_text(_FIELDS_IDLE, encoding="utf-8")
+    update_release_state_fields(str(path), _OPEN_FIELDS)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(_HALT_EVENT)
+    snapshot = tmp_path / "snapshot.md"
+    snapshot.write_text(_FIELDS_IDLE, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_WRITER), "restore-fields", str(path), "--snapshot", "-" if source == "stdin" else str(snapshot)],
+        input=_FIELDS_IDLE if source == "stdin" else None,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(tmp_path),
+    )
+
+    assert result.returncode == 0, _diagnostic(result.returncode, result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE + _HALT_EVENT
+
+
+def test_cli_restore_fields_refuses_an_unreadable_snapshot(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "release-state.md"
+    path.write_text(_FIELDS_IDLE, encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(_WRITER), "restore-fields", str(path), "--snapshot", str(tmp_path / "absent.md")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(tmp_path),
+    )
+
+    assert result.returncode == 2, _diagnostic(result.returncode, result.stdout, result.stderr)
+    assert "cannot read the snapshot" in result.stderr, result.stderr
+    assert path.read_text(encoding="utf-8") == _FIELDS_IDLE
 
 
 # ---------------------------------------------------------------------------
@@ -541,15 +719,21 @@ def _commit_on_rc_branch(repo: pathlib.Path, version: str) -> None:
     _git(repo, "checkout", "main")
 
 
-def _run(tmp_path: pathlib.Path, root: pathlib.Path, repo: pathlib.Path, argv: list[str]):
-    foreign_cwd = tmp_path / "elsewhere"
-    foreign_cwd.mkdir(exist_ok=True)
+def _env(
+    tmp_path: pathlib.Path,
+    root: pathlib.Path,
+    repo: pathlib.Path,
+    *,
+    path_dirs: tuple[pathlib.Path, ...] = (),
+    extra_env: dict | None = None,
+) -> dict:
+    """The scrubbed environment the CM scripts run under; *path_dirs* go first on PATH."""
     (tmp_path / "home").mkdir(exist_ok=True)
-    env = build_scrubbed_env(
+    return build_scrubbed_env(
         home_dir=tmp_path / "home",
         # The interpreter running this suite, so the scripts' python3 has the
         # version the tree is written for.
-        extra_path_dirs=[pathlib.Path(sys.executable).parent],
+        extra_path_dirs=[*path_dirs, pathlib.Path(sys.executable).parent],
         extra_env={
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
             "KANBAN_ROOT": str(root),
@@ -557,8 +741,23 @@ def _run(tmp_path: pathlib.Path, root: pathlib.Path, repo: pathlib.Path, argv: l
             "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
             "PGAI_PROJECT_NAME": _PROJECT,
             "REPO_ROOT": str(repo),
+            **(extra_env or {}),
         },
     )
+
+
+def _run(
+    tmp_path: pathlib.Path,
+    root: pathlib.Path,
+    repo: pathlib.Path,
+    argv: list[str],
+    *,
+    path_dirs: tuple[pathlib.Path, ...] = (),
+    extra_env: dict | None = None,
+):
+    foreign_cwd = tmp_path / "elsewhere"
+    foreign_cwd.mkdir(exist_ok=True)
+    env = _env(tmp_path, root, repo, path_dirs=path_dirs, extra_env=extra_env)
     proc = subprocess.Popen(
         ["bash", *argv],
         stdin=subprocess.DEVNULL,
@@ -653,3 +852,209 @@ def test_open_release_open_cancel_keep_event_blocks(tmp_path: pathlib.Path) -> N
         _run(tmp_path, root, repo, [str(_CANCEL_RC), "--project", _PROJECT, "--key", "v0.2.0", "--yes"]),
         {"Active RC": "none", "RC Opened At": "none", "RC Opened By Task": "none", "Last Released": "v0.1.0"},
     )
+
+
+# ---------------------------------------------------------------------------
+# open-rc.sh: the rollback keeps appended blocks; the repo lock serialises
+# ---------------------------------------------------------------------------
+
+_LOCK_PROVENANCE_SH = _TEAM_DIR / "scripts" / "lib" / "lock_provenance.sh"
+_OPEN_TASK = "CM-fixture-open-1"
+
+
+def _git_shim(tmp_path: pathlib.Path, needle: str, act: str) -> pathlib.Path:
+    """A PATH directory whose git runs the shell snippet *act* when its
+    arguments contain *needle*, then (unless *act* exits) the real git."""
+    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+    shims = tmp_path / "shims"
+    shims.mkdir(exist_ok=True)
+    shim = shims / "git"
+    shim.write_text(
+        f'#!/usr/bin/env bash\ncase " $* " in *"{needle}"*) {act} ;; esac\nexec "{exec_path}/git" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shims
+
+
+@pytest.mark.parametrize("run_start", [_FIELDS_IDLE, _FIELDS_IDLE + _EVENT_BLOCKS], ids=["fields-only", "with-events"])
+@pytest.mark.parametrize(
+    ("append_on", "fail_on"),
+    [(" checkout -b ", " checkout -b "), (" checkout main ", " checkout -b ")],
+    ids=["appended-after-the-field-write", "appended-before-the-field-write"],
+)
+def test_failed_open_keeps_a_block_appended_meanwhile_and_restores_the_rc_fields(
+    tmp_path: pathlib.Path, run_start: str, append_on: str, fail_on: str
+) -> None:
+    """A writer appends a ## HALT Event after open-rc's snapshot, and a later
+    step (the branch cut) fails: the rollback keeps the block and puts Active
+    RC, RC Opened At and RC Opened By Task back to their run-start values."""
+    require_binary("git", label="release-state-field-writer")
+    repo = _build_repo(tmp_path)
+    root = _build_kanban_root(tmp_path, repo)
+    state = root / "projects" / _PROJECT / "release-state.md"
+    state.write_text(run_start, encoding="utf-8")
+    halt = tmp_path / "halt-event.txt"
+    halt.write_text(_HALT_EVENT, encoding="utf-8")
+    append = f'cat "{halt}" >> "{state}"'
+    act = f"{append}; exit 1" if append_on == fail_on else append
+    if append_on != fail_on:
+        act = f'{append} ;; *"{fail_on}"*) exit 1'
+    shims = _git_shim(tmp_path, append_on, act)
+
+    rc, stdout, stderr = _run(
+        tmp_path, root, repo, [str(_OPEN_RC), "--project", _PROJECT, "v0.1.0", _OPEN_TASK], path_dirs=(shims,)
+    )
+
+    diag = _diagnostic(rc, stdout, stderr)
+    assert rc == 1, diag
+    assert "attempting rollback" in stderr and "Rolled back: project-scoped release-state.md restored." in stderr, diag
+    assert "WARNING" not in stderr, diag
+    assert state.read_text(encoding="utf-8") == run_start + _HALT_EVENT, diag
+    loaded = load_release_state(str(state))
+    assert (loaded["Active RC"], loaded["RC Opened At"], loaded["RC Opened By Task"]) == ("none", "none", "none")
+    assert not (root / "locks" / f"repo-wake-{_PROJECT}.lock").exists(), "the open's own lock was not released"
+
+
+def _start_lock_holder(
+    tmp_path: pathlib.Path, root: pathlib.Path, repo: pathlib.Path, *, task: str = "none", then: str = ""
+) -> subprocess.Popen:
+    """A separate process -- not an ancestor of the open -- that takes the
+    project's repo lock, says "held", waits for a line on stdin, runs *then*
+    and lets go."""
+    lock = root / "locks" / f"repo-wake-{_PROJECT}.lock"
+    script = (
+        f'source "{_LOCK_PROVENANCE_SH}"\n'
+        'fd=""\n'
+        f'pgai_lock_acquire "{lock}" fixture "$$" fixture-writer "{task}" fd || exit 3\n'
+        'echo held\n'
+        'read -r _\n'
+        f'{then}\n'
+        f'pgai_lock_release "{lock}" "$fd"\n'
+    )
+    holder = subprocess.Popen(
+        ["bash", "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_env(tmp_path, root, repo),
+        start_new_session=True,
+    )
+    assert holder.stdout.readline() == "held\n"
+    return holder
+
+
+def _start_open(tmp_path: pathlib.Path, root: pathlib.Path, repo: pathlib.Path, *, wait: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        ["bash", str(_OPEN_RC), "--project", _PROJECT, "v0.1.0", _OPEN_TASK],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_env(tmp_path, root, repo, extra_env={"LOCK_WAIT_SECONDS": wait}),
+        start_new_session=True,
+    )
+
+
+def test_hand_run_open_waits_for_another_lock_holder_and_keeps_its_block(tmp_path: pathlib.Path) -> None:
+    """While another process holds the repo lock the open waits; the holder
+    appends a ## HALT Event and lets go, and the open's field write keeps it."""
+    require_binary("git", label="release-state-field-writer")
+    repo = _build_repo(tmp_path)
+    root = _build_kanban_root(tmp_path, repo)
+    state = root / "projects" / _PROJECT / "release-state.md"
+    halt = tmp_path / "halt-event.txt"
+    halt.write_text(_HALT_EVENT, encoding="utf-8")
+    holder = _start_lock_holder(tmp_path, root, repo, then=f'cat "{halt}" >> "{state}"')
+    opener = _start_open(tmp_path, root, repo, wait="60")
+    try:
+        waiting = opener.stdout.readline()
+        while waiting and "waiting up to" not in waiting:
+            waiting = opener.stdout.readline()
+        assert waiting.startswith("[cm-open-rc] waiting up to 60s (lock_wait_seconds) for the repo lock "), waiting
+        assert "held by holder=fixture pid=" in waiting and "op=fixture-writer" in waiting, waiting
+        holder.communicate("go\n", timeout=_TIMEOUT_SECONDS)
+        stdout, stderr = opener.communicate(timeout=_TIMEOUT_SECONDS)
+    finally:
+        for proc in (holder, opener):
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                proc.communicate()
+
+    diag = _diagnostic(opener.returncode, stdout, stderr)
+    assert holder.returncode == 0
+    assert opener.returncode == 0, diag
+    assert "[cm-open-rc] repo lock acquired after waiting." in stdout, diag
+    text = state.read_text(encoding="utf-8")
+    assert text.endswith(_EVENT_BLOCKS + _HALT_EVENT), text
+    assert load_release_state(str(state))["Active RC"] == "v0.1.0", text
+    assert not (root / "locks" / f"repo-wake-{_PROJECT}.lock").exists(), "the open's lock was not released"
+
+
+def test_hand_run_open_refuses_when_another_holder_keeps_the_lock(tmp_path: pathlib.Path) -> None:
+    """With the wait spent (LOCK_WAIT_SECONDS=0) the open refuses with
+    cm-open-rc.repo-lock-busy, names the holder, offers a runnable longer
+    wait, and changes nothing."""
+    require_binary("git", label="release-state-field-writer")
+    repo = _build_repo(tmp_path)
+    root = _build_kanban_root(tmp_path, repo)
+    state = root / "projects" / _PROJECT / "release-state.md"
+    before = state.read_bytes()
+    holder = _start_lock_holder(tmp_path, root, repo)
+    try:
+        rc, stdout, stderr = _run(
+            tmp_path,
+            root,
+            repo,
+            [str(_OPEN_RC), "--project", _PROJECT, "v0.1.0", _OPEN_TASK],
+            extra_env={"LOCK_WAIT_SECONDS": "0"},
+        )
+    finally:
+        holder.communicate("go\n", timeout=_TIMEOUT_SECONDS)
+
+    diag = _diagnostic(rc, stdout, stderr)
+    assert rc == 1, diag
+    assert "error:   cm-open-rc.repo-lock-busy" in stderr, diag
+    assert "holder=fixture pid=" in stderr and "op=fixture-writer task=none" in stderr, diag
+    assert f"remedy:  LOCK_WAIT_SECONDS=600 '{root}/scripts/cm/open-rc.sh' --project '{_PROJECT}' 'v0.1.0' '{_OPEN_TASK}'" in stderr, diag
+    assert state.read_bytes() == before
+    assert _git(repo, "branch", "--list", "rc/*") == ""
+
+
+@pytest.mark.parametrize("chain", ["ancestor", "same-task"])
+def test_open_under_its_own_wake_chain_lock_does_not_wait(tmp_path: pathlib.Path, chain: str) -> None:
+    """A lock held by an ancestor of the open (the wake chain it runs inside),
+    or one whose record names the open's own task id and a live pid, is the
+    chain's own hold: the open runs under it at once and leaves the record."""
+    require_binary("git", label="release-state-field-writer")
+    repo = _build_repo(tmp_path)
+    root = _build_kanban_root(tmp_path, repo)
+    state = root / "projects" / _PROJECT / "release-state.md"
+    lock = root / "locks" / f"repo-wake-{_PROJECT}.lock"
+    open_argv = [str(_OPEN_RC), "--project", _PROJECT, "v0.1.0", _OPEN_TASK]
+    if chain == "ancestor":
+        chain_script = (
+            f'source "{_LOCK_PROVENANCE_SH}"\n'
+            'fd=""\n'
+            f'pgai_lock_acquire "{lock}" fixture "$$" "wake-chain:{_PROJECT}" none fd || exit 3\n'
+            'rc=0; bash "$@" || rc=$?\n'
+            f'grep -qx "pid=$$" "{lock}" || {{ echo "chain record changed" >&2; exit 4; }}\n'
+            f'pgai_lock_release "{lock}" "$fd"\n'
+            'exit "$rc"\n'
+        )
+        rc, stdout, stderr = _run(
+            tmp_path, root, repo, ["-c", chain_script, "chain", *open_argv], extra_env={"LOCK_WAIT_SECONDS": "0"}
+        )
+    else:
+        holder = _start_lock_holder(tmp_path, root, repo, task=_OPEN_TASK)
+        try:
+            rc, stdout, stderr = _run(tmp_path, root, repo, open_argv, extra_env={"LOCK_WAIT_SECONDS": "0"})
+            assert f"task={_OPEN_TASK}" in lock.read_text(encoding="utf-8")
+        finally:
+            holder.communicate("go\n", timeout=_TIMEOUT_SECONDS)
+
+    diag = _diagnostic(rc, stdout, stderr)
+    assert rc == 0, diag
+    assert "is held by the wake chain this run belongs to (holder=fixture pid=" in stdout, diag
+    assert "waiting up to" not in stdout and "repo-lock-busy" not in stderr, diag
+    assert load_release_state(str(state))["Active RC"] == "v0.1.0"

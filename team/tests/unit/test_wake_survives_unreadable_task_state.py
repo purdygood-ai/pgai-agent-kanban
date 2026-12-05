@@ -23,6 +23,17 @@ per-task-timeout block write ``## State`` the same way on such a file: the
 heading is inserted reading BLOCKED, the Block Record names the site's own
 reason code, and the ``[B]`` marker never stands alone.
 
+A task with a README whose status.md is missing or empty is blocked the
+same way (``wd_block_task_without_status``, before the prep stage): never
+templated as BACKLOG and dispatched, so a ``[B]`` task whose status.md was
+emptied or deleted keeps its human gate.
+
+A task README the prep stage cannot read at all (no permission, or the
+section reader itself failing) is blocked with ## Blockers naming the file
+and the read failure, and a Block Record whose evidence carries
+readme_unreadable=exit_<n> -- never the "Role is missing" reason a README
+with no, or an unrecognised, ## Role gets.
+
 Each case drives the real stage code in a sandbox root under pytest's
 tmp_path (rooted under $PGAI_AGENT_KANBAN_TEMP_DIR by the gated runner): a
 real queue file, real task folders, the real status writers and Block Record
@@ -260,6 +271,69 @@ def test_prep_blocks_task_with_empty_state_body(tmp_path: pathlib.Path) -> None:
     assert not prepared.exists(), "an unreadable task is never prepared for dispatch"
 
 
+def test_prep_blocks_a_pending_task_whose_state_is_none_of_the_six(tmp_path: pathlib.Path) -> None:
+    root = _sandbox(tmp_path)
+    bad = _make_task(root, _BAD_TASK, _BACKLOG_STATUS.replace("## State\nBACKLOG\n", "## State\nBACKLOG (requeued)\n"))
+    _make_task(root, _GOOD_TASK, _BACKLOG_STATUS)
+    _queue_path(root).write_text(f"- [ ] {_BAD_TASK}\n- [ ] {_GOOD_TASK}\n", encoding="utf-8")
+    prepared = root / "prepared.log"
+
+    proc = _run(root, _chain_body().replace("{prepared}", str(prepared)))
+
+    assert proc.returncode == 0 and "WAKE_CONTINUED" in proc.stdout, _explain(proc)
+    text = bad.read_text(encoding="utf-8")
+    assert _section(text, "State") == "BLOCKED", text
+    assert load_block_record(bad).reason_code == "invalid_state"
+    assert "BACKLOG (REQUEUED)" in (_section(text, "Blockers") or ""), text
+    assert f"- [B] {_BAD_TASK}" in _queue_path(root).read_text(encoding="utf-8")
+    assert prepared.read_text(encoding="utf-8").split() == [_GOOD_TASK], _explain(proc)
+
+
+@pytest.mark.parametrize("marker", [" ", "B"], ids=["pending", "blocked"])
+@pytest.mark.parametrize("shape", ["missing", "empty"])
+def test_a_task_without_status_content_is_blocked_not_dispatched(
+    tmp_path: pathlib.Path, shape: str, marker: str
+) -> None:
+    root = _sandbox(tmp_path)
+    bad = _make_task(root, _BAD_TASK, "")
+    if shape == "missing":
+        bad.unlink()
+    _make_task(root, _GOOD_TASK, _BACKLOG_STATUS)
+    _queue_path(root).write_text(f"- [{marker}] {_BAD_TASK} — lost its status\n- [ ] {_GOOD_TASK}\n", encoding="utf-8")
+    prepared = root / "prepared.log"
+
+    proc = _run(root, _chain_body().replace("{prepared}", str(prepared)))
+
+    assert proc.returncode == 0 and "WAKE_CONTINUED" in proc.stdout, _explain(proc)
+    text = bad.read_text(encoding="utf-8")
+    assert _section(text, "State") == "BLOCKED", f"never templated as BACKLOG:\n{text}"
+    assert _section(text, "Needs Human") == "yes", text
+    assert _section(text, "Task") == _BAD_TASK, text
+    assert f"{bad} is {shape}" in (_section(text, "Blockers") or ""), text
+    record = load_block_record(bad)
+    assert record is not None, f"no ## Block Record:\n{text}"
+    assert (record.reason_code, record.owner_role) == ("invalid_state", "CODER")
+    assert f"- [B] {_BAD_TASK}" in _queue_path(root).read_text(encoding="utf-8")
+    assert prepared.read_text(encoding="utf-8").split() == [_GOOD_TASK], "only the readable task is prepared"
+    assert "chain blocked a task: true" in proc.stdout, _explain(proc)
+
+
+def test_prep_prepares_a_task_whose_status_is_the_shipped_template(tmp_path: pathlib.Path) -> None:
+    template = (_TEAM_DIR / "templates" / "task" / "task-status" / "status.md").read_text(encoding="utf-8")
+    assert "<!--" in template.split("## State", 1)[1].split("##", 1)[0], "the template's State carries its comment"
+    root = _sandbox(tmp_path)
+    status = _make_task(root, _GOOD_TASK, template.replace("<TASK-ID>", "{task_id}"))
+    _queue_path(root).write_text(f"- [ ] {_GOOD_TASK}\n", encoding="utf-8")
+    prepared = root / "prepared.log"
+
+    proc = _run(root, _chain_body().replace("{prepared}", str(prepared)))
+
+    assert proc.returncode == 0 and "WAKE_CONTINUED" in proc.stdout, _explain(proc)
+    # The stubbed worktree stage leaves the marker as it was, so both iterations prepare it.
+    assert set(prepared.read_text(encoding="utf-8").split()) == {_GOOD_TASK}, _explain(proc)
+    assert load_block_record(status) is None, status.read_text(encoding="utf-8")
+
+
 # Each prep block site, on a [B] task whose status.md lost its ## State
 # heading: (README edit, resolve_role_effort stub, the site's reason code).
 # The effort stub fails for the bad task alone, so the eligible task behind
@@ -306,6 +380,83 @@ def test_prep_block_site_writes_missing_state_heading_and_prepares_next_task(
     assert f"- [B] {_BAD_TASK}" in queue, f"marker must agree with ## State BLOCKED:\n{queue}"
     assert prepared.read_text(encoding="utf-8").split() == [_GOOD_TASK], _explain(proc)
     assert "chain blocked a task: true" in proc.stdout, _explain(proc)
+
+
+# ---------------------------------------------------------------------------
+# Prep: a README that cannot be read is blocked as that, not as a bad Role.
+# ---------------------------------------------------------------------------
+
+_UNREADABLE_README = {
+    "permission denied": ("chmod", None),
+    "reader fails": (None, "read_md_field() { return 1; }; read_md_fields() { return 1; }"),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(_UNREADABLE_README))
+def test_prep_names_a_readme_it_cannot_read(tmp_path: pathlib.Path, variant: str) -> None:
+    how, stub = _UNREADABLE_README[variant]
+    root = _sandbox(tmp_path)
+    bad = _make_task(root, _BAD_TASK, _BACKLOG_STATUS)
+    readme = bad.parent / "README.md"
+    _queue_path(root).write_text(f"- [ ] {_BAD_TASK}\n", encoding="utf-8")
+    prepared = root / "prepared.log"
+    body = _chain_body().replace("{prepared}", str(prepared))
+    if stub is not None:
+        body = body.replace("AGENT=coder;", f"{stub}\nAGENT=coder;", 1)
+    if how == "chmod":
+        readme.chmod(0o000)
+    try:
+        proc = _run(root, body)
+    finally:
+        readme.chmod(0o644)
+
+    assert proc.returncode == 0 and "WAKE_CONTINUED" in proc.stdout, _explain(proc)
+    text = bad.read_text(encoding="utf-8")
+    blockers = _section(text, "Blockers") or ""
+    assert _section(text, "State") == "BLOCKED", text
+    assert str(readme) in blockers and "could not be read" in blockers, blockers
+    assert "is missing or not a recognized role" not in blockers, blockers
+    record = load_block_record(bad)
+    assert record is not None and record.reason_code == "invalid_assignment", text
+    assert "readme_unreadable=exit_1" in record.evidence, record.evidence
+    assert f"- [B] {_BAD_TASK}" in _queue_path(root).read_text(encoding="utf-8")
+    assert not prepared.exists(), "an unreadable README is never prepared for dispatch"
+
+
+_ASSIGNMENT_FAULTS = {
+    "no role": (("## Role\nCODER\n", ""), "Role '<missing>'", "is missing or not a recognized role"),
+    "unknown role": (("## Role\nCODER", "## Role\nFOO"), "Role 'FOO'", "is missing or not a recognized role"),
+    "other queue's agent": (
+        ("## Role\nCODER", "## Role\nCODER\n\n## Assigned Agent\nWRITER"),
+        "Assigned Agent 'WRITER'",
+        "does not match the queue this task was dispatched from ('coder')",
+    ),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(_ASSIGNMENT_FAULTS))
+def test_prep_keeps_its_reasons_for_a_readable_readme_with_a_bad_assignment(
+    tmp_path: pathlib.Path, variant: str
+) -> None:
+    edit, names, reason = _ASSIGNMENT_FAULTS[variant]
+    root = _sandbox(tmp_path)
+    bad = _make_task(root, _BAD_TASK, _BACKLOG_STATUS)
+    _make_task(root, _GOOD_TASK, _BACKLOG_STATUS)
+    readme = bad.parent / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8").replace(*edit), encoding="utf-8")
+    _queue_path(root).write_text(f"- [ ] {_BAD_TASK}\n- [ ] {_GOOD_TASK}\n", encoding="utf-8")
+    prepared = root / "prepared.log"
+
+    proc = _run(root, _chain_body().replace("{prepared}", str(prepared)))
+
+    assert proc.returncode == 0 and "WAKE_CONTINUED" in proc.stdout, _explain(proc)
+    text = bad.read_text(encoding="utf-8")
+    blockers = _section(text, "Blockers") or ""
+    assert blockers.startswith("INVALID_TASK_ASSIGNMENT:") and names in blockers and reason in blockers, blockers
+    assert "could not be read" not in blockers, blockers
+    record = load_block_record(bad)
+    assert record is not None and "readme_unreadable" not in record.evidence, text
+    assert prepared.read_text(encoding="utf-8").split() == [_GOOD_TASK], "a valid README dispatches as before"
 
 
 # ---------------------------------------------------------------------------
@@ -406,11 +557,13 @@ def test_recheck_scans_survive_failing_queue_scan(tmp_path: pathlib.Path) -> Non
     root = _sandbox(tmp_path)
     _make_task(root, _GOOD_TASK, _BACKLOG_STATUS)
     _queue_path(root).write_text(f"- [W] {_GOOD_TASK}\n", encoding="utf-8")
-    # The queue scan alone fails; every other module call reaches the real one.
+    # The queue scans alone fail (the snapshot, then the separate scan each
+    # use falls back to); every other module call reaches the real one.
     body = textwrap.dedent("""\
         eval "_real_$(declare -f pp_run_ops)"
         pp_run_ops() {
-          if [[ "$1" == pgai_agent_kanban.ops && "$2" == scan_queue ]]; then
+          if [[ "$1 ${2:-}" == "pgai_agent_kanban.ops scan_queue" \\
+            || "$1 ${2:-}" == "pgai_agent_kanban.lib.queue_scan snapshot" ]]; then
             echo "scan_queue: cannot read a status.md" >&2
             return 1
           fi

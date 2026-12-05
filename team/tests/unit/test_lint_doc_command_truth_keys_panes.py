@@ -34,6 +34,14 @@ Tests cover:
       the marker is doing real work: without it, the identical example
       value produces a false CONFIG DEFAULT MISMATCH.
 
+  4d. **A bare prose key two files declare is not pinned by elimination**:
+      `` `key` defaults to `value` `` under no section resolves to a
+      registry section only when no second registry and no unregistered
+      config template (projects.cfg_example) also declares the name; the
+      real tree's HOW_TO.md projects.cfg ``enabled`` sentence is not read
+      as ``[codegraph] enabled``, while docs/OPERATIONS.md's two
+      ``[codegraph]`` rows still match.
+
   5. **An unknown dashboard pane is flagged**: a seeded document describing
      a pane the census does not declare for that window produces an
      UNKNOWN DASHBOARD PANE finding naming the document and the claimed
@@ -69,6 +77,8 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # Load lint_doc_command_truth.py as a module (same technique as the sibling
@@ -484,6 +494,120 @@ def test_ordinary_default_without_na_marker_would_mismatch(tmp_path, capsys) -> 
     assert (
         "CONFIG DEFAULT MISMATCH: [project] project_name" in out
     ), f"An ordinary (non-N/A) default should mismatch a differing example value.\nstdout: {out!r}"
+
+
+# ---------------------------------------------------------------------------
+# Test 4d: a bare key name in prose resolves by elimination only when one
+# file declares it. A name a second registry or an unregistered config
+# template (projects.cfg_example) also declares is ambiguous, so the prose
+# sentence is no checkable claim about either.
+# ---------------------------------------------------------------------------
+
+_BARE_KEY_PROSE_DOC = "# Settings\n\n`enabled` defaults to `true`.\n"
+
+
+def _bare_key_parity_findings(
+    tmp_path: Path, *, project_registry_body: str, template_body: str | None
+) -> tuple[list[str], list]:
+    """Key-parity findings and matched citations for one bare-key prose
+    sentence, against a kanban.cfg registry declaring ``[codegraph] enabled``
+    (default ``auto``), a project.cfg registry, and an optional unregistered
+    config template."""
+    kanban_registry = _write(
+        tmp_path / "fixture_bare_config_loader.sh",
+        "# Key Registry\n# ------------\n# [codegraph]\n#   enabled   OPTIONAL  auto\n\ntrue\n",
+    )
+    project_registry = _write(tmp_path / "fixture_bare_project_paths.sh", project_registry_body)
+    registry = {}
+    registry.update(_lint._parse_config_loader_registry(kanban_registry, "fixture_bare_config_loader.sh"))
+    registry.update(_lint._parse_config_loader_registry(project_registry, "fixture_bare_project_paths.sh"))
+    templates = []
+    if template_body is not None:
+        templates.append(_write(tmp_path / "projects.cfg_example", template_body))
+    doc = _write(tmp_path / "settings.md", _BARE_KEY_PROSE_DOC)
+    findings, _count, matched = _lint.run_key_parity_check(
+        [(doc, "settings.md")],
+        registry,
+        "python3 team/scripts/lint_doc_command_truth.py",
+        unregistered_keys=_lint._load_unregistered_config_keys(templates),
+    )
+    return findings, matched
+
+
+_EMPTY_PROJECT_REGISTRY = "# Key Registry\n# ------------\n\ntrue\n"
+
+
+@pytest.mark.parametrize(
+    ("project_registry_body", "template_body"),
+    [
+        pytest.param(
+            "# Key Registry\n# ------------\n# [project]\n#   enabled   OPTIONAL  true\n\ntrue\n",
+            None,
+            id="declared-by-two-registries",
+        ),
+        pytest.param(
+            _EMPTY_PROJECT_REGISTRY,
+            "# [project:my-app]\n# priority=1\n# enabled=true\n",
+            id="declared-by-a-registry-and-a-commented-template-line",
+        ),
+        pytest.param(
+            _EMPTY_PROJECT_REGISTRY,
+            "[project:my-app]\nenabled = true\n",
+            id="declared-by-a-registry-and-an-active-template-line",
+        ),
+    ],
+)
+def test_bare_prose_key_two_files_declare_is_not_pinned_by_elimination(
+    tmp_path: Path, project_registry_body: str, template_body: str | None
+) -> None:
+    findings, matched = _bare_key_parity_findings(
+        tmp_path, project_registry_body=project_registry_body, template_body=template_body
+    )
+
+    assert not any(f.startswith("CONFIG DEFAULT MISMATCH") for f in findings), "\n\n".join(findings)
+    assert not any(c.prose for c in matched), f"the ambiguous prose sentence must stay unresolved: {matched!r}"
+
+
+def test_bare_prose_key_one_registry_declares_still_resolves(tmp_path: Path) -> None:
+    """Contrast case: with no second file declaring the name, the bare key is
+    still pinned to its one registry section and its default compared."""
+    findings, _matched = _bare_key_parity_findings(
+        tmp_path,
+        project_registry_body=_EMPTY_PROJECT_REGISTRY,
+        template_body="# [project:my-app]\n# priority=1\n",
+    )
+
+    assert len(findings) == 1, "\n\n".join(findings)
+    assert findings[0].startswith("CONFIG DEFAULT MISMATCH: [codegraph] enabled")
+    assert "settings.md:3" in findings[0]
+
+
+def test_real_tree_projects_cfg_enabled_prose_is_not_read_as_codegraph_key(tmp_path: Path) -> None:
+    """HOW_TO.md's projects.cfg section says `enabled` defaults to `true`;
+    against the real registries and projects.cfg_example that sentence makes
+    no [codegraph] claim, and docs/OPERATIONS.md's [codegraph] rows still
+    match with their registry defaults."""
+    registry = {}
+    for rel in ("team/scripts/lib/config_loader.sh", "team/scripts/lib/project_paths.sh"):
+        registry.update(_lint._parse_config_loader_registry(_REPO_ROOT / rel, rel))
+    unregistered = _lint._load_unregistered_config_keys(
+        [_REPO_ROOT / rel for rel in _lint._UNREGISTERED_CONFIG_TEMPLATES]
+    )
+    docs = [(_REPO_ROOT / rel, rel) for rel in ("HOW_TO.md", "docs/OPERATIONS.md")]
+
+    findings, _count, matched = _lint.run_key_parity_check(
+        docs, registry, "python3 team/scripts/lint_doc_command_truth.py", unregistered_keys=unregistered
+    )
+
+    assert "enabled" in unregistered
+    # Only claims are in question here; a registered key these two documents do not mention yet is the
+    # lint's undocumented-key worklist direction, not a misread claim.
+    claims = [f for f in findings if not f.startswith("UNDOCUMENTED CONFIG KEY")]
+    assert not any("[codegraph]" in f for f in claims), "\n\n".join(claims)
+    codegraph = {(c.doc_display, c.key, c.claimed_default) for c in matched if c.section == "codegraph"}
+    assert ("docs/OPERATIONS.md", "enabled", "auto") in codegraph, codegraph
+    assert ("docs/OPERATIONS.md", "min_coverage_pct", "80") in codegraph, codegraph
+    assert not any(doc == "HOW_TO.md" for doc, _key, _val in codegraph), codegraph
 
 
 # ---------------------------------------------------------------------------

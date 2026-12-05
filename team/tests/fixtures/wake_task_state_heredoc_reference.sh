@@ -236,10 +236,19 @@ def replace_block(text, heading, new_body):
         raise SystemExit(f"Could not update ## {heading} block in status.md")
     return text_new
 
+def append_note(text, note):
+    pattern = rf'(^## Summary[ \t]*)((?:\n(?!##)[^\n]*)*?)(\n+##|\n*\Z)'
+    m = re.search(pattern, text, flags=re.M)
+    if m is None:
+        raise SystemExit("Could not update ## Summary block in status.md")
+    body = m.group(2).strip()
+    note_line = "[wake] " + " ".join(note.split())
+    return replace_block(text, "Summary", note_line if body.lower() in ("", "none") else body + "\n\n" + note_line)
+
 try:
     status_new = replace_block(status_text, "State", "BACKLOG")
     status_new = replace_block(status_new, "Blockers", "none")
-    status_new = replace_block(status_new, "Summary", new_summary)
+    status_new = append_note(status_new, new_summary)
 except SystemExit:
     raise
 
@@ -293,13 +302,22 @@ def replace_block(text, heading, new_body):
         return text
     return text_new
 
+def append_note(text, note):
+    pattern = rf'(^## Summary[ \t]*)((?:\n(?!##)[^\n]*)*?)(\n+##|\n*\Z)'
+    m = re.search(pattern, text, flags=re.M)
+    if m is None:
+        return text
+    body = m.group(2).strip()
+    note_line = "[wake] " + " ".join(note.split())
+    return replace_block(text, "Summary", note_line if body.lower() in ("", "none") else body + "\n\n" + note_line)
+
 try:
     status_new = replace_block(status_text, "State", "BACKLOG")
     status_new = replace_block(status_new, "Blockers", "none")
     status_new = replace_block(status_new, "Blocked By Agent", "none")
     status_new = replace_block(status_new, "Blocked Reason", "none")
     status_new = replace_block(status_new, "Needs Human", "no")
-    status_new = replace_block(status_new, "Summary", new_summary)
+    status_new = append_note(status_new, new_summary)
 except SystemExit:
     raise
 

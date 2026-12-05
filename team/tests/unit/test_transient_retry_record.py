@@ -38,6 +38,10 @@ Fixtures exercised:
   (E) Under LC_ALL=C the stored signature is cut to 80 characters, never
       mid-character, so ## Transient Retry and ## Blocked Reason stay valid
       UTF-8; an ASCII signature is still cut to exactly 80.
+  (G) The ceiling (transient_retry_limit) reads kanban.cfg [wake]
+      transient_retry_cap through the shared settings reader: a trailing
+      comment or CRLF ending is ignored, and a value that is not a whole
+      number reads as the default, 3.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -68,6 +72,7 @@ _WAKE_TASK_TRANSITION_LIB = pathlib.Path("scripts/lib/wake_task_transition.sh")
 _WAKE_LIFECYCLE_LIB = pathlib.Path("scripts/lib/wake_lifecycle.sh")
 _OVERWATCH_PROTOCOL_LIB = pathlib.Path("scripts/lib/overwatch_protocol.sh")
 _PROVIDER_SIGNATURES_LIB = pathlib.Path("scripts/lib/provider_signatures.sh")
+_WAKE_AGENT_BLOCK_SCAN_LIB = pathlib.Path("scripts/lib/wake_agent_block_scan.sh")
 
 # Real, checked-in team/scripts/ directory (holds error_contract.sh and
 # temp.sh — handle_working_after_exit now routes its BLOCKED transition
@@ -91,8 +96,8 @@ def _extract_functions_snippet(func_names: list[str]) -> str:
     """Return a bash snippet that extracts and loads the named top-level
     functions via awk brace-counting.
 
-    Searches wake_task_state.sh, wake_task_transition.sh, and
-    wake_lifecycle.sh (in that order). awk's
+    Searches wake_task_state.sh, wake_task_transition.sh,
+    wake_lifecycle.sh and wake_agent_block_scan.sh (in that order). awk's
     found/depth state is per-function and closes on the function's own
     closing brace, so scanning multiple files in one invocation is safe: a
     function fully defined in one file never leaks state across the file
@@ -120,7 +125,7 @@ def _extract_functions_snippet(func_names: list[str]) -> str:
                     }}
                 }}
             }}
-        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}')"
+        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}' '{_WAKE_AGENT_BLOCK_SCAN_LIB}')"
     """)
 
 
@@ -230,6 +235,7 @@ def _script_header(
         "_wake_transition_disarm",
         "_wake_transition_on_signal",
         "handle_working_after_exit",
+        "agent_block_provider_lines",
     ]
     if extra_functions:
         funcs += [f for f in extra_functions if f not in funcs]
@@ -361,7 +367,7 @@ def test_backlog_promotion_preserves_transient_retry_record(tmp_path: pathlib.Pa
         backlog_file=backlog_file,
     )
 
-    agent_log = _write_transient_log(tmp_path, "agent.log", "529 Overloaded")
+    agent_log = _write_transient_log(tmp_path, "agent.log", "API Error: 529 Overloaded")
 
     # First: a transient failure is classified, writing the durable record.
     classify_script = header + textwrap.dedent(f"""\
@@ -415,6 +421,43 @@ def test_backlog_promotion_preserves_transient_retry_record(tmp_path: pathlib.Pa
     assert (
         "[ ]" in backlog_text and "[B]" not in backlog_text
     ), f"Queue marker should flip from [B] to [ ]\n{backlog_text}"
+
+
+# ---------------------------------------------------------------------------
+# (G) The ceiling is read from kanban.cfg [wake] transient_retry_cap through
+#     the shared settings reader.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("transient_retry_cap = 5", "5"),
+        ("transient_retry_cap = 5 # note", "5"),
+        ("transient_retry_cap = 5\r", "5"),
+        ("transient_retry_cap = five", "3"),
+    ],
+)
+def test_retry_ceiling_reads_kanban_cfg_ignoring_a_trailing_comment(
+    tmp_path: pathlib.Path, line: str, expected: str
+) -> None:
+    """transient_retry_limit reads [wake] transient_retry_cap as the shared
+    settings reader does (a trailing comment and a CRLF ending ignored), from
+    a caller that sourced only overwatch_protocol.sh; a value that is not a
+    whole number reads as the default, 3."""
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+    (kanban_root / "kanban.cfg").write_text(f"[wake]\n{line}\n", encoding="utf-8")
+    script = textwrap.dedent(f"""\
+        set -euo pipefail
+        unset TRANSIENT_RETRY_CAP ZERO_PROGRESS_CAP
+        export KANBAN_ROOT="{kanban_root}"
+        source "{_REAL_REPO_TEAM_SCRIPTS_DIR}/lib/overwatch_protocol.sh"
+        transient_retry_limit
+    """)
+    result = _run(script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected, result.stdout
 
 
 # ---------------------------------------------------------------------------

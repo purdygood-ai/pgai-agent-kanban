@@ -117,6 +117,7 @@ from pgai_agent_kanban.lib.ledger_filename_contract import ledger_taken_dirs, le
 # The one markdown section reader, and the shared bug-file Status reader
 # built on it (first token of the value, lowercased; "open" when absent).
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
+from pgai_agent_kanban.env import resolve_kanban_root_or_default as _resolve_kanban_root  # noqa: E402
 from pgai_agent_kanban.lib.bug_filing import read_status as _read_bug_status  # noqa: E402
 
 _BUG_TAKEN_RE = ledger_taken_re("BUG")
@@ -218,27 +219,31 @@ def _extract_resolved_by(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def resolve_bugs_dir(bugs_dir: str = None) -> str:
-    """Resolve the bugs directory path using PGAI_PROJECT_ROOT with fallback.
+def resolve_bugs_dir(bugs_dir: str | None = None) -> str:
+    """Resolve the bugs directory path.
 
     Parameters
     ----------
     bugs_dir:
         Explicit bugs directory path. If provided, returned as-is.
-        If None, resolved from PGAI_PROJECT_ROOT or PGAI_AGENT_KANBAN_ROOT_PATH
-        (canonical) env var, falling back to ~/pgai_agent_kanban/bugs.
+        If None, ``<root>/bugs`` where the root is PGAI_PROJECT_ROOT, else
+        PGAI_AGENT_KANBAN_ROOT_PATH. There is no fixed fallback root.
 
     Returns
     -------
     str
-        Absolute path to the bugs directory.
+        Path to the bugs directory.
+
+    Raises
+    ------
+    RuntimeError
+        When no directory is given and neither variable is set, with the
+        shared ``pgai_agent_kanban.env`` fail-loud message; no path under
+        ``HOME`` is ever returned.
     """
     if bugs_dir:
         return bugs_dir
-    # Resolve canonical var first, new-path as default.
-    project_root = os.environ.get("PGAI_PROJECT_ROOT") or (
-        os.environ.get("PGAI_AGENT_KANBAN_ROOT_PATH") or str(Path.home() / "pgai_agent_kanban")
-    )
+    project_root = os.environ.get("PGAI_PROJECT_ROOT") or _resolve_kanban_root()
     return str(Path(project_root) / "bugs")
 
 

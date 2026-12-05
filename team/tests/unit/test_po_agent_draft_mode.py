@@ -657,7 +657,9 @@ def test_fresh_shell_without_env_var_env_bootstrap_fails_loud(
         extra_env={
             # Unset by passing an empty string — bash inherits it as empty,
             # env_bootstrap.sh treats empty as unset (idempotency guard: -n check).
+            # KANBAN_ROOT too: the prelude reads it when the first is unset.
             "PGAI_AGENT_KANBAN_ROOT_PATH": "",
+            "KANBAN_ROOT": "",
         },
     )
 

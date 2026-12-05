@@ -5,15 +5,21 @@ Behavioral unit tests for the pgai_agent_kanban.halt_after package.
 
 Covers:
   - halt_after/token.py  — parse_token: empty default, normalization, versioned
-                           rc:vX.Y.Z, invalid token → None
+                           rc:vX.Y.Z, invalid token → None; canonical_token
+                           accepts exactly what parse_token does, silently
   - halt_after/promote.py — promote: HALT created, HALT-AFTER removed,
                             audit entry appended; graceful behavior when
-                            HALT-AFTER or release-state.md is absent
+                            HALT-AFTER or release-state.md is absent; a HALT
+                            already in place leaves HALT-AFTER and appends
+                            nothing (promote_unless_halted)
   - halt_after/drain.py  — check_drain: versioned rc (drained/not drained),
                            bare rc with no active RC (an earlier defect — promote
                            immediately), role tokens when no pending tasks,
                            pm-in-flight blocks role drain, unsupported token
-                           raises ValueError
+                           raises ValueError; check_fleet_drain judges every
+                           project on its own state and writes nothing, and a
+                           root rc:vX.Y.Z waits for every project to release
+                           at or past the version with no RC open
 
 All tests use tmp_path; no live filesystem paths.
 """
@@ -24,11 +30,12 @@ from pathlib import Path
 
 import pytest
 
-from pgai_agent_kanban.halt_after.token import parse_token
+from pgai_agent_kanban.halt_after.token import canonical_token, parse_token
 from pgai_agent_kanban.halt_after.promote import (
     _build_audit_entry,
     _event_drained_note,
     promote,
+    promote_unless_halted,
 )
 from pgai_agent_kanban.halt_after.drain import (
     _has_in_flight_pm,
@@ -36,7 +43,9 @@ from pgai_agent_kanban.halt_after.drain import (
     _has_working_role,
     _parse_status_md,
     check_drain,
+    check_fleet_drain,
 )
+from pgai_agent_kanban.halt_after.rc_gate import RcGateOutcome, evaluate as rc_gate_evaluate
 
 # ---------------------------------------------------------------------------
 # halt_after/token — parse_token
@@ -81,6 +90,18 @@ def test_parse_token_handles_versioned_rc_with_uppercase_rc_prefix() -> None:
 def test_parse_token_returns_none_for_unrecognized_content(content: str) -> None:
     """parse_token returns None for tokens not in the supported set."""
     assert parse_token(content) is None
+
+
+@pytest.mark.parametrize("content", ["", "RC\n", "  coder  ", "rc:v0.40.0", "RC:v1.2.3", "deploy", "coder2", "rcc"])
+def test_canonical_token_accepts_what_parse_token_accepts_without_a_warning(
+    content: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """canonical_token is parse_token's token set with no log line -- the check a
+    writer runs before arming, where 'treating as absent' would be false."""
+    expected = parse_token(content)
+    caplog.clear()
+    assert canonical_token(content) == expected
+    assert caplog.records == []
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +203,34 @@ def test_promote_halt_event_entry_includes_event_token(tmp_path: Path) -> None:
     promote(tmp_path, "coder")
     content = (tmp_path / "release-state.md").read_text(encoding="utf-8")
     assert "coder" in content
+
+
+@pytest.mark.parametrize("existing_halt", ["", "# HALT created by CM at 2026-11-14T00:00:00+00:00: trigger 5\n"])
+def test_promote_onto_an_existing_halt_keeps_halt_after_and_appends_nothing(
+    tmp_path: Path, existing_halt: str
+) -> None:
+    """A HALT already in place is left byte for byte, HALT-AFTER stays armed,
+    and no audit entry is written; the call reports that it did not promote."""
+    (tmp_path / "HALT").write_text(existing_halt, encoding="utf-8")
+    (tmp_path / "HALT-AFTER").write_text("pm\n", encoding="utf-8")
+    (tmp_path / "release-state.md").write_text("# Release State\n", encoding="utf-8")
+
+    assert promote_unless_halted(tmp_path, "pm") is False
+
+    assert (tmp_path / "HALT").read_text(encoding="utf-8") == existing_halt
+    assert (tmp_path / "HALT-AFTER").read_text(encoding="utf-8") == "pm\n"
+    assert (tmp_path / "release-state.md").read_text(encoding="utf-8") == "# Release State\n"
+
+
+def test_promote_unless_halted_reports_a_promotion_it_made(tmp_path: Path) -> None:
+    (tmp_path / "HALT-AFTER").write_text("pm\n", encoding="utf-8")
+    (tmp_path / "release-state.md").write_text("# Release State\n", encoding="utf-8")
+
+    assert promote_unless_halted(tmp_path, "pm") is True
+
+    assert (tmp_path / "HALT").exists()
+    assert not (tmp_path / "HALT-AFTER").exists()
+    assert (tmp_path / "release-state.md").read_text(encoding="utf-8").count("## HALT Event") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -391,3 +440,140 @@ def test_check_drain_raises_value_error_for_unsupported_token(
     root = _make_project_root_with_release_state(tmp_path)
     with pytest.raises(ValueError, match="unsupported event token"):
         check_drain("deploy", root)
+
+
+# ---------------------------------------------------------------------------
+# halt_after/drain — check_fleet_drain
+# ---------------------------------------------------------------------------
+
+
+def _fleet_project(tmp_path: Path, name: str, active_rc: str, last_released: str = "none") -> Path:
+    root = tmp_path / "projects" / name
+    root.mkdir(parents=True)
+    lines = ["# Release State\n\n## Active RC\n", f"{active_rc}\n"]
+    if last_released != "none":
+        lines.append(f"\n## Last Released\n{last_released}\n")
+    (root / "release-state.md").write_text("".join(lines), encoding="utf-8")
+    (root / "tasks").mkdir()
+    return root
+
+
+@pytest.mark.parametrize(
+    "token, beta_rc, beta_task, expected",
+    [
+        ("rc", "none", None, True),
+        ("rc", "v0.9.0", None, False),
+        ("coder", "none", ("CODER-001", "WORKING", "CODER"), False),
+        ("coder", "none", ("CODER-001", "DONE", "CODER"), True),
+        ("coder", "none", ("PM-001", "BACKLOG", "PM"), False),
+        # A role drain does not look at RCs; the gate does.
+        ("writer", "v0.9.0", None, True),
+    ],
+)
+def test_check_fleet_drain_judges_each_project_on_its_own_state(
+    tmp_path: Path, token: str, beta_rc: str, beta_task: tuple[str, str, str] | None, expected: bool
+) -> None:
+    alpha = _fleet_project(tmp_path, "alpha", "none", last_released="v3.0.0")
+    beta = _fleet_project(tmp_path, "beta", beta_rc)
+    if beta_task is not None:
+        _write_task_status(beta / "tasks", *beta_task)
+    (tmp_path / "HALT-AFTER").write_text(f"{token}\n", encoding="utf-8")
+
+    assert check_fleet_drain(token, [alpha, beta]) is expected
+    assert (tmp_path / "HALT-AFTER").read_text(encoding="utf-8") == f"{token}\n", "nothing is captured"
+    assert not (alpha / "HALT-AFTER").exists() and not (beta / "HALT-AFTER").exists()
+
+
+@pytest.mark.parametrize(
+    "token, beta_rc, beta_last, expected",
+    [
+        # beta has released nothing yet, so it waits for the version.
+        ("rc:v1.0.0", "none", "none", False),
+        # beta's line is below the version.
+        ("rc:v1.0.0", "none", "v0.9.0", False),
+        # Both at or past the version with no RC open.
+        ("rc:v1.0.0", "none", "v1.0.0", True),
+        ("rc:v1.0.0", "none", "v1.2.0", True),
+        # Past the version, but a candidate is open in beta.
+        ("rc:v1.0.0", "rc/v1.3.0", "v1.2.0", False),
+        # Compared as semver, not text: v0.9.7 is below v0.10.0.
+        ("rc:v0.10.0", "none", "v0.9.7", False),
+    ],
+)
+def test_check_fleet_drain_versioned_token_applies_the_project_rule_in_every_project(
+    tmp_path: Path, token: str, beta_rc: str, beta_last: str, expected: bool
+) -> None:
+    alpha = _fleet_project(tmp_path, "alpha", "none", last_released="v3.0.0")
+    beta = _fleet_project(tmp_path, "beta", beta_rc, last_released=beta_last)
+    (tmp_path / "HALT-AFTER").write_text(f"{token}\n", encoding="utf-8")
+
+    assert check_fleet_drain(token, [alpha, beta]) is expected
+    assert (tmp_path / "HALT-AFTER").read_text(encoding="utf-8") == f"{token}\n", "nothing is captured"
+
+
+def test_check_fleet_drain_versioned_token_logs_each_waiting_project_and_its_version(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A root rc:v9.9.9 no project has reached is not drained, and every project
+    that has not reached it is named with the version it waits for."""
+    alpha = _fleet_project(tmp_path, "alpha", "none")
+    beta = _fleet_project(tmp_path, "beta", "none", last_released="v3.0.0")
+
+    with caplog.at_level("INFO", logger="pgai_agent_kanban.halt_after.drain"):
+        assert check_fleet_drain("rc:v9.9.9", [alpha, beta]) is False
+
+    waiting = [r.getMessage() for r in caplog.records if "waits for" in r.getMessage()]
+    assert any("alpha" in line and "v9.9.9" in line for line in waiting), waiting
+    assert any("beta" in line and "v9.9.9" in line for line in waiting), waiting
+
+
+def _fleet_root_cfg(tmp_path: Path, names: tuple[str, ...]) -> None:
+    sections = [f"[project:{name}]\npriority={index}\n" for index, name in enumerate(names, start=1)]
+    (tmp_path / "projects.cfg").write_text("\n".join(sections), encoding="utf-8")
+
+
+def test_root_versioned_sentinel_for_a_project_that_released_nothing_is_not_promoted(tmp_path: Path) -> None:
+    alpha = _fleet_project(tmp_path, "alpha", "none")
+    _fleet_root_cfg(tmp_path, ("alpha",))
+    (tmp_path / "HALT-AFTER").write_text("rc:v9.9.9\n", encoding="utf-8")
+
+    assert rc_gate_evaluate(tmp_path, alpha, "rc:v9.9.9").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (tmp_path / "HALT").exists()
+    assert (tmp_path / "HALT-AFTER").read_text(encoding="utf-8") == "rc:v9.9.9\n"
+
+
+def test_root_versioned_sentinel_promotes_once_every_project_reaches_the_version(tmp_path: Path) -> None:
+    alpha = _fleet_project(tmp_path, "alpha", "none", last_released="v1.0.0")
+    beta = _fleet_project(tmp_path, "beta", "none", last_released="v0.9.0")
+    _fleet_root_cfg(tmp_path, ("alpha", "beta"))
+    (tmp_path / "HALT-AFTER").write_text("rc:v1.0.0\n", encoding="utf-8")
+
+    assert rc_gate_evaluate(tmp_path, alpha, "rc:v1.0.0").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (tmp_path / "HALT").exists()
+
+    (beta / "release-state.md").write_text(
+        "# Release State\n\n## Active RC\nnone\n\n## Last Released\nv1.0.0\n", encoding="utf-8"
+    )
+    assert rc_gate_evaluate(tmp_path, alpha, "rc:v1.0.0").outcome is RcGateOutcome.PROMOTED
+    assert not (tmp_path / "HALT-AFTER").exists()
+    # The reason the HALT states is now true of every project.
+    assert "rc (until v1.0.0 shipped)" in (tmp_path / "HALT").read_text(encoding="utf-8")
+
+
+def test_root_bare_rc_sentinel_promotes_when_no_project_has_an_rc_open(tmp_path: Path) -> None:
+    alpha = _fleet_project(tmp_path, "alpha", "none")
+    _fleet_project(tmp_path, "beta", "none", last_released="v3.0.0")
+    _fleet_root_cfg(tmp_path, ("alpha", "beta"))
+    (tmp_path / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+
+    assert rc_gate_evaluate(tmp_path, alpha, "rc").outcome is RcGateOutcome.PROMOTED
+    assert (tmp_path / "HALT").is_file()
+
+
+def test_check_fleet_drain_with_no_project_is_not_drained() -> None:
+    assert check_fleet_drain("rc", []) is False
+
+
+def test_check_fleet_drain_raises_value_error_for_unsupported_token(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unsupported event token"):
+        check_fleet_drain("deploy", [_fleet_project(tmp_path, "alpha", "none")])

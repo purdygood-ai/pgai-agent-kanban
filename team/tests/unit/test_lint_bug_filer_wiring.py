@@ -9,8 +9,9 @@ site there and in run-unit-tests.sh's matching hook).
 THE TWO ACCEPTANCE-CRITERIA CASES THIS GUARDS
 ------------------------------------------------
 1. A runner seeded with a real hygiene-lint finding still exits 0, and the
-   finding is turned into exactly one filed bug in the resolved project's
-   bugs/ directory.
+   finding is turned into exactly one filed bug of its class in the
+   resolved project's bugs/ directory -- whatever unrelated findings the
+   copied real files carry, which file bugs of their own classes.
 2. A filer made to fail deliberately still leaves the runner's exit code
    unchanged -- the wiring must never turn a filer-internal failure into a
    test-suite failure.
@@ -59,6 +60,8 @@ import pathlib
 import shutil
 import subprocess
 
+import pytest
+
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _SCRIPTS_DIR = _TEAM_DIR / "scripts"
 _RUNNER_NAME = "run-integration-tests.sh"
@@ -78,6 +81,7 @@ _STUB_PY_SCRIPTS = [
     "lint_engine_size_dupe.py",
     "lint_env_bootstrap.py",
     "lint_help_presence.py",
+    "lint_temp_names.py",
     "lint_dashboard_network_git_gate.py",
     "lint_rc_empty_commits.py",
     "lint_dual_channel_pair.py",
@@ -92,6 +96,11 @@ _STUB_SH_SCRIPTS = ["lint_governance_byte_budgets.sh"]
 _SEEDED_VIOLATION_FILE = "_wiring_test_seed.py"
 _SEEDED_VIOLATION_CONTENT = "# See BUG-0001 for background on this fixture.\n"
 
+# An operator-literal finding of a class other than the seeded one, written
+# into a copied real file so the seeded case proves its count ignores it.
+_UNRELATED_FINDING_FILE = pathlib.Path("team") / "scripts" / "lib" / "project_paths.sh"
+_UNRELATED_FINDING_LINE = "# e.g. /home/u/pgai_agent_kanban/projects/demo/project.cfg\n"
+
 
 def _write_stub_py(path: pathlib.Path) -> None:
     path.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
@@ -103,7 +112,9 @@ def _write_stub_sh(path: pathlib.Path) -> None:
     path.chmod(0o755)
 
 
-def _build_fixture_repo(tmp_path: pathlib.Path, *, seed_hygiene_violation: bool) -> pathlib.Path:
+def _build_fixture_repo(
+    tmp_path: pathlib.Path, *, seed_hygiene_violation: bool, seed_unrelated_finding: bool = False
+) -> pathlib.Path:
     """Build a throwaway REPO_ROOT-shaped tree under *tmp_path* and return
     it. Layout:
         <fixture_root>/team/scripts/run-integration-tests.sh  (real, copied)
@@ -113,6 +124,10 @@ def _build_fixture_repo(tmp_path: pathlib.Path, *, seed_hygiene_violation: bool)
         <fixture_root>/team/pgai_agent_kanban/                  (real, copied)
         <fixture_root>/team/pm-agent/                           (real, copied)
         <fixture_root>/team/tests/integration/                  (one synthetic passing test)
+
+    With *seed_unrelated_finding*, the copy of scripts/lib/project_paths.sh
+    also carries an operator-literal line, standing in for any hygiene
+    finding the real tree's files happen to carry.
 
     The tree is committed as a throwaway git repository: the runner
     self-locates its dev tree to this fixture root, and the bug filer files
@@ -138,6 +153,9 @@ def _build_fixture_repo(tmp_path: pathlib.Path, *, seed_hygiene_violation: bool)
         (fixture_root / "team" / "pgai_agent_kanban" / _SEEDED_VIOLATION_FILE).write_text(
             _SEEDED_VIOLATION_CONTENT, encoding="utf-8"
         )
+    if seed_unrelated_finding:
+        with (fixture_root / _UNRELATED_FINDING_FILE).open("a", encoding="utf-8") as handle:
+            handle.write(_UNRELATED_FINDING_LINE)
 
     integration_dir = fixture_root / "team" / "tests" / "integration"
     integration_dir.mkdir(parents=True)
@@ -168,6 +186,9 @@ def _run_runner_script(
         cfg.write_text("[testing]\nworkers = 1\n", encoding="utf-8")
     env = dict(os.environ)
     env.pop("PYTEST_ADDOPTS", None)
+    # The fixture's own package must be the one its pp_run_ops calls import:
+    # an inherited PYTHONPATH naming this checkout's team/ would win over it.
+    env.pop("PYTHONPATH", None)
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(temp_dir)
     script = fixture_root / "team" / "scripts" / _RUNNER_NAME
@@ -182,14 +203,18 @@ def _run_runner_script(
 
 # ---------------------------------------------------------------------------
 # Case 1: a runner seeded with a real hygiene finding still exits 0, and the
-# finding is turned into exactly one filed bug.
+# finding is turned into exactly one filed bug of its class, with or without
+# an unrelated finding elsewhere in the copied tree.
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("seed_unrelated_finding", [False, True], ids=["clean-copy", "unrelated-finding-in-copy"])
 def test_runner_exits_zero_and_files_one_bug_when_seeded_with_a_hygiene_finding(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seed_unrelated_finding: bool
 ) -> None:
-    fixture_root = _build_fixture_repo(tmp_path, seed_hygiene_violation=True)
+    fixture_root = _build_fixture_repo(
+        tmp_path, seed_hygiene_violation=True, seed_unrelated_finding=seed_unrelated_finding
+    )
     kanban_root = tmp_path / "kanban_root"
     kanban_root.mkdir()
     temp_dir = tmp_path / "temp"
@@ -212,13 +237,21 @@ def test_runner_exits_zero_and_files_one_bug_when_seeded_with_a_hygiene_finding(
 
     bugs_dir = kanban_root / "projects" / "pgai-agent-kanban" / "bugs"
     filed_bugs = sorted(bugs_dir.glob("BUG-*.md")) if bugs_dir.is_dir() else []
-    assert len(filed_bugs) == 1, (
-        f"exactly one aggregated bug should be filed for the single seeded "
-        f"class; found {[p.name for p in filed_bugs]}"
+    # Bugs of other classes come from whatever the copied real files carry;
+    # only the seeded class's count is this case's to assert.
+    provenance_bugs = [
+        p for p in filed_bugs if "## Hygiene Lint Class\nprovenance" in p.read_text(encoding="utf-8")
+    ]
+    assert len(provenance_bugs) == 1, (
+        f"exactly one aggregated bug should be filed for the seeded provenance "
+        f"class; found {[p.name for p in provenance_bugs]} among {[p.name for p in filed_bugs]}"
     )
-    content = filed_bugs[0].read_text(encoding="utf-8")
-    assert "## Hygiene Lint Class\nprovenance" in content
-    assert _SEEDED_VIOLATION_FILE in content
+    assert _SEEDED_VIOLATION_FILE in provenance_bugs[0].read_text(encoding="utf-8")
+    if seed_unrelated_finding:
+        assert any("## Hygiene Lint Class\noperator-literal" in p.read_text(encoding="utf-8") for p in filed_bugs), (
+            f"the unrelated operator-literal line must itself be filed, or this case proves nothing; "
+            f"found {[p.name for p in filed_bugs]}"
+        )
 
 
 # ---------------------------------------------------------------------------

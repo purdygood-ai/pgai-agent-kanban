@@ -7,6 +7,10 @@
 #
 #   overwatch_registered_projects     — the registered project names, read by
 #                                       projects_cfg_list (lib/projects.sh)
+#   overwatch_kanban_root_into <var> <check>
+#                                     — set <var> to KANBAN_ROOT, else
+#                                       PGAI_AGENT_KANBAN_ROOT_PATH, refusing
+#                                       when neither is set
 #   overwatch_resolve_check_project <check>
 #                                     — set KANBAN_ROOT and OVERWATCH_PROJECT
 #                                       for a check, refusing an ambiguous or
@@ -32,9 +36,9 @@
 # lib/projects.sh sets a readonly palette and cannot be sourced twice.
 #
 # The readers take the kanban root from KANBAN_ROOT (falling back to
-# PGAI_AGENT_KANBAN_ROOT_PATH, then $HOME/pgai_agent_kanban, for the
-# registry), which overwatch_resolve_check_project sets before a check calls
-# them.
+# PGAI_AGENT_KANBAN_ROOT_PATH for the registry), which
+# overwatch_resolve_check_project sets before a check calls them. With
+# neither set there is no default path: the refusal names both variables.
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
@@ -80,6 +84,23 @@ overwatch_registered_projects() {
     _overwatch_config_source projects.sh projects_cfg_list || return 0
     projects_cfg_list 2>/dev/null || true
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# overwatch_kanban_root_into <var> [check-name]
+# Set <var> to the kanban root the caller resolved: KANBAN_ROOT, else
+# PGAI_AGENT_KANBAN_ROOT_PATH, through projects_kanban_root_into
+# (lib/projects.sh). With neither set there is no fallback path: the
+# dual-channel error projects.kanban_root_unset, prefixed with <check-name>,
+# is printed on stderr and it returns 1, setting nothing. Returns 1 too when
+# lib/projects.sh cannot be loaded.
+#
+# Example:
+#   overwatch_kanban_root_into KANBAN_ROOT check-empty-files || return 1
+# ---------------------------------------------------------------------------
+overwatch_kanban_root_into() {
+    _overwatch_config_source projects.sh projects_kanban_root_into || return 1
+    projects_kanban_root_into "$1" "${2:-overwatch-check}"
 }
 
 # ---------------------------------------------------------------------------
@@ -134,8 +155,9 @@ overwatch_dev_tree() {
 # overwatch_resolve_check_project <check-name>
 #
 # The environment every OVERWATCH check resolves before it reads anything:
-#   KANBAN_ROOT       — kept when set, else PGAI_AGENT_KANBAN_ROOT_PATH, else
-#                       $HOME/pgai_agent_kanban; it must be a directory.
+#   KANBAN_ROOT       — kept when set, else PGAI_AGENT_KANBAN_ROOT_PATH; with
+#                       neither set it refuses (overwatch_kanban_root_into).
+#                       It must be a directory.
 #   OVERWATCH_PROJECT — kept when set, else the one project projects.cfg
 #                       registers. Several registered projects is a refusal,
 #                       never a silent pick of the first: only a
@@ -149,7 +171,7 @@ overwatch_dev_tree() {
 overwatch_resolve_check_project() {
     local check="${1:-overwatch-check}"
     if [[ -z "${KANBAN_ROOT:-}" ]]; then
-        KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+        overwatch_kanban_root_into KANBAN_ROOT "${check}" || return 1
     fi
     if [[ ! -d "${KANBAN_ROOT}" ]]; then
         echo "${check}: KANBAN_ROOT does not exist: ${KANBAN_ROOT}" >&2
@@ -218,8 +240,9 @@ _overwatch_prior_filings() {
 #   0 -- filed: the deposited bug's path
 #   2 -- refused as the same defect as a live bug: that bug's path (its ID
 #        when the file is not found); nothing was written
-#   1 -- not filed (missing argument, staging failed, intake refused the
-#        name or failed); intake's message is on stderr, nothing on stdout
+#   1 -- not filed (missing argument, no kanban root set, staging failed,
+#        intake refused the name or failed); the reason is on stderr, nothing
+#        on stdout
 #
 # Example:
 #   bug_path="$(printf '## Status\nopen\n' \
@@ -232,7 +255,8 @@ overwatch_deposit_bug() {
         echo "${check}: overwatch_deposit_bug: a project and a slug are required, e.g. overwatch_deposit_bug ${check} pgai-agent-kanban empty-files-detected 'Empty files detected'" >&2
         return 1
     fi
-    local root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}}"
+    local root
+    overwatch_kanban_root_into root "${check}" || return 1
     local bugs_dir="${root}/projects/${project}/bugs"
     local lib_dir intake
     lib_dir="${_OVERWATCH_CONFIG_LIB_DIR}"

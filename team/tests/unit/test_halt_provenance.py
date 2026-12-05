@@ -23,11 +23,17 @@ operator HALT:
      <kanban root>/scripts/<script>, never the repository's team/ path; a
      root containing a space is printed shell-quoted, so bash reads the
      command as the intended words.
-  7. cm_halt --inbox (the integrity-invariant stops) writes the same
-     HALT body and HALT Event as cm_halt without it, then one operator
-     inbox entry carrying the HALT's error key, reason and remedy; a
+  7. Every cm_halt writes its HALT body and HALT Event, then one operator
+     inbox entry carrying the HALT's error key, reason and remedy, whether
+     or not it passes --inbox; a re-run that meets the same stop leaves
+     that one entry; --no-inbox writes the same HALT and no entry; a
      failed inbox write is narrated and changes neither the exit status
-     nor the HALT body. A HALT without --inbox writes no entry.
+     nor the HALT body.
+  8. An operator halt over a HALT the chain wrote (a CM trigger, a HALT-AFTER
+     promotion, an OVERWATCH repair) appends the operator mark, says the
+     operator's stop was recorded, and from then on the HALT reads as the
+     operator's -- and the repair-marker state reads ``other`` on both
+     sides, so no sweep removes it; halting again changes nothing.
 
 Every kanban root is a throwaway directory under tmp_path.
 """
@@ -48,6 +54,9 @@ from pgai_agent_kanban.dashboard.halt_state import compute_halt_state, halt_flag
 from pgai_agent_kanban.halt_after.promote import promote
 from pgai_agent_kanban.lib.sentinel_provenance import log_path, record_sentinel_write
 from pgai_agent_kanban.ops import verdict
+from pgai_agent_kanban.ops import write as ops_write
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.overwatch import halt_first as hf
 from pgai_agent_kanban.overwatch import halt_provenance as hp
 from pgai_agent_kanban.overwatch.resolution_stage import classify_halt_file
 from tests.unit.shell_harness import run_bash
@@ -102,10 +111,10 @@ def _assert_installed_resume(body: str, root: pathlib.Path, script: str, *args: 
     assert "team/" not in resume[len(f"# Resume: {root}") :], resume
 
 
-def _cm_halt(tmp_path: pathlib.Path, root: pathlib.Path, key: str, *, posture: bool = True, inbox: bool = False):
+def _cm_halt(tmp_path: pathlib.Path, root: pathlib.Path, key: str, *, posture: bool = True, flag: str = ""):
     libs = _CM_LIBS + ((_POSTURE_LIB,) if posture else ())
     sources = "\n".join(f"source {lib}" for lib in libs)
-    flag = " --inbox" if inbox else ""
+    flag = f" {flag}" if flag else ""
     script = textwrap.dedent(f"""\
         set -uo pipefail
         {sources}
@@ -549,7 +558,7 @@ def test_a_project_name_is_quoted_too(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 7. cm_halt --inbox: the same HALT, then one operator inbox entry
+# 7. cm_halt: the same HALT, then one operator inbox entry
 # ---------------------------------------------------------------------------
 
 
@@ -561,15 +570,16 @@ def _body_after_timestamp(root: pathlib.Path) -> str:
     return "\n".join(_halt(root).read_text(encoding="utf-8").splitlines()[1:])
 
 
-def test_cm_halt_inbox_writes_the_same_halt_and_one_entry_with_its_triple(tmp_path):
-    key = "cm-release.trigger-11.fidelity-gate-divergence"
-    plain_root = _root(tmp_path / "plain")
-    assert _cm_halt(tmp_path, plain_root, key).returncode == 1
+@pytest.mark.parametrize("flag", ["", "--inbox"])
+def test_cm_halt_writes_the_same_halt_and_one_entry_with_its_triple(tmp_path, flag):
+    key = "cm-release.trigger-8.last-3-rcs-non-functional"
+    quiet_root = _root(tmp_path / "quiet")
+    assert _cm_halt(tmp_path, quiet_root, key, flag="--no-inbox").returncode == 1
     root = _root(tmp_path / "inbox")
-    result = _cm_halt(tmp_path, root, key, inbox=True)
+    result = _cm_halt(tmp_path, root, key, flag=flag)
     assert result.returncode == 1, result.stderr
 
-    assert _body_after_timestamp(root) == _body_after_timestamp(plain_root)
+    assert _body_after_timestamp(root) == _body_after_timestamp(quiet_root)
     assert hp.classify_halt(_halt(root)).origin == hp.ORIGIN_CHAIN
     state = (root / "projects" / _PROJECT / "release-state.md").read_text(encoding="utf-8")
     assert state.count("## HALT Event") == 1 and f"error:   {key}" in state, state
@@ -582,19 +592,105 @@ def test_cm_halt_inbox_writes_the_same_halt_and_one_entry_with_its_triple(tmp_pa
     assert "Remedy: git -C /srv/repo status" in entry, entry
     assert f"{root}/scripts/unhalt.sh --project {_PROJECT}" in entry, entry
     assert "Operator inbox: INBOX-0001 records this stop" in result.stderr, result.stderr
-    assert not _inbox(plain_root).exists(), "a HALT without --inbox writes no inbox entry"
+    assert not _inbox(quiet_root).exists(), "a HALT with --no-inbox writes no inbox entry"
+
+
+def test_cm_halt_rerun_on_the_same_stop_keeps_one_open_entry(tmp_path):
+    key = "cm-release.trigger-9.placeholder-survived"
+    root = _root(tmp_path)
+    assert _cm_halt(tmp_path, root, key).returncode == 1
+    result = _cm_halt(tmp_path, root, key)
+    assert result.returncode == 1, result.stderr
+
+    text = _inbox(root).read_text(encoding="utf-8")
+    assert text.count("### INBOX-") == 1, text
+    assert "Operator inbox: INBOX-0001 records this stop" in result.stderr, result.stderr
 
 
 def test_cm_halt_inbox_failure_is_narrated_and_keeps_exit_and_halt(tmp_path):
     key = "cm-release.trigger-10.pollution-guard-strict"
-    plain_root = _root(tmp_path / "plain")
-    assert _cm_halt(tmp_path, plain_root, key).returncode == 1
+    quiet_root = _root(tmp_path / "quiet")
+    assert _cm_halt(tmp_path, quiet_root, key, flag="--no-inbox").returncode == 1
     root = _root(tmp_path / "broken")
     _inbox(root).mkdir()
-    result = _cm_halt(tmp_path, root, key, inbox=True)
+    result = _cm_halt(tmp_path, root, key)
 
     assert result.returncode == 1, result.stderr
-    assert _body_after_timestamp(root) == _body_after_timestamp(plain_root)
+    assert _body_after_timestamp(root) == _body_after_timestamp(quiet_root)
     assert f"WARNING: the operator inbox entry for this stop ({key}) could not be written" in result.stderr
     assert "inbox.read_failed" in result.stderr, result.stderr
     assert "HALT: scripts/cm/release.sh stopped." in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# 8. An operator halt over a chain HALT makes it the operator's
+# ---------------------------------------------------------------------------
+
+
+def _write_chain_halt(tmp_path: pathlib.Path, root: pathlib.Path, writer: str) -> None:
+    """Put the HALT *writer* writes in place, through that writer itself."""
+    if writer == hp.WRITER_CM_RELEASE:
+        assert _cm_halt(tmp_path, root, "cm-release.trigger-5.squash-conflict").returncode == 1
+    elif writer == hp.WRITER_HALT_AFTER_PROMOTION:
+        project = root / "projects" / _PROJECT
+        (project / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+        promote(project, "rc")
+    else:
+        script = f'source scripts/lib/overwatch_protocol.sh\noverwatch_write_repair_halt "{_halt(root)}" fix_fn\n'
+        assert run_bash(tmp_path, script, extra_env=_env(root), timeout=60).returncode == 0
+    assert hp.classify_halt(_halt(root)).is_chain
+
+
+@pytest.mark.parametrize("writer", [hp.WRITER_CM_RELEASE, hp.WRITER_HALT_AFTER_PROMOTION, hp.WRITER_OVERWATCH_REPAIR])
+def test_halt_sh_over_a_chain_halt_records_the_operators_stop(tmp_path, writer):
+    root = _root(tmp_path)
+    _write_chain_halt(tmp_path, root, writer)
+    chain_body = _halt(root).read_text(encoding="utf-8")
+
+    result = _operator_script(tmp_path, root, "halt.sh", "--project", _PROJECT)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "already halted by the chain" in result.stdout and "stop is recorded" in result.stdout, result.stdout
+    assert "no change made" not in result.stdout
+    body = _halt(root).read_text(encoding="utf-8")
+    assert body.startswith(chain_body.rstrip("\n")), body
+    assert body.splitlines()[-1].startswith("# halt-operator: held by the operator since "), body
+    found = hp.classify_halt(_halt(root))
+    assert (found.origin, found.writer, found.source) == (hp.ORIGIN_OPERATOR, writer, "operator-mark"), found
+    assert "op=halt" in log_path(root).read_text(encoding="utf-8")
+    assert classify_halt_file(str(_halt(root))) == "operator"
+
+    state = run_bash(
+        tmp_path, f'source scripts/lib/overwatch_protocol.sh\noverwatch_repair_halt_state "{_halt(root)}"\n'
+    )
+    assert state.stdout.strip() == "other", state.stdout
+    assert hf.repair_halt_state(_halt(root)) == "other"
+
+    again = _operator_script(tmp_path, root, "halt.sh", "--project", _PROJECT)
+    assert again.returncode == 0 and "no change made" in again.stdout, again.stdout
+    assert _halt(root).read_text(encoding="utf-8") == body
+
+
+def test_ops_halt_reports_each_outcome(tmp_path):
+    root = _root(tmp_path)
+    ctx = OpsContext(kanban_root=root)
+    assert ops_write.halt(ctx, _PROJECT) == ops_write.HALT_CREATED
+    assert ops_write.halt(ctx, _PROJECT) == ops_write.HALT_UNCHANGED
+    _halt(root).write_text("# halt-writer: cm-release\n# halt-reason: x", encoding="utf-8")
+    assert ops_write.halt(ctx, _PROJECT) == ops_write.HALT_RECORDED
+    assert _halt(root).read_text(encoding="utf-8").splitlines()[2].startswith("# halt-operator:")
+    assert ops_write.halt(ctx, _PROJECT) == ops_write.HALT_UNCHANGED
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["# halt-operator: held by the operator", "#HALT-Operator :x", "  #  halt-operator:   since today\r"],
+)
+def test_the_operator_mark_is_read_liberally(tmp_path, line):
+    root = _root(tmp_path)
+    _halt(root).write_text(f"# halt-writer: cm-release\n# halt-reason: x\n{line}\n", encoding="utf-8", newline="")
+    assert hp.has_operator_mark(_halt(root).read_text(encoding="utf-8"))
+    assert hp.classify_halt(_halt(root)).origin == hp.ORIGIN_OPERATOR
+    script = f'source scripts/lib/overwatch_protocol.sh\noverwatch_halt_has_operator_mark "{_halt(root)}"; echo "rc=$?"\n'
+    assert run_bash(tmp_path, script).stdout.strip() == "rc=0"
+    assert hp.operator_mark_line().startswith("# halt-operator: held by the operator since ")

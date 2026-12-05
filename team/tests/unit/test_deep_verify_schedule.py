@@ -41,8 +41,10 @@ from pgai_agent_kanban.deep_verify.schedule import (
     InvalidDeepVerifyMode,
     evaluate_due,
     parse_offhours_window,
+    main,
     resolve_mode,
     resolve_offhours_window,
+    split_scheduled_args,
 )
 
 _UTC = datetime.UTC
@@ -261,3 +263,40 @@ def test_narration_always_names_the_project(mode: str, last_run_iso: str | None)
     )
     assert "my-special-project" in decision.narration
     assert decision.narration  # never empty
+
+
+# ---------------------------------------------------------------------------
+# split_scheduled_args(): [hooks] deep_verify_scheduled_args as shell words
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw,words",
+    [
+        (None, []),
+        ("", []),
+        ("   ", []),
+        ("--image all", ["--image", "all"]),
+        ("--image all 'two words' \"x y\"", ["--image", "all", "two words", "x y"]),
+        ("one\\ word", ["one word"]),
+    ],
+)
+def test_split_scheduled_args_reads_posix_shell_words(raw: str | None, words: list[str]) -> None:
+    assert split_scheduled_args(raw) == words
+
+
+def test_split_scheduled_args_refuses_an_unclosed_quote_naming_the_value() -> None:
+    with pytest.raises(ValueError, match="--image 'all"):
+        split_scheduled_args("--image 'all")
+
+
+def test_split_args_cli_prints_each_word_nul_terminated(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--split-args", "--image all 'two words'"]) == 0
+    assert capsys.readouterr().out == "--image\0all\0two words\0"
+
+
+def test_split_args_cli_refuses_unsplittable_value_with_exit_one(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--split-args", "a 'b"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot split" in captured.err

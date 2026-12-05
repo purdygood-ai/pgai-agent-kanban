@@ -1,0 +1,186 @@
+[pm 15:30:25] wake(pm): sweep-census: skipped — /p/req/v3.1-bundle.md: finalize=tag — not report (x7470, first seen 15:30:25)
+[pm 15:30:36] lock.stale_threshold.floor_enforced (x2175, first seen 15:30:36, agents: pm,coder,writer,tester,cm)
+[pm 15:30:40] wake(pm): sweep-census: skipped — /p/req/v3.2-bundle.md: finalize=tag — not report (x7435, first seen 15:30:40)
+[pm 15:30:56] lock.provenance.contended (x2170, first seen 15:30:56, agents: pm,coder,writer,tester,cm)
+[pm 15:31:00] wake(pm): sweep-census: skipped — /p/req/v3.3-bundle.md: finalize=tag — not report (x7435, first seen 15:31:00)
+[pm 15:31:20] wake(pm): sweep-census: skipped — /p/req/v3.4-bundle.md: finalize=tag — not report (x7435, first seen 15:31:20)
+[pm 15:31:40] wake(pm): sweep-census: skipped — /p/req/v3.5-bundle.md: finalize=tag — not report (x7435, first seen 15:31:40)
+[pm 15:32:00] wake(pm): sweep-census: skipped — /p/req/v3.6-bundle.md: finalize=tag — not report (x7435, first seen 15:32:00)
+[pm 15:32:20] wake(pm): sweep-census: skipped — /p/req/v3.0-bundle.md: finalize=tag — not report (x7430, first seen 15:32:20)
+[pm 15:36:58] wake(pm): finished task PM-pass-13018 with state DONE
+[coder 15:36:58] wake(coder): finished task CODER-pass-13018 with state DONE
+[writer 15:36:58] wake(writer): finished task WRITER-pass-13018 with state DONE
+[tester 15:36:58] wake(tester): finished task TESTER-pass-13018 with state DONE
+[cm 15:36:58] wake(cm): finished task CM-pass-13018 with state DONE
+[pm 15:53:25] wake(pm): sweep-census: skipped	— /p/req/TAB-1.md: finalize=tag (x20, first seen 15:53:25)
+[pm 15:53:38] wake(pm): finished task PM-pass-14018 with state DONE
+[coder 15:53:38] wake(coder): finished task CODER-pass-14018 with state DONE
+[writer 15:53:38] wake(writer): finished task WRITER-pass-14018 with state DONE
+[tester 15:53:38] wake(tester): finished task TESTER-pass-14018 with state DONE
+[cm 15:53:38] wake(cm): finished task CM-pass-14018 with state DONE
+[pm 16:10:18] wake(pm): finished task PM-pass-15018 with state DONE
+[coder 16:10:18] wake(coder): finished task CODER-pass-15018 with state DONE
+[writer 16:10:18] wake(writer): finished task WRITER-pass-15018 with state DONE
+[tester 16:10:18] wake(tester): finished task TESTER-pass-15018 with state DONE
+[cm 16:10:18] wake(cm): finished task CM-pass-15018 with state DONE
+[pm 16:10:19] error:   gate.refusal.example-15019
+[pm 16:10:19] message: the gate refused probe 15019
+[pm 16:10:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 16:10:19] error:   gate.refusal.example-15019
+[coder 16:10:19] message: the gate refused probe 15019
+[coder 16:10:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 16:10:19] error:   gate.refusal.example-15019
+[writer 16:10:19] message: the gate refused probe 15019
+[writer 16:10:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 16:10:19] error:   gate.refusal.example-15019
+[tester 16:10:19] message: the gate refused probe 15019
+[tester 16:10:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 16:10:19] error:   gate.refusal.example-15019
+[cm 16:10:19] message: the gate refused probe 15019
+[cm 16:10:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 16:26:45] wake(pm): sweep-census: skipped	— /p/req/TAB-0.md: finalize=tag (x20, first seen 16:26:45)
+[pm 16:26:58] wake(pm): finished task PM-pass-16018 with state DONE
+[coder 16:26:58] wake(coder): finished task CODER-pass-16018 with state DONE
+[writer 16:26:58] wake(writer): finished task WRITER-pass-16018 with state DONE
+[tester 16:26:58] wake(tester): finished task TESTER-pass-16018 with state DONE
+[cm 16:26:58] wake(cm): finished task CM-pass-16018 with state DONE
+[pm 16:43:38] wake(pm): finished task PM-pass-17018 with state DONE
+[coder 16:43:38] wake(coder): finished task CODER-pass-17018 with state DONE
+[writer 16:43:38] wake(writer): finished task WRITER-pass-17018 with state DONE
+[tester 16:43:38] wake(tester): finished task TESTER-pass-17018 with state DONE
+[cm 16:43:38] wake(cm): finished task CM-pass-17018 with state DONE
+[pm 16:51:59] error:   gate.refusal.example-17519
+[pm 16:51:59] message: the gate refused probe 17519
+[pm 16:51:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 16:51:59] error:   gate.refusal.example-17519
+[coder 16:51:59] message: the gate refused probe 17519
+[coder 16:51:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 16:51:59] error:   gate.refusal.example-17519
+[writer 16:51:59] message: the gate refused probe 17519
+[writer 16:51:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 16:51:59] error:   gate.refusal.example-17519
+[tester 16:51:59] message: the gate refused probe 17519
+[tester 16:51:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 16:51:59] error:   gate.refusal.example-17519
+[cm 16:51:59] message: the gate refused probe 17519
+[cm 16:51:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 17:00:18] wake(pm): finished task PM-pass-18018 with state DONE
+[coder 17:00:18] wake(coder): finished task CODER-pass-18018 with state DONE
+[writer 17:00:18] wake(writer): finished task WRITER-pass-18018 with state DONE
+[tester 17:00:18] wake(tester): finished task TESTER-pass-18018 with state DONE
+[cm 17:00:18] wake(cm): finished task CM-pass-18018 with state DONE
+[pm 17:16:58] wake(pm): finished task PM-pass-19018 with state DONE
+[coder 17:16:58] wake(coder): finished task CODER-pass-19018 with state DONE
+[writer 17:16:58] wake(writer): finished task WRITER-pass-19018 with state DONE
+[tester 17:16:58] wake(tester): finished task TESTER-pass-19018 with state DONE
+[cm 17:16:58] wake(cm): finished task CM-pass-19018 with state DONE
+[pm 17:33:38] wake(pm): finished task PM-pass-20018 with state DONE
+[coder 17:33:38] wake(coder): finished task CODER-pass-20018 with state DONE
+[writer 17:33:38] wake(writer): finished task WRITER-pass-20018 with state DONE
+[tester 17:33:38] wake(tester): finished task TESTER-pass-20018 with state DONE
+[cm 17:33:38] wake(cm): finished task CM-pass-20018 with state DONE
+[pm 17:33:39] error:   gate.refusal.example-20019
+[pm 17:33:39] message: the gate refused probe 20019
+[pm 17:33:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 17:33:39] error:   gate.refusal.example-20019
+[coder 17:33:39] message: the gate refused probe 20019
+[coder 17:33:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 17:33:39] error:   gate.refusal.example-20019
+[writer 17:33:39] message: the gate refused probe 20019
+[writer 17:33:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 17:33:39] error:   gate.refusal.example-20019
+[tester 17:33:39] message: the gate refused probe 20019
+[tester 17:33:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 17:33:39] error:   gate.refusal.example-20019
+[cm 17:33:39] message: the gate refused probe 20019
+[cm 17:33:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 17:50:18] wake(pm): finished task PM-pass-21018 with state DONE
+[coder 17:50:18] wake(coder): finished task CODER-pass-21018 with state DONE
+[writer 17:50:18] wake(writer): finished task WRITER-pass-21018 with state DONE
+[tester 17:50:18] wake(tester): finished task TESTER-pass-21018 with state DONE
+[cm 17:50:18] wake(cm): finished task CM-pass-21018 with state DONE
+[pm 18:06:58] wake(pm): finished task PM-pass-22018 with state DONE
+[coder 18:06:58] wake(coder): finished task CODER-pass-22018 with state DONE
+[writer 18:06:58] wake(writer): finished task WRITER-pass-22018 with state DONE
+[tester 18:06:58] wake(tester): finished task TESTER-pass-22018 with state DONE
+[cm 18:06:58] wake(cm): finished task CM-pass-22018 with state DONE
+[pm 18:15:19] error:   gate.refusal.example-22519
+[pm 18:15:19] message: the gate refused probe 22519
+[pm 18:15:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 18:15:19] error:   gate.refusal.example-22519
+[coder 18:15:19] message: the gate refused probe 22519
+[coder 18:15:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 18:15:19] error:   gate.refusal.example-22519
+[writer 18:15:19] message: the gate refused probe 22519
+[writer 18:15:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 18:15:19] error:   gate.refusal.example-22519
+[tester 18:15:19] message: the gate refused probe 22519
+[tester 18:15:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 18:15:19] error:   gate.refusal.example-22519
+[cm 18:15:19] message: the gate refused probe 22519
+[cm 18:15:19] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 18:23:38] wake(pm): finished task PM-pass-23018 with state DONE
+[coder 18:23:38] wake(coder): finished task CODER-pass-23018 with state DONE
+[writer 18:23:38] wake(writer): finished task WRITER-pass-23018 with state DONE
+[tester 18:23:38] wake(tester): finished task TESTER-pass-23018 with state DONE
+[cm 18:23:38] wake(cm): finished task CM-pass-23018 with state DONE
+[pm 18:40:18] wake(pm): finished task PM-pass-24018 with state DONE
+[coder 18:40:18] wake(coder): finished task CODER-pass-24018 with state DONE
+[writer 18:40:18] wake(writer): finished task WRITER-pass-24018 with state DONE
+[tester 18:40:18] wake(tester): finished task TESTER-pass-24018 with state DONE
+[cm 18:40:18] wake(cm): finished task CM-pass-24018 with state DONE
+[pm 18:56:58] wake(pm): finished task PM-pass-25018 with state DONE
+[coder 18:56:58] wake(coder): finished task CODER-pass-25018 with state DONE
+[writer 18:56:58] wake(writer): finished task WRITER-pass-25018 with state DONE
+[tester 18:56:58] wake(tester): finished task TESTER-pass-25018 with state DONE
+[cm 18:56:58] wake(cm): finished task CM-pass-25018 with state DONE
+[pm 18:56:59] error:   gate.refusal.example-25019
+[pm 18:56:59] message: the gate refused probe 25019
+[pm 18:56:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 18:56:59] error:   gate.refusal.example-25019
+[coder 18:56:59] message: the gate refused probe 25019
+[coder 18:56:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 18:56:59] error:   gate.refusal.example-25019
+[writer 18:56:59] message: the gate refused probe 25019
+[writer 18:56:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 18:56:59] error:   gate.refusal.example-25019
+[tester 18:56:59] message: the gate refused probe 25019
+[tester 18:56:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 18:56:59] error:   gate.refusal.example-25019
+[cm 18:56:59] message: the gate refused probe 25019
+[cm 18:56:59] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 19:13:38] wake(pm): finished task PM-pass-26018 with state DONE
+[coder 19:13:38] wake(coder): finished task CODER-pass-26018 with state DONE
+[writer 19:13:38] wake(writer): finished task WRITER-pass-26018 with state DONE
+[tester 19:13:38] wake(tester): finished task TESTER-pass-26018 with state DONE
+[cm 19:13:38] wake(cm): finished task CM-pass-26018 with state DONE
+[pm 19:30:18] wake(pm): finished task PM-pass-27018 with state DONE
+[coder 19:30:18] wake(coder): finished task CODER-pass-27018 with state DONE
+[writer 19:30:18] wake(writer): finished task WRITER-pass-27018 with state DONE
+[tester 19:30:18] wake(tester): finished task TESTER-pass-27018 with state DONE
+[cm 19:30:18] wake(cm): finished task CM-pass-27018 with state DONE
+[pm 19:38:39] error:   gate.refusal.example-27519
+[pm 19:38:39] message: the gate refused probe 27519
+[pm 19:38:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[coder 19:38:39] error:   gate.refusal.example-27519
+[coder 19:38:39] message: the gate refused probe 27519
+[coder 19:38:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[writer 19:38:39] error:   gate.refusal.example-27519
+[writer 19:38:39] message: the gate refused probe 27519
+[writer 19:38:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[tester 19:38:39] error:   gate.refusal.example-27519
+[tester 19:38:39] message: the gate refused probe 27519
+[tester 19:38:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[cm 19:38:39] error:   gate.refusal.example-27519
+[cm 19:38:39] message: the gate refused probe 27519
+[cm 19:38:39] remedy:  bash scripts/example.sh --project pgai-agent-kanban
+[pm 19:46:58] wake(pm): finished task PM-pass-28018 with state DONE
+[coder 19:46:58] wake(coder): finished task CODER-pass-28018 with state DONE
+[writer 19:46:58] wake(writer): finished task WRITER-pass-28018 with state DONE
+[tester 19:46:58] wake(tester): finished task TESTER-pass-28018 with state DONE
+[cm 19:46:58] wake(cm): finished task CM-pass-28018 with state DONE
+[pm 20:03:38] wake(pm): finished task PM-pass-29018 with state DONE
+[coder 20:03:38] wake(coder): finished task CODER-pass-29018 with state DONE
+[writer 20:03:38] wake(writer): finished task WRITER-pass-29018 with state DONE
+[tester 20:03:38] wake(tester): finished task TESTER-pass-29018 with state DONE
+[cm 20:03:38] wake(cm): finished task CM-pass-29018 with state DONE

@@ -16,10 +16,16 @@ Functions / behaviors under test:
   - read_rc_version: read ## Release Version from README.md
   - read_agent: resolution priority chain
   - scan_tasks: walk tasks directory, return records
-  - aggregate_rc: full RC rollup written to metrics/rc/<v>.json
+  - aggregate_rc: full RC rollup written to metrics/rc/<v>.json, carrying
+    codegraph_queries only for an RC whose tasks counted a code-graph run
   - aggregate_day: per-day rollup written to metrics/day/<day>.json
+  - day_rollup and --day DAY --print: the same payload, with the day's task
+    count, computed without writing any file
   - day parity: aggregate_day and pm-agent/aggregate_tokens.build_day_rollup
     put a record on the same UTC day (Z, +HH:MM, -HH:MM, padded, no offset)
+  - both tokens.json shapes: the RC and day rollups of dispatch-shape files
+    whose latest call failed (written by the real writer) equal those of the
+    same totals in the old shape, and count each file's top-level totals once
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import subprocess
 import sys
 from typing import Any
 
@@ -41,6 +48,17 @@ if str(_LIB_PATH) not in sys.path:
     sys.path.insert(0, str(_LIB_PATH))
 
 import metrics_aggregator as ma  # noqa: E402
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env  # noqa: E402
+from tests.fixtures.tokens_json_shapes import (  # noqa: E402
+    FAILED_CALL,
+    flat_call,
+    old_shape,
+    per_model_call,
+    write_dispatch_shape,
+    write_record,
+    write_scripted_shape,
+    write_scripted_then_diagnosed_shape,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -201,8 +219,14 @@ def test_add_tokens_accumulates_into_target() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_extract_token_counts_handles_legacy_schema() -> None:
-    """_extract_token_counts reads top-level token fields in legacy schema."""
+@pytest.mark.parametrize(
+    ("provider", "expected_input"),
+    [({}, 500), ({"provider": "claude"}, 500), ({"provider": "codex"}, 450)],
+    ids=["no-provider", "claude", "codex-input-includes-cache-reads"],
+)
+def test_extract_token_counts_handles_legacy_schema(provider: dict[str, str], expected_input: int) -> None:
+    """_extract_token_counts reads top-level token fields in legacy schema; the input count is the
+    part not served from cache, so a codex record's 50 cache reads leave its input."""
     tok = {
         "model": "sonnet",
         "input_tokens": 500,
@@ -210,10 +234,12 @@ def test_extract_token_counts_handles_legacy_schema() -> None:
         "cache_read_input_tokens": 50,
         "cache_creation_input_tokens": 10,
         "invocations": 2,
+        **provider,
     }
     canonical_model, inp, out, cr, cw, inv = ma._extract_token_counts(tok)
     assert canonical_model == "claude-sonnet-4-6"  # shortname mapped
-    assert inp == 500
+    assert inp == expected_input
+    assert ma._extract_model_usage_entries(tok, 2)[0][1] == expected_input
     assert out == 200
     assert cr == 50
     assert cw == 10
@@ -394,6 +420,27 @@ def test_read_agent_returns_unknown_for_unrecognisable_name(tmp_path: pathlib.Pa
     task_dir = tmp_path / "unknown"
     task_dir.mkdir()
     assert ma.read_agent(task_dir) == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("status_agent", "readme_role", "expected"),
+    [
+        ("- agent: tester", "", "tester"),
+        ("  - agent: Coder (claude-sonnet-4-6)", "", "coder"),
+        ("", "- agent: WRITER", "writer"),
+    ],
+)
+def test_read_agent_drops_list_and_key_markup_from_the_recorded_agent(
+    tmp_path: pathlib.Path, status_agent: str, readme_role: str, expected: str
+) -> None:
+    """A recorded agent field carrying a list marker and an agent: label reads as the bare role name."""
+    task_dir = tmp_path / "TASK-20260101-001-task"
+    task_dir.mkdir()
+    if status_agent:
+        (task_dir / "status.md").write_text(f"# Status\n\n## Agent\n{status_agent}\n", encoding="utf-8")
+    if readme_role:
+        (task_dir / "README.md").write_text(f"# Task\n\n## Role\n{readme_role}\n", encoding="utf-8")
+    assert ma.read_agent(task_dir) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -665,6 +712,23 @@ def test_aggregate_rc_computes_per_agent_wall_seconds_and_task_count(
     assert wall_by_agent["coder"] != wall_by_agent["tester"]
 
 
+def test_aggregate_rc_writes_the_bare_role_name_for_an_agent_recorded_with_markup(tmp_path: pathlib.Path) -> None:
+    """A task whose recorded agent is '- agent: tester' counts under 'tester' in every per-agent block."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(tmp_path, "TESTER-001", rc_version="v0.24.7", role="tester", elapsed_seconds=60)
+    marked = _make_tokens_json(tmp_path, "TESTER-002", rc_version="v0.24.7", role="tester", elapsed_seconds=30)
+    (marked / "status.md").write_text("# Status\n\n## Agent\n- agent: tester\n", encoding="utf-8")
+    _write_query_counts(marked, {"where": 2})
+    (proj / "tasks").symlink_to(tmp_path / "tasks")
+
+    payload = json.loads(ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path).read_text(encoding="utf-8"))
+    assert payload["tasks"]["by_agent"] == {"tester": 2}
+    assert list(payload["tokens"]["by_agent"]) == ["tester"]
+    assert payload["tokens"]["by_agent"]["tester"]["input"] == 200
+    assert payload["wall"]["by_agent"] == {"tester": {"seconds": 90, "task_count": 2}}
+    assert payload["codegraph_queries"]["by_agent"] == {"tester": 2}
+
+
 def test_aggregate_rc_skips_tasks_with_missing_or_non_numeric_elapsed_seconds(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -757,6 +821,190 @@ def test_aggregate_rc_overwrites_pre_existing_rollup_missing_wall_field(
     out_path = ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path)
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert payload["wall"]["by_agent"]["coder"] == {"seconds": 42, "task_count": 1}
+
+
+# ---------------------------------------------------------------------------
+# aggregate_rc — code-graph query counts (codegraph_queries)
+# ---------------------------------------------------------------------------
+
+
+def _write_query_counts(task_dir: pathlib.Path, counts: dict[str, int]) -> None:
+    (task_dir / "artifacts" / "codegraph_queries.json").write_text(
+        json.dumps({"by_subcommand": counts}), encoding="utf-8"
+    )
+
+
+def test_aggregate_rc_carries_the_codegraph_query_total_and_per_subcommand_counts(tmp_path: pathlib.Path) -> None:
+    """The RC's tasks' counts are summed, by subcommand and by the agent tasks.by_agent counts each task under;
+    another RC's task does not enter them."""
+    proj = _make_project_dir(tmp_path, "proj")
+    coder = _make_tokens_json(tmp_path, "CODER-001", rc_version="v0.24.7", role="coder")
+    tester = _make_tokens_json(tmp_path, "TESTER-002", rc_version="v0.24.7", role="tester")
+    other = _make_tokens_json(tmp_path, "CODER-003", rc_version="v0.99.0", role="coder")
+    _write_query_counts(coder, {"where": 2, "callers": 1})
+    _write_query_counts(tester, {"tests-for": 4, "where": 1})
+    _write_query_counts(other, {"where": 50})
+    (proj / "tasks").symlink_to(tmp_path / "tasks")
+
+    payload = json.loads(ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path).read_text(encoding="utf-8"))
+    assert payload["codegraph_queries"] == {
+        "total": 8,
+        "by_subcommand": {
+            "search": 0,
+            "where": 3,
+            "callers": 1,
+            "callees": 0,
+            "file": 0,
+            "tests-for": 4,
+            "impact": 0,
+            "map": 0,
+            "pack": 0,
+            "docs-for": 0,
+            "status": 0,
+            "extractors": 0,
+            "refresh": 0,
+            "rebuild": 0,
+        },
+        "by_agent": {"coder": 3, "tester": 5},
+    }
+    assert payload["tasks"]["total"] == 2
+
+
+def test_aggregate_rc_without_codegraph_query_counts_is_byte_identical(tmp_path: pathlib.Path) -> None:
+    """An RC whose tasks counted nothing has no codegraph_queries key, and its bytes match a tree with no records."""
+    proj = _make_project_dir(tmp_path, "proj")
+    zero = _make_tokens_json(tmp_path, "CODER-001", rc_version="v0.24.7", role="coder", elapsed_seconds=30)
+    _make_tokens_json(tmp_path, "TESTER-002", rc_version="v0.24.7", role="tester")
+    other = _make_tokens_json(tmp_path, "CODER-003", rc_version="v0.99.0", role="coder")
+    _write_query_counts(zero, {"where": 0})
+    _write_query_counts(other, {"where": 5})
+    (proj / "tasks").symlink_to(tmp_path / "tasks")
+
+    with_records = ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path).read_bytes()
+    for record in (tmp_path / "tasks").glob("*/artifacts/codegraph_queries.json"):
+        record.unlink()
+    without_records = ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path).read_bytes()
+
+    assert with_records == without_records
+    assert "codegraph_queries" not in json.loads(with_records)
+
+
+# ---------------------------------------------------------------------------
+# Both tokens.json shapes
+# ---------------------------------------------------------------------------
+
+# Two tasks of v0.24.7 on 2026-05-17, each ending on a failed call: a coder
+# task of two costed calls and a tester task of one flat (cost-free) call.
+_SHAPE_TASKS = {
+    "CODER-20260517-001-costed": (
+        "coder",
+        [per_model_call(cost_usd=0.4), per_model_call(cost_usd=0.1, output_tokens=5), FAILED_CALL],
+    ),
+    "TESTER-20260517-002-flat": ("tester", [flat_call(), FAILED_CALL]),
+}
+
+
+def _shape_project(tmp_path: pathlib.Path, shape: str) -> None:
+    """projects/proj/ holding _SHAPE_TASKS, each tokens.json written in *shape* ("dispatch" or "old")."""
+    proj = _make_project_dir(tmp_path, "proj")
+    for name, (role, calls) in _SHAPE_TASKS.items():
+        task_dir = proj / "tasks" / name
+        record = write_dispatch_shape(task_dir / "artifacts" / "tokens.json", calls, agent=role, rc_version="v0.24.7")
+        if shape == "old":
+            write_record(task_dir / "artifacts" / "tokens.json", old_shape(record))
+        (task_dir / "README.md").write_text(f"# Task\n\n## Release Version\nv0.24.7\n\n## Role\n{role}\n", "utf-8")
+
+
+@pytest.mark.parametrize("shape", ["old", "dispatch"])
+def test_rc_and_day_rollups_count_each_shapes_top_level_totals_once(tmp_path: pathlib.Path, shape: str) -> None:
+    """A dispatch-shape file whose latest call failed is counted from its top-level
+    totals, exactly as the same totals in the old shape: the expected figures are
+    the two files' totals summed, never their dispatches entries added on top."""
+    _shape_project(tmp_path, shape)
+
+    rc = json.loads(ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path).read_text(encoding="utf-8"))
+    day = ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)
+
+    coder = {"input": 20, "output": 25, "cache_read": 800, "cache_write": 6, "invocations": 3}
+    tester = {"input": 1000, "output": 200, "cache_read": 50, "cache_write": 0, "invocations": 2}
+    total = {key: coder[key] + tester[key] for key in coder}
+    for payload in (rc, day):
+        assert payload["tasks"] == {"total": 2, "by_agent": {"coder": 1, "tester": 1}}
+        assert payload["tokens"] == {
+            "total": total,
+            "by_model": {"claude-sonnet-4-6": total},
+            "by_agent": {"coder": coder, "tester": tester},
+        }
+    assert rc["wall"]["by_agent"] == {
+        "coder": {"seconds": 90, "task_count": 1},
+        "tester": {"seconds": 60, "task_count": 1},
+    }
+
+
+# ---------------------------------------------------------------------------
+# CM bookends the wake scripted
+# ---------------------------------------------------------------------------
+
+# v0.24.7's CM bookends and the per-RC record the operation scripts write.
+_OPEN_RC, _RELEASE = "CM-20260517-003-open-rc", "CM-20260517-009-release"
+_RC_RECORD = {"rc": "v0.24.7", "opened_at": "2026-05-17T08:00:00Z", "closed_at": "2026-05-17T11:30:00Z"}
+
+
+def _bookend_project(tmp_path: pathlib.Path, scripted: bool) -> None:
+    """projects/proj/ holding v0.24.7's per-RC record and its two CM bookends, each agent-run (one
+    captured call) or scripted: open-rc run by the wake, release run and then diagnosed."""
+    proj = _make_project_dir(tmp_path, "proj")
+    (proj / "release-state").mkdir()
+    (proj / "release-state" / "v0.24.7.json").write_text(json.dumps(_RC_RECORD | {"outcome": "shipped"}), "utf-8")
+    for name in (_OPEN_RC, _RELEASE):
+        tokens_json = proj / "tasks" / name / "artifacts" / "tokens.json"
+        if not scripted:
+            write_dispatch_shape(tokens_json, [per_model_call()], agent="cm", rc_version="v0.24.7")
+        elif name == _OPEN_RC:
+            write_scripted_shape(tokens_json, rc_version="v0.24.7")
+        else:
+            write_scripted_then_diagnosed_shape(tokens_json, rc_version="v0.24.7")
+        (proj / "tasks" / name / "README.md").write_text("# Task\n\n## Release Version\nv0.24.7\n\n## Role\nCM\n", "utf-8")
+
+
+def test_scripted_cm_bookends_count_under_cm_and_time_the_rc_from_its_record(
+    tmp_path: pathlib.Path, monkeypatch, capsys
+) -> None:
+    """With both CM bookends scripted, the RC duration is the agent-run RC's on the same per-RC
+    record; both tasks count under cm, the scripted run as one invocation of model script with
+    no tokens and no shortname warning, the diagnosed one as its diagnosis call's tokens and two
+    invocations, and each task's run time reaches cm's wall; the day rollup (the metrics pane's
+    Today block) counts the same tasks and tokens."""
+    monkeypatch.setattr(ma, "_SHORTNAME_WARNED", set())
+    rollups = {}
+    for scripted in (False, True):
+        _bookend_project(tmp_path / str(scripted), scripted)
+        rollups[scripted] = json.loads(
+            ma.aggregate_rc("proj", "v0.24.7", kanban_root=tmp_path / str(scripted)).read_text(encoding="utf-8")
+        )
+    agent_run, scripted = rollups[False], rollups[True]
+
+    assert "WARNING" not in capsys.readouterr().err
+    assert (scripted["opened_at"], scripted["closed_at"], scripted["wall_time_minutes"]) == (
+        agent_run["opened_at"],
+        agent_run["closed_at"],
+        agent_run["wall_time_minutes"],
+    ) == (_RC_RECORD["opened_at"], _RC_RECORD["closed_at"], 210.0)
+    assert scripted["outcome"] == agent_run["outcome"] == "shipped"
+    assert scripted["tasks"] == agent_run["tasks"] == {"total": 2, "by_agent": {"cm": 2}}
+    diagnosis = {"input": 10, "output": 20, "cache_read": 400, "cache_write": 3}
+    assert scripted["tokens"] == {
+        "total": diagnosis | {"invocations": 3},
+        "by_agent": {"cm": diagnosis | {"invocations": 3}},
+        "by_model": {
+            "claude-sonnet-4-6": diagnosis | {"invocations": 2},
+            "script": dict.fromkeys(diagnosis, 0) | {"invocations": 1},
+        },
+    }
+    assert scripted["wall"]["by_agent"] == {"cm": {"seconds": 30 + 60, "task_count": 2}}
+    day = ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path / "True")
+    assert (day["tasks"], day["tokens"]) == (scripted["tasks"], scripted["tokens"])
+    assert "WARNING" not in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +1131,99 @@ def test_aggregate_day_empty_when_no_tasks_on_day(tmp_path: pathlib.Path) -> Non
     assert payload["tokens"]["total"]["input"] == 0
     assert payload["tokens"]["total"]["output"] == 0
     assert payload["rcs_included"] == []
+    assert payload["rcs_shipped"] == []
+
+
+def test_day_rollup_counts_the_days_tasks_and_writes_nothing(tmp_path: pathlib.Path) -> None:
+    """day_rollup returns the payload aggregate_day writes, task count included, and creates no file."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(proj, "CODER-001", input_tokens=100, timestamp="2026-05-17T10:00:00Z", role="coder")
+    _make_tokens_json(proj, "TESTER-002", input_tokens=40, timestamp="2026-05-17T23:59:00Z", role="tester")
+    _make_tokens_json(proj, "CODER-003", input_tokens=999, timestamp="2026-05-18T00:01:00Z", role="coder")
+    before = sorted(p for p in tmp_path.rglob("*"))
+
+    payload = ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)
+
+    assert sorted(p for p in tmp_path.rglob("*")) == before
+    assert payload["tasks"] == {"total": 2, "by_agent": {"coder": 1, "tester": 1}}
+    assert payload["tokens"]["total"]["input"] == 140
+    assert payload["rcs_included"] == ["v0.24.7"]
+    written = ma.aggregate_day("proj", "2026-05-17", kanban_root=tmp_path)
+    assert json.loads(written.read_text(encoding="utf-8")) == payload
+
+
+def test_day_rollup_sums_the_days_task_wall_time_from_elapsed_seconds(tmp_path: pathlib.Path) -> None:
+    """wall sums the day's tasks' elapsed_seconds and counts the tasks that carried one; a day whose
+    tasks carry none reads a zero count."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(proj, "CODER-001", timestamp="2026-05-17T10:00:00Z", elapsed_seconds=600)
+    _make_tokens_json(proj, "CODER-002", timestamp="2026-05-17T11:00:00Z", elapsed_seconds=90.5)
+    _make_tokens_json(proj, "CODER-003", timestamp="2026-05-17T12:00:00Z")
+    _make_tokens_json(proj, "CODER-004", timestamp="2026-05-17T13:00:00Z", elapsed_seconds="soon")
+    _make_tokens_json(proj, "CODER-005", timestamp="2026-05-18T10:00:00Z", elapsed_seconds=999)
+
+    assert ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)["wall"] == {"seconds": 690.5, "task_count": 2}
+    assert ma.day_rollup("proj", "2026-05-19", kanban_root=tmp_path)["wall"] == {"seconds": 0, "task_count": 0}
+
+
+def test_day_rollup_lists_only_the_rcs_that_shipped_that_day(tmp_path: pathlib.Path) -> None:
+    """rcs_shipped names an RC whose release-state record reads shipped with a closed_at on the UTC
+    day; an RC still open, cancelled, or shipped another day is only in rcs_included."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(proj, "CODER-001", timestamp="2026-05-17T10:00:00Z", rc_version="v0.24.7")
+    state_dir = proj / "release-state"
+    state_dir.mkdir(parents=True)
+    records = {
+        "v0.24.6": {"outcome": "shipped", "closed_at": "2026-05-17T23:30:00+00:00"},
+        "v0.24.5": {"outcome": "shipped", "closed_at": "2026-05-16T23:30:00Z"},
+        "v0.24.4": {"outcome": "cancelled", "closed_at": "2026-05-17T09:00:00Z"},
+    }
+    for version, record in records.items():
+        (state_dir / f"{version}.json").write_text(json.dumps({"rc": version, **record}), encoding="utf-8")
+    (state_dir / "v0.24.3.json").write_text("not json", encoding="utf-8")
+
+    payload = ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)
+    assert payload["rcs_included"] == ["v0.24.7"]
+    assert payload["rcs_shipped"] == ["v0.24.6"]
+
+    (state_dir / "v0.24.7.json").write_text(
+        json.dumps({"rc": "v0.24.7", "outcome": "shipped", "closed_at": "2026-05-17T12:00:00Z"}), encoding="utf-8"
+    )
+    assert ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)["rcs_shipped"] == ["v0.24.6", "v0.24.7"]
+
+
+def test_day_print_cli_prints_the_rollup_as_one_line_and_writes_nothing(tmp_path: pathlib.Path) -> None:
+    """--day DAY --print prints day_rollup's payload as one JSON line; no metrics/day/ file appears."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(proj, "CODER-001", input_tokens=100, timestamp="2026-05-17T10:00:00Z")
+    script = _LIB_PATH / "metrics_aggregator.py"
+    cmd = [sys.executable, str(script), "--project", "proj", "--day", "2026-05-17", "--kanban-root", str(tmp_path)]
+
+    env = build_scrubbed_env(home_dir=tmp_path / "home")
+    result = subprocess.run([*cmd, "--print"], capture_output=True, text=True, env=env, timeout=60, check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("\n") == 1
+    assert json.loads(result.stdout) == ma.day_rollup("proj", "2026-05-17", kanban_root=tmp_path)
+    assert not (proj / "metrics").exists()
+
+
+@pytest.mark.parametrize("other", [["--rc", "v0.24.7"], ["--all"]])
+def test_day_print_cli_refuses_to_combine_with_rc_or_all(tmp_path: pathlib.Path, other: list[str]) -> None:
+    """--print prints one day rollup; combined with --rc or --all it is a usage error and writes nothing."""
+    proj = _make_project_dir(tmp_path, "proj")
+    _make_tokens_json(proj, "CODER-001", timestamp="2026-05-17T10:00:00Z")
+    script = _LIB_PATH / "metrics_aggregator.py"
+    cmd = [sys.executable, str(script), "--project", "proj", "--day", "2026-05-17", "--print", *other]
+
+    env = build_scrubbed_env(home_dir=tmp_path / "home")
+    result = subprocess.run(
+        [*cmd, "--kanban-root", str(tmp_path)], capture_output=True, text=True, env=env, timeout=60, check=False
+    )
+
+    assert result.returncode == 2, result.stderr
+    assert "--print goes with --day alone" in result.stderr
+    assert not (proj / "metrics").exists()
 
 
 # ---------------------------------------------------------------------------

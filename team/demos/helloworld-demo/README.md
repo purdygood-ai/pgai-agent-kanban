@@ -1,7 +1,7 @@
-# Hello World demo — the release workflow in 10 minutes
+# Hello World demo — the smallest release workflow run
 
-The fastest proof the pipeline works: drop in a one-goal requirements doc, come
-back in ~10–15 minutes, find a tagged `v0.1.0` in your local repo and a
+The smallest proof the pipeline works: drop in a one-goal requirements doc, let
+the chain run, then find a tagged `v0.1.0` in your local repo and a
 `hello.py` that prints exactly `Hello, World!`. No game engine, no dependencies,
 no ceremony — just the pipeline's release workflow running end-to-end on the
 smallest imaginable Python program.
@@ -39,6 +39,28 @@ regression check, not a substitute for running it yourself.
 
 ## Setup (once)
 
+**Prerequisite: pytest.** The demo's tests, and its Verify step below, run
+`python3 -m pytest`. Install it for the `python3` the wakes run (the one
+`shell-env` puts first on `PATH`), then check that it answers:
+
+<!-- doc-lint: skip — installs a package into the operator's Python; the harness must not change the host -->
+```bash
+python3 -m pip install 'pytest>=7' --break-system-packages   # drop the flag inside a venv
+python3 -m pytest --version
+```
+
+Run every command below from the kanban root. Nothing needs exporting first:
+`install.sh` wrote a `shell-env` in the root, and each script under `scripts/`
+reads the root from it. Open a shell and change into the root:
+
+<!-- doc-lint: skip — changes into the live kanban root, which the harness tempdir does not provide -->
+```bash
+cd "${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+```
+
+That is `install.sh`'s default root, `~/pgai_agent_kanban`, unless you exported
+another one. In a new shell, run it again before you continue.
+
 ### 1. Make a local scratch repo
 
 The chain needs a git repo to build `hello.py` into. The block below refuses
@@ -58,8 +80,13 @@ if git -C ~/pgai-helloworld-src rev-parse --git-dir >/dev/null 2>&1; then
 else
   git -C ~/pgai-helloworld-src init
   git -C ~/pgai-helloworld-src commit --allow-empty -m "initial empty commit"
+  git -C ~/pgai-helloworld-src branch ai_main
 fi
 ```
+
+The last line creates `ai_main`, the branch the first release is cut from
+(step 3 sets `branch_prefix = ai_`). A project that does not push has nothing
+else that creates it.
 
 If it refuses, no repo was created — choose another path, change every
 `~/pgai-helloworld-src` in the block to match, and run it again.
@@ -85,6 +112,48 @@ $EDITOR projects/pgai-helloworld/project.cfg
 `branch_prefix = ai_` keeps the chain's branches and tags in their own lane.
 `push_to_remote = false` keeps everything local — real commits, real tags, no remote.
 
+### 4. Fill in the project README
+
+`create-project.sh` wrote `projects/pgai-helloworld/README.md` with `<...>`
+placeholders. Every agent reads that file on every task, and OVERWATCH writes
+an operator-inbox entry while a placeholder is left in it. Replace it with
+this project's facts:
+
+<!-- doc-lint: skip — multi-line heredoc; the harness executes fenced commands one line at a time, and the target is a live project directory -->
+```bash
+cat > projects/pgai-helloworld/README.md <<'EOF'
+# Project: pgai-helloworld
+
+The hello-world demo project. Agents read this after their role file and before the task README.
+
+## Identity
+
+| Setting | Value |
+|---|---|
+| Dev tree | `~/pgai-helloworld-src` (tasks run in isolated worktrees of it) |
+| Branch prefix | `ai_` — `ai_main`, `ai_rc/vX.Y.Z`, tags `ai_vX.Y.Z` |
+| Remote | none — `push_to_remote = false`; every release stays local |
+| Workflow | `release` |
+| Orientation | none — the repository holds only `hello.py` and `test_hello.py` |
+
+## Tests
+
+- **Targeted run (CODER/WRITER):** `python3 -m pytest test_hello.py -v`
+- **Certification (TESTER):** `python3 -m pytest -v` — one command covers every test at every integration level.
+- **Never:** install packages, reach the network, or write outside the repository.
+
+## Coding standard and checks
+
+- **Coding standard:** Python 3.12, standard library only; match the existing code.
+- **Pre-merge checks:** `python3 -m py_compile hello.py test_hello.py`; a failure blocks the merge.
+- **Contracts:** none.
+
+## Release notes
+
+CM writes `release-notes/vX.Y.Z.md` in the repository at release time; feature tickets do not edit it.
+EOF
+```
+
 ---
 
 ## Run it
@@ -104,7 +173,7 @@ builds on an `ai_rc/v0.1.0` branch, TESTER verifies, CM tags the release.
 
 ## Expected Outcome
 
-Come back in ~10–15 minutes. The chain will have tagged `ai_v0.1.0` in your
+When the chain has finished, it will have tagged `ai_v0.1.0` in your
 scratch repo and written a `hello.py` that prints exactly `Hello, World!`.
 
 ---
@@ -128,8 +197,11 @@ second, and `ai_v0.1.0` on the third.
 
 ## Cleanup
 
+Verify left you in the scratch repo, so change back into the kanban root first:
+
 <!-- doc-lint: skip — scripts/ is a relative path requiring $KANBAN_ROOT as cwd; harness runs from an ephemeral tempdir where scripts/ does not exist -->
 ```bash
+cd "${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
 scripts/remove-project.sh --project pgai-helloworld
 ```
 

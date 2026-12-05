@@ -12,7 +12,10 @@ No integration seams (LLM API, real kanban root) are exercised.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
+import sys
 from datetime import datetime, UTC
 from unittest.mock import patch
 
@@ -266,6 +269,72 @@ def test_resolve_logs_dir_uses_env_var(tmp_path: pathlib.Path) -> None:
     with patch.dict("os.environ", {"PGAI_AGENT_KANBAN_ROOT_PATH": str(tmp_path)}):
         result = resolve_logs_dir()
     assert result == tmp_path / "logs"
+
+
+# ===========================================================================
+# agent_timing — CLI over minutes with no batch log file
+# ===========================================================================
+
+_AGENT_TIMING_PY = pathlib.Path(__file__).resolve().parents[2] / "pgai_agent_kanban" / "reports" / "agent_timing.py"
+
+
+def _batch_done(ts: str, project: str, elapsed: int) -> str:
+    return (
+        f"[{ts}] wake(coder): project {project}: done: completed=0 project_elapsed={elapsed}s "
+        f'batch_elapsed={elapsed}s reason="no more BACKLOG tasks in coder queue"\n'
+    )
+
+
+def _run_agent_timing(root: pathlib.Path) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k not in ("PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT")}
+    env.update(PGAI_AGENT_KANBAN_ROOT_PATH=str(root), KANBAN_ROOT=str(root))
+    return subprocess.run(
+        [sys.executable, str(_AGENT_TIMING_PY), "--all-time"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("batch_logs", [True, False], ids=["some-minutes-batched", "no-batch-log-at-all"])
+def test_agent_timing_cli_accepts_minutes_with_no_batch_log_file(tmp_path: pathlib.Path, batch_logs: bool) -> None:
+    """Minutes whose firing started no batch leave only a firing line in the
+    role's cron log and no file under logs/agents: the report exits 0 and
+    averages only the batch log files present."""
+    root = tmp_path / "kanban"
+    logs = root / "logs"
+    logs.mkdir(parents=True)
+    (logs / "cron-coder.log").write_text(
+        "[2026-11-15T09:00:01+00:00] wake-batch(coder): starting batches\n"
+        + _batch_done("2026-11-15T09:00:05+00:00", "demo", 4)
+        + '[2026-11-15T09:01:00+00:00] wake-batch(coder): done: completed=0 reason="nothing changed since the '
+        'last idle pass: project demo (idle stamp /fixture/locks/wake-idle-coder-demo.stamp)"\n'
+        '[2026-11-15T09:02:00+00:00] wake-batch(coder): done: completed=0 reason="HALT present at /fixture/HALT"\n'
+        "[2026-11-15T09:10:01+00:00] wake-batch(coder): starting batches\n"
+        + _batch_done("2026-11-15T09:10:11+00:00", "demo", 10),
+        encoding="utf-8",
+    )
+    if batch_logs:
+        agents = logs / "agents"
+        agents.mkdir()
+        (agents / "coder-batch-20261115-090001-demo.log").write_text(
+            _batch_done("2026-11-15T09:00:05+00:00", "demo", 4), encoding="utf-8"
+        )
+        (agents / "coder-batch-20261115-091001-demo.log").write_text(
+            _batch_done("2026-11-15T09:10:11+00:00", "demo", 10), encoding="utf-8"
+        )
+
+    result = _run_agent_timing(root)
+
+    assert result.returncode == 0, result.stderr
+    if batch_logs:
+        row = next(line for line in result.stdout.splitlines() if line.startswith("| coder "))
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        assert cells == ["coder", "demo", "7.0", "2", "14"], result.stdout
+    else:
+        assert "no wake log data found" in result.stdout, result.stdout
+        assert "| coder " not in result.stdout, result.stdout
 
 
 # ===========================================================================
@@ -1315,3 +1384,51 @@ def test_load_release_notes_returns_empty_when_no_release_dirs(tmp_path: pathlib
     proj_root.mkdir(parents=True)
     releases = _load_release_notes(tmp_path, proj_root)
     assert releases == []
+
+
+# ===========================================================================
+# project_summary — CLI and the kanban root variable
+# ===========================================================================
+
+_TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _run_project_summary(args: list[str], root: pathlib.Path | str | None) -> subprocess.CompletedProcess:
+    """Run the project_summary module from team/, with the root variable set to *root* or removed when None."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT", "PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT")
+    }
+    env["PYTHONPATH"] = str(_TEAM_DIR)
+    if root is not None:
+        env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
+    return subprocess.run(
+        [sys.executable, "-m", "pgai_agent_kanban.reports.project_summary", *args],
+        capture_output=True,
+        text=True,
+        cwd=_TEAM_DIR,
+        env=env,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_project_summary_help_works_without_the_root_variable(tmp_path: pathlib.Path, flag: str) -> None:
+    """--help prints the usage and exits 0 with the root variable unset, exactly as it does with it set."""
+    unset = _run_project_summary([flag], root=None)
+    assert unset.returncode == 0, unset.stderr
+    assert "-h, --help" in unset.stdout
+    assert "Traceback" not in unset.stderr
+
+    with_root = _run_project_summary([flag], root=tmp_path)
+    assert with_root.returncode == 0, with_root.stderr
+    assert unset.stdout == with_root.stdout
+
+
+@pytest.mark.parametrize("root", [None, ""], ids=["unset", "empty"])
+def test_project_summary_run_without_the_root_variable_fails_loud(root: str | None) -> None:
+    """A real run with the root variable unset or empty exits 1 and names the variable."""
+    result = _run_project_summary(["--brief"], root=root)
+    assert result.returncode == 1
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH" in result.stderr

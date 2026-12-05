@@ -1,34 +1,35 @@
 #!/usr/bin/env bash
 # regenerate-changelog.sh
-# Operator-invoked script to rebuild CHANGELOG.md from all release-notes/*.md
-# files in a project root.
+# Operator-invoked script to rebuild a project's CHANGELOG.md from its
+# release notes, in the format the release's own changelog step writes.
 #
 # Usage:
 #   regenerate-changelog.sh --project <name> [--output <path>]
 #
 # Options:
-#   --project NAME         Registered project name. The project root is resolved
-#                          as $KANBAN_ROOT/projects/<name>/. Required.
+#   --project NAME         Registered project name. Required.
 #   --output PATH          Output path for CHANGELOG.md.
-#                          Default: <project-root>/CHANGELOG.md
+#                          Default: CHANGELOG.md beside the release-notes/
+#                          folder that was read (the dev tree's, normally).
 #   --help, -h             Print this help and exit
 #
 # The script:
-#   1. Resolves the project root from --project <name>.
-#   2. Reads all *.md files in <project-root>/release-notes/ whose names match
-#      the pattern v<major>.<minor>.<patch>*.md (semver prefix).
-#   3. Sorts them by semantic version (newest first).
-#   4. For each file, strips the top-level H1 title line.
-#   5. Assembles CHANGELOG.md with a standard header, each release as a
-#      ## vX.Y.Z — <date> section. The date is the file's **Release Date:**
-#      value, else its **Date:** value, else 'unknown' with one stderr
-#      warning naming the file -- the same rule the release-time changelog
-#      writer applies (pgai_agent_kanban.cm.release_notes_date).
-#   6. Writes the result to the output path and exits 0.
+#   1. Resolves the project folder, $KANBAN_ROOT/projects/<name>/.
+#   2. Finds the release notes where the release writes them: the project's
+#      dev tree (pp_dev_tree_path) when it holds release-notes/, else the
+#      project folder's own release-notes/.
+#   3. Renders CHANGELOG.md through pgai_agent_kanban.cm.regenerate_changelog,
+#      which runs the release's changelog writer (changelog_writer) over the
+#      folder holding release-notes/ and the project's bug ledger
+#      (projects/<name>/bugs): every release-notes/v*.md newest first, the
+#      PUBLISHED manifest, and the published CHANGELOG.md beside
+#      release-notes/. The output is byte-identical to the release's render
+#      of the same notes. Like the release, a Public ID the writer assigns is
+#      written back to its bug file.
+#   4. Writes the result to the output path and exits 0.
 #
-# Steps 2-6 run in pgai_agent_kanban.cm.regenerate_changelog.
-#
-# Exits non-zero on error (missing --project, project not found, missing release-notes/ dir).
+# Exits non-zero on error (missing --project, project not found, no
+# release-notes/ folder in the dev tree or the project folder).
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -39,11 +40,13 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Source operator_args.sh for parsing and uniform --help.
 # shellcheck source=lib/operator_args.sh
 source "${SCRIPT_DIR}/lib/operator_args.sh"
+# shellcheck source=lib/project_paths.sh
+source "${SCRIPT_DIR}/lib/project_paths.sh"
 # shellcheck source=lib/pp_run_ops.sh
 source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
 
 # Resolve kanban root.
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 # Declared flag vocabulary for all flags this command accepts.
 OPERATOR_VALID_FLAGS=(project help output h)
@@ -70,10 +73,10 @@ fi
 # Handle --help / -h.
 if argparse_has "help" || argparse_has "h"; then
     operator_args_render_help_for_flags "regenerate-changelog.sh" \
-        "Rebuild CHANGELOG.md from all release-notes/*.md files in a project root." \
+        "Rebuild a project's CHANGELOG.md from its release notes (the dev tree's release-notes/, else the project folder's), as the release renders it." \
         OPERATOR_VALID_FLAGS \
         "" \
-        "  --output PATH      Output path (default: <project-root>/CHANGELOG.md)"
+        "  --output PATH      Output path (default: CHANGELOG.md beside the release-notes/ folder read)"
     exit 0
 fi
 
@@ -107,7 +110,7 @@ if [[ -z "$PROJECT_NAME" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Resolve project root from project name
+# Resolve the project folder and the release notes
 # ---------------------------------------------------------------------------
 PROJECT_DIR="${KANBAN_ROOT}/projects/${PROJECT_NAME}"
 
@@ -116,17 +119,28 @@ if [[ ! -d "$PROJECT_DIR" ]]; then
     exit 1
 fi
 
-RELEASE_NOTES_DIR="${PROJECT_DIR}/release-notes"
-if [[ ! -d "$RELEASE_NOTES_DIR" ]]; then
-    echo "regenerate-changelog.sh: error: release-notes/ directory not found under: $PROJECT_DIR" >&2
+# The release writes release-notes/ into the project's dev tree; the project
+# folder's own release-notes/ is read only when the dev tree has none.
+DEV_TREE="$(pp_dev_tree_path "$PROJECT_NAME" 2>/dev/null)" || DEV_TREE=""
+NOTES_ROOT=""
+if [[ -n "$DEV_TREE" && -d "${DEV_TREE}/release-notes" ]]; then
+    NOTES_ROOT="$DEV_TREE"
+elif [[ -d "${PROJECT_DIR}/release-notes" ]]; then
+    NOTES_ROOT="$PROJECT_DIR"
+else
+    echo "regenerate-changelog.sh: error: no release-notes/ directory for project '${PROJECT_NAME}'" >&2
+    echo "  looked in the dev tree: ${DEV_TREE:-(no dev_tree_path in ${PROJECT_DIR}/project.cfg)}${DEV_TREE:+/release-notes}" >&2
+    echo "  and in the project folder: ${PROJECT_DIR}/release-notes" >&2
+    echo "  Set [project] dev_tree_path in ${PROJECT_DIR}/project.cfg to the repository the release writes its notes into." >&2
     exit 1
 fi
 
 if [[ -z "$OUTPUT_PATH" ]]; then
-    OUTPUT_PATH="${PROJECT_DIR}/CHANGELOG.md"
+    OUTPUT_PATH="${NOTES_ROOT}/CHANGELOG.md"
 fi
 
 # ---------------------------------------------------------------------------
-# Render: semver sort, date rule and assembly live in the Python module
+# Render: the release's changelog writer, run by the Python module
 # ---------------------------------------------------------------------------
-pp_run_ops pgai_agent_kanban.cm.regenerate_changelog "$RELEASE_NOTES_DIR" "$OUTPUT_PATH"
+PYTHONHASHSEED=0 pp_run_ops pgai_agent_kanban.cm.regenerate_changelog \
+    "$NOTES_ROOT" "${PROJECT_DIR}/bugs" "$OUTPUT_PATH"

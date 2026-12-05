@@ -1,9 +1,19 @@
 """
 test_regenerate_changelog_date_rule.py
 ======================================
-scripts/regenerate-changelog.sh dates each release with the same rule as the
-release-time changelog writer: **Release Date:**, else **Date:**, else
-"unknown" with exactly one stderr warning naming the notes file.
+scripts/regenerate-changelog.sh renders a project's CHANGELOG.md the way the
+release's changelog step does, from the release notes where the release
+writes them:
+
+  - it reads the dev tree's release-notes/ (pp_dev_tree_path) first and the
+    kanban-side project folder's second, and fails naming both when neither
+    exists;
+  - its output is byte-identical to the release render
+    (pgai_agent_kanban.cm.changelog_writer) of the same notes and ledger,
+    written beside the release-notes/ it read unless --output names a path;
+  - it dates each release with the writer's one rule: **Release Date:**,
+    else **Date:**, else "unknown" with exactly one stderr warning naming
+    the notes file.
 
 The script runs for real, as an operator runs it, against a throwaway kanban
 root under tmp_path. Its environment is built from an explicit set: the two
@@ -11,14 +21,15 @@ roots and the temp dir point into the sandbox, and PGAI_TASKS_DIR,
 PGAI_PROJECT_ROOT and PGAI_PROJECT_NAME are absent, so nothing resolves to
 the live install.
 
-A structural check pins the rule to one module: the date regexes are
-defined only in pgai_agent_kanban.cm.release_notes_date, and both renderers
-call the reader that module defines.
+A structural check pins the date rule to one module: the date regexes are
+defined only in pgai_agent_kanban.cm.release_notes_date, the writer calls
+the reader that module defines, and the script renders through the writer.
 """
 
 from __future__ import annotations
 
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -32,13 +43,60 @@ _PROJECT = "demo"
 _TIMEOUT_SECONDS = 60
 
 
-def _make_sandbox(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A throwaway kanban root holding one project with an empty release-notes/."""
+def _make_sandbox(tmp_path: pathlib.Path, *, kanban_notes: bool = True) -> pathlib.Path:
+    """A throwaway kanban root holding one project with a bug ledger and,
+    unless *kanban_notes* is false, an empty kanban-side release-notes/."""
     root = tmp_path / "kanban-root"
     (root / "tmp").mkdir(parents=True)
-    (root / "projects" / _PROJECT / "release-notes").mkdir(parents=True)
+    (root / "projects" / _PROJECT / "bugs").mkdir(parents=True)
+    if kanban_notes:
+        (root / "projects" / _PROJECT / "release-notes").mkdir()
     (root / "projects.cfg").write_text(f"[{_PROJECT}]\n", encoding="utf-8")
     return root
+
+
+def _add_dev_tree(tmp_path: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
+    """Point the project's dev_tree_path at a new dev tree holding v1.0.0 and
+    v1.1.0 notes, a PUBLISHED manifest naming v1.0.0, and a fixed bug that
+    affected v1.0.0; return the dev tree."""
+    dev_tree = tmp_path / "dev-tree"
+    notes = dev_tree / "release-notes"
+    notes.mkdir(parents=True)
+    (root / "projects" / _PROJECT / "project.cfg").write_text(
+        f"[project]\nproject_name = {_PROJECT}\nworkflow_type = release\ndev_tree_path = {dev_tree}\n",
+        encoding="utf-8",
+    )
+    (notes / "v1.0.0.md").write_text(
+        "# v1.0.0\n\n**Release Date:** 2026-01-02\n\n## Summary\nFirst.\n\n## Features\n- Sign-in page\n",
+        encoding="utf-8",
+    )
+    (notes / "v1.1.0.md").write_text(
+        "# v1.1.0\n\n**Release Date:** 2026-02-03\n\n## Summary\nSecond.\n\n"
+        "## Bug Fixes\n- BUG-0001: Crash on empty input\n",
+        encoding="utf-8",
+    )
+    (notes / "PUBLISHED").write_text("v1.0.0\n", encoding="utf-8")
+    (root / "projects" / _PROJECT / "bugs" / "BUG-0001-crash.md").write_text(
+        "# BUG-0001-crash\n\n**Severity:** medium\n\n## Status\ndone\n\n## Symptom\nCrash on empty input\n\n"
+        "## Affects\nv1.0.0\n\n## Fixed In\nv1.1.0\n",
+        encoding="utf-8",
+    )
+    return dev_tree
+
+
+def _release_render(dev_tree: pathlib.Path, bugs_dir: pathlib.Path) -> str:
+    """The release's changelog step: the writer's CLI over the dev tree and ledger."""
+    result = subprocess.run(
+        [sys.executable, "-m", "pgai_agent_kanban.cm.changelog_writer", str(dev_tree), str(bugs_dir)],
+        cwd=str(_TEAM_DIR),
+        env={"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0", "PYTHONPATH": str(_TEAM_DIR)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_SECONDS,
+        check=True,
+    )
+    return result.stdout
 
 
 def _write_notes(root: pathlib.Path, version: str, text: str) -> pathlib.Path:
@@ -47,8 +105,9 @@ def _write_notes(root: pathlib.Path, version: str, text: str) -> pathlib.Path:
     return path
 
 
-def _run_script(tmp_path: pathlib.Path, root: pathlib.Path) -> subprocess.CompletedProcess:
-    """Run regenerate-changelog.sh for the sandbox project, default output path."""
+def _run_script(tmp_path: pathlib.Path, root: pathlib.Path, *extra_args: str) -> subprocess.CompletedProcess:
+    """Run regenerate-changelog.sh for the sandbox project, default output path
+    unless *extra_args* names one."""
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = build_scrubbed_env(
@@ -61,7 +120,7 @@ def _run_script(tmp_path: pathlib.Path, root: pathlib.Path) -> subprocess.Comple
         },
     )
     return subprocess.run(
-        ["bash", str(_SCRIPT), "--project", _PROJECT],
+        ["bash", str(_SCRIPT), "--project", _PROJECT, *extra_args],
         cwd=str(tmp_path),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -87,6 +146,52 @@ def _warning_lines(stderr: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The script, run for real in a throwaway root
 # ---------------------------------------------------------------------------
+
+
+def test_dev_tree_notes_render_the_release_changelog_byte_for_byte(tmp_path: pathlib.Path) -> None:
+    root = _make_sandbox(tmp_path, kanban_notes=False)
+    dev_tree = _add_dev_tree(tmp_path, root)
+    bugs_dir = root / "projects" / _PROJECT / "bugs"
+    twin = tmp_path / "twin"
+    shutil.copytree(root, twin / "kanban-root")
+    shutil.copytree(dev_tree, twin / "dev-tree")
+    expected = _release_render(twin / "dev-tree", twin / "kanban-root" / "projects" / _PROJECT / "bugs")
+
+    result = _run_script(tmp_path, root)
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert (dev_tree / "CHANGELOG.md").read_text(encoding="utf-8") == expected, _diagnostic(result)
+    assert "KI-1.0.0.1 — Crash on empty input" in expected
+    assert not (root / "projects" / _PROJECT / "CHANGELOG.md").exists()
+    assert (bugs_dir / "BUG-0001-crash.md").read_text(encoding="utf-8") == (
+        twin / "kanban-root" / "projects" / _PROJECT / "bugs" / "BUG-0001-crash.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_dev_tree_notes_win_over_the_kanban_side_folder(tmp_path: pathlib.Path) -> None:
+    root = _make_sandbox(tmp_path)
+    dev_tree = _add_dev_tree(tmp_path, root)
+    _write_notes(root, "v9.0.0", "# v9.0.0\n\n**Date:** 2026-09-09\n")
+    output = tmp_path / "preview.md"
+
+    result = _run_script(tmp_path, root, "--output", str(output))
+
+    assert result.returncode == 0, _diagnostic(result)
+    headings = [line for line in output.read_text(encoding="utf-8").splitlines() if line.startswith("## v")]
+    assert headings == ["## v1.1.0 — 2026-02-03", "## v1.0.0 — 2026-01-02"], _diagnostic(result)
+    assert not (dev_tree / "CHANGELOG.md").exists()
+
+
+def test_no_release_notes_in_either_place_fails_naming_both(tmp_path: pathlib.Path) -> None:
+    root = _make_sandbox(tmp_path, kanban_notes=False)
+
+    result = _run_script(tmp_path, root)
+
+    assert result.returncode == 1, _diagnostic(result)
+    assert "no release-notes/ directory" in result.stderr, _diagnostic(result)
+    assert str(root / "projects" / _PROJECT / "release-notes") in result.stderr, _diagnostic(result)
+    assert not (root / "projects" / _PROJECT / "CHANGELOG.md").exists()
+
 
 
 def test_date_line_dates_the_release_without_a_warning(tmp_path: pathlib.Path) -> None:
@@ -167,16 +272,17 @@ def test_releases_are_ordered_by_version_not_by_text(tmp_path: pathlib.Path) -> 
     ], _diagnostic(result)
 
 
-def test_only_names_that_start_with_a_version_are_rendered(tmp_path: pathlib.Path) -> None:
+def test_only_names_that_start_with_v_are_rendered_newest_first(tmp_path: pathlib.Path) -> None:
     notes = tmp_path / "release-notes"
     notes.mkdir()
-    for stem in ("v1.2.3-draft", "v1.10.0", "notes-v9.9.9", "v1.2", "README"):
+    for stem in ("v1.2.3", "v1.10.0", "notes-v9.9.9", "README"):
         (notes / f"{stem}.md").write_text(f"# {stem}\n\n**Date:** 2026-01-02\n", encoding="utf-8")
+    (tmp_path / "bugs").mkdir()
 
-    content, count = regenerate_changelog.render_changelog(notes)
+    content, count = regenerate_changelog.render_changelog(tmp_path, tmp_path / "bugs")
 
     headings = [line for line in content.splitlines() if line.startswith("## ")]
-    assert headings == ["## v1.10.0 — 2026-01-02", "## v1.2.3-draft — 2026-01-02"]
+    assert headings == ["## v1.10.0 — 2026-01-02", "## v1.2.3 — 2026-01-02"]
     assert count == 2
 
 
@@ -192,10 +298,9 @@ def test_version_ordering_comes_from_the_shared_helper() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_both_renderers_call_the_one_shared_date_reader() -> None:
-    shared = release_notes_date.read_release_date
-    assert changelog_writer.read_release_date is shared
-    assert regenerate_changelog.read_release_date is shared
+def test_the_script_renders_through_the_writer_that_calls_the_shared_date_reader() -> None:
+    assert changelog_writer.read_release_date is release_notes_date.read_release_date
+    assert regenerate_changelog.regenerate is changelog_writer.regenerate
 
 
 def test_date_regexes_are_defined_in_one_module_only() -> None:

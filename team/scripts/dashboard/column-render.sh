@@ -77,9 +77,9 @@
 #   printed on stderr; the project is ceiling-blocked until it is fixed).
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (for config.cfg and project paths)
-#   PGAI_AGENT_KANBAN_TEMP_DIR   — temp root; board snapshots and pre-rendered
-#                                  columns live under <it>/dashboard/snapshots
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (for config.cfg and project paths);
+#                                  board snapshots and pre-rendered columns live
+#                                  under <it>/logs/dashboard/snapshots
 #   DASHBOARD_ROWS_PER_COLUMN           — global rows override (read from config.cfg)
 #   NO_COLOR                            — set non-empty to disable ANSI colors
 #   TERM=dumb                           — also disables ANSI colors

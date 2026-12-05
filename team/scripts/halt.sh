@@ -10,6 +10,12 @@
 # root via project_paths.sh, and delegates the on-disk change to the Python
 # halt function in pgai_agent_kanban.ops.write.  No mutation logic lives here.
 #
+# Output: one line saying what happened -- the HALT was set; the project was
+# already halted by the chain and the operator's stop is now recorded on
+# that HALT (OVERWATCH leaves it in place until unhalt.sh); or the project
+# was already halted by the operator and nothing changed.  Exit 0 for all
+# three.
+#
 # Provenance: a write that changes the sentinel also appends one record --
 # time, op, path, entry, pid, parent (this script's command line), user --
 # to ${KANBAN_ROOT}/logs/sentinel-writes.log, so the gated runners' sentinel
@@ -43,16 +49,26 @@ OPERATOR_VALID_FLAGS=(project help)
 # --- Parse arguments ---
 operator_args_parse "$@"
 
-# --- Handle --help ---
-if argparse_has help; then
+# --- The help block: printed by --help, and on stderr after an unknown flag ---
+_halt_help() {
     operator_args_render_help_for_flags "halt.sh" \
         "Create the HALT signal for a project, stopping the wake loop cleanly." \
         OPERATOR_VALID_FLAGS
+}
+
+# --- Handle --help ---
+if argparse_has help; then
+    _halt_help
     exit 0
 fi
 
-# --- Reject any flag not in the declared vocabulary ---
-operator_args_validate_known "halt.sh" OPERATOR_VALID_FLAGS || exit 1
+# --- Reject any flag not in the declared vocabulary: the flag, then the
+#     usage; nothing is halted ---
+if ! operator_args_validate_known "halt.sh" OPERATOR_VALID_FLAGS; then
+    printf '\n' >&2
+    _halt_help >&2
+    exit 1
+fi
 
 # --- Resolve kanban root ---
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
@@ -71,22 +87,13 @@ _project="$(pp_resolve_project_name "${_project_raw}")" || exit 1
 # --- Resolve project root path ---
 _project_root="$(pp_project_root "${_project}")" || exit 1
 
-# --- Idempotent: already halted (checked before calling Python so the
-#     narration below can say so — the Python halt() function itself is
-#     already idempotent (no error, no second write), but on its own it
-#     gives the caller no way to distinguish "just armed" from "already
-#     armed") ---
-_halt_path="${_project_root}/HALT"
-if [[ -f "${_halt_path}" ]]; then
-    printf 'halt: project %s already halted (%s exists; no change made)\n' \
-        "${_project}" "${_halt_path}"
-    exit 0
-fi
-
 # --- Execute the operation via Python library ---
-if pp_run_ops pgai_agent_kanban.ops halt "${_project_root}"; then
-    printf 'halt: HALT signal set for project %s (%s/HALT)\n' \
-        "${_project}" "${_project_root}"
+# halt() is idempotent and decides the outcome itself: it creates a HALT,
+# marks a HALT the chain wrote as the operator's (so OVERWATCH never
+# clears it), or leaves the operator's own HALT unchanged. The CLI shim
+# prints the one narration line for that outcome on stdout.
+if _narration="$(pp_run_ops pgai_agent_kanban.ops halt "${_project_root}")"; then
+    printf '%s\n' "${_narration}"
     exit 0
 else
     printf 'halt: failed to set HALT signal for project %s\n' "${_project}" >&2

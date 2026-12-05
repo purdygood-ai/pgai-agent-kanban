@@ -16,6 +16,17 @@ kanban's own `[testing]` runner commands (`targeted_test_command`,
 `pre_merge_command`) into the project.cfg of each registered project whose
 dev tree is the kanban's own source tree, under whatever name it is
 registered, when it lacks them, and writes no other project.cfg — see that
+script's own header for its contract. `migrate_v3.5.6_to_v3.5.7.sh` keeps
+each registered project's ship posture now that `[release] ship_posture`
+alone decides it: it writes `ship_posture = always` into kanban.cfg when the
+key is absent there, and the previous posture into the project.cfg of each
+project the one-key rule would otherwise move (typically `matrix` for a
+remote-pushing lane whose `always` was never confirmed), prints each written
+file with the edit that reverts it, and leaves `ship_posture_confirm_remote`
+lines in place. It records what a completed run settled in
+`ship_posture_seed.applied` at the kanban root, so a re-run writes nothing
+and leaves each recorded project's posture as the operator last set it,
+including after an edit to `ship_posture` between the runs — see that
 script's own header for its contract.
 
 ---
@@ -155,14 +166,15 @@ by eye.
 `upgrade.sh` applies migrations for you. There is nothing to opt into and no
 flag to remember.
 
-In phase 2, immediately after the VERSION stamp, `upgrade.sh` invokes
+In phase 2, after the deposit and immediately before the VERSION stamp,
+`upgrade.sh` invokes
 
 ```
 scripts/migrations/run-migrations.sh --from <installed> --to <target>
 ```
 
-where `<installed>` is the version captured before the stamp and `<target>` is
-the version just stamped. The runner then:
+where `<installed>` is the installed VERSION and `<target>` is the version the
+stamp is about to write. The runner then:
 
 - enumerates every `migrate_vX.Y.Z_to_vA.B.C.sh` in this directory,
 - selects those whose destination version falls in `(installed, target]`,
@@ -187,9 +199,10 @@ Three cases the upgrade step passes over without failing:
   and says so.
 
 If the runner exits non-zero, `upgrade.sh` fails loud and exits 1. The deposit
-and the VERSION stamp have already completed by then, so the recovery is to fix
-the underlying cause and re-run either the upgrade or the runner directly over
-the same range — see "Running migrations by hand" above. Migrations are
+has completed by then but VERSION has not been stamped: it still names the
+installed version, so the recovery is to fix the underlying cause and re-run
+the same upgrade (the error prints the command), which selects the same range
+again and stamps VERSION once every migration passes. Migrations are
 idempotent, so the ones already applied no-op on the second pass. If the runner
 is missing from the install altogether, `upgrade.sh` warns and continues.
 

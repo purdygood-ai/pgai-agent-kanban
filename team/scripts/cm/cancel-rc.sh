@@ -51,6 +51,9 @@
 #     - After resetting release-state.md the script checks out main and runs
 #       `merge --ff-only origin/main` (when the project pushes).
 #       This ensures the repo is on main after cancellation.
+#   $KANBAN_ROOT/projects/<name>/tasks/HUMAN-APPROVE-<version>-NNN/README.md
+#     - Each approval gate of the version gains a ## Retired section, so no
+#       later cut of the version counts it; its status.md is not modified.
 #
 # DOES NOT TOUCH (explicitly preserved):
 #   main branch on origin   — never pushed
@@ -63,8 +66,9 @@
 #                             canonical Last Released record (roles/CM.md
 #                             "Release state" — the field is monotonic
 #                             and latching; cm-cancel-rc must never clear it).
-#   Task folders            — task status.md files are not modified by this script;
-#                             caller is responsible for marking tasks WONT-DO
+#   Task folders            — task status.md files, and every task folder but the
+#                             approval gates' READMEs, are not modified by this
+#                             script; caller is responsible for marking tasks WONT-DO
 #   Queue files             — coder_backlog.md, cm_backlog.md, etc. are not modified
 #   requirements/ files     — requirements files are not renamed or deleted
 #   priority/ files         — priority files are not modified
@@ -77,7 +81,7 @@
 #                             after a release ships
 #
 # For a full unwind (task folders, queue markers, requirements files,
-# priority files, bug files, PM plan markers) use unwind-rc.sh instead.
+# priority files, bug files) use unwind-rc.sh instead.
 #
 # If you need to re-run the CM release step without deleting the rc branch, use
 # reset.sh --project <name> --key <version> instead.
@@ -95,7 +99,9 @@
 #   5.  Lists pending tasks for the cancelled RC version
 #   6.  Prompts for confirmation (unless --yes passed)
 #   7.  Deletes rc/<version> branch from origin (if the project pushes and the
-#       branch exists there)
+#       branch exists there). Under a PGAI_AGENT_ROLE other than cm the
+#       origin check (git ls-remote) is skipped with a narrated line, the
+#       remote branch is unknown, and its delete is skipped
 #   8.  Deletes rc/<version> branch locally (if it exists)
 #   9.  Resets project-scoped release-state.md: clears Active RC + RC Opened At +
 #       RC Opened By Task. The ## Last Released field is read before the rewrite
@@ -117,6 +123,9 @@
 #   project (not registered, no project.cfg, or no dev_tree_path in it),
 #   contacts no remote at all: no fetch, no ls-remote, no push, no pull from
 #   origin. REPO_ROOT and PGAI_DEV_TREE_PATH never make a project pushable.
+#   A project that pushes, run under a PGAI_AGENT_ROLE other than cm, skips
+#   the fetch, the ls-remote and the remote delete, each skip narrated: only
+#   the cm role touches the remote.
 #   An unresolved project logs one line naming the missing piece, before the
 #   repository is resolved:
 #     [cm-cancel-rc] skipped-unresolved-project: project '<name>': missing <piece>: ...
@@ -134,10 +143,19 @@
 #   PGAI_PROJECT_NAME — fallback project name (when --project flag not used)
 #   REPO_ROOT         — override path to the repository root (normally derived
 #                       from the project's project.cfg dev_tree_path)
-#   KANBAN_ROOT       — path to the kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH — path to the kanban root; when unset, read from
+#                       this install's shell-env (no fallback path)
 
 # --- Argument parsing ---
 # Done before strict mode so error messages are clean.
+# Sourced ahead of argument parsing: env_bootstrap.sh resolves the root and
+# consumes --kanban-root, so the parser below never sees it.
+# shellcheck source=../lib/env_bootstrap.sh
+# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
+# without the root it names no RC can be cancelled against the intended install.
+# CENSUS-ANCHOR: cancel-rc-env-bootstrap-01
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
+
 PROJECT_ARG=""
 VERSION=""
 YES_FLAG=0
@@ -170,6 +188,7 @@ Arguments:
                     branch and its per-RC record are cleaned up and
                     release-state.md, which then names a different RC,
                     is left unchanged
+$(env_bootstrap_kanban_root_help)
   --help            print this message and exit 0
 
 FOOTPRINT — what this script touches vs. leaves alone. <remote> is the
@@ -177,11 +196,20 @@ project's git remote: project.cfg [project] git_remote_name, origin when
 that key is absent or blank.
 
   TOUCHES:
-    <remote>/rc/<version>        deleted (git push <remote> --delete)
+    <remote>/rc/<version>        deleted (git push <remote> --delete) only when
+                                 push_to_remote is not false (in a registered
+                                 project with a dev_tree_path), PGAI_AGENT_ROLE
+                                 is cm (any case) or unset, and the branch is
+                                 present on <remote>; otherwise skipped with a
+                                 line saying why
     local rc/<version>           deleted (git branch -D)
     release-state.md             Active RC / RC Opened At / RC Opened By Task
                                  reset to 'none'
     main branch (local)          checked out; fast-forward pulled from <remote> when push_to_remote=true
+    HUMAN-APPROVE-<version>-NNN  each approval gate of the version is retired:
+                                 its README gains a ## Retired section, so no
+                                 later cut of the version counts it; its
+                                 status.md and State are left as they are
 
   DOES NOT TOUCH:
     main branch on <remote>      never pushed. With push_to_remote=true the
@@ -193,7 +221,8 @@ that key is absent or blank.
                                  read before the rewrite and written back
                                  unchanged (canonical value comes from the
                                  git tag; cancel never clears it)
-    task folders / status.md     not modified; caller must mark tasks WONT-DO
+    other task folders, status.md
+                                 not modified; caller must mark tasks WONT-DO
     queue files                  coder_backlog.md, cm_backlog.md, etc. not modified
     requirements/ files          not renamed or deleted
     priority/ files              not modified
@@ -202,7 +231,7 @@ that key is absent or blank.
     dev tree source files        not modified
 
   NOTE: For a full unwind (task folders, queue markers, requirements file,
-  priority files, bug files, PM plan markers) use the top-level
+  priority files, bug files) use the top-level
   scripts/unwind-rc.sh instead.
 
   NOTE: To re-run the CM release step without deleting the rc branch, use
@@ -211,7 +240,9 @@ that key is absent or blank.
 Configuration:
   PGAI_PROJECT_NAME   fallback project name (when --project flag not used)
   REPO_ROOT           override path to the repository root
-  KANBAN_ROOT         path to the kanban root (default: \$HOME/pgai_agent_kanban)
+  PGAI_AGENT_KANBAN_ROOT_PATH
+                      path to the kanban root; when unset, read from this install's shell-env
+                      (no fallback path)
 HELPTEXT
 }
 
@@ -278,9 +309,6 @@ if [[ -z "$PROJECT_ARG" && -z "${PGAI_PROJECT_NAME:-}" ]]; then
   exit 1
 fi
 
-# shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
-
 # --- Resolve script directory ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
@@ -323,6 +351,12 @@ PROJECT_NAME="$(pp_require_project_context "${PROJECT_ARG:-}")" || {
   echo "" >&2
   echo "ERROR: project context is required." >&2
   echo "  Pass --project <name>, or set PGAI_PROJECT_NAME=<name> in the environment." >&2
+  pgai_emit_error_contract "cm-cancel-rc.project-required" \
+    "cancel-rc.sh was given no project (no --project flag and no PGAI_PROJECT_NAME), so $VERSION was not cancelled and nothing was changed. Name the project whose RC to cancel; pgai-agent-kanban in the remedy is an example." \
+    "'$SCRIPT_DIR/cancel-rc.sh' --project pgai-agent-kanban --key '$VERSION'"
+  # BLOCK-WORTHY: with no project there is no release-state.md or dev tree
+  # to cancel the RC in; nothing has been read or written.
+  # CENSUS-ANCHOR: cancel-rc-project-required-01
   exit 1
 }
 

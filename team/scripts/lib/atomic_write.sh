@@ -37,6 +37,16 @@
 #       not exist yet. Returns 1, writing nothing, when the directory is
 #       missing or not writable or the rename fails.
 #
+#       Unchanged content is not written. When <target> already exists, the
+#       command's output first goes to a probe file under the framework temp
+#       root (pgai_mktemp, temp.sh); output byte-identical to <target>
+#       returns 0 with nothing created, renamed or removed beside <target>,
+#       so neither <target>'s nor its directory's modification time moves.
+#       Changed output is copied into the same-directory scratch file and
+#       renamed over <target> as above: same bytes, same mode, same rename.
+#       A probe that cannot be created falls back to running the command
+#       straight into the scratch file, which always rewrites.
+#
 # Every failure prints one plain-text line to stderr naming the path and the
 # operation that failed. Callers that are refusal sites wrap that text in
 # the dual-channel error contract themselves; this file is a primitive, not
@@ -52,10 +62,27 @@
 #   - The scratch name is `.<target-basename>.tmp.XXXXXX`: dot-prefixed and
 #     randomly suffixed, so a queue-directory listing or a task-folder
 #     parser never mistakes one for a real file.
+#   - The probe file lives under the framework temp root, never beside
+#     <target>, and is removed before returning on every path.
 
 # Include guard: safe to source multiple times (only loads once).
 [[ -n "${_PGAI_ATOMIC_WRITE_SH_LOADED:-}" ]] && return 0
 _PGAI_ATOMIC_WRITE_SH_LOADED=1
+
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_PGAI_ATOMIC_WRITE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_ATOMIC_WRITE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_ATOMIC_WRITE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PGAI_ATOMIC_WRITE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_ATOMIC_WRITE_LIB_DIR "${BASH_SOURCE[0]}"
+# pgai_mktemp names the probe file. A caller's own definition wins.
+if ! declare -F pgai_mktemp >/dev/null 2>&1; then
+  # shellcheck source=temp.sh
+  source "${_PGAI_ATOMIC_WRITE_LIB_DIR}/temp.sh"
+fi
+unset _PGAI_ATOMIC_WRITE_LIB_DIR
 
 # ---------------------------------------------------------------------------
 # _pgai_atomic_default_mode
@@ -113,6 +140,44 @@ _pgai_atomic_commit() {
 }
 
 # ---------------------------------------------------------------------------
+# _pgai_atomic_write_if_changed <target> <probe> <command> [args...]
+# Runs <command> into <probe>; returns 0 touching nothing beside <target>
+# when <probe> is byte-identical to <target>, else copies <probe> into a
+# same-directory scratch file and renames it over <target>. A command
+# failure is returned unchanged with <target> untouched. <probe> is removed
+# on every path. A failed comparison (cmp missing or erroring) counts as a
+# change, so the write is made.
+# ---------------------------------------------------------------------------
+_pgai_atomic_write_if_changed() {
+  local target="$1"
+  local probe="$2"
+  shift 2
+  local scratch rc
+  if "$@" > "$probe"; then
+    :
+  else
+    rc=$?
+    rm -f -- "$probe" 2>/dev/null || true
+    return "$rc"
+  fi
+  if cmp -s -- "$probe" "$target" 2>/dev/null; then
+    rm -f -- "$probe" 2>/dev/null || true
+    return 0
+  fi
+  if ! scratch="$(_pgai_atomic_stage "$target")"; then
+    rm -f -- "$probe" 2>/dev/null || true
+    return 1
+  fi
+  if ! cat -- "$probe" > "$scratch" 2>/dev/null; then
+    rm -f -- "$probe" "$scratch" 2>/dev/null || true
+    echo "pgai_atomic_write: cannot copy the new contents into ${scratch}; ${target} left untouched" >&2
+    return 1
+  fi
+  rm -f -- "$probe" 2>/dev/null || true
+  _pgai_atomic_commit "$scratch" "$target"
+}
+
+# ---------------------------------------------------------------------------
 # pgai_atomic_write <target> <command> [args...]
 # ---------------------------------------------------------------------------
 pgai_atomic_write() {
@@ -122,7 +187,18 @@ pgai_atomic_write() {
     echo "pgai_atomic_write: no command given to produce the new contents of ${target}" >&2
     return 2
   fi
-  local scratch rc
+  local scratch rc probe=""
+  if [[ -f "$target" ]]; then
+    probe="$(pgai_mktemp atomic_write_probe 2>/dev/null)" || probe=""
+  fi
+  if [[ -n "$probe" ]]; then
+    # As a condition, so a non-zero return reaches the caller under `set -e`.
+    if _pgai_atomic_write_if_changed "$target" "$probe" "$@"; then
+      return 0
+    else
+      return $?
+    fi
+  fi
   scratch="$(_pgai_atomic_stage "$target")" || return 1
   # Run as an `if` condition so a failing producer under `set -e` still
   # reaches the cleanup below instead of aborting the shell with the

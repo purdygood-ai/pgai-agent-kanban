@@ -559,9 +559,10 @@ _SCHEMA_REQUIRED_KEYS: dict[str, frozenset[str]] = {
     # the union across BOTH shapes, not either one alone.
     "VerdictsResponse": frozenset({"verdicts", "posture", "release_locks", "queue_tails", "warnings"}),
     # GET /agent-metrics: the requested span and what it selected (span,
-    # shipped_count, excluded_count) beside the per-agent rows.
+    # shipped_count, excluded_count) beside the per-agent rows and the
+    # per-project code-graph rows.
     "AgentMetricsResponse": frozenset(
-        {"project", "window", "span", "shipped_count", "excluded_count", "agents", "warnings"}
+        {"project", "window", "span", "shipped_count", "excluded_count", "agents", "code_graph", "warnings"}
     ),
     # GET /release-state's union of BOTH shapes it can return: the success
     # body (project + the four validated fields + warnings) and the

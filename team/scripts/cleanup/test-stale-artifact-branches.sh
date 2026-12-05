@@ -14,9 +14,20 @@
 #                                   [--project-root DIR] [--help]
 #
 # Options:
-#   --worktree DIR      Path to the dev-tree worktree (default: CWD)
-#   --kanban-root DIR   PGAI_AGENT_KANBAN_ROOT_PATH (default: env or ~/pgai_agent_kanban)
+#   --worktree DIR      Path to the dev-tree worktree (default: CWD); a value
+#                       starting with `-`, or a directory (given or the CWD
+#                       default) that does not exist or is not inside a git
+#                       work tree, is refused before any check runs
+#                       (test-stale-artifact-branches.worktree-not-a-work-tree, exit 1)
+#   --kanban-root DIR   PGAI_AGENT_KANBAN_ROOT_PATH (default: env, else the root
+#                       this script is installed in, through lib/env_bootstrap.sh,
+#                       which stops the run with its error when none resolves);
+#                       nothing after it, an empty word or a word starting
+#                       with `-` is refused (kanban_root.needs_directory, exit 1)
 #   --project-root DIR  PGAI_PROJECT_ROOT (default: kanban-root/projects/pgai-agent-kanban)
+#                       --worktree or --project-root with nothing after it or
+#                       an empty word is refused
+#                       (test-stale-artifact-branches.option-needs-directory, exit 1)
 #   --help              Print this usage text and exit 0
 #
 # Environment:
@@ -34,25 +45,170 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_UNDER_TEST="$(dirname "$SCRIPT_DIR")/cleanup-stale-artifact-only-branches.sh"
 
 WORKTREE="${PWD}"
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+_SMOKE_WORKTREE_GIVEN=""
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 PROJECT_ROOT=""
+
+# shellcheck source=../lib/kanban_root_option.sh
+source "$(dirname "$SCRIPT_DIR")/lib/kanban_root_option.sh"
+# A --kanban-root with no directory after it (nothing, an empty word, or a
+# word starting with `-`) is refused before any other argument is read, so
+# `--kanban-root --worktree DIR` never takes --worktree as the root.
+# BLOCK-WORTHY (docs/blocking-site-census.md): the operator meant to name a
+# root and named none; running on another root would build and delete branches
+# and task folders against an install the operator did not mean.
+if kanban_root_option_problem "$@"; then
+  kanban_root_option_refuse "$0" "$@"
+  # CENSUS-ANCHOR: test-stale-artifact-branches-kanban-root-value-01
+  exit 1
+fi
+
+# The command line as given, for the remedy a refused option prints.
+_SMOKE_ARGS=("$@")
+
+# option_value_refuse OPTION INDEX DEFAULT_TEXT: print the dual-channel
+# refusal for OPTION, found at INDEX of _SMOKE_ARGS with nothing or an empty
+# word after it. The remedy is the same command with that option (and its
+# empty word) left out, so the default named by DEFAULT_TEXT applies.
+option_value_refuse() {
+  local option="$1" index="$2" default_text="$3" got remedy i
+  if (( index + 1 < ${#_SMOKE_ARGS[@]} )); then
+    got="it got an empty value"
+  else
+    got="nothing followed it"
+  fi
+  printf -v remedy '%q' "$0"
+  for (( i = 0; i < ${#_SMOKE_ARGS[@]}; i++ )); do
+    (( i == index || i == index + 1 )) && continue
+    remedy+=" $(printf '%q' "${_SMOKE_ARGS[i]}")"
+  done
+  (
+    unset PGAI_PROJECT_NAME  # no kanban root is resolved yet: record nothing
+    # shellcheck source=../lib/error_contract.sh
+    source "$(dirname "$SCRIPT_DIR")/lib/error_contract.sh"
+    pgai_emit_error_contract "test-stale-artifact-branches.option-needs-directory" \
+      "${option} needs a directory, but ${got}. Nothing was run. The remedy re-runs without ${option}, so ${default_text} is used; add ${option} with the directory you meant instead if that is not it." \
+      "${remedy}"
+  )
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --worktree)     WORKTREE="$2";     shift 2 ;;
+    --worktree)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): the operator meant to
+        # name a dev tree and named none; nothing has been created yet.
+        option_value_refuse --worktree "$(( ${#_SMOKE_ARGS[@]} - $# ))" "the current directory, ${PWD}"
+        # CENSUS-ANCHOR: test-stale-artifact-branches-worktree-value-01
+        exit 1
+      fi
+      WORKTREE="$2"; _SMOKE_WORKTREE_GIVEN=1
+      # An option-shaped word is not a directory: stop reading here so the
+      # worktree check below refuses it before the next option is misread.
+      [[ "$2" == -* ]] && break
+      shift 2 ;;
     --kanban-root)  KANBAN_ROOT="$2";  shift 2 ;;
-    --project-root) PROJECT_ROOT="$2"; shift 2 ;;
+    --project-root)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): the operator meant to
+        # name a project root and named none; nothing has been created yet.
+        option_value_refuse --project-root "$(( ${#_SMOKE_ARGS[@]} - $# ))" "the kanban root's projects/pgai-agent-kanban"
+        # CENSUS-ANCHOR: test-stale-artifact-branches-project-root-value-01
+        exit 1
+      fi
+      PROJECT_ROOT="$2"; shift 2 ;;
     --help|-h)      sed -n '/^# Usage:/,/^# Exit codes:/{ /^# Exit codes:/d; s/^# \{0,1\}//; p }' "$0"; exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+
+# worktree_refuse REASON: print the dual-channel refusal for a WORKTREE that
+# cannot be used, REASON saying why. When the current directory is a git work
+# tree the remedy is the same command with every --worktree (and its value)
+# left out, so the current directory is used; otherwise the remedy runs the
+# work-tree check this script makes, so git prints its own reason.
+worktree_refuse() {
+  local reason="$1" named remedy fix i
+  if [[ -n "${_SMOKE_WORKTREE_GIVEN}" ]]; then
+    printf -v named -- '--worktree names %q, which %s' "${WORKTREE}" "${reason}"
+  else
+    printf -v named 'No --worktree was given, so the current directory %q is the worktree, and it %s' \
+      "${WORKTREE}" "${reason}"
+  fi
+  if [[ -n "${_SMOKE_WORKTREE_GIVEN}" ]] \
+    && [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" == "true" ]]; then
+    printf -v remedy '%q' "$0"
+    for (( i = 0; i < ${#_SMOKE_ARGS[@]}; i++ )); do
+      if [[ "${_SMOKE_ARGS[i]}" == "--worktree" ]]; then
+        # Its value goes too, unless that is an option word the operator meant.
+        [[ "${_SMOKE_ARGS[i + 1]:-}" == -* ]] || i=$(( i + 1 ))
+        continue
+      fi
+      remedy+=" $(printf '%q' "${_SMOKE_ARGS[i]}")"
+    done
+    fix="The remedy re-runs without --worktree, so the current directory, ${PWD}, which is a git work tree, is used; add --worktree with the checkout you meant instead if that is not it."
+  else
+    printf -v remedy 'git -C %q rev-parse --is-inside-work-tree' "${WORKTREE}"
+    fix="The remedy runs the same work-tree check, so git prints why it failed; re-run with --worktree naming a git checkout, or from inside one."
+  fi
+  (
+    unset PGAI_PROJECT_NAME  # no kanban root is resolved yet: record nothing
+    # shellcheck source=../lib/error_contract.sh
+    source "$(dirname "$SCRIPT_DIR")/lib/error_contract.sh"
+    pgai_emit_error_contract "test-stale-artifact-branches.worktree-not-a-work-tree" \
+      "${named}. Every smoke check creates and inspects branches there, so none could run; nothing was run or created. ${fix}" \
+      "${remedy}"
+  )
+}
+
+# The worktree must be an existing git work tree before anything runs: every
+# check is `(cd "$WORKTREE" && ...) || true` and asserts a branch is absent,
+# so a check that could not cd there would read as a pass.
+_SMOKE_WORKTREE_PROBLEM=""
+if [[ "${WORKTREE}" == -* ]]; then
+  _SMOKE_WORKTREE_PROBLEM="is an option word, not a directory"
+elif [[ ! -d "${WORKTREE}" ]]; then
+  _SMOKE_WORKTREE_PROBLEM="is not an existing directory"
+elif [[ "$(git -C "${WORKTREE}" rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]]; then
+  _SMOKE_WORKTREE_PROBLEM="is not inside a git work tree"
+fi
+if [[ -n "${_SMOKE_WORKTREE_PROBLEM}" ]]; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): verification cannot run in a
+  # directory that is not a git work tree, and reporting its checks as passed
+  # would certify a guard that was never exercised; nothing has been created.
+  worktree_refuse "${_SMOKE_WORKTREE_PROBLEM}"
+  # CENSUS-ANCHOR: test-stale-artifact-branches-worktree-unusable-01
+  exit 1
+fi
+unset _SMOKE_WORKTREE_PROBLEM
+
+# No --kanban-root and no PGAI_AGENT_KANBAN_ROOT_PATH: the shared prelude
+# finds the install this script lives in (<root>/scripts/cleanup/) and
+# sources its shell-env, or prints its error and stops the run before any
+# branch or task folder is made.
+if [[ -z "$KANBAN_ROOT" ]]; then
+  ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
+  # shellcheck source=../lib/env_bootstrap.sh
+  # BLOCK-WORTHY (docs/blocking-site-census.md): no kanban root resolves, so
+  # there is nothing to run against; env_bootstrap.sh printed its own refusal.
+  # CENSUS-ANCHOR: test-stale-artifact-branches-root-unresolved-01
+  source "$(dirname "$SCRIPT_DIR")/lib/env_bootstrap.sh" || exit 1
+  KANBAN_ROOT="$PGAI_AGENT_KANBAN_ROOT_PATH"
+fi
 
 if [[ -z "$PROJECT_ROOT" ]]; then
   PROJECT_ROOT="$KANBAN_ROOT/projects/pgai-agent-kanban"
 fi
 
 if [[ ! -f "$SCRIPT_UNDER_TEST" ]]; then
-  echo "[ERROR] Script under test not found: $SCRIPT_UNDER_TEST" >&2
+  # shellcheck source=../lib/error_contract.sh
+  source "$(dirname "$SCRIPT_DIR")/lib/error_contract.sh"
+  # BLOCK-WORTHY: the cleanup script these smoke tests drive is missing, so
+  # verification cannot run; nothing was created.
+  pgai_emit_error_contract "test-stale-artifact-branches.script-under-test-missing" \
+    "test-stale-artifact-branches.sh drives ${SCRIPT_UNDER_TEST} and it does not exist; no smoke test ran." \
+    "ls -l '${SCRIPT_UNDER_TEST}'"
+  # CENSUS-ANCHOR: test-stale-artifact-branches-script-under-test-missing-01
   exit 1
 fi
 
@@ -200,4 +356,11 @@ rm -rf "$TEMP_ROOT"
 # Summary
 # ---------------------------------------------------------------------------
 printf '\nSmoke test summary: %d passed, %d failed.\n' "$PASS" "$FAIL"
-[[ $FAIL -eq 0 ]] && exit 0 || exit 1
+if [[ $FAIL -ne 0 ]]; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): a smoke test failed, so the
+  # cleanup script's guard against deleting a protected or checked-out branch
+  # is not proven; the [FAIL] lines above name each one.
+  # CENSUS-ANCHOR: test-stale-artifact-branches-smoke-failed-01
+  exit 1
+fi
+exit 0

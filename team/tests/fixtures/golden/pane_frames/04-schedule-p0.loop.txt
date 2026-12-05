@@ -1,0 +1,8 @@
+[H[2J[3J[1;1H[1mAGENT      LAST FIRED          LAST RESULT        NEXT[0m[K
+PM         no log yet          no log yet         :<MM> (in <TIME>)[K
+CODER      no log yet          no log yet         :<MM> (in <TIME>)[K
+WRITER     no log yet          no log yet         :<MM> (in <TIME>)[K
+TESTER     no log yet          no log yet         :<MM> (in <TIME>)[K
+CM         no log yet          no log yet         :<MM> (in <TIME>)[K
+CLEANUP    no log yet          no log yet         Sun 4am[K
+[J

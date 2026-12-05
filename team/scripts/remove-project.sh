@@ -2,7 +2,9 @@
 # scripts/remove-project.sh
 #
 # Unregister a project from projects.cfg. With --force, also delete the
-# project directory under projects/<name>/.
+# project directory under projects/<name>/, the project's temp subtree, its
+# wake-batch guard and lock-starvation records under locks/ and the
+# task-liveness records of its tasks (--dry-run --force lists them).
 #
 # Refuses to remove a project that has an Active RC in flight, with or
 # without --force: the refusal is the dual-channel error/message/remedy
@@ -17,8 +19,10 @@
 # which applies the guard, prints the plan and makes the change.
 #
 # projects.cfg format handling:
-#   For INI-format files, the entire [project:NAME] section block (header and
-#   every line up to the next section header) is removed. For colon-legacy
+#   For INI-format files, the [project:NAME] section block is removed: its
+#   header through its last key line, with the blank lines directly after it.
+#   Comment lines after the last key line stay, so a comment directly above
+#   the next section header survives. For colon-legacy
 #   files, the matching colon-format line is removed. Format is detected
 #   automatically.
 #
@@ -27,7 +31,7 @@
 #
 # Usage:
 #   remove-project.sh --project <name>                # unregister only (safe default)
-#   remove-project.sh --project <name> --force        # also rm -rf the directory
+#   remove-project.sh --project <name> --force        # also rm -rf the directory and leftovers
 #   remove-project.sh --project <name> --dry-run      # preview, no changes
 #
 # Exit codes:
@@ -40,9 +44,10 @@ set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     exit 3
 fi

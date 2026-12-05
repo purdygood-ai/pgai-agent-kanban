@@ -1,0 +1,111 @@
+{
+  "fixture": "c",
+  "state": "available",
+  "depth": 3,
+  "answers": {
+    "add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.c::add", "file": "src/util.c", "line": 3, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "src/util.c::scale", "file": "src/util.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/util.c::add"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_add", "file": "tests/test_util.c", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "src/report.c::print_total", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_scale", "file": "tests/test_util.c", "line": 10, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_add"},
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": false, "via": "print_total"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_scale"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_add", "file": "tests/test_util.c", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_scale", "file": "tests/test_util.c", "line": 10, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_add"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_scale"}
+      ]}
+    },
+    "scale": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.c::scale", "file": "src/util.c", "line": 8, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::print_total", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_scale", "file": "tests/test_util.c", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "print_total"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_scale"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.c::add", "file": "src/util.c", "line": 3, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/util.c::scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_scale", "file": "tests/test_util.c", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_scale"}
+      ]}
+    },
+    "clamp": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::clamp", "file": "src/report.c", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::print_total", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/report.c::clamp"},
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "print_total": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::print_total", "file": "src/report.c", "line": 10, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::clamp", "file": "src/report.c", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/report.c::print_total"},
+        {"kind": "external", "qualified_name": "printf", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.c::print_total"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.c::print_total"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "main": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 4, "confidence": "clean"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 13, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.c::main"},
+        {"kind": "external", "qualified_name": "print_total", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.c::main"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_add", "file": "tests/test_util.c", "line": 3, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "tests/test_util.c::main"},
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_scale", "file": "tests/test_util.c", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "tests/test_util.c::main"},
+        {"kind": "external", "qualified_name": "add", "file": "tests/test_util.c", "line": 5, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "tests/test_util.c::test_add"},
+        {"kind": "external", "qualified_name": "scale", "file": "tests/test_util.c", "line": 10, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "tests/test_util.c::test_scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "test_add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/test_util.c::test_add", "file": "tests/test_util.c", "line": 3, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_add"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "tests/test_util.c", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/test_util.c::test_add"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/test_util.c::main", "file": "tests/test_util.c", "line": 15, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "tests/test_util.c::test_add"}
+      ]}
+    },
+    "printf": {
+      "where": {"outcome": "not_indexed", "hits": []},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.c::print_total", "file": "src/report.c", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "printf"},
+        {"kind": "function", "qualified_name": "src/main.c::main", "file": "src/main.c", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "not_indexed", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    }
+  }
+}

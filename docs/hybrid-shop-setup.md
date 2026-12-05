@@ -8,7 +8,7 @@ In a hybrid shop, humans and AI agents both push branches and cut releases into 
 
 The `branch_prefix` setting solves that. When set to a short identifier like `ai_` or `team-`, every release-candidate branch and every release tag the kanban produces is prefixed with that string. Humans continue to use their own branch naming; AI work is grep-able at a glance.
 
-Pure-AI shops (the default) need no configuration — leaving `branch_prefix` empty produces unprefixed branch and tag names.
+A new project is scaffolded with `branch_prefix = ai_`, so its branches and tags are prefixed from the start. A pure-AI shop that wants unprefixed branch and tag names sets `branch_prefix =` (empty) in the project's `project.cfg`.
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ If you already have a git repository with human work on `main`, the kanban attac
 
 1. Install pgai-agent-kanban as a sub-dependency of your workflow (or alongside it), and point its `dev_tree_path` in `project.cfg` at your existing repository's checkout. The kanban will operate inside that working tree.
 2. Before the kanban runs for the first time, `cd` into the dev tree, check out `main`, and pull the latest. The first AI cycle uses `main` as its starting point.
-3. On first use, the kanban creates `ai_main` (the prefixed version of its long-running integration branch) by branching from `main`. RC branches (`ai_rc/vX.Y.Z`) branch from `ai_main`, ship into it via a single squash, and are deleted — the single-lane flow uses `ai_main` as the sole long-running AI branch. Your human `main` is left untouched; the AI never commits directly to it.
+3. Create `ai_main` (the prefixed version of the kanban's long-running integration branch) from `main` before the first RC. The chain never creates it, and `cm/open-rc.sh` cannot open an RC without it; on a project that does not push it refuses and prints the `git branch` command that creates it. Run `scripts/init-project-git-repo.sh --project <name>`, which creates the branch and pushes it; that script always pushes, so a project that does not push runs `git -C <dev_tree_path> branch ai_main main` instead. RC branches (`ai_rc/vX.Y.Z`) branch from `ai_main`, ship into it via a single squash, and are deleted — the single-lane flow uses `ai_main` as the sole long-running AI branch. Your human `main` is left untouched; the AI never commits directly to it.
 4. On the remote, set branch protection rules that match the split: protect `main` against direct pushes from the kanban's service account, and permit the same account to push branches matching `ai_*`. Human developers continue to interact with `main` through their normal workflow.
 5. No existing branches need to be renamed. Human feature branches, release branches, and tags stay exactly as they were.
 
@@ -63,7 +63,7 @@ Open the project config:
 projects/<name>/project.cfg
 ```
 
-Under the `[project]` section, add or uncomment the `branch_prefix` key and set your chosen value:
+Under the `[project]` section, set the `branch_prefix` key to your chosen value (a project scaffolded by `create-project.sh` already carries `branch_prefix = ai_`):
 
 ```ini
 [project]
@@ -93,7 +93,7 @@ If anything in this list appears without the prefix — an unprefixed RC branch,
 
 ## Expected behavior per mode
 
-### Pure-AI mode (default, empty prefix)
+### Pure-AI mode (empty prefix)
 
 `branch_prefix` omitted or set to `branch_prefix =` produces unprefixed branch and tag names:
 

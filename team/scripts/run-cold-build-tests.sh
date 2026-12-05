@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # run-cold-build-tests.sh
-# Cold-build lane: builds the image flavors the operator selects from
-# team/config/container-images.txt (docker/<flavor>/Dockerfile), under
+# Cold-build lane: builds the image flavors the operator selects -- those
+# team/config/container-images.txt declares, or another docker/<flavor>/
+# Dockerfile named explicitly -- under
 # every container engine present on the host (docker and podman at
 # minimum), with no layer cache and a forced base-image re-pull.
 #
@@ -14,10 +15,11 @@
 # wake, it prints one SKIPPED line and exits 0 before any engine command --
 # see team/scripts/lib/container_tier.sh.
 #
-# Image selection: --image NAME (repeatable) or --image all; default
-# kanban.cfg [release] container_images. With neither, the available images
-# are listed and nothing is built (exit 0). The selection reaches the pytest
-# lane as PGAI_CONTAINER_IMAGES.
+# Image selection: --image NAME (repeatable; a declared flavor or any other
+# docker/<flavor>/Dockerfile) or --image all (the declared flavors only);
+# default kanban.cfg [release] container_images. With neither, the available
+# images are listed and nothing is built (exit 0). The selection reaches the
+# pytest lane as PGAI_CONTAINER_IMAGES.
 #
 # Exit codes:
 #   0  = every (engine, flavor) pair built successfully, or narrate-skipped
@@ -28,7 +30,7 @@
 #        tree defect, not an environmental gap
 #   2  = pytest not installed
 #   3  = refused: an image name team/config/container-images.txt does not
-#        declare (nothing built)
+#        declare and no docker/<flavor>/Dockerfile provides (nothing built)
 #
 # Scope:
 #   Runs every test module under team/tests/cold/: the Dockerfile cold-build
@@ -70,10 +72,11 @@
 # builds that checkout; run from an install (<kanban-root>/scripts/), it
 # builds the resolved dev tree -- PGAI_DEV_TREE_PATH, else kanban.cfg
 # [paths] dev_tree_path. resolve_runner_repo_root in
-# team/scripts/lib/dev_tree.sh holds the rule.
+# team/scripts/lib/dev_tree.sh holds the rule. --help/-h needs no dev tree:
+# it prints the usage and exits 0 even when the resolved path does not exist.
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   PGAI_DEV_TREE_PATH           — dev tree an install-layout run works in
 
 # --- Bootstrap: self-locate → source shell-env → fail loud ---
@@ -109,7 +112,18 @@ if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RCB_SELF_ROOT}" ]]; then
     export PGAI_DEV_TREE_PATH="${_RCB_SELF_ROOT}"
 fi
 unset _RCB_SELF_ROOT
-require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+# A help invocation (--help/-h) is decided here, ahead of the dev-tree
+# check: it only prints usage, so it needs no dev tree. The parse loop's
+# --help|-h arm prints the usage and exits 0. --image takes a value, so a
+# help-shaped argument can be consumed as an image name instead; the check
+# skipped here then runs right after the parse loop.
+_RCB_HELP_ONLY=false
+if gated_runner_argv_requests_help "$@"; then
+  _RCB_HELP_ONLY=true
+fi
+if [[ "$_RCB_HELP_ONLY" != "true" ]]; then
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+fi
 
 # --- Now enable strict mode ---
 set -euo pipefail
@@ -133,9 +147,13 @@ CLEANUP_ON_EXIT_PRE_HOOK=_rcb_release_basetemp_on_exit
 # --- Resolve script directory and the repository root ---
 # Run from a checkout (team/scripts/), the root is that checkout; run from an
 # install (scripts/), it is the resolved dev tree, PGAI_DEV_TREE_PATH
-# (resolve_runner_repo_root in lib/dev_tree.sh).
+# (resolve_runner_repo_root in lib/dev_tree.sh). A help invocation reads
+# no tree, so it resolves none.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+REPO_ROOT=""
+if [[ "$_RCB_HELP_ONLY" != "true" ]]; then
+  REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+fi
 
 # shellcheck source=lib/error_contract.sh
 source "$SCRIPT_DIR/lib/error_contract.sh"
@@ -168,15 +186,17 @@ Operator-only. This is the container tier: without PGAI_CONTAINER_TIER=1
 in the invoking shell or --operator-approved, or from inside an agent
 wake, it prints one SKIPPED line and exits 0 before any engine command.
 
-Builds the image flavors selected with --image from
-team/config/container-images.txt (docker/<flavor>/Dockerfile), under every
+Builds the image flavors selected with --image (docker/<flavor>/Dockerfile),
+under every
 container engine present on the host (docker and podman at minimum), with
 --no-cache and --pull (no layer reuse, forced base-image re-pull). A
 Dockerfile that only builds because a machine happens to hold the right
 cached layers is exactly what this lane catches.
 
-The flavor list is read from team/config/container-images.txt -- a
-directory under docker/ that the manifest does not name is never built.
+Two kinds of flavor: the declared ones, listed in
+team/config/container-images.txt, which --image all and the default
+cold-build sweep build; and any other docker/<flavor> directory holding a
+Dockerfile, which is built only when --image names it.
 Each engine's availability is checked independently: a
 host missing one engine still runs the full sweep under the other, and the
 skipped engine is narrated by name, never silently dropped from coverage.
@@ -205,8 +225,9 @@ successfully" line reaches the lane output that deep-verify classifies.
 The arguments are defined in scripts/lib/cold_lane_pytest_args.sh.
 
 Options:
-  --image NAME         Build image NAME (repeatable), or --image all for every
-                       image the manifest declares. Default: kanban.cfg
+  --image NAME         Build image NAME (repeatable): a declared flavor or any
+                       other docker/<flavor>/Dockerfile. --image all builds
+                       every declared image only. Default: kanban.cfg
                        [release] container_images. With neither, the
                        available images are listed and nothing is built.
   --operator-approved  Operator authorization, same as PGAI_CONTAINER_TIER=1
@@ -219,7 +240,8 @@ Exit codes:
        also SKIPPED (not authorized) or no image selected (nothing built)
   1  = a Dockerfile failed to build under a reachable base image
   2  = pytest not installed
-  3  = refused: an image name the manifest does not declare (nothing built)
+  3  = refused: an image name neither declared nor a docker/<flavor>/Dockerfile
+       (nothing built)
 
 Related runners:
   run-unit-tests.sh         Full unit test suite (no docker builds)
@@ -238,10 +260,20 @@ EOF
   esac
 done
 
+# --- A help-shaped argument the loop above did not answer (consumed as an
+# --image value) was not a help invocation: run the dev-tree check and the
+# repository-root resolution skipped at start-up, before the gate ---
+if [[ "$_RCB_HELP_ONLY" == "true" ]]; then
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+  REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+fi
+unset _RCB_HELP_ONLY
+
 # --- Operator-only gate: skip (exit 0) before anything touches a container
 # engine; then the image selection, which lists-and-exits or refuses an
 # undeclared name, also before any engine command ---
 container_tier_require_operator "${BASH_SOURCE[0]}" ${_RCB_ORIG_ARGS[@]+"${_RCB_ORIG_ARGS[@]}"}
+CONTAINER_TIER_DOCKER_DIR="${REPO_ROOT}/docker"
 container_tier_select_images "${BASH_SOURCE[0]}" ${_RCB_ORIG_ARGS[@]+"${_RCB_ORIG_ARGS[@]}"}
 unset _RCB_ORIG_ARGS
 

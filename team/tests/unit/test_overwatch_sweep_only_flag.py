@@ -13,7 +13,9 @@ Covered:
      remedy, names the available check slugs, and sweeps nothing.
   4. Malformed command lines (``--only`` with no value, a non-numeric
      ``--lock-wait``, an unknown option) exit 2 dual-channel and sweep
-     nothing.
+     nothing. Each refusal's remedy names the sweep shell-quoted, so it runs
+     as printed from a directory whose path holds a space, and reads as
+     before from one without.
   5. ``--help`` exits 0 and documents ``--only`` and ``--lock-wait``.
   6. ``--lock-wait``: a repo lock released a few seconds into the run is
      taken (the task is triaged, no refusal is logged); a lock held for the
@@ -29,6 +31,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import textwrap
@@ -36,7 +39,7 @@ import time
 
 import pytest
 
-from tests.unit.shell_harness import run_bash
+from tests.unit.shell_harness import printed_remedy, run_bash, run_printed_remedy
 from tests.unit.test_overwatch_block_triage import Sandbox, _PROJECT, _record, _section, _status
 
 _SWEEP = "scripts/overwatch-sweep.sh"
@@ -132,6 +135,35 @@ def test_malformed_command_lines_are_refused(sandbox, tmp_path, args, error_key)
     result = _sweep(sandbox, tmp_path, args)
     _assert_refused(result, error_key)
     assert _checks_run(sandbox) == []
+
+
+_REFUSALS = [
+    ("--only", "overwatch_sweep.option_value_required"),
+    ("--lock-wait soon", "overwatch_sweep.invalid_lock_wait"),
+    ("--everything", "overwatch_sweep.unknown_argument"),
+    ("--only nosuchcheck", "overwatch_sweep.unknown_check"),
+]
+
+
+@pytest.mark.parametrize("args, error_key", _REFUSALS)
+@pytest.mark.parametrize("script_dir", ["plain", "sp ace/k 3"])
+def test_each_refusal_remedy_runs_as_printed_whatever_the_sweep_path_holds(
+    sandbox, tmp_path, script_dir, args, error_key
+):
+    """The sweep is run from a copy in *script_dir* (its lib/ a link to this
+    tree's), and the remedy it prints is run as printed against the sandbox."""
+    scripts = tmp_path / script_dir / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(_TEAM_DIR / _SWEEP, scripts / "overwatch-sweep.sh")
+    (scripts / "lib").symlink_to(_TEAM_DIR / "scripts" / "lib")
+
+    result = run_bash(tmp_path, f'bash "{scripts}/overwatch-sweep.sh" {args}', extra_env=sandbox.env(), timeout=120)
+
+    _assert_refused(result, error_key)
+    if " " not in script_dir:
+        assert printed_remedy(result.stderr, error_key).startswith(f"{scripts}/overwatch-sweep.sh --")
+    ran = run_printed_remedy(tmp_path, result.stderr, error_key, extra_env=sandbox.env(), timeout=300)
+    assert ran.returncode == 0 and "No such file or directory" not in ran.stderr, ran.stderr
 
 
 def test_help_documents_only_and_lock_wait(tmp_path):

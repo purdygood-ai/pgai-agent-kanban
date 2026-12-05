@@ -17,6 +17,9 @@ The chain readers -- the Python resolver, reset's worktree check
 materializer, and in bash pp_resolve_dev_tree and OVERWATCH's
 overwatch_dev_tree -- all answer the same tree for every project.
 
+A project that borrows the global tier is reported on stderr: once per
+process by the Python resolver, once per shell by pp_resolve_dev_tree.
+
 load_config (config_loader.sh) exports the global tier as PGAI_DEV_TREE_PATH,
 and that export is resolve_global_dev_tree's answer for the same kanban.cfg.
 
@@ -30,7 +33,8 @@ The two last-released resolvers -- bash pp_last_released_version and Python
 released_version.last_released_version -- give the same answer on a git dev
 tree holding no tag that matches the branch prefix: release-state.md's
 ``## Last Released`` when it is a valid vX.Y.Z, else v0.0.0, and the matching
-tag whenever one exists.
+tag whenever one exists. They also agree on a tree whose newest release tag
+is on local main only, never pushed to the remote: that tag is the answer.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.overwatch import block_requeue
 from pgai_agent_kanban.reports import project_summary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.unpushed_release_tree import UNPUSHED_RELEASE, build_unpushed_release_tree
 
 try:
     import pm_agent.pm_materialize as pm
@@ -190,6 +195,33 @@ def test_command_line_prints_the_global_tier(tmp_path, monkeypatch, capsys) -> N
     assert capsys.readouterr().out == "/from/cfg"
     assert dev_tree_cli.main(["global", "--kanban-cfg", str(tmp_path / "absent.cfg")]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_command_line_with_no_kanban_root_refuses_rather_than_read_a_home_kanban_cfg(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    home_kanban = tmp_path / "home" / "pgai_agent_kanban"
+    home_kanban.mkdir(parents=True)
+    (home_kanban / "kanban.cfg").write_text("[paths]\ndev_tree_path = /from/home\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_DEV_TREE_PATH", raising=False)
+
+    assert dev_tree_cli.main(["global"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH not set" in captured.err
+
+    # The variable or an explicit file answers without a kanban root.
+    monkeypatch.setenv("PGAI_DEV_TREE_PATH", "/from/env")
+    assert dev_tree_cli.main(["global"]) == 0
+    assert capsys.readouterr().out == "/from/env"
+    monkeypatch.delenv("PGAI_DEV_TREE_PATH")
+    other = tmp_path / "elsewhere.cfg"
+    other.write_text("[paths]\ndev_tree_path = /from/other\n", encoding="utf-8")
+    assert dev_tree_cli.main(["global", "--kanban-cfg", str(other)]) == 0
+    assert capsys.readouterr().out == "/from/other"
 
 
 @pytest.mark.parametrize(
@@ -367,3 +399,60 @@ def test_last_released_resolvers_agree_without_a_matching_tag(
     }
 
     assert answers == {reader: expected for reader in answers}
+
+
+@pytest.mark.parametrize("push_to_remote", ["true", "false"])
+def test_last_released_resolvers_agree_on_an_unpushed_local_release_tag(tmp_path, monkeypatch, push_to_remote) -> None:
+    """origin/ai_main holds ai_v1.2.0, local ai_main ai_v1.3.0: both resolvers answer v1.3.0."""
+    tree, _origin = build_unpushed_release_tree(tmp_path)
+    root = tmp_path / "kanban"
+    project = root / "projects" / "released"
+    project.mkdir(parents=True)
+    (project / "project.cfg").write_text(
+        f"[project]\nproject_name = released\nworkflow_type = release\nbranch_prefix = ai_\n"
+        f"dev_tree_path = {tree}\npush_to_remote = {push_to_remote}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PGAI_GIT_LOCAL_ONLY", "1")
+
+    script = f"source '{_PROJECT_PATHS}'; pp_last_released_version --minting released"
+
+    answers = {
+        "bash pp_last_released_version": _bash(root, tmp_path, {"PGAI_GIT_LOCAL_ONLY": "1"}, script),
+        "lib.released_version.last_released_version": released_version.last_released_version(root, "released"),
+    }
+
+    assert answers == {reader: UNPUSHED_RELEASE for reader in answers}
+
+
+def test_a_fallback_to_the_global_tree_is_reported_once_and_never_for_an_own_tree(
+    sandbox, tmp_path, monkeypatch, capsys
+) -> None:
+    root, trees = sandbox
+    _env_for("kcfg", root, trees)
+    monkeypatch.delenv("PGAI_DEV_TREE_PATH", raising=False)
+    monkeypatch.setattr(dev_tree, "_FALLBACKS_REPORTED", set())
+    notice = (
+        f"dev_tree: project kcfg sets no dev_tree_path; using the global dev tree {trees['kcfg']} "
+        "(PGAI_DEV_TREE_PATH, else kanban.cfg [paths] dev_tree_path), which may be another project's repository"
+    )
+
+    for _ in range(2):
+        assert dev_tree.resolve_dev_tree(root, root / "projects" / "kcfg") == str(trees["kcfg"])
+    assert dev_tree.resolve_dev_tree(root, root / "projects" / "own") == str(trees["own"])
+
+    assert capsys.readouterr().err == notice + "\n"
+    shell = subprocess.run(
+        ["bash", "-c", f"source '{_PROJECT_PATHS}'; pp_resolve_dev_tree kcfg; pp_resolve_dev_tree kcfg"],
+        env=build_scrubbed_env(
+            home_dir=tmp_path, extra_env={"KANBAN_ROOT": str(root), "PGAI_AGENT_KANBAN_ROOT_PATH": str(root)}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=str(tmp_path),
+        check=False,
+    )
+    assert shell.returncode == 0, shell.stderr
+    assert shell.stdout == f"{trees['kcfg']}\n" * 2
+    assert shell.stderr == notice + "\n", "the shell reports the fallback once per shell"

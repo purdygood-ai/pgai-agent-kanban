@@ -17,7 +17,8 @@ repository under pytest's tmp_path (no worktree outside them is touched):
   4. Under the lock the task's state is read again: a task requeued to
      BACKLOG between the scan and the fix keeps its worktree; and the
      worktree is re-checked: an edit made between the scan and the fix
-     keeps it too.
+     keeps it too. Both kept-worktree remedies run as printed when the
+     worktree's path holds a space.
   5. The integration branch comes from branch_prefix: with xy_, a branch
      merged into xy_main is removable, while one held only by ai_main is
      not merged into any integration branch and is bug-filed, not removed.
@@ -39,6 +40,7 @@ import pytest
 
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.unit.shell_harness import printed_remedy, run_printed_remedy
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _LIB = _TEAM_DIR / "scripts" / "lib"
@@ -260,6 +262,27 @@ def test_an_edit_made_between_the_scan_and_the_fix_keeps_the_worktree(tmp_path):
     assert fx.worktree.is_dir() and (fx.worktree / "late.txt").is_file(), _diagnostic(result)
     assert "error:   overwatch.stale_worktree_kept" in result.stderr, _diagnostic(result)
     assert "\tworktree-kept:holds-work\t" in fx.actions, fx.actions
+
+
+@pytest.mark.parametrize("requeued", [False, True], ids=["holds-work", "requeued-since-the-scan"])
+@pytest.mark.parametrize("base_dir", ["plain", "sp ace/k 3"])
+def test_the_kept_worktree_remedy_runs_as_printed_whatever_the_path_holds(tmp_path, base_dir, requeued):
+    base = tmp_path / base_dir
+    base.mkdir(parents=True)
+    fx = Fixture(base, state="DONE")
+    if not requeued:
+        (fx.worktree / "notes.txt").write_text("not committed anywhere\n", encoding="utf-8")
+    fx.age()
+    requeue = f"sed -i 's/^DONE$/BACKLOG/' {shlex.quote(str(fx.status))}" if requeued else ""
+
+    result = fx.run(before_lock=requeue)
+
+    key = "overwatch.stale_worktree_kept"
+    if " " not in base_dir:
+        assert printed_remedy(result.stderr, key) == f"git -C {fx.worktree} status --short"
+    ran = run_printed_remedy(tmp_path, result.stderr, key)
+    assert ran.returncode == 0 and "No such file or directory" not in ran.stderr, ran.stderr
+    assert ("notes.txt" in ran.stdout) is not requeued, ran.stdout
 
 
 # ---------------------------------------------------------------------------

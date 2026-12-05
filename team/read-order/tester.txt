@@ -11,7 +11,7 @@
 # assembles into this role's governance reading list.
 #
 # Seeded from the baseline governance stack _wd_build_task_prompt
-# (team/scripts/lib/wake_driver_invoke.sh) already assembles for every
+# (team/scripts/lib/wake_driver_prompt.sh) already assembles for every
 # chain agent: DIRECTIVES.md, OVERVIEW.md, SOP-core.md, README.md, and the
 # role file. The per-project README is conditional at runtime (present
 # only in multi-project mode) and stays the composer's job to append,

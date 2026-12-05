@@ -32,7 +32,10 @@ Coverage:
      requirements file SUPERSEDED, or finds it already renamed, is recorded
      with that file's ``## Status`` closed to ``wont-do``. The ``no-halt``
      refusal is recorded naming the installed halt and unhalt scripts under
-     ``<ROOT>/scripts/``.
+     ``<ROOT>/scripts/``. Step c is recorded force-deleting each RC task's
+     ``<prefix>feature/<task id>`` branch and the legacy
+     ``feature/CLAUDE-<task id>`` one, narrating that pattern, while a task
+     branch outside the RC is kept.
   3. The REST twin on its own sandbox: for the scenarios an HTTP caller can
      reach (``confirm`` true, ``force`` as given), the response's exit code,
      stdout and stderr and every on-disk effect equal the CLI's recorded
@@ -321,6 +324,12 @@ def _require_git() -> None:
     require_binary("git", label="cm-unwind-rc")
 
 
+@pytest.fixture(autouse=True)
+def _no_agent_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The REST twin runs in this process: an inherited wake role would skip its remote steps."""
+    monkeypatch.delenv("PGAI_AGENT_ROLE", raising=False)
+
+
 # ---------------------------------------------------------------------------
 # Fixture builders
 # ---------------------------------------------------------------------------
@@ -351,8 +360,14 @@ def _build_repo(base: pathlib.Path, spec: dict) -> pathlib.Path:
     _git(repo, "commit", "-q", "-m", "Initial commit")
     if spec.get("rc_branch", True):
         _git(repo, "branch", rc)
-    # Feature branches: one per task of the RC (orphans the unwind deletes),
-    # one for a task of another RC, one with a non-matching shape.
+    # Feature branches. Orphans the unwind deletes: an RC task's branch under
+    # the project's naming (<prefix>feature/<task id>) and a legacy
+    # feature/CLAUDE-<task id> one. Kept: a task outside the RC under both
+    # shapes, a CLAUDE- name carrying a CODER task's suffix, and an
+    # unprefixed RC task branch (kept only when a prefix is set; with no
+    # prefix it is the project's naming and is deleted).
+    _git(repo, "branch", f"{prefix}feature/CODER-20260101-001-pending")
+    _git(repo, "branch", f"{prefix}feature/CODER-20260101-099-elsewhere")
     _git(repo, "branch", "feature/CLAUDE-20260101-001-pending")
     _git(repo, "branch", "feature/CLAUDE-20260101-010-legacy")
     _git(repo, "branch", "feature/CLAUDE-20260101-099-elsewhere")
@@ -632,7 +647,7 @@ def test_route_and_cli_reach_cm_unwind_unwind_rc(tmp_path: pathlib.Path) -> None
     assert result.target.dotted == "pgai_agent_kanban.cm.unwind.unwind_rc"
     assert result.cli is not None
     body = result.response.json()
-    assert result.response.status_code == 500, body
+    assert result.response.status_code == 409, body
     assert body["exit_code"] == result.cli.completed.returncode == 1
     assert normalise(body["stdout"], rest_root, rest_repo) == normalise(result.cli.completed.stdout, cli_root, cli_repo)
     assert normalise(body["stderr"], rest_root, rest_repo) == normalise(result.cli.completed.stderr, cli_root, cli_repo)
@@ -697,8 +712,9 @@ def _rest_body(spec: dict) -> dict:
     return body
 
 
-#: The HTTP status a REST scenario's refusal answers with when it is not 500:
-#: an unknown project is a not-found refusal (adapter.http_status_for).
+#: The HTTP status a REST scenario's refusal answers with when it is not 409
+#: (a refusal by design; adapter.http_status_for): an unknown project is a
+#: not-found refusal.
 _REST_REFUSAL_STATUS = {"project-not-registered": 404}
 
 
@@ -719,7 +735,7 @@ def test_rest_twin_matches_the_recorded_cli_behaviour(
     recorded = expected(name)
 
     assert body["exit_code"] == recorded["rc"], body
-    refused_status = _REST_REFUSAL_STATUS.get(name, 500)
+    refused_status = _REST_REFUSAL_STATUS.get(name, 409)
     assert response.status_code == (200 if recorded["rc"] == 0 else refused_status), body
     assert normalise(body["stdout"], root, repo) == recorded["stdout"]
     assert normalise(body["stderr"], root, repo) == recorded["stderr"]

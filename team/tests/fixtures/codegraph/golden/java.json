@@ -1,0 +1,176 @@
+{
+  "fixture": "java",
+  "state": "available",
+  "depth": 3,
+  "answers": {
+    "add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/util/MathX.java::MathX.add", "file": "src/main/java/ledger/util/MathX.java", "line": 6, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 19, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/util/MathX.java::MathX.scale", "file": "src/main/java/ledger/util/MathX.java", "line": 14, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/main/java/ledger/util/MathX.java::MathX.add"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 10, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "scale": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/util/MathX.java::MathX.scale", "file": "src/main/java/ledger/util/MathX.java", "line": 11, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 10, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/util/MathX.java::MathX.add", "file": "src/main/java/ledger/util/MathX.java", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/main/java/ledger/util/MathX.java::MathX.scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 17, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/main/java/ledger/tally/Tally.java", "line": 19, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "src/main/java/ledger/tally/Tally.java::Tally.record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.record", "file": "src/main/java/ledger/tally/Tally.java", "line": 17, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/main/java/ledger/tally/Tally.java", "line": 18, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/main/java/ledger/tally/Tally.java", "line": 19, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "Tally": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "class", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally", "file": "src/main/java/ledger/tally/Tally.java", "line": 7, "confidence": "clean"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.Tally", "file": "src/main/java/ledger/tally/Tally.java", "line": 11, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 9, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Tally"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Tally"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "Tally"}
+      ]}
+    },
+    "describe": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Tally.java::Tally.describe", "file": "src/main/java/ledger/tally/Tally.java", "line": 22, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Describer.java::Describer.headline", "file": "src/main/java/ledger/tally/Describer.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"},
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/report/Report.java::Report.printTotal", "file": "src/main/java/ledger/report/Report.java", "line": 8, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 11, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": false, "via": "printTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "format", "file": "src/main/java/ledger/tally/Tally.java", "line": 24, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Tally.java::Tally.describe"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"}
+      ]}
+    },
+    "headline": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/tally/Describer.java::Describer.headline", "file": "src/main/java/ledger/tally/Describer.java", "line": 9, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/report/Report.java::Report.printTotal", "file": "src/main/java/ledger/report/Report.java", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "printTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "describe", "file": "src/main/java/ledger/tally/Describer.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Describer.java::Describer.headline"},
+        {"kind": "external", "qualified_name": "toUpperCase", "file": "src/main/java/ledger/tally/Describer.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/tally/Describer.java::Describer.headline"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "printTotal": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/report/Report.java::Report.printTotal", "file": "src/main/java/ledger/report/Report.java", "line": 7, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "printTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "headline", "file": "src/main/java/ledger/report/Report.java", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/report/Report.java::Report.printTotal"},
+        {"kind": "external", "qualified_name": "println", "file": "src/main/java/ledger/report/Report.java", "line": 9, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/report/Report.java::Report.printTotal"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "main": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 8, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Tally", "file": "src/main/java/ledger/Main.java", "line": 9, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/Main.java::Main.main"},
+        {"kind": "external", "qualified_name": "record", "file": "src/main/java/ledger/Main.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/Main.java::Main.main"},
+        {"kind": "external", "qualified_name": "printTotal", "file": "src/main/java/ledger/Main.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main/java/ledger/Main.java::Main.main"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "recordAddsTheScaledValue": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 8, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Tally", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "record", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "assertEquals", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "describe", "file": "src/test/java/ledger/tally/TallyTest.java", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/test/java/ledger/tally/TallyTest.java::TallyTest.recordAddsTheScaledValue"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "println": {
+      "where": {"outcome": "not_indexed", "hits": []},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/main/java/ledger/report/Report.java::Report.printTotal", "file": "src/main/java/ledger/report/Report.java", "line": 9, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "println"},
+        {"kind": "method", "qualified_name": "src/main/java/ledger/Main.java::Main.main", "file": "src/main/java/ledger/Main.java", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "printTotal"}
+      ]},
+      "callees": {"outcome": "not_indexed", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    }
+  },
+  "imports": [
+    {"file": "src/main/java/ledger/Main.java", "source": "src/main/java/ledger/Main.java", "target": "ledger.report.Report", "line": 3, "resolved": false},
+    {"file": "src/main/java/ledger/Main.java", "source": "src/main/java/ledger/Main.java", "target": "ledger.tally.Tally", "line": 4, "resolved": false},
+    {"file": "src/main/java/ledger/report/Report.java", "source": "src/main/java/ledger/report/Report.java", "target": "ledger.tally.Tally", "line": 3, "resolved": false},
+    {"file": "src/main/java/ledger/tally/Describer.java", "source": "src/main/java/ledger/tally/Describer.java", "target": "java.util.Locale", "line": 3, "resolved": false},
+    {"file": "src/main/java/ledger/tally/Tally.java", "source": "src/main/java/ledger/tally/Tally.java", "target": "ledger.util.MathX.add", "line": 3, "resolved": false},
+    {"file": "src/main/java/ledger/tally/Tally.java", "source": "src/main/java/ledger/tally/Tally.java", "target": "ledger.util.MathX.scale", "line": 4, "resolved": false},
+    {"file": "src/test/java/ledger/tally/TallyTest.java", "source": "src/test/java/ledger/tally/TallyTest.java", "target": "org.junit.jupiter.api.Assertions.assertEquals", "line": 3, "resolved": false},
+    {"file": "src/test/java/ledger/tally/TallyTest.java", "source": "src/test/java/ledger/tally/TallyTest.java", "target": "org.junit.jupiter.api.Test", "line": 5, "resolved": false}
+  ]
+}

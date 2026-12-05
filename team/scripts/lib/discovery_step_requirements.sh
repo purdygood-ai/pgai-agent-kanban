@@ -37,7 +37,7 @@
 #     pp_max_major, pp_max_patch, pp_workflow_type, pp_queue_path.
 #   team/scripts/lib/workflow.sh — wf_load_plugin, wf_version_semantics,
 #     WF_LOAD_ERROR.
-#   team/scripts/lib/discovery_guards.sh — _disc_get_release_field (the
+#   team/scripts/lib/discovery_guards.sh — _disc_active_rc_value (the
 #     belt-and-suspenders Active-RC guard), _disc_chain_idle (the caller's
 #     own gate before this step is reached, re-run under the repo lock by
 #     _disc_enter_write_phase).
@@ -52,8 +52,8 @@
 #     _disc_update_bundle_pm_queued, and the pp_run_ops / pgai_atomic_write
 #     pair it loads (the resolved Target Version write).
 #   team/scripts/lib/error_contract.sh — pgai_emit_error_contract (the
-#     Target Version write refusal); self-sourced below when absent, as
-#     discovery_steps.sh does.
+#     Target Version write refusal and the version-mismatch refusal);
+#     self-sourced below when absent, as discovery_steps.sh does.
 #   team/scripts/lib/discovery.sh itself — the log() shim, and TEAM_ROOT
 #     for locating pm-agent.sh.
 #   team/scripts/pm-agent.sh — invoked as a subprocess to decompose the
@@ -71,26 +71,64 @@ if declare -F discovery_step_requirements >/dev/null 2>&1; then
     return 0
 fi
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_DISC_STEP_REQ_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_STEP_REQ_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_STEP_REQ_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_STEP_REQ_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DISC_STEP_REQ_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/error_contract.sh"
+    source "${_DISC_STEP_REQ_LIB_DIR}/error_contract.sh"
 fi
+unset _DISC_STEP_REQ_LIB_DIR
+
+# ---------------------------------------------------------------------------
+# _disc_write_target_version <project_name> <requirements_file> <version>
+#
+# Write <version> into <requirements_file>'s ## Target Version (md_fields
+# render-value, committed by pgai_atomic_write). The caller holds the repo
+# lock. Returns 0 when the file now carries <version>; returns 1, the file
+# unchanged, when the write fails (refused here, dual-channel).
+# ---------------------------------------------------------------------------
+_disc_write_target_version() {
+    local project_name="$1"
+    local requirements_file="$2"
+    local version="$3"
+    if ! pgai_atomic_write "$requirements_file" pp_run_ops pgai_agent_kanban.lib.md_fields \
+            render-value "$requirements_file" "Target Version" "$version"; then
+        # BLOCK-WORTHY: state-corrupting -- queueing PM for a file that does
+        # not carry an explicit version would hand the materializer a
+        # version it refuses; the file is untouched and the next wake retries.
+        pgai_emit_error_contract \
+            "discovery.target-version-write-failed" \
+            "discovery chose Target Version ${version} for ${requirements_file} in project '${project_name}' but could not write it into the file, so PM was not queued; the file is unchanged" \
+            "Check that $(dirname "$requirements_file") is writable (ls -ld $(dirname "$requirements_file")); discovery retries on the next wake." \
+            "${project_name}"
+        # CENSUS-ANCHOR: discovery-step-requirements-01
+        return 1
+    fi
+    log "discovery_step_requirements: wrote Target Version ${version} into ${requirements_file}"
+    return 0
+}
 
 # ---------------------------------------------------------------------------
 # _disc_resolve_auto_target_version <project_name> <requirements_file>
 #
-# Resolve an auto-sentinel ## Target Version (auto, next-patch, empty or
-# absent) to the next free patch slot through discovery_compute_next_patch
-# (prefix-aware tags, the project's own dev tree; <requirements_file> itself
-# never takes a slot), check it against the
-# project's max_* ceilings with _disc_check_ceiling_and_log, and write it
-# into <requirements_file>'s ## Target Version (md_fields render-value,
-# committed by pgai_atomic_write). The caller holds the repo lock.
+# Resolve an auto ## Target Version (auto or next-patch; empty or absent
+# only on a file whose name carries no version) to the next free patch slot
+# through discovery_compute_next_patch (prefix-aware tags, the project's own
+# dev tree; <requirements_file> itself never takes a slot), check it against
+# the project's max_* ceilings with _disc_check_ceiling_and_log, and write
+# it into <requirements_file> (_disc_write_target_version). The caller holds
+# the repo lock.
 #
 # Returns 0 when the file now carries the resolved version. Returns 1, the
 # file unchanged, when the version exceeds a ceiling (the ceiling rejection
 # log line and its dual-channel refusal come from
-# _disc_check_ceiling_and_log) or when the write fails (refused here).
+# _disc_check_ceiling_and_log) or when the write fails.
 # ---------------------------------------------------------------------------
 _disc_resolve_auto_target_version() {
     local project_name="$1"
@@ -104,20 +142,31 @@ _disc_resolve_auto_target_version() {
         return 1
     fi
 
-    if ! pgai_atomic_write "$requirements_file" pp_run_ops pgai_agent_kanban.lib.md_fields \
-            render-value "$requirements_file" "Target Version" "$_resolved_version"; then
-        # BLOCK-WORTHY: state-corrupting -- queueing PM for a file that still
-        # carries a sentinel would hand the materializer a version it refuses;
-        # the file is untouched and the next wake retries the resolution.
-        pgai_emit_error_contract \
-            "discovery.target-version-write-failed" \
-            "discovery resolved the auto Target Version of ${requirements_file} to ${_resolved_version} for project '${project_name}' but could not write it into the file, so PM was not queued; the file is unchanged" \
-            "Check that $(dirname "$requirements_file") is writable (ls -ld $(dirname "$requirements_file")); discovery retries on the next wake." \
-            "${project_name}"
-        # CENSUS-ANCHOR: discovery-step-requirements-01
-        return 1
-    fi
-    log "discovery_step_requirements: wrote Target Version ${_resolved_version} into ${requirements_file}"
+    _disc_write_target_version "$project_name" "$requirements_file" "$_resolved_version"
+}
+
+# ---------------------------------------------------------------------------
+# _disc_refuse_target_version_mismatch <project_name> <requirements_file> <section_version> <name_version>
+#
+# Refuse, dual-channel, a requirements file not yet handed to PM whose
+# ## Target Version names <section_version> while its file name carries
+# <name_version>. Nothing is written; the step moves on to the next file.
+# ---------------------------------------------------------------------------
+_disc_refuse_target_version_mismatch() {
+    local project_name="$1" requirements_file="$2" section_version="$3" name_version="$4"
+    local _base _renamed
+    _base="$(basename "$requirements_file")"
+    _renamed="$(dirname "$requirements_file")/${section_version}-${_base#*-}"
+    log "discovery_step_requirements: version mismatch, not queueing ${requirements_file}: ## Target Version ${section_version} differs from the file name's ${name_version}"
+    # BLOCK-WORTHY: approval/invariant-by-design -- the file asks for two
+    # versions; planning either one releases the other's work under a
+    # version the operator did not name. Nothing is queued or written.
+    pgai_emit_error_contract \
+        "requirements.target_version_mismatch" \
+        "discovery: not queueing ${_base} for project '${project_name}': it asks for two versions: its ## Target Version is ${section_version} but its file name carries ${name_version}. The version in the file name is the target version; set ## Target Version to ${name_version} (or leave it empty, or write auto for the next patch), or rename the file to $(basename "$_renamed")." \
+        "Rename the file to the version its ## Target Version names: mv $(printf '%q' "$requirements_file") $(printf '%q' "$_renamed")" \
+        "${project_name}"
+    # CENSUS-ANCHOR: discovery-step-requirements-version-mismatch-01
     return 0
 }
 
@@ -126,24 +175,40 @@ _disc_resolve_auto_target_version() {
 #
 # Step 3 of the pipeline. Scans requirements/ for *.md files that are eligible
 # for PM pickup, iterating them in order (semver ascending for semver projects,
-# filename-lexical ascending for label projects), applying per-file rules:
+# filename-lexical ascending for label projects), applying per-file rules.
+# The file's own ## Status decides, then its ## PM Task:
 #
-#   - File matched in pm_backlog as [x] (done): skip it and continue to the
-#     next bundle — this is a historical record, not an obstacle.
-#   - File matched in pm_backlog as [ ], [W], or [A] (in flight): exit with
-#     a 'PM in flight' log line. Only one PM task is allowed at a time.
-#   - File not in pm_backlog at all: queue a PM ticket and return 0.
+#   - ## Status done: skip it and continue to the next file — this is a
+#     historical record, not an obstacle.
+#   - ## Status running: look up the exact ## PM Task ID in pm_backlog. Marked
+#     [x]: skip it and continue. Present but not [x], or ## PM Task absent or
+#     'none': exit with a 'PM in flight' (or stuck-state) log line. Only one
+#     PM task is allowed at a time.
+#   - ## Status open, absent or unrecognised: queue a PM ticket and return 0.
 #
 # Semver projects (version_semantics = semver):
-#   Files with Target Version set to 'auto', 'next-patch', empty string, or the
-#   field entirely absent are treated as auto-sentinel files. Their effective
-#   version is computed via discovery_compute_next_patch at pickup time, under
-#   the repo lock, checked against the project ceiling, and written into the
-#   file's ## Target Version before pm-agent.sh runs
+#   The version in a vX.Y.Z-<slug>.md file name is the target version. A
+#   file whose ## Target Version is absent, empty or not a dotted version
+#   (the template's vX.Y.Z placeholder) is listed ":from-name:<version>" and
+#   that version is written into its ## Target Version before pm-agent.sh
+#   runs (_disc_write_target_version). A dotted section written without the
+#   v (0.2.0) is listed ":normalize:<version>" and written back as vX.Y.Z
+#   the same way; one already in that form is left as it is.
+#   Files with Target Version set to 'auto' or 'next-patch' (or no version
+#   anywhere, as on a BUG-/PRIORITY- named bundle) are auto-sentinel files.
+#   Their effective version is computed via discovery_compute_next_patch at
+#   pickup time, under the repo lock, checked against the project ceiling,
+#   and written into the file's ## Target Version before pm-agent.sh runs
 #   (_disc_resolve_auto_target_version); a log line records the computed
 #   version and the source file path. An auto file whose resolved version
-#   exceeds the ceiling is skipped with the ceiling rejection log line.
+#   exceeds the ceiling is skipped with the ceiling rejection log line; one
+#   whose PM launch fails gets its sentinel back for the retry.
 #   Auto-sentinel files are sorted AFTER all explicit-version files.
+#
+#   Version mismatch: a file not yet handed to PM whose ## Target Version
+#   names a dotted version other than its file name's is listed
+#   ":version-mismatch:<section>:<name>", refused dual-channel
+#   (requirements.target_version_mismatch) and never queued.
 #
 #   Ceiling gate: files whose target_version exceeds the project ceiling are
 #   logged as 'ceiling-blocked, skipping' and skipped during iteration.
@@ -165,9 +230,10 @@ discovery_step_requirements() {
     # The pipeline orchestration in discovery_run_pipeline gates this step more
     # strictly via _disc_chain_idle (which also checks every agent backlog entry), but
     # any direct caller bypassing the pipeline is caught here by the Active RC
-    # check alone, which is the critical single-RC-in-flight invariant.
+    # check alone, which is the critical single-RC-in-flight invariant. A
+    # release-state.md that exists but cannot be read refuses too.
     local _guard_active_rc
-    _guard_active_rc="$(_disc_get_release_field "$project_name" "Active RC" 2>/dev/null || echo "none")"
+    _guard_active_rc="$(_disc_active_rc_value "$project_name")" || _guard_active_rc="unreadable"
     if [[ -n "$_guard_active_rc" && "$_guard_active_rc" != "none" ]]; then
         log "discovery_step_requirements: ERROR Active RC=${_guard_active_rc}; refusing to queue PM (single-RC-in-flight invariant)"
         return 1
@@ -199,7 +265,7 @@ discovery_step_requirements() {
         pgai_emit_error_contract \
             "discovery.ceiling-unreadable" \
             "discovery will not queue PM for project '${project_name}' this run because a version ceiling in its project config is unreadable (one line printed above names the file, key and value)." \
-            "Inspect and correct the ceilings: $(printf '%q' "${TEAM_ROOT}/scripts/set-version-ceiling.sh") --project $(printf '%q' "${project_name}") --show" \
+            "Inspect and correct the ceiling lines (max_patch, max_minor, max_major): $(pp_version_ceiling_inspect_command "$project_name")" \
             "${project_name}"
         # CENSUS-ANCHOR: discovery-step-requirements-ceiling-unreadable-01
         return 1
@@ -246,13 +312,30 @@ discovery_step_requirements() {
     while IFS= read -r file_raw; do
         [[ -z "$file_raw" ]] && continue
 
-        local chosen_file _auto_sentinel
+        local chosen_file _auto_sentinel _name_version="" _normal_version=""
         if [[ "$file_raw" == *:auto ]]; then
             chosen_file="${file_raw%:auto}"
             _auto_sentinel=1
         else
             chosen_file="$file_raw"
             _auto_sentinel=0
+        fi
+        if [[ "$file_raw" == *:from-name:* ]]; then
+            chosen_file="${file_raw%%:from-name:*}"
+            _name_version="${file_raw##*:from-name:}"
+        fi
+        if [[ "$file_raw" == *:normalize:* ]]; then
+            chosen_file="${file_raw%%:normalize:*}"
+            _normal_version="${file_raw##*:normalize:}"
+        fi
+
+        # Version mismatch: path:version-mismatch:<section version>:<name version>.
+        if [[ "$file_raw" == *:version-mismatch:* ]]; then
+            local _mm_section _mm_name
+            chosen_file="${file_raw%%:version-mismatch:*}"
+            IFS=: read -r _mm_section _mm_name <<< "${file_raw##*:version-mismatch:}"
+            _disc_refuse_target_version_mismatch "$project_name" "$chosen_file" "$_mm_section" "$_mm_name"
+            continue
         fi
 
         # Ceiling-blocked files are passed through by _disc_list_all_eligible_requirements
@@ -343,7 +426,7 @@ discovery_step_requirements() {
                 if [[ -f "$pm_backlog_file" ]]; then
                     # Backlog file exists but contains no entry matching this bundle —
                     # definitively a stuck state from a failed or incomplete pm-agent run.
-                    log "discovery_step_requirements: stuck-state detected for ${chosen_file} (## Status: running, ## PM Task not set, no pm_backlog match) — reset ## Status to ready to recover"
+                    log "discovery_step_requirements: stuck-state detected for ${chosen_file} (## Status: running, ## PM Task not set, no pm_backlog match) — reset ## Status to open to recover"
                     return 1
                 else
                     # No backlog file at all — defer conservatively; pm-agent may not
@@ -368,8 +451,24 @@ discovery_step_requirements() {
         # only ever see an explicit ## Target Version (the materializer
         # refuses a sentinel). The ceiling check the explicit-version files
         # got in the eligibility scan applies to the resolved value too.
+        # A file whose section names no version takes the one in its file
+        # name, written the same way, and so is a dotted section written
+        # without the v (0.2.0 -> v0.2.0). An auto file whose PM launch fails gets
+        # its sentinel back, so the retry is not read as a version mismatch.
+        local _auto_value=""
         if [[ "$_auto_sentinel" -eq 1 ]]; then
+            _auto_value="$(_disc_read_bundle_field "$chosen_file" "Target Version" 2>/dev/null)" || _auto_value=""
             if ! _disc_resolve_auto_target_version "$project_name" "$chosen_file"; then
+                continue
+            fi
+        elif [[ -n "$_name_version" ]]; then
+            log "discovery_step_requirements: Target Version in ${chosen_file} names no version; taking ${_name_version} from its file name"
+            if ! _disc_write_target_version "$project_name" "$chosen_file" "$_name_version"; then
+                continue
+            fi
+        elif [[ -n "$_normal_version" ]]; then
+            log "discovery_step_requirements: Target Version in ${chosen_file} is not in the vX.Y.Z form; writing it as ${_normal_version}"
+            if ! _disc_write_target_version "$project_name" "$chosen_file" "$_normal_version"; then
                 continue
             fi
         fi
@@ -392,7 +491,10 @@ discovery_step_requirements() {
         # creates the PM task folder and pm_backlog entry under the correct
         # project's tasks/ directory.
         local _pm_output _pm_exit _queued_task_id
-        _pm_output="$(PGAI_PROJECT_NAME="$project_name" "$pm_agent_script" "$chosen_file" 2>&1)" || _pm_exit=$?
+        # --target-as-written: the ## Target Version is the one this step
+        # chose and wrote; an auto file's resolved patch may differ from the
+        # version in its name, which pm-agent.sh would otherwise refuse.
+        _pm_output="$(PGAI_PROJECT_NAME="$project_name" "$pm_agent_script" "$chosen_file" --target-as-written 2>&1)" || _pm_exit=$?
         _pm_exit="${_pm_exit:-0}"
         echo "$_pm_output" >&2  # re-emit so it appears in caller's log
 
@@ -420,7 +522,10 @@ discovery_step_requirements() {
         else
             # pm-agent failed or produced no verifiable output — leave ## Status
             # unchanged so the next tick retries this bundle.
-            log "discovery_step_requirements: ERROR pm-agent failed for ${chosen_file} (exit ${_pm_exit}) — leaving status 'ready' for retry"
+            log "discovery_step_requirements: ERROR pm-agent failed for ${chosen_file} (exit ${_pm_exit}) — leaving status 'open' for retry"
+            if [[ -n "$_auto_value" ]]; then
+                _disc_write_target_version "$project_name" "$chosen_file" "$_auto_value" || true
+            fi
         fi
 
         return 0

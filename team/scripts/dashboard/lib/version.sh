@@ -15,8 +15,9 @@
 #     scripts/lib/git_remote_default.sh) and <branch_prefix> to none, so the
 #     one-argument form reads origin/main and bare vX.Y.Z tags.
 #
-#     Best-effort: returns empty string on any failure (no git repo, no tags,
-#     no network) — never returns a describe commit-offset string and never
+#     <repo_root> may be a main checkout or a linked worktree (whose .git is
+#     a file). Best-effort: returns empty string on any failure (no git repo,
+#     no tags, no network) — never returns a describe commit-offset string and never
 #     fails the caller.  This is the single canonical definition of
 #     "latest released tag" for the codebase.  Both the dashboard's Tier 3
 #     and upgrade.sh call this function; neither duplicates the query.
@@ -90,7 +91,9 @@ get_latest_released_tag() {
     local remote="${2:-$PP_GIT_REMOTE_NAME_DEFAULT}"
     local prefix="${3:-}"
 
-    if [[ -z "$repo_root" ]] || [[ ! -d "${repo_root}/.git" ]]; then
+    # A main checkout holds a .git directory, a linked worktree a .git file
+    # naming its gitdir; git -C reads either, so both pass the guard.
+    if [[ -z "$repo_root" ]] || [[ ! -e "${repo_root}/.git" ]]; then
         return 0
     fi
 
@@ -155,7 +158,9 @@ get_kanban_version() {
     # remote-tracking ref is whatever it already holds on disk) — no fetch,
     # ls-remote, pull, push, or clone. A stale or absent ref simply yields an
     # empty result here, which falls through to Tier 4/5 below.
-    if [[ -z "$_ver" ]] && [[ -n "$repo_root" ]] && [[ -d "${repo_root}/.git" ]]; then
+    # repo_root may be a main checkout (.git directory) or a linked worktree
+    # (.git file); the tier runs for both.
+    if [[ -z "$_ver" ]] && [[ -n "$repo_root" ]] && [[ -e "${repo_root}/.git" ]]; then
         local _refs _remote _prefix
         if _refs="$(_pgai_framework_release_refs "$kanban_root")"; then
             _remote="${_refs%% *}"

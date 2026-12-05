@@ -55,16 +55,15 @@ def _sandbox(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     return root, record
 
 
-def _wake_now(tmp_path: pathlib.Path, root: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+def _wake_now(
+    tmp_path: pathlib.Path, root: pathlib.Path, *args: str, root_vars: bool = True
+) -> subprocess.CompletedProcess:
+    """Run the sandbox's wake-now.sh; without ``root_vars`` the root comes from its shell-env."""
     (tmp_path / "home").mkdir(exist_ok=True)
-    env = build_scrubbed_env(
-        home_dir=tmp_path / "home",
-        extra_env={
-            "KANBAN_ROOT": str(root),
-            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
-            "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
-        },
-    )
+    extra_env = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp")}
+    if root_vars:
+        extra_env |= {"KANBAN_ROOT": str(root), "PGAI_AGENT_KANBAN_ROOT_PATH": str(root)}
+    env = build_scrubbed_env(home_dir=tmp_path / "home", extra_env=extra_env)
     # Output goes to files, not pipes: a fired agent keeps this script's
     # stdout and stderr, and a pipe would stay open until it exits.
     out_path, err_path = tmp_path / "wake-now.out", tmp_path / "wake-now.err"
@@ -151,3 +150,26 @@ def test_all_detaches_every_pipeline_agent_and_records_each_pid(
         _assert_detached_and_recorded(pid)
     fired_line = next((line for line in result.stdout.splitlines() if line.startswith("Fired pids:")), "")
     assert {int(p) for p in re.findall(r"\d+", fired_line)} == set(printed), result.stdout
+
+
+def test_a_shell_env_that_tests_an_unset_variable_is_read_once_and_does_not_stop_the_script(
+    tmp_path: pathlib.Path, fired_groups: list[int]
+) -> None:
+    root, record = _sandbox(tmp_path)
+    (root / "shell-env").write_text(
+        f'if [ -n "$CORP_PROXY" ]; then export HTTPS_PROXY="$CORP_PROXY"; fi\n'
+        f'export PGAI_AGENT_KANBAN_ROOT_PATH="{root}"\n',
+        encoding="utf-8",
+    )
+
+    help_result = _wake_now(tmp_path, root, "--help", root_vars=False)
+    assert help_result.returncode == 0, help_result.stdout + help_result.stderr
+    assert "Usage:" in help_result.stdout
+    assert "unbound variable" not in help_result.stderr
+
+    result = _wake_now(tmp_path, root, "--agent", "coder", "--bg", root_vars=False)
+    printed = {int(pid): agent for agent, pid in _PID_LINE.findall(result.stdout)}
+    fired_groups.extend(printed)
+    fired_groups.extend(_recorded(record, expect=1))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(printed.values()) == ["coder"], result.stdout + result.stderr

@@ -1,0 +1,10 @@
+[H[2J[3J[1;1H[1mframework: unknown[0m    <TIME> UTC    [0;32mHALT: off[0m[K
+[K
+[0;36m═══ project-a (priority 1) ═══[0m[K
+  RC: none    Last Released: v0.1.0    [0;37mHALT(local): off[0m[K
+[K
+[0;36m═══ project-b (priority 2) ═══[0m[K
+  RC: none    Last Released: v0.1.0    [0;37mHALT(local): off[0m[K
+[K
+[0;36mNext cron firings:[0m pm: now   coder: now   writer: now   tester: now   cm: now   cleanup: Sun 4am[K
+[J

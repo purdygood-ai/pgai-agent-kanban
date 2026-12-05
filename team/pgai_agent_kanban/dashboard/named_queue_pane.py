@@ -26,7 +26,11 @@ Markers: ``x`` done, ``A`` working, ``W`` waiting, ``B`` blocked, anything
 else -- ``[ ]`` and ``[]`` included -- pending. The badge shown is the task's ``## State`` from its
 ``status.md`` where the marker defers to it (pending and working entries,
 and a done entry whose status.md disagrees); a WAITING entry lists every
-``## Prerequisites`` task in its README.md that is not DONE or WONT-DO.
+``## Prerequisites`` task in its README.md that is unmet, as the wake's
+``check_prerequisites`` reads it: a prerequisite is met at DONE or WONT-DO,
+except a human-approval gate (an ID of the shape ``--approval-gate-id-pattern``
+gives, ``kanban_approval_gate_id_pattern`` in ``task_ids.sh``), which is met
+only at DONE. Without that option no approval-gate ID is recognised.
 
 USAGE
 -----
@@ -34,6 +38,7 @@ USAGE
 
     python3 -m pgai_agent_kanban.dashboard.named_queue_pane \\
         QUEUE_FILE TASKS_DIR QUEUE_NAME --task-id-pattern PATTERN \\
+        [--approval-gate-id-pattern PATTERN] \\
         [--colors LABEL BOLD DONE WORKING BLOCKED WAITING DIM WARN RESET]
 
 ``--colors`` takes the nine escape codes the pane uses, in that order
@@ -63,6 +68,7 @@ __all__ = [
     "QueueEntry",
     "main",
     "parse_queue_entries",
+    "prerequisite_met",
     "read_prereqs",
     "render_named_queue",
 ]
@@ -112,8 +118,10 @@ def _entry_regex(task_id_pattern: str) -> re.Pattern[str]:
     return re.compile(rf"^\s*-\s+\[(?P<bracket>[^\]\n]*)\]\s+(?P<task_id>{task_id})(?=\s|$)(?P<rest>.*)$")
 
 
-def _prereq_regex(task_id_pattern: str) -> re.Pattern[str]:
+def _prereq_regex(task_id_pattern: str, approval_gate_id_pattern: str | None = None) -> re.Pattern[str]:
     task_id = _unanchored(task_id_pattern)
+    if approval_gate_id_pattern:
+        task_id = f"(?:{task_id})|(?:{_unanchored(approval_gate_id_pattern)})"
     return re.compile(rf"^-?\s*(?P<task_id>{task_id})\s*$")
 
 
@@ -143,13 +151,14 @@ def parse_queue_entries(text: str, task_id_pattern: str) -> list[QueueEntry]:
     return entries
 
 
-def read_prereqs(text: str, task_id_pattern: str) -> list[str]:
+def read_prereqs(text: str, task_id_pattern: str, approval_gate_id_pattern: str | None = None) -> list[str]:
     """Return the task IDs listed in a README's ``## Prerequisites`` section.
 
-    Each line of the section that is a task ID, bare or as a ``- `` list
-    item, contributes that ID; any other line is skipped.
+    Each line of the section that is a task ID (or, when
+    *approval_gate_id_pattern* is given, an approval-gate ID), bare or as a
+    ``- `` list item, contributes that ID; any other line is skipped.
     """
-    prereq_re = _prereq_regex(task_id_pattern)
+    prereq_re = _prereq_regex(task_id_pattern, approval_gate_id_pattern)
     prereqs = []
     for line in (read_section(text, "Prerequisites") or "").splitlines():
         match = prereq_re.match(line.strip())
@@ -170,13 +179,27 @@ def _task_state(task_dir: pathlib.Path) -> str:
     return state if state else "BACKLOG"
 
 
-def _prereqs_status(tasks_root: pathlib.Path, task_id: str, task_id_pattern: str) -> list[tuple[str, str]]:
+def prerequisite_met(prereq_id: str, state: str, approval_gate_id_pattern: str | None = None) -> bool:
+    """Whether a prerequisite in *state* no longer holds its waiter, as the wake decides.
+
+    DONE and WONT-DO are met; an approval-gate ID (matching
+    *approval_gate_id_pattern*) is met only at DONE, since rejecting a
+    gate sets it WONT-DO.
+    """
+    if approval_gate_id_pattern and re.fullmatch(_unanchored(approval_gate_id_pattern), prereq_id):
+        return state == "DONE"
+    return state in ("DONE", "WONT-DO")
+
+
+def _prereqs_status(
+    tasks_root: pathlib.Path, task_id: str, task_id_pattern: str, approval_gate_id_pattern: str | None = None
+) -> list[tuple[str, str]]:
     """(prerequisite ID, its state) for each prerequisite of *task_id*; MISSING for no folder."""
     readme_file = tasks_root / task_id / "README.md"
     if not readme_file.is_file():
         return []
     try:
-        prereqs = read_prereqs(readme_file.read_text(errors="replace"), task_id_pattern)
+        prereqs = read_prereqs(readme_file.read_text(errors="replace"), task_id_pattern, approval_gate_id_pattern)
     except OSError:
         return []
     result = []
@@ -224,6 +247,7 @@ def render_named_queue(
     task_id_pattern: str,
     colors: PaneColors = PaneColors(),
     now: datetime.datetime | None = None,
+    approval_gate_id_pattern: str | None = None,
 ) -> str:
     """Render the pane for one queue file.
 
@@ -235,6 +259,10 @@ def render_named_queue(
         task_id_pattern: The canonical task-ID shape (``kanban_task_id_pattern``).
         colors:          Escape codes; the default renders without colour.
         now:             Time for the footer; the current local time when None.
+        approval_gate_id_pattern:
+                         The approval-gate ID shape (``kanban_approval_gate_id_pattern``);
+                         a prerequisite of that shape is unmet until DONE.
+                         None recognises no approval-gate ID.
 
     Returns:
         The pane text, newline-terminated.
@@ -284,8 +312,8 @@ def render_named_queue(
         if state == "WAITING" and task_dir.is_dir():
             unmet = [
                 (pid, ps)
-                for pid, ps in _prereqs_status(tasks_root, entry.task_id, task_id_pattern)
-                if ps not in ("DONE", "WONT-DO")
+                for pid, ps in _prereqs_status(tasks_root, entry.task_id, task_id_pattern, approval_gate_id_pattern)
+                if not prerequisite_met(pid, ps, approval_gate_id_pattern)
             ]
             if unmet:
                 lines.append(f"    {c.waiting}waiting on:{c.reset}")
@@ -309,6 +337,12 @@ def main(argv: list[str] | None = None) -> int:
         "--task-id-pattern", required=True, help="the canonical task-ID regex (kanban_task_id_pattern in task_ids.sh)"
     )
     parser.add_argument(
+        "--approval-gate-id-pattern",
+        default=None,
+        help="the approval-gate ID regex (kanban_approval_gate_id_pattern in task_ids.sh); such a prerequisite "
+        "is unmet until DONE. Omit to recognise no approval-gate ID",
+    )
+    parser.add_argument(
         "--colors",
         nargs=9,
         default=None,
@@ -324,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
             args.queue_name,
             args.task_id_pattern,
             colors,
+            approval_gate_id_pattern=args.approval_gate_id_pattern,
         )
     )
     return 0

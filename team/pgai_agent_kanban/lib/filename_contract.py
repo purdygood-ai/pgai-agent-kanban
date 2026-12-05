@@ -39,6 +39,21 @@ from this module.  The contract is:
       The intake routing table: (pattern, project sub-directory) pairs,
       matched in order against a bare filename.
 
+  requirements_target(name, section)
+      The version a requirements file is planned as, from its file name and
+      the value of its ``## Target Version`` section: the section's dotted
+      version, else the name's (absent, empty, the template placeholder or
+      any other non-version value), the next free patch only for the
+      literal ``auto`` / ``next-patch``, and a mismatch when the section
+      names a dotted version other than the name's.
+
+  Command line (bash callers, through pp_run_ops):
+      python3 -m pgai_agent_kanban.lib.filename_contract target NAME SECTION
+      prints requirements_target(NAME, SECTION) as lines: the kind, the
+      chosen version, the file name's version, and -- for a mismatch only --
+      target_mismatch_message's reason. Exit 0; a wrong argument list prints
+      the usage on stderr and exits 2; ``--help`` prints this text.
+
   intake_destination(name)
       The one intake filename check.  Returns the project sub-directory a
       bare intake filename routes to, or raises IntakeFilenameRefused when
@@ -55,13 +70,27 @@ definition.
 
 from __future__ import annotations
 
+import dataclasses
+import pathlib
 import re
+import sys
+
+# Run by file path, this module has no parent package and only its own
+# directory is on sys.path; put this file's own package root -- the directory
+# holding the pgai_agent_kanban/ it sits in -- first so the package imports
+# below resolve from the same tree. Imported as a package member, sys.path
+# is left untouched.
+if not __package__:
+    _OWN_PACKAGE_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+    if _OWN_PACKAGE_ROOT not in sys.path:
+        sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 # The path-confinement check has one owner (docs/coding-standards.md,
 # directive 13); the intake filename check below reuses it rather than
 # carrying a second copy.  api.validation imports nothing beyond the
 # standard library, so this adds no web-framework dependency here.
-from pgai_agent_kanban.api.validation import has_traversal
+from pgai_agent_kanban.api.validation import has_traversal  # noqa: E402
+from pgai_agent_kanban.lib import semver  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Intake requirements filename pattern (the looser rule).
@@ -267,3 +296,133 @@ def intake_destination(name: str) -> str:
         INTAKE_FILENAME_UNROUTABLE,
         f"cannot route '{name}': filename does not match " "BUG-*, PRIORITY-*, or vX.Y.Z-* intake patterns",
     )
+
+
+# ---------------------------------------------------------------------------
+# A requirements file's target version: its file name and its
+# ``## Target Version`` section, read together.
+# ---------------------------------------------------------------------------
+
+#: The ``## Target Version`` values that ask for the next free patch slot.
+NEXT_PATCH_TARGETS: frozenset[str] = frozenset({"auto", "next-patch"})
+
+#: Machine key: a requirements file's ``## Target Version`` names a version
+#: other than the one its file name carries.
+TARGET_VERSION_MISMATCH = "requirements.target_version_mismatch"
+
+#: ``RequirementsTarget.kind`` values.
+TARGET_EXPLICIT = "explicit"
+TARGET_FROM_NAME = "from-name"
+TARGET_NEXT_PATCH = "next-patch"
+TARGET_MISMATCH = "mismatch"
+
+_DOTTED_TARGET_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+$", re.IGNORECASE)
+
+
+@dataclasses.dataclass(frozen=True)
+class RequirementsTarget:
+    """What ``requirements_target`` decided for one requirements file.
+
+    Attributes:
+        kind:         ``TARGET_EXPLICIT`` (the section names the version),
+                      ``TARGET_FROM_NAME`` (the section names none; the file
+                      name's version is the target), ``TARGET_NEXT_PATCH``
+                      (``auto`` / ``next-patch``, or no version anywhere) or
+                      ``TARGET_MISMATCH`` (the section and the name disagree).
+        version:      The chosen ``vX.Y.Z`` -- the section's for explicit and
+                      mismatch, the name's for from-name; ``""`` for next-patch.
+        name_version: The ``vX.Y.Z`` the file name starts with, ``""`` when
+                      it carries none.
+    """
+
+    kind: str
+    version: str
+    name_version: str
+
+
+def name_version(name: str) -> str:
+    """Return the ``vX.Y.Z`` a ``vX.Y.Z-<slug>.md`` name starts with, or ``""``.
+
+    Only a name of the semver requirements shape (``SEMVER_REQUIREMENTS_RE``)
+    carries a version; the result is always lower-case ``v``-prefixed.
+    """
+    if not SEMVER_REQUIREMENTS_RE.match(name):
+        return ""
+    major, minor, patch = semver.parse(name.split("-", 1)[0])
+    return f"v{major}.{minor}.{patch}"
+
+
+def requirements_target(name: str, section: str) -> RequirementsTarget:
+    """Decide the version requirements file *name* is planned as.
+
+    *section* is the value of the file's ``## Target Version`` section (its
+    first token is read, case-insensitively; ``""`` when the section is
+    absent or empty).
+
+    - ``auto`` / ``next-patch``: the next free patch slot (``TARGET_NEXT_PATCH``).
+    - A dotted version (``v`` optional): that version (``TARGET_EXPLICIT``),
+      unless the name carries a different one (``TARGET_MISMATCH``).
+    - Anything else -- absent, empty, the template's ``vX.Y.Z`` placeholder:
+      the name's version (``TARGET_FROM_NAME``); a name that carries none
+      (a ``BUG-``/``PRIORITY-`` bundle, say) gets the next free patch slot.
+
+    Versions are compared with ``lib.semver``, never as text.
+    """
+    tokens = section.split()
+    value = tokens[0].lower() if tokens else ""
+    from_name = name_version(name)
+    if value in NEXT_PATCH_TARGETS:
+        return RequirementsTarget(TARGET_NEXT_PATCH, "", from_name)
+    if _DOTTED_TARGET_RE.match(value):
+        major, minor, patch = semver.parse(value)
+        version = f"v{major}.{minor}.{patch}"
+        if from_name and not semver.eq(version, from_name):
+            return RequirementsTarget(TARGET_MISMATCH, version, from_name)
+        return RequirementsTarget(TARGET_EXPLICIT, version, from_name)
+    if from_name:
+        return RequirementsTarget(TARGET_FROM_NAME, from_name, from_name)
+    return RequirementsTarget(TARGET_NEXT_PATCH, "", "")
+
+
+def target_mismatch_message(name: str, target: RequirementsTarget) -> str:
+    """The reason half of a ``TARGET_VERSION_MISMATCH`` refusal of file *name*, naming both versions.
+
+    The caller names the file ahead of it (``refusing <name>: <reason>``).
+    """
+    return (
+        f"it asks for two versions: its ## Target Version is {target.version} "
+        f"but its file name carries {target.name_version}. The version in the file name is the "
+        f"target version; set ## Target Version to {target.name_version} (or leave it empty, or "
+        f"write auto for the next patch), or rename the file to {renamed_for_target(name, target)}"
+    )
+
+
+def renamed_for_target(name: str, target: RequirementsTarget) -> str:
+    """*name* with its leading version replaced by the section's (``v0.4.0-x.md`` for ``v0.3.0-x.md``)."""
+    return f"{target.version}-{name.split('-', 1)[1]}"
+
+
+_USAGE = "usage: python3 -m pgai_agent_kanban.lib.filename_contract target NAME SECTION"
+
+
+def main(argv: list | None = None) -> int:
+    """Command-line entry point; see the module docstring."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if len(args) != 3 or args[0] != "target":
+        print(_USAGE, file=sys.stderr)
+        return 2
+    name, section = args[1], args[2]
+    target = requirements_target(name, section)
+    print(target.kind)
+    print(target.version)
+    print(target.name_version)
+    if target.kind == TARGET_MISMATCH:
+        print(target_mismatch_message(name, target))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

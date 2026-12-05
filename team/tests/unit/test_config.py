@@ -97,6 +97,7 @@ def test_parse_cfg_returns_empty_dict_for_nonexistent_file() -> None:
 def test_get_config_returns_dict_with_all_known_keys(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """get_config returns a dict that contains all expected PGAI_* keys."""
     monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
     monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
     for key in config_mod._DEFAULTS:
         monkeypatch.delenv(key, raising=False)
@@ -222,6 +223,27 @@ def test_get_config_resolves_root_from_env_when_arg_is_none(
         monkeypatch.delenv(key, raising=False)
     result = get_config(kanban_root=None)
     assert result["KANBAN_ROOT"] == str(tmp_path)
+
+
+def test_get_config_without_a_root_refuses_before_reading_anything(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no kanban_root and PGAI_AGENT_KANBAN_ROOT_PATH unset, get_config
+    raises the shared env.py fail-loud error before any cfg file is read, so
+    nothing under a scratch HOME holding a decoy install is read or returned."""
+    home = tmp_path / "home"
+    (home / "pgai_agent_kanban").mkdir(parents=True)
+    (home / "pgai_agent_kanban" / "config.cfg").write_text("PGAI_TASKS_DIR=/decoy\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
+    reads: list[str] = []
+    monkeypatch.setattr(config_mod, "_parse_cfg", lambda path: reads.append(str(path)) or {})
+
+    with pytest.raises(RuntimeError, match="PGAI_AGENT_KANBAN_ROOT_PATH not set"):
+        get_config(kanban_root=None)
+    assert reads == []
 
 
 # ---------------------------------------------------------------------------

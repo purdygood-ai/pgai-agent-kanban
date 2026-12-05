@@ -4,9 +4,10 @@
 # Operator inventory tool: lists stale operator-authored requirements files
 # across all registered projects (or one project with --project NAME).
 #
-# A requirements file is "stale" when its declared target_version is <=
-# current_live for the project AND there is no corresponding release-notes
-# entry (meaning the file was never shipped — it is orphaned).
+# A requirements file is "stale" when the version its file name starts with
+# (vX.Y.Z-<slug>.md; its ## Target Version is not read) is <= current_live
+# for the project AND there is no corresponding release-notes entry (meaning
+# the file was never shipped — it is orphaned).
 #
 # Bundle files (*-bugfix-bundle-*.md, *-priority-bundle-*.md) are always
 # excluded — they are legitimate historical artifacts, not orphaned files.
@@ -30,8 +31,8 @@
 #
 # Options:
 #   --project NAME     Scope output to one project only.
-#   --kanban-root PATH Override the kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH
-#                      or ~/pgai_agent_kanban).
+#   --kanban-root PATH Override the kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH,
+#                      else read from this install's shell-env).
 #   --no-color         Suppress ANSI color output (also honored via NO_COLOR env var).
 #   --help, -h         Print this usage and exit 0.
 #
@@ -44,6 +45,7 @@
 #   NO_COLOR                           — set to suppress ANSI colors
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -55,7 +57,7 @@ source "${SCRIPT_DIR}/lib/header_help.sh"
 # ---------------------------------------------------------------------------
 # Parse arguments
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 PROJECT_FILTER=""
 USE_COLOR=true
 

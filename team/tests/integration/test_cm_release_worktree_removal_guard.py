@@ -2,10 +2,9 @@
 test_cm_release_worktree_removal_guard.py
 ==========================================
 Regression coverage for the Step 10.5 leftover-worktree removal guard
-(_cm_remove_stale_worktrees_for_branch), now defined in
-team/scripts/lib/cm/release_finalize.sh (moved from
-team/scripts/cm/release.sh by the v2.9.20 engine-decomposition — see that
-file's own module doc for why it lives there as a file-scope helper).
+(_cm_remove_stale_worktrees_for_branch), defined in
+team/scripts/lib/cm/release_close.sh, the post-tag stage — see that file's
+own module doc for why it lives there as a file-scope helper.
 
 WHY THIS EXISTS
 ----------------
@@ -21,11 +20,11 @@ reintroducing the branch-delete failure this guard exists to prevent.
 WHY EXTRACTION, NOT REPLICATION
 --------------------------------
 `_cm_remove_stale_worktrees_for_branch` is a private helper defined at file
-scope in release_finalize.sh, not part of the lib's public API, so it cannot
-be `source`d and called directly the way cm_release_finalize can. Rather
+scope in release_close.sh, not part of the lib's public API, so it cannot
+be `source`d and called directly the way cm_release_close can. Rather
 than hand-retype its body into the test (risking silent drift from the real
 script), this file extracts the function verbatim from the live
-release_finalize.sh text at test time and sources the extracted text into a
+release_close.sh text at test time and sources the extracted text into a
 bash harness — the same technique used by
 tests/unit/test_cm_release_hook_failure_remedy.py for `_run_release_hook`.
 The test therefore exercises the production function body, not a copy of it.
@@ -77,7 +76,7 @@ def _require_git() -> None:
 
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
-_RELEASE_FINALIZE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_finalize.sh"
+_RELEASE_CLOSE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_close.sh"
 
 _FUNCTION_NAME = "_cm_remove_stale_worktrees_for_branch"
 _TEST_BRANCH = "rc/v9.9.9"
@@ -89,7 +88,7 @@ def _extract_function(source_path: pathlib.Path, function_name: str) -> str:
     Scans for a line exactly matching "<function_name>() {" and returns
     every line up to and including the next line that is exactly "}"
     (the closing brace of a function defined at column 0 — the convention
-    release_finalize.sh's file-scope helpers follow). Raises AssertionError
+    release_close.sh's file-scope helpers follow). Raises AssertionError
     if the function or its closing brace cannot be found, so a rename or
     reformat upstream fails this test loudly rather than silently testing
     nothing.
@@ -132,7 +131,7 @@ def _init_repo_with_branch(repo_root: pathlib.Path, branch: str) -> None:
 def _run_guard(tmp_path: pathlib.Path, repo_root: pathlib.Path, branch: str) -> BashResult:
     """Source the real _cm_remove_stale_worktrees_for_branch() and invoke it
     against *repo_root* and *branch*."""
-    fn_body = _extract_function(_RELEASE_FINALIZE_SH, _FUNCTION_NAME)
+    fn_body = _extract_function(_RELEASE_CLOSE_SH, _FUNCTION_NAME)
     script = f"""\
 set -uo pipefail
 

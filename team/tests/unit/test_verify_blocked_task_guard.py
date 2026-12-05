@@ -59,6 +59,7 @@ _VERIFIER_INPUTS = (
     "lib/ini_parser.sh",
     "lib/task_ids.sh",
     "lib/script_common.sh",
+    "lib/path_builtins.sh",
     "lib/verify_harness.sh",
     "lib/pp_run_ops.sh",
     "lib/wake_driver.sh",
@@ -80,9 +81,10 @@ _STATE_DISABLED = 'parse_scan_rule("B=*")'
 # test that removes it.
 _OVERWATCH_BRANCH = 'if [[ "$AGENT" == "overwatch" ]]; then'
 _OVERWATCH_REMOVED = "if false; then"
-# The driver's re-checks after the held block's closing fi.
+# The driver's re-checks after the held block's closing fi, inside the
+# end-of-chain block's own if (lock not lost, no idle pass that ended).
 _GATE_CLOSE = '  fi  # end: if [[ "$_dispatch_gated" == "false" ]]\n'
-_RECHECKS = "  recheck_waiting_tasks\n  recheck_blocked_tasks\n"
+_RECHECKS = "    recheck_waiting_tasks\n    recheck_blocked_tasks\n"
 _RESULTS_RE = re.compile(r"RESULTS:\s+(\d+)\s+passed,\s+(\d+)\s+failed")
 
 

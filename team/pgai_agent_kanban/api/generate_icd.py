@@ -362,7 +362,7 @@ def _write_baseline(baseline_path: pathlib.Path, json_bytes: bytes) -> None:
 def generate_icd(
     output_path: pathlib.Path = _DEFAULT_OUTPUT,
     icd_version_file: pathlib.Path = _ICD_VERSION_FILE,
-    package_version_file: pathlib.Path = _PACKAGE_DATA_VERSION_FILE,
+    package_version_file: pathlib.Path | None = _PACKAGE_DATA_VERSION_FILE,
     baselines_dir: pathlib.Path = _DEFAULT_BASELINES_DIR,
     *,
     refreeze: bool = False,
@@ -411,7 +411,11 @@ def generate_icd(
                                Defaults to ``team/pgai_agent_kanban/api/ICD_VERSION``.
                                Receives the same bytes as ``icd_version_file``
                                so the installed package always reflects the
-                               operator-chosen version.
+                               operator-chosen version.  ``None`` writes no
+                               copy: a check that only compares the artifact
+                               (the freshness lint) leaves both version files
+                               as it found them, so a drift between them
+                               stays for the parity test to report.
         baselines_dir:         Directory holding SUPPORTED and the frozen
                                per-version baseline files.  Defaults to
                                ``docs/api/baselines`` relative to the dev tree
@@ -438,8 +442,8 @@ def generate_icd(
     # Sync the package-data copy so it matches the dev-tree canonical file.
     # This keeps the installed package current without requiring a manual copy step.
     try:
-        pkg_bytes = icd_version_file.read_bytes()
-        package_version_file.write_bytes(pkg_bytes)
+        if package_version_file is not None:
+            package_version_file.write_bytes(icd_version_file.read_bytes())
     except OSError as exc:
         print(
             f"ERROR: cannot sync package-data ICD_VERSION to {package_version_file}: {exc}\n"
@@ -490,7 +494,8 @@ def generate_icd(
         sys.exit(1)
 
     print(f"ICD artifact written to {output_path}  (info.version={version!r})")
-    print(f"Package-data ICD_VERSION synced to {package_version_file}")
+    if package_version_file is not None:
+        print(f"Package-data ICD_VERSION synced to {package_version_file}")
 
     # Apply the baseline policy, but only for a real regeneration of the
     # canonical artifact — not for a scratch-file comparison such as the

@@ -23,18 +23,35 @@ and exits 1 unless noted)
    the remote is touched is the push decision below, and a project whose
    project.cfg names no ``dev_tree_path`` never resolves for a push. A
    configured ``branch_prefix`` must form a branch name.
-4. A dry run prints the plan (project, version, branch and tag names) and
-   stops here; nothing is read from git and no push decision is taken.
-5. The project's remote: ``project.cfg [project] git_remote_name``,
+4. ``release-state.md``'s Active RC is ``none`` (or absent) or names this
+   version. Another version there is the open candidate: the ship is
+   refused dual-channel (``ship_rc.active_rc_mismatch``, naming both
+   versions) before any branch, tag or state file changes, since the
+   post-ship reset would otherwise erase that candidate's record. A dry run
+   reports the same refusal.
+5. A dry run prints the plan (project, version, branch and tag names, and
+   the approval gate's state from item 9) and stops here; nothing is read
+   from git, no push decision is taken and the gate refuses nothing.
+6. The project's remote: ``project.cfg [project] git_remote_name``,
    ``origin`` when absent or blank
    (:func:`pgai_agent_kanban.cm.cancel.git_remote_name`); a value that is not
    a valid remote name refuses dual-channel (``git_remote_name.invalid``).
    Every remote step, ref and narration line below names ``<remote>``.
-6. The push decision (see "Push decision and the remote boundary"). It
+7. The push decision (see "Push decision and the remote boundary"). It
    never refuses.
-7. The repository is a git repository, its working tree is clean, the tag
-   ``<prefix><version>`` does not exist, and ``<prefix>rc/<version>`` exists
-   locally and (for a project that pushes) on the remote.
+8. The repository is a git repository, its working tree is clean, and the
+   tag ``<prefix><version>`` does not exist.
+9. The approval gate (:func:`pgai_agent_kanban.cm.approval_gate.release_check`,
+   the rule ``cm/release.sh`` applies), narrated under ``[Pre-flight]``: an
+   RC whose counted ``HUMAN-APPROVE-*`` gate is not DONE is refused before
+   any branch or tag changes, dual-channel with ``cm/release.sh``'s key
+   (``cm-release.approval-gate-not-done``), message and remedy
+   (:func:`~pgai_agent_kanban.cm.approval_gate.gate_refusal`; its step after
+   approval re-runs ``ship-rc.sh``), and recorded in the refusal ledger;
+   gates that cannot be read refuse as ``cm-release.approval-gate-unreadable``.
+   An RC with no gate passes with one narrated line.
+10. ``<prefix>rc/<version>`` exists locally and (for a project that pushes)
+    on the remote.
 
 What a ship does
 ----------------
@@ -55,8 +72,7 @@ carries, every other line kept -- after reading them through
 :func:`pgai_agent_kanban.cm.read_state_field.read_state_field`. Last Released
 only ever moves up (a semver comparison): a value already higher than the
 shipped version is kept. A missing release-state.md, or one that cannot be
-rewritten, is a warning: the release has already shipped. Task folders and
-queue files are never touched.
+rewritten, is a warning: the release has already shipped.
 
 The reset is an RC close, so a HALT-AFTER sentinel is then spent exactly as
 ``cm/release.sh`` does at the same point: the project's own
@@ -67,15 +83,45 @@ becomes a HALT now rather than waiting for a wake that a follow-on RC could
 pre-empt. Its outcome is narrated; nothing it does or fails to do fails the
 ship.
 
+Then the release's bundle is closed with the helpers ``cm/release.sh`` runs
+at close (Steps 13c and 16b), so a shipped bundle never reads ``running``:
+the project's first ``requirements/<version>-*.md`` and each bug or
+priority item its ``## Bundled Items`` lists that a DONE task of the
+version claims go from ``running`` to ``done``
+(``scripts/cm/promote_bundled_items.py``; an unclaimed item stays
+``running`` as carried, one at ``needs-operator`` is left alone), and the
+bugs that were ``running`` before the promotion and are ``done`` after it
+get ``## Fixed In: <version>``
+(:mod:`pgai_agent_kanban.cm.fixed_in_writeback`). No such requirements file
+means nothing to promote; a helper that fails is a warning naming the
+command that re-runs it. Task folders and queue files are never written.
+
 A failing git step prints git's own output, then ``ERROR: git operation
 failed at step: <step>`` and stops with exit 1; nothing after it runs.
+
+Rollback before the tag
+-----------------------
+main's commit is recorded just before the squash. Any stop from the squash
+until the tag exists -- a squash conflict, a failed commit or tag step, a
+fidelity divergence, a failing pre-tag hook, an unexpected error, or a
+SIGINT, SIGTERM or SIGHUP -- aborts any merge in progress and resets local
+main to that commit (``git merge --abort``, ``git reset --hard``), as
+``cm/release.sh``'s exit rollback does. Two stderr lines say so:
+``[ship-rc] Stopped before <tag> was created — rolling back local <main> ...``
+and ``[ship-rc] Rollback complete: <main> restored ...``. A stop signal in
+that window exits with the shell's status for it (130, 143, 129) after the
+rollback; a running hook's process group is stopped first. Signals are
+routed only when ship_rc runs in the main thread (the CLI); in a server
+thread the rollback covers every failure but not a signal to the server.
+Once the tag exists nothing is rolled back.
 
 Release hooks
 -------------
 The three phases (pre-squash, pre-tag, post-tag) are resolved by the shared
 release-hook library, ``team/scripts/lib/cm_release_hooks.sh``
 (``cm_resolve_and_enforce_hook``), the one implementation ``cm/release.sh``
-also uses; it prints the one resolution line per phase and enforces
+also uses; it prints the resolution line per phase, then one ``also found,
+not used`` line per lower-tier copy the resolved hook hides, and enforces
 ``cm_release_<phase>_hook_required``. A resolved hook runs in the repository
 with ``PGAI_TARGET_VERSION``, ``PGAI_PROJECT_NAME``, ``PGAI_PROJECT_ROOT``,
 ``PGAI_DEV_TREE_PATH``, ``PGAI_RC_BRANCH`` and ``PGAI_KANBAN_ROOT`` set, its
@@ -136,16 +182,23 @@ routes :data:`CLI_VERBS` here)::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
 import os
 import pathlib
 import re
+import shlex
+import signal
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from typing import Any
 
+from pgai_agent_kanban.cm import approval_gate as _approval_gate
 from pgai_agent_kanban.cm import cancel as _cancel
+from pgai_agent_kanban.cm import fixed_in_writeback as _fixed_in_writeback
 from pgai_agent_kanban.cm import unwind as _unwind
 from pgai_agent_kanban.cm import write_rc_state
 from pgai_agent_kanban.halt_after import parse_token as _parse_halt_after_token
@@ -155,7 +208,6 @@ from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.dev_tree import resolve_dev_tree
 from pgai_agent_kanban.lib import push_decision as _push_decision
 from pgai_agent_kanban.lib import refusal_ledger
-from pgai_agent_kanban.lib import semver as _semver
 from pgai_agent_kanban.lib.bounded_run import parse_timeout_seconds, run_in_process_group
 from pgai_agent_kanban.lib.branch_prefix import release_tag_name
 from pgai_agent_kanban.lib.hook_timeout import hook_timeout_default_seconds
@@ -248,6 +300,9 @@ class ShipOutcome:
 
 class ShipRcError(CliRefusal):
     """The ship stopped; nothing after the stopping point was changed.
+
+    A stop between the squash and the tag also rolled local main back to
+    its pre-ship commit (see "Rollback before the tag").
 
     Attributes:
         error:     A stable machine key (``ship_rc.<reason>``, the resolver's
@@ -379,12 +434,13 @@ class _Git:
             )
 
 
-def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash_label: str) -> int:
+def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash_label: str, rc_branch: str) -> int:
     """Resolve a failed squash whose only conflicts are modify/delete ones.
 
     UD (the RC deleted the path) takes the deletion; DU (the RC kept it)
-    takes the RC's version. Any content (UU) or other unmerged conflict
-    resolves nothing.
+    takes the RC's version. Each resolved path's line names *rc_branch*,
+    the side taken. Any content (UU) or other unmerged conflict resolves
+    nothing.
 
     Returns:
         0 when every conflict was resolved, 1 when a content conflict was
@@ -418,15 +474,15 @@ def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash
         git.err("[ship-rc] UD/DU paths (if any) will NOT be auto-resolved into a partial commit.\n")
         return 1
 
-    say("[ship-rc] All conflicts are modify/delete (UD/DU); auto-resolving by taking main's side...")
+    say(f"[ship-rc] All conflicts are modify/delete (UD/DU); auto-resolving by taking {rc_branch}'s side...")
     for path, action in resolutions:
         if action == "delete":
             git.quiet("rm", "--force", "--", path)
-            say(f"cm-release: auto-resolved modify/delete: {path} (took main's deletion)")
+            say(f"cm-release: auto-resolved modify/delete: {path} (took {rc_branch}'s deletion)")
         else:
             git.shown("checkout", "--theirs", "--", path)
             git.shown("add", "--", path)
-            say(f"cm-release: auto-resolved modify/delete: {path} (took main's version)")
+            say(f"cm-release: auto-resolved modify/delete: {path} (took {rc_branch}'s version)")
 
     remaining = [
         line
@@ -441,6 +497,99 @@ def _resolve_modify_delete_conflicts(git: _Git, say: Callable[..., None], squash
         f"[ship-rc] Auto-resolve complete: {len(resolutions)} modify/delete path(s) resolved for squash: {squash_label}"
     )
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Rollback before the tag
+# ---------------------------------------------------------------------------
+
+#: The signals that stop a ship. Inside the squash-to-tag window each one
+#: becomes an exit with the shell's 128+N status (130, 143, 129), so the
+#: rollback runs before the process ends.
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _stop_on_signal(signum: int, _frame: Any) -> None:
+    """Turn a stop signal into an exit the rollback sees on the way out."""
+    raise SystemExit(128 + signum)
+
+
+def _route_stop_signals() -> dict[int, Any]:
+    """Route each stop signal to :func:`_stop_on_signal`; return the handlers replaced.
+
+    Only the main thread can set a handler, so a ship running in another
+    thread (the REST route's worker) routes nothing and keeps the rollback
+    for failures alone. A signal the caller ignores (``nohup``'s SIGHUP)
+    stays ignored.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    replaced: dict[int, Any] = {}
+    for sig in _STOP_SIGNALS:
+        if signal.getsignal(sig) is signal.SIG_IGN:
+            continue
+        replaced[sig] = signal.signal(sig, _stop_on_signal)
+    return replaced
+
+
+def _restore_untagged_main(git: _Git, main_branch: str, main_sha: str, release_tag: str) -> None:
+    """Return local *main_branch* to *main_sha* unless *release_tag* already exists.
+
+    Matches ``cm/release.sh``'s exit rollback: abort any merge in progress,
+    then ``git reset --hard`` to the commit main held before the squash, so
+    neither an untagged release commit nor a conflicted index is left
+    behind. The RC branch and release-state.md are not touched before the
+    tag, so nothing else needs restoring. Every line goes to *git.err*.
+    """
+    if git.quiet("rev-parse", "--verify", "--quiet", f"refs/tags/{release_tag}").returncode == 0:
+        return
+    if not main_sha:
+        git.err(
+            f"[ship-rc] WARNING: {main_branch}'s pre-ship commit was not recorded, so it was not rolled back; "
+            f"inspect it with: git -C {git.repo} log -3 --oneline {main_branch}\n"
+        )
+        return
+    short = main_sha[:7]
+    git.err(
+        f"\n[ship-rc] Stopped before {release_tag} was created — rolling back local {main_branch} "
+        f"to its pre-ship commit ({short}).\n"
+    )
+    git.quiet("merge", "--abort")
+    reset = git.quiet("reset", "--hard", main_sha)
+    if reset.returncode == 0:
+        git.err(
+            f"[ship-rc] Rollback complete: {main_branch} restored to its pre-ship commit {short} with a clean index. "
+            "The RC branch and release-state.md were not touched.\n"
+        )
+    else:
+        git.err(
+            f"[ship-rc] WARNING: rollback failed: git reset --hard {short} exited {reset.returncode}: "
+            f"{(reset.stderr or '').strip()}\n"
+            f"[ship-rc] Restore {main_branch} by hand: git -C {git.repo} reset --hard {main_sha}\n"
+        )
+
+
+@contextlib.contextmanager
+def _main_restored_unless_tagged(git: _Git, main_branch: str, main_sha: str, release_tag: str) -> Iterator[None]:
+    """Roll *main_branch* back to *main_sha* when the block stops before *release_tag* exists.
+
+    Any stop counts: a refusal, a failed step, an unexpected error, or a
+    SIGINT, SIGTERM or SIGHUP (routed to an exit for the block's duration).
+    A further stop signal during the rollback is ignored so it finishes;
+    the handlers in place before the block are restored after it, and the
+    stop is re-raised unchanged.
+    """
+    replaced = _route_stop_signals()
+    try:
+        yield
+    except BaseException:
+        for sig in replaced:
+            signal.signal(sig, signal.SIG_IGN)
+        _restore_untagged_main(git, main_branch, main_sha, release_tag)
+        raise
+    finally:
+        for sig, handler in replaced.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +635,120 @@ def _hook_timeout(release: _Release, warn_raw: Writer) -> int:
     return resolve_hook_timeout_seconds(release.ctx.kanban_root, warn_raw)
 
 
+def _read_approval_gate(
+    ctx: OpsContext, project: str, version: str
+) -> tuple[_approval_gate.ApprovalGateCheck | None, str]:
+    """``(check, "")`` for *version*'s approval gates, or ``(None, cause)`` when they cannot be read."""
+    try:
+        return _approval_gate.release_check(ctx.project_root(project), version), ""
+    except (OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _approval_gate_plan_line(check: _approval_gate.ApprovalGateCheck | None, cause: str, version: str) -> str:
+    """The dry run's one line on *version*'s approval gate."""
+    if check is None:
+        return f"unreadable ({cause}); a ship would be refused"
+    if check.unmet:
+        listed = ", ".join(f"{gate}:{state}" for gate, state in check.unmet)
+        return f"not DONE ({listed}); a ship would be refused"
+    if check.gates:
+        return "DONE (" + ", ".join(gate for gate, _state in check.gates) + ")"
+    return f"none holds {version} (its current open has none)"
+
+
+def _approval_gate_step(
+    ctx: OpsContext,
+    project: str,
+    version: str,
+    rc_branch: str,
+    main_branch: str,
+    say: Callable[..., None],
+    warn_raw: Writer,
+) -> None:
+    """Refuse *version* while its approval gate is not DONE; narrate the gate otherwise.
+
+    The rule, key, message and remedy are :mod:`pgai_agent_kanban.cm.approval_gate`'s,
+    as ``cm/release.sh`` prints them; the step after approval re-runs this verb.
+    """
+    say(f"[Pre-flight] Checking {version}'s approval gate...")
+    check, cause = _read_approval_gate(ctx, project, version)
+    tasks_dir = str(ctx.project_root(project) / "tasks")
+    if check is None:
+        refused = _approval_gate.gate_unreadable_refusal(
+            tasks_dir, version, rc_branch, main_branch, str(ctx.project_root(project) / "release-state.md"), cause
+        )
+    else:
+        for note in check.notes:
+            warn_raw(note + "\n")
+        root = shlex.quote(str(ctx.kanban_root))
+        rerun = f"{root}/scripts/{_SCRIPT_NAME} --project {shlex.quote(project)} --key {shlex.quote(version)}"
+        refused = _approval_gate.gate_refusal(
+            check,
+            version,
+            rc_branch,
+            main_branch,
+            kanban_root=ctx.kanban_root,
+            project=project,
+            after_approval=_approval_gate.rerun_step(rerun),
+        )
+        if refused is None:
+            if check.gates:
+                say("  Approval gate DONE: " + " ".join(gate for gate, _state in check.gates))
+            else:
+                say(f"  No approval gate holds {version}: its current open has none.")
+            return
+    error, message, remedy = refused
+    refusal_ledger.record_refusal(
+        error, message, remedy, project=project, kanban_root=str(ctx.kanban_root), surface="ship.py:ship_rc"
+    )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an approval invariant by
+    # design -- an RC whose brief asked for human approval ships only once
+    # that approval is given (DONE), on this path as on cm/release.sh.
+    # CENSUS-ANCHOR: ship-rc-approval-gate-01
+    raise ShipRcError(error, "\n" + format_error_contract(error, message, remedy) + "\n")
+
+
+def _active_rc_guard(ctx: OpsContext, project: str, version: str, rc_branch: str, *, record: bool) -> None:
+    """Refuse *version* while release-state.md names another version as the Active RC.
+
+    Shipping resets the RC fields to ``none`` after the tag, so shipping a
+    version that is not the open candidate would erase the open candidate's
+    record while its branch stays. An Active RC of ``none`` (or no
+    release-state.md, or no such heading) and an Active RC equal to *version*
+    pass. A file that cannot be read is left to the post-ship reset, which
+    warns. *record* writes the refusal to the project's refusal ledger (a dry
+    run writes nothing).
+    """
+    release_state = ctx.release_state_path(project)
+    try:
+        active = _field_as_written(release_state, "Active RC") if release_state.is_file() else ""
+    except (OSError, ValueError):
+        return
+    if active in ("", "none", version):
+        return
+    error = "ship_rc.active_rc_mismatch"
+    message = (
+        f"{release_state} names {active} as the Active RC, not {version}; shipping {version} would reset "
+        f"the RC fields to none and leave {active} open with no record, so nothing was changed (no branch, "
+        f"tag or state file). Ship or cancel {active} first; if {rc_branch} is a leftover branch, delete it."
+    )
+    script = shlex.quote(str(pathlib.Path(ctx.kanban_root) / "scripts" / _SCRIPT_NAME))
+    if _VERSION_RE.match(active):
+        remedy = f"{script} --project {shlex.quote(project)} --key {shlex.quote(active)} --dry-run"
+    else:
+        remedy = f"cat {shlex.quote(str(release_state))}"
+    if record:
+        refusal_ledger.record_refusal(
+            error, message, remedy, project=project, kanban_root=str(ctx.kanban_root), surface="ship.py:ship_rc"
+        )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+    # the ship's post-ship reset would replace another version's Active RC
+    # with none; refused before any branch, tag or state file changes.
+    # CENSUS-ANCHOR: ship-rc-active-rc-mismatch-01
+    raise ShipRcError(error, "\n" + format_error_contract(error, message, remedy) + "\n")
+
+
 def _halt(release: _Release, error: str, message: str, remedy: str) -> ShipRcError:
     """The HALT stop: the dual-channel block between the HALT banners, recorded in the ledger."""
     refusal_ledger.record_refusal(
@@ -512,8 +775,8 @@ def _halt(release: _Release, error: str, message: str, remedy: str) -> ShipRcErr
 def _resolve_hook(release: _Release, phase: str, say_raw: Writer, warn_raw: Writer) -> tuple[str | None, bool]:
     """Resolve *phase*'s hook through the shared release-hook library.
 
-    The library's resolution line goes to *say_raw* and any remedy block to
-    *warn_raw*.
+    The library's resolution line, and any ``also found, not used`` lines
+    after it, go to *say_raw* unchanged, and any remedy block to *warn_raw*.
 
     Returns:
         ``(path, executable_ok)``: the resolved hook path (None when none is
@@ -754,8 +1017,11 @@ def ship_rc(
         The :class:`ShipOutcome`.
 
     Raises:
-        ShipRcError: a check refused, a hook halted or failed, or a git step
-            failed. Nothing after the stopping point was changed.
+        ShipRcError: a check refused (the approval gate included), a hook
+            halted or failed, or a git step failed. Nothing after the stopping point was changed; a stop
+            before the tag rolled local main back to its pre-ship commit.
+        SystemExit: a stop signal arrived between the squash and the tag
+            (128+N, after the rollback).
     """
     say_raw = out or _write_stdout
     warn_raw = err or _write_stderr
@@ -780,6 +1046,8 @@ def ship_rc(
     main_branch = f"{prefix}main"
     release_tag = release_tag_name(version, prefix)
 
+    _active_rc_guard(ctx, name, version, rc_branch, record=not dry_run)
+
     if dry_run:
         say("ship-rc dry-run: no git operations will be performed.")
         say(f"  Project:   {name}")
@@ -787,6 +1055,8 @@ def ship_rc(
         say(f"  RC branch: {rc_branch}")
         say(f"  Main:      {main_branch}")
         say(f"  Tag:       {release_tag}")
+        check, cause = _read_approval_gate(ctx, name, version)
+        say(f"  Approval gate: {_approval_gate_plan_line(check, cause, version)}")
         say("  (dry-run: exiting before any git step)")
         return ShipOutcome(name, version, rc_branch, main_branch, release_tag, "planned")
 
@@ -837,6 +1107,8 @@ def ship_rc(
         # CENSUS-ANCHOR: ship-rc-tag-exists-01
         raise ShipRcError("ship_rc.refused", f"ERROR: tag '{release_tag}' already exists locally\n")
 
+    _approval_gate_step(ctx, name, version, rc_branch, main_branch, say, warn_raw)
+
     if push:
         say(f"[Step 1] Verifying {rc_branch} exists locally and on {remote}...")
     else:
@@ -875,44 +1147,48 @@ def ship_rc(
     _hook_phase(release, "pre-squash", say_raw, warn_raw)
 
     say(f"[Step 4] Squash-merging {rc_branch} into {main_branch}...")
-    if git.shown("merge", "--squash", rc_branch) != 0:
-        if _resolve_modify_delete_conflicts(git, say, f"{rc_branch} into {main_branch}") != 0:
-            # BLOCK-WORTHY (docs/blocking-site-census.md): a squash conflict
-            # the modify/delete resolver could not clear is stopped rather
-            # than resolved further.
-            # CENSUS-ANCHOR: ship-rc-squash-conflict-01
+    # main's commit before the squash: any stop from here until the tag
+    # exists rolls local main back to it.
+    main_sha = git.quiet("rev-parse", "--verify", "HEAD").stdout.strip()
+    with _main_restored_unless_tagged(git, main_branch, main_sha, release_tag):
+        if git.shown("merge", "--squash", rc_branch) != 0:
+            if _resolve_modify_delete_conflicts(git, say, f"{rc_branch} into {main_branch}", rc_branch) != 0:
+                # BLOCK-WORTHY (docs/blocking-site-census.md): a squash conflict
+                # the modify/delete resolver could not clear is stopped rather
+                # than resolved further.
+                # CENSUS-ANCHOR: ship-rc-squash-conflict-01
+                raise ShipRcError(
+                    "ship_rc.squash_conflict",
+                    f"\nERROR: git operation failed at step: git merge --squash {rc_branch}\n"
+                    "Halting before any further git operations.\n"
+                    f"Local {main_branch} was rolled back (above); resolve the conflict on {rc_branch}, then re-run.\n",
+                )
+
+        say(f"[Step 5] Committing squash on {main_branch}...")
+        git.step(f"git commit ({main_branch} squash)", "commit", "-m", f"Release {version}")
+
+        say(f"[Step 5a] Fidelity gate: verifying {rc_branch} tree matches {main_branch} after squash...")
+        if git.quiet("diff", "--quiet", rc_branch, main_branch).returncode == 0:
+            say(f"[Step 5a] Fidelity gate: OK — {rc_branch} and {main_branch} are identical.")
+        else:
+            warn_raw(f"\n[Step 5a] Fidelity gate: DIVERGENCE DETECTED — {rc_branch} and {main_branch} differ:\n")
+            git.to_err("diff", "--stat", rc_branch, main_branch)
+            # BLOCK-WORTHY (docs/blocking-site-census.md): shipping while main
+            # and the RC branch diverge would publish a release that silently
+            # drops or reorders the mid-RC main commits.
+            # CENSUS-ANCHOR: ship-rc-fidelity-gate-divergence-01
             raise ShipRcError(
-                "ship_rc.squash_conflict",
-                f"\nERROR: git operation failed at step: git merge --squash {rc_branch}\n"
-                "Halting before any further git operations.\n"
-                "Recover manually by inspecting git state and re-running, or revert as needed.\n",
+                "ship_rc.fidelity_divergence",
+                f"\nERROR: Post-squash fidelity gate failed for {version}: {main_branch} contains commits\n"
+                f"not present in {rc_branch}. A commit landed on main mid-RC.\n"
+                "Operator must inspect the divergent paths shown above and resolve before re-running.\n",
             )
 
-    say(f"[Step 5] Committing squash on {main_branch}...")
-    git.step(f"git commit ({main_branch} squash)", "commit", "-m", f"Release {version}")
+        say("[Step 5b] Running pre-tag hook (if present)...")
+        _hook_phase(release, "pre-tag", say_raw, warn_raw)
 
-    say(f"[Step 5a] Fidelity gate: verifying {rc_branch} tree matches {main_branch} after squash...")
-    if git.quiet("diff", "--quiet", rc_branch, main_branch).returncode == 0:
-        say(f"[Step 5a] Fidelity gate: OK — {rc_branch} and {main_branch} are identical.")
-    else:
-        warn_raw(f"\n[Step 5a] Fidelity gate: DIVERGENCE DETECTED — {rc_branch} and {main_branch} differ:\n")
-        git.to_err("diff", "--stat", rc_branch, main_branch)
-        # BLOCK-WORTHY (docs/blocking-site-census.md): shipping while main
-        # and the RC branch diverge would publish a release that silently
-        # drops or reorders the mid-RC main commits.
-        # CENSUS-ANCHOR: ship-rc-fidelity-gate-divergence-01
-        raise ShipRcError(
-            "ship_rc.fidelity_divergence",
-            f"\nERROR: Post-squash fidelity gate failed for {version}: {main_branch} contains commits\n"
-            f"not present in {rc_branch}. A commit landed on main mid-RC.\n"
-            "Operator must inspect the divergent paths shown above and resolve before re-running.\n",
-        )
-
-    say("[Step 5b] Running pre-tag hook (if present)...")
-    _hook_phase(release, "pre-tag", say_raw, warn_raw)
-
-    say(f"[Step 6] Tagging {release_tag} on {main_branch}...")
-    git.step(f"git tag {release_tag}", "tag", release_tag)
+        say(f"[Step 6] Tagging {release_tag} on {main_branch}...")
+        git.step(f"git tag {release_tag}", "tag", release_tag)
 
     say("[Step 6b] Running post-tag hook (if present)...")
     _hook_phase(release, "post-tag", say_raw, warn_raw)
@@ -941,6 +1217,7 @@ def ship_rc(
     release_state = ctx.release_state_path(name)
     _reset_release_state(release_state, version, say, warn_raw)
     _spend_halt_after(ctx.project_root(name), ctx.kanban_root, release_state.parent, say, warn_raw)
+    _promote_release_bundle(ctx.project_root(name), version, say_raw, warn_raw)
     say("  NOTE: The CM release task (if one exists) is not auto-closed by this script.")
     say(f"  If a CM task for {version} remains open, mark it DONE manually.")
     say()
@@ -969,14 +1246,10 @@ def ship_rc(
 def _last_released_after_ship(current: str, version: str) -> str:
     """The Last Released value a ship of *version* leaves: never lower than *current*.
 
-    *current* is the field as written (``""`` when absent, ``none`` before
-    any release). A value that is not a release version is replaced.
+    The release's own rule (:func:`write_rc_state.last_released_after_release`),
+    so the bash release and this ship record the same value.
     """
-    if _semver.parse_version(current.strip()) is None:
-        return version
-    if _semver.ge(current.strip(), version):
-        return current.strip()
-    return version
+    return write_rc_state.last_released_after_release(current, version)
 
 
 def _reset_release_state(release_state: pathlib.Path, version: str, say: Callable[..., None], warn_raw: Writer) -> None:
@@ -1035,9 +1308,9 @@ def _spend_halt_after(
     The project's own ``HALT-AFTER`` wins over the kanban root's (the scope
     rule the wake loop applies). The winning sentinel is evaluated by
     :func:`pgai_agent_kanban.halt_after.rc_gate.evaluate` against
-    *release_state_root*'s release-state.md; a satisfied drain promotes it to
-    HALT there. Every outcome is narrated and none of them fails the ship:
-    the tag is already cut.
+    *release_state_root*'s release-state.md (a root sentinel on every enabled
+    project's); a satisfied drain promotes it to HALT there. Every outcome is
+    narrated and none of them fails the ship: the tag is already cut.
     """
     say("[Post-ship] Checking for a HALT-AFTER sentinel to spend at RC close...")
     scope_root = next(
@@ -1069,8 +1342,103 @@ def _spend_halt_after(
         )
     elif result.outcome is _halt_after_gate.RcGateOutcome.DEFERRED:
         say(f"  HALT-AFTER {described} is satisfied but an RC is still open; promotion deferred to its close.")
+    elif result.outcome is _halt_after_gate.RcGateOutcome.HALT_PRESENT:
+        say(
+            f"  HALT-AFTER {described} is satisfied but a HALT is already in place at {scope_root}; "
+            "HALT-AFTER kept to promote once that HALT is cleared."
+        )
     else:
         say(f"  HALT-AFTER {described} is not yet satisfied; the chain continues.")
+
+
+def _release_bundle_file(requirements_dir: pathlib.Path, version: str) -> pathlib.Path | None:
+    """The requirements file that produced RC *version*: the first ``<version>-*.md`` by name.
+
+    The file ``cm/release.sh`` Step 13c promotes (bundle files and
+    operator-authored requirements files share the naming), or ``None`` when
+    *requirements_dir* holds none.
+    """
+    if not requirements_dir.is_dir():
+        return None
+    found = sorted(path for path in requirements_dir.glob(f"{version}-*.md") if path.is_file())
+    return found[0] if found else None
+
+
+def _run_close_helper(argv: list[str], cwd: pathlib.Path, say_raw: Writer, warn_raw: Writer) -> int:
+    """Run one of the release close's Python helpers; pass its output through; return its exit code.
+
+    The helper resolves the package from this tree (``PYTHONPATH`` leads with
+    it, as ``pp_run_ops`` arranges for the release), and a helper that cannot
+    be started reports exit 126.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(_TREE_ROOT), env.get("PYTHONPATH", ""))))
+    try:
+        done = subprocess.run(
+            [sys.executable, *argv],
+            cwd=str(cwd) if cwd.is_dir() else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        warn_raw(f"  WARNING: could not start {argv[0]}: {exc}\n")
+        return 126
+    if done.stdout:
+        say_raw(done.stdout)
+    if done.stderr:
+        warn_raw(done.stderr)
+    return done.returncode
+
+
+def _promote_release_bundle(project_root: pathlib.Path, version: str, say_raw: Writer, warn_raw: Writer) -> None:
+    """Close the shipped release's bundle exactly as ``cm/release.sh`` does at close.
+
+    The bugs at ``running`` are recorded first; then Step 13c's own helper,
+    ``scripts/cm/promote_bundled_items.py``, promotes each bundled item a DONE
+    task of *version* claims, and the bundle file itself, to ``done``
+    (unclaimed items stay ``running`` as carried); then Step 16b's helper,
+    :mod:`pgai_agent_kanban.cm.fixed_in_writeback`, stamps ``## Fixed In:
+    <version>`` on the recorded bugs that are now ``done``. No requirements
+    file for *version* means there is nothing to promote. Every failure is a
+    warning naming the command that re-runs it: the tag is already cut.
+    """
+    say = lambda line: say_raw(line + "\n")  # noqa: E731 -- local one-liner
+    project_root = pathlib.Path(project_root)
+    requirements_dir = project_root / "requirements"
+    tasks_dir = project_root / "tasks"
+    bugs_dir = project_root / "bugs"
+    say("[Post-ship] Promoting bundled items and bundle file from 'running' to 'done'...")
+    bundle_file = _release_bundle_file(requirements_dir, version)
+    if bundle_file is None:
+        say(f"  no requirements file for {version} in {requirements_dir}; nothing to promote.")
+        return
+    say(f"  Requirements file: {bundle_file}")
+    running_bugs = _fixed_in_writeback.running_bug_names(bugs_dir)
+    promote_script = _TREE_ROOT / "scripts" / "cm" / "promote_bundled_items.py"
+    promote_argv = [str(promote_script), str(bundle_file), version, str(tasks_dir), str(bugs_dir)]
+    if not promote_script.is_file():
+        warn_raw(
+            f"  WARNING: promote_bundled_items.py not found at {promote_script}; "
+            "bundled item ## Status fields NOT promoted. Check your installation.\n"
+        )
+        return
+    code = _run_close_helper(promote_argv, project_root, say_raw, warn_raw)
+    if code != 0:
+        warn_raw(
+            f"  WARNING: promote_bundled_items.py exited {code}; bundled item ## Status fields may NOT be "
+            f"promoted. The release has shipped. Re-run: {sys.executable} {' '.join(promote_argv)}\n"
+        )
+    say(f"[Post-ship] Stamping ## Fixed In: {version} on bugs closed in this release...")
+    stamp_argv = ["-m", _fixed_in_writeback.__name__, "stamp", str(bugs_dir), version, *running_bugs]
+    code = _run_close_helper(stamp_argv, project_root, say_raw, warn_raw)
+    if code != 0:
+        warn_raw(
+            f"  WARNING: Fixed-In writeback exited {code}; some ## Fixed In fields may be unset. "
+            f"The release has shipped. Re-run: PYTHONPATH={_TREE_ROOT} {sys.executable} {' '.join(stamp_argv)}\n"
+        )
 
 
 # ---------------------------------------------------------------------------

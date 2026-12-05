@@ -41,6 +41,7 @@ IDs (see roles/TESTER.md "Test Authoring Guidelines").
 from __future__ import annotations
 
 import datetime
+import fcntl
 import os
 import pathlib
 import re
@@ -218,7 +219,7 @@ def test_stuck_lock_remedy_requires_force_only_when_recorded_pid_is_alive(tmp_pa
     # 1/init is unreliable here -- kill -0 on a pid owned by a different
     # user reads as "not running", the same ambiguity lock_provenance.sh's
     # own header documents for its liveness check).
-    _write_lock(
+    lock = _write_lock(
         tmp_path,
         "repo-wake-demo.lock",
         holder="coder",
@@ -227,11 +228,41 @@ def test_stuck_lock_remedy_requires_force_only_when_recorded_pid_is_alive(tmp_pa
         task="CODER-20260910-001-demo",
         mtime_epoch=stale_mtime,
     )
-
-    result = _run(["--project", "demo"], tmp_path, now_epoch=now)
+    # This process is the holder, so it holds the lock's flock too.
+    fd = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = _run(["--project", "demo"], tmp_path, now_epoch=now)
+    finally:
+        os.close(fd)
 
     assert result.returncode == _STUCK_LOCK_EXIT_CODE
     assert "--release repo-wake-demo --force" in result.stdout
+
+
+def test_a_live_pid_whose_lock_nothing_holds_is_named_a_leftover_without_force(tmp_path: pathlib.Path) -> None:
+    """The record names a running process (this one), but nothing holds the
+    lock's flock: the record is a dead holder's leftover, and the remedy
+    never asks for --force against the unrelated process."""
+    _write_projects_cfg(tmp_path, [("demo", 1, True)])
+    project_dir = _make_project_dir(tmp_path, "demo")
+    _write_task(project_dir, "CODER-20260910-001-demo", "BACKLOG")
+    now = 2_000_000_000
+    _write_lock(
+        tmp_path,
+        "repo-wake-demo.lock",
+        holder="coder",
+        pid=str(os.getpid()),
+        op="wake-chain:demo",
+        task="CODER-20260910-001-demo",
+        mtime_epoch=now - (_STALE_LOCK_THRESHOLD_SECONDS + 60),
+    )
+
+    result = _run(["--project", "demo"], tmp_path, now_epoch=now)
+
+    assert result.returncode == _STUCK_LOCK_EXIT_CODE, result.stdout
+    assert "the record is a leftover of a dead holder" in result.stdout, result.stdout
+    assert "--release repo-wake-demo" in result.stdout and "--force" not in result.stdout, result.stdout
 
 
 def test_stuck_lock_remedy_omits_force_when_recorded_pid_is_dead(tmp_path: pathlib.Path) -> None:

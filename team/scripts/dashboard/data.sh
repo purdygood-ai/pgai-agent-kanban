@@ -22,14 +22,20 @@
 #   HALT_FLAG             — "yes" if HALT sentinel present (project or global scope), "no" otherwise
 #   HALT_OVERWATCH_FLAG    — "yes" if HALT_OVERWATCH file exists, "no" otherwise
 #   HALT_TEXT             — per-project halt display string: "" (normal),
-#                           "HALT-AFTER <event>" (draining), or "HALT" (halted)
+#                           "HALT-AFTER <event>" (draining), "HALT" (halted),
+#                           "HALT, HALT-AFTER <event>" (a fleet HALT over a
+#                           draining project), or "unknown" (halt_state.py
+#                           failed: not read)
 #   HALT_SUMMARY          — taskbar summary token: GLOBAL (global halt active),
 #                           PROJECT (one or more per-project halts, no global),
 #                           or "none" (no halts active).
 #                           GLOBAL wins when both global and per-project halts are present.
 #   HALT_SCOPES           — colon-separated named list of all active halt scopes.
 #                           Contains "GLOBAL" if the global halt is active, plus
-#                           one entry per halted project name.  Empty when no halts.
+#                           one entry per halted project name, over the one
+#                           project list every halt reader uses
+#                           (lib/halt_scope.sh dashboard_halt_scope_projects).
+#                           Empty when no halts.
 #                           Example: "GLOBAL:pgai-chomp-man" or "pgai-chomp-man:pgai-three-bears"
 #
 #   TOTAL_TICKETS         — total task count (all states)
@@ -53,8 +59,11 @@
 #   LAST_DONE_1 .. LAST_DONE_5  — IDs of most-recently-done tasks (newest first)
 #   LAST_DONE_ROLE_1 .. _5      — roles of those tasks
 #
-#   LAST_SHIPPED_1 .. LAST_SHIPPED_5    — semver tag names, newest first
+#   LAST_SHIPPED_1 .. LAST_SHIPPED_5    — semver tag names, newest first, from the
+#                                        project's own dev tree (pp_dev_tree_path)
 #   LAST_SHIPPED_AGO_1 .. _AGO_5       — human-readable elapsed time (e.g. "2m ago")
+#   LAST_SHIPPED_NOTE                  — "" when that dev tree was read, else
+#                                        "git tree not available: <path or reason>"
 #
 # Configuration:
 #   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root override
@@ -66,8 +75,9 @@
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Argument parsing ---
 KANBAN_ROOT_ARG=""
@@ -107,9 +117,13 @@ export PGAI_GIT_LOCAL_ONLY=1
 # Source projects lib for projects_cfg_list (resolve project from registry)
 # shellcheck source=lib/projects.sh
 source "${SCRIPT_DIR}/../lib/projects.sh"
-# Source shared Python-helper resolver (live-install anchor first — D3 fix)
+# Source shared Python-helper resolver (the install's own copy only)
 # shellcheck source=lib/helper_resolver.sh
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
+# Source the shared halt-scope helper for dashboard_halt_scope_projects, the
+# one project list every halt reader builds its scopes from.
+# shellcheck source=lib/halt_scope.sh
+source "${SCRIPT_DIR}/lib/halt_scope.sh"
 # Source shared version helper (single tier-order decision point for framework version)
 # shellcheck source=lib/version.sh
 source "${SCRIPT_DIR}/lib/version.sh"
@@ -244,12 +258,18 @@ emit LAST_RELEASED "$LAST_RELEASED"
 #   halted   — HALT sentinel present (chain stopped)
 #
 # HALT_FLAG:
-#   "yes" when state=halted (HALT sentinel present at project or global scope)
-#   "no"  when state=draining or normal
+#   "yes" when state=halted (HALT sentinel present at project or global scope);
+#         a global HALT stops every project, so it sets the flag for a
+#         draining project too
+#   "no"  when state=draining or normal and no global HALT is present
 # HALT_TEXT (display string consumed by show-header.sh coloring):
 #   ""               when normal
 #   "HALT-AFTER <event>" when draining  → show-header renders yellow
 #   "HALT"               when halted    → show-header renders red
+#   "HALT, HALT-AFTER <event>" when draining under a global HALT
+#   "unknown"            when halt_state.py ran and failed (the state was
+#                        not read; HALT_FLAG stays "no" unless a HALT file
+#                        is present)
 #
 # Global-scope fallback: if halt_state.py is unavailable or the project root
 # cannot be resolved, fall back to the file-existence check against HALT_FILE
@@ -257,15 +277,24 @@ emit LAST_RELEASED "$LAST_RELEASED"
 # -------------------------------------------------------------------
 _HALT_TEXT=""
 _HALT_FLAG="no"
-# Resolve halt_state.py via the shared helper resolver (live-install anchor first — D3 fix).
-_HS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "${PGAI_DEV_TREE_PATH:-}" "dashboard/halt_state.py")"
+# Resolve halt_state.py from the install through the shared helper resolver.
+_HS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/halt_state.py")"
 if [[ -n "$_proj_root_for_halt" && -n "$_HS_PY" ]]; then
   # PYTHONPATH must point at the parent of pgai_agent_kanban/ so imports resolve.
   _HS_PY_PYTHONPATH="$(dirname "$(dirname "$(dirname "$_HS_PY")")")"
-  _hs_raw="$(PYTHONPATH="$_HS_PY_PYTHONPATH" python3 "$_HS_PY" "$_proj_root_for_halt" 2>/dev/null || echo "normal	None")"
+  _hs_raw="$(PYTHONPATH="$_HS_PY_PYTHONPATH" python3 "$_HS_PY" "$_proj_root_for_halt" 2>/dev/null)" \
+    || _hs_raw="unknown	None"
   _hs_state="${_hs_raw%%	*}"
   _hs_event="${_hs_raw##*	}"
-  if [[ "$_hs_state" == "halted" ]]; then
+  if [[ "$_hs_state" != "halted" && "$_hs_state" != "draining" && "$_hs_state" != "normal" ]]; then
+    # The probe failed or printed a state it does not define: not read, so
+    # never shown as normal. A HALT file the shell can see still flags it.
+    _HALT_TEXT="unknown"
+    if [[ -f "$HALT_FILE" ]]; then
+      _HALT_FLAG="yes"
+      _HALT_TEXT="HALT"
+    fi
+  elif [[ "$_hs_state" == "halted" ]]; then
     _HALT_FLAG="yes"
     _HALT_TEXT="HALT"
   elif [[ "$_hs_state" == "draining" ]]; then
@@ -273,6 +302,13 @@ if [[ -n "$_proj_root_for_halt" && -n "$_HS_PY" ]]; then
       _HALT_TEXT="HALT-AFTER ${_hs_event}"
     else
       _HALT_TEXT="HALT-AFTER"
+    fi
+    # A global HALT stops every project, a draining one included: it halts
+    # this project too, and the text keeps the pending HALT-AFTER beside it
+    # (halt_state.halt_flag_and_text, the same pair).
+    if [[ -f "$KANBAN_ROOT/HALT" ]]; then
+      _HALT_FLAG="yes"
+      _HALT_TEXT="HALT, ${_HALT_TEXT}"
     fi
   else
     # state=normal: fall back to global HALT file check (catches $KANBAN_ROOT/HALT
@@ -317,8 +353,9 @@ if [[ -f "${KANBAN_ROOT}/HALT" ]]; then
   _halt_scopes="GLOBAL"
 fi
 
-# Iterate all registered projects and check for per-project HALT files.
-# projects_cfg_list is sourced from lib/projects.sh (already sourced above).
+# Check every project in the one halt-scope list for a per-project HALT
+# file (dashboard_halt_scope_projects, lib/halt_scope.sh -- the list the
+# status bar and every other halt reader use).
 while IFS= read -r _halt_proj; do
   [[ -z "$_halt_proj" ]] && continue
   _halt_proj_root="$(pp_project_root "$_halt_proj" 2>/dev/null || true)"
@@ -329,7 +366,7 @@ while IFS= read -r _halt_proj; do
       _halt_scopes="${_halt_scopes}:${_halt_proj}"
     fi
   fi
-done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
+done < <(dashboard_halt_scope_projects "$KANBAN_ROOT")
 
 # Determine HALT_SUMMARY
 if [[ "$_halt_global" == "yes" ]]; then
@@ -356,11 +393,15 @@ fi
 
 # -------------------------------------------------------------------
 # Last 5 shipped releases — git tags sorted by version (newest first),
-# with a human-readable elapsed-time hint next to each tag.
+# with a human-readable elapsed-time hint next to each tag. The tags are the
+# project's own: its dev tree (pp_dev_tree_path, the repository
+# pp_last_released_version reads LAST_RELEASED from) and its tag prefix, read
+# locally only.
 #
 # Keys produced:
 #   LAST_SHIPPED_1 .. LAST_SHIPPED_5  — semver tag name (e.g. "v0.21.28")
 #   LAST_SHIPPED_AGO_1 .. _5         — elapsed time string (e.g. "2 min ago")
+#   LAST_SHIPPED_NOTE                — why no tags could be read, or ""
 # When fewer than 5 tags exist the remaining slots are emitted as empty.
 #
 # Elapsed-time granularity (coarse-grained, no millisecond precision):
@@ -369,14 +410,24 @@ fi
 #   < 86400 s     → "Nh ago"
 #   >= 86400 s    → "Nd ago"
 # -------------------------------------------------------------------
-_shipped_out="$(git -C "$REPO_ROOT" tag --list "$_TAG_PATTERN" --sort=-version:refname 2>/dev/null | head -5 || true)"
+_shipped_tree="$(pp_dev_tree_path "$_resolved_project" 2>/dev/null)" || _shipped_tree=""
+_shipped_out=""
+_shipped_note=""
+if [[ -z "$_shipped_tree" ]]; then
+  _shipped_note="git tree not available: (dev tree path not configured for project ${_resolved_project})"
+elif ! GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" rev-parse --git-dir >/dev/null 2>&1; then
+  _shipped_note="git tree not available: ${_shipped_tree}"
+else
+  _shipped_out="$(GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" tag --list "$_TAG_PATTERN" --sort=-version:refname 2>/dev/null | head -5 || true)"
+fi
+emit LAST_SHIPPED_NOTE "$_shipped_note"
 _now="$(date +%s)"
 _shipped_idx=1
 if [[ -n "$_shipped_out" ]]; then
   while IFS= read -r _tag; do
     [[ -z "$_tag" ]] && continue
     # Get the tagger/commit timestamp for this tag
-    _tag_epoch="$(git -C "$REPO_ROOT" log -1 --format="%ct" "$_tag" 2>/dev/null || echo "")"
+    _tag_epoch="$(GIT_OPTIONAL_LOCKS=0 git -C "$_shipped_tree" log -1 --format="%ct" "$_tag" 2>/dev/null || echo "")"
     _ago=""
     if [[ -n "$_tag_epoch" ]] && [[ "$_tag_epoch" =~ ^[0-9]+$ ]]; then
       _diff=$(( _now - _tag_epoch ))

@@ -819,6 +819,88 @@ def test_real_tree_default_exempt_list_closes_the_named_process_internal_citatio
 
 
 # ---------------------------------------------------------------------------
+# In-image paths: an absolute path a docker/*/Dockerfile COPY places is a
+# citation of its in-tree source, not a missing command; any other absolute
+# path still is.
+# ---------------------------------------------------------------------------
+
+_IMAGE_DOCKERFILE = (
+    "FROM scratch\n"
+    "COPY --from=builder /usr/local/bin/from_stage.sh /from_stage.sh\n"
+    "COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh\n"
+    "COPY docker/gone.sh /gone.sh\n"
+    "COPY docker/entrypoint.sh docker/other.sh /opt/\n"
+    'ENTRYPOINT ["/entrypoint.sh"]\n'
+)
+
+
+def _add_image(root: Path) -> None:
+    """Give the fixture tree one image whose Dockerfile copies docker/entrypoint.sh to /entrypoint.sh."""
+    (root / "docker" / "demo").mkdir(parents=True)
+    (root / "docker" / "demo" / "Dockerfile").write_text(_IMAGE_DOCKERFILE, encoding="utf-8")
+    entrypoint = root / "docker" / "entrypoint.sh"
+    entrypoint.write_text(
+        '#!/usr/bin/env bash\ncase "${1:-}" in --help|-h) echo "Usage: entrypoint.sh"; exit 0 ;; esac\nexit 1\n',
+        encoding="utf-8",
+    )
+    entrypoint.chmod(0o755)
+
+
+def test_in_image_path_citation_resolves_to_its_copied_source(tmp_path: Path, capsys) -> None:
+    root = _build_fixture_tree(tmp_path)
+    _add_image(root)
+    doc = _write_doc(root, "fake.md", "# Fake doc\n\nAn image whose entrypoint is not `/entrypoint.sh` is refused.\n")
+
+    result = _lint.main(["--repo-root", str(root), "--doc", str(doc)])
+    out = capsys.readouterr().out
+
+    assert result == 0, f"An in-image path a Dockerfile COPY places is not a missing command.\nstdout: {out!r}"
+    assert "MISSING COMMAND" not in out
+    assert "scanned 1 citation(s)" in out, f"The in-image citation must still be counted.\nstdout: {out!r}"
+
+
+@pytest.mark.parametrize(
+    "cited",
+    [
+        "/not-in-any-image.sh",  # no COPY names it
+        "/gone.sh",  # COPY names it, but its source is not in the tree
+        "/from_stage.sh",  # placed from another build stage, not from the tree
+        "/opt/other.sh",  # a multi-source COPY into a directory
+    ],
+)
+def test_absolute_path_no_image_copies_from_the_tree_is_still_missing(tmp_path: Path, capsys, cited: str) -> None:
+    root = _build_fixture_tree(tmp_path)
+    _add_image(root)
+    doc = _write_doc(root, "fake.md", f"# Fake doc\n\nRun `{cited}` and `/entrypoint.sh`.\n")
+
+    result = _lint.main(["--repo-root", str(root), "--doc", str(doc)])
+    out = capsys.readouterr().out
+
+    assert result == 1, f"{cited} is placed by no image from this tree and must still be reported.\nstdout: {out!r}"
+    assert f"MISSING COMMAND: {cited}" in out
+    assert "MISSING COMMAND: /entrypoint.sh" not in out
+    assert "a COPY destination in docker/*/Dockerfile" in out, "The finding must say the image paths were tried."
+
+
+def test_missing_repository_script_is_still_missing_beside_an_image(tmp_path: Path, capsys) -> None:
+    root = _build_fixture_tree(tmp_path)
+    _add_image(root)
+    doc = _write_doc(root, "fake.md", "# Fake doc\n\n```bash\nteam/scripts/does_not_exist.sh --project demo\n```\n")
+
+    result = _lint.main(["--repo-root", str(root), "--doc", str(doc)])
+    out = capsys.readouterr().out
+
+    assert result == 1
+    assert "MISSING COMMAND: team/scripts/does_not_exist.sh" in out
+
+
+def test_real_tree_maps_entrypoint_to_its_source_in_every_image() -> None:
+    image_paths = _lint._load_image_paths(_REPO_ROOT)
+
+    assert image_paths.get("/entrypoint.sh") == _REPO_ROOT / "docker" / "entrypoint.sh"
+
+
+# ---------------------------------------------------------------------------
 # Test 11: no probe process outlives the lint
 # ---------------------------------------------------------------------------
 

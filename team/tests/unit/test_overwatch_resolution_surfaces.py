@@ -16,7 +16,8 @@ Coverage:
   - team/scripts/why.sh (via team/pgai_agent_kanban/ops/verdict.py): a HALTED verdict
     names the in-progress lane/attempt when the marker is present, falls
     back to the most recent OVERWATCH Decision event when the marker is
-    gone but the decision still matches the project's Active RC, and
+    gone but the decision still matches the project's Active RC and was
+    written no earlier than the HALT file, and
     renders byte-identically to the pre-existing plain-HALT line when
     neither applies (overwatch_resolve=false's own observable shape, since
     that flag gates whether a marker or decision is ever written at all).
@@ -30,6 +31,10 @@ Coverage:
     writers (Python and bash) back as one entry per LF-terminated line,
     whatever other line-break characters a reason holds, an empty reason
     included.
+  - Writer parity for path fields: for the same target and backup_path,
+    whitespace runs, edge spaces and non-ASCII spaces included, log_action
+    and overwatch_log_action write the same bytes under LC_ALL=C and a UTF-8
+    locale, each path kept byte for byte unless it holds a tab, CR or LF.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (see roles/TESTER.md "Test Authoring Guidelines").
@@ -37,9 +42,11 @@ IDs (see roles/TESTER.md "Test Authoring Guidelines").
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
@@ -49,6 +56,7 @@ from pgai_agent_kanban.overwatch.resolution_stage import (
     write_resolving_marker,
 )
 from pgai_agent_kanban.dashboard.scan_attention import _parse_overwatch_action_log, scan_overwatch_section
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.unit.shell_harness import run_bash
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
@@ -138,12 +146,18 @@ def _make_project_dir(kanban_root: pathlib.Path, name: str) -> pathlib.Path:
     return project_dir
 
 
+#: 2026-09-15T00:00:00Z, when the ship-policy HALT below says CM wrote it.
+_HALT_WRITTEN_EPOCH = 1_789_430_400
+
+
 def _write_ship_policy_halt(project_dir: pathlib.Path) -> pathlib.Path:
+    """The HALT, its mtime the time its own first line gives, ahead of every decision event below."""
     halt_path = project_dir / "HALT"
     halt_path.write_text(
         "# HALT created by CM at 2026-09-15T00:00:00Z\n" "# Reason: TESTER systemic_risk=high (TESTER-20260915-001)\n",
         encoding="utf-8",
     )
+    os.utime(halt_path, (_HALT_WRITTEN_EPOCH, _HALT_WRITTEN_EPOCH))
     return halt_path
 
 
@@ -326,7 +340,7 @@ _MULTI_LINE_REASON = (
     " ! [remote rejected] main -> main (pre-receive hook declined)\n"
     "error:\tfailed to push some refs\n"
 )
-_ONE_LINE_REASON = " already one line,  inner  spacing kept "
+_ONE_LINE_REASON = " already one line,  doubled  spacing "
 
 
 @pytest.mark.parametrize(
@@ -337,9 +351,9 @@ _ONE_LINE_REASON = " already one line,  inner  spacing kept "
             "remote: pushes are frozen To /srv/origin.git ! [remote rejected] main -> main "
             "(pre-receive hook declined) error: failed to push some refs",
         ),
-        (_ONE_LINE_REASON, _ONE_LINE_REASON),
+        (_ONE_LINE_REASON, "already one line, doubled spacing"),
     ],
-    ids=["newline-cr-tab-flattened", "one-line-unchanged"],
+    ids=["newline-cr-tab-flattened", "one-line-spacing-collapsed"],
 )
 def test_log_action_writes_one_six_field_line_whatever_the_reason_holds(
     tmp_path: pathlib.Path, reason: str, written: str
@@ -377,8 +391,8 @@ def test_log_action_writes_one_six_field_line_whatever_any_field_holds(tmp_path:
 
 # Reasons the reader once cut short or dropped, and the form each writer stores.
 _ROUND_TRIP_REASONS = {
-    "vt-ff": ("a\vb\fc", "a\vb\fc"),
-    "line-separator": ("p\u2028q", "p\u2028q"),
+    "vt-ff": ("a\vb\fc", "a b c"),
+    "line-separator": ("p\u2028q", "p q"),
     "empty": ("", ""),
     "breaks-only": ("\n\t\r\n", ""),
     "plain": ("fine", "fine"),
@@ -413,3 +427,82 @@ export OVERWATCH_PROJECT=demo
         for target, (_reason, stored) in _ROUND_TRIP_REASONS.items()
     )
     assert sorted((entry["name"], entry["target"], entry["reason"]) for entry in entries) == expected
+
+
+# ---------------------------------------------------------------------------
+# Writer parity for path fields -- target and backup_path round-trip
+# ---------------------------------------------------------------------------
+
+#: Path values and the form both writers store: verbatim unless the value
+#: holds a tab, CR or LF, which is flattened whole with the one_line rule.
+_PATH_FIELD_CASES = {
+    "doubled-space": ("/srv/k  root/projects/demo/tasks/T1/status.md", None),
+    "component-edge-spaces": ("/srv/ k root /projects/demo/status.md", None),
+    "value-edge-spaces": (" /srv/kroot/status.md ", None),
+    "no-break-space": ("/srv/k\u00a0root/status.md", None),
+    "other-unicode-spaces": ("/srv/a\u2003\u3000b/c\u202fd", None),
+    "vt-ff": ("/srv/a\vb\fc", None),
+    "whitespace-only": ("  ", None),
+    "breaks": (_BROKEN_FIELD, _FLATTENED_FIELD),
+    "break-with-no-break-space": ("/srv/k\u00a0 root\n", "/srv/k root"),
+}
+
+_PARITY_LOCALES = ("C", "C.UTF-8")
+
+
+def _parity_env(tmp_path: pathlib.Path, locale: str) -> dict:
+    return build_scrubbed_env(home_dir=tmp_path / "home", lang=locale, extra_env={"LC_ALL": locale})
+
+
+def _record_tails(log_path: pathlib.Path) -> list[bytes]:
+    """Each record of *log_path* without its timestamp field, as raw bytes."""
+    data = log_path.read_bytes()
+    assert data.endswith(b"\n"), repr(data)
+    return [line.split(b"\t", 1)[1] for line in data[:-1].split(b"\n")]
+
+
+@pytest.mark.parametrize("locale", _PARITY_LOCALES)
+def test_both_writers_store_path_fields_byte_for_byte_unless_they_hold_a_break(
+    tmp_path: pathlib.Path, locale: str
+) -> None:
+    values = [value for value, _stored in _PATH_FIELD_CASES.values()]
+    py_root, sh_root = tmp_path / "py", tmp_path / "sh"
+    sh_root.mkdir()
+    (sh_root / "projects" / "demo" / "overwatch").mkdir(parents=True)
+
+    # The Python writer runs under the locale too, in its own interpreter.
+    py_script = (
+        "import json, sys\n"
+        "from pgai_agent_kanban.overwatch.resolution_stage import log_action\n"
+        "for value in json.loads(sys.argv[2]):\n"
+        "    log_action(sys.argv[1], 'demo', 'check-x', value, 'fix', 'why', backup_path=value)\n"
+    )
+    py = subprocess.run(
+        [sys.executable, "-c", py_script, str(py_root), json.dumps(values)],
+        capture_output=True,
+        cwd=_TEAM_DIR,
+        env=_parity_env(tmp_path, locale),
+        timeout=30,
+    )
+    assert py.returncode == 0, py.stderr
+
+    sh_script = (
+        "set -euo pipefail\nsource scripts/lib/overwatch_protocol.sh\n"
+        'for v in "$@"; do overwatch_log_action check-x "$v" fix "$v" why 2>/dev/null; done\n'
+    )
+    sh = subprocess.run(
+        ["bash", "-c", sh_script, "parity", *(value.encode() for value in values)],
+        capture_output=True,
+        cwd=_TEAM_DIR,
+        env=_parity_env(tmp_path, locale) | {"KANBAN_ROOT": str(sh_root), "OVERWATCH_PROJECT": "demo"},
+        timeout=30,
+    )
+    assert sh.returncode == 0, sh.stderr
+
+    py_tails = _record_tails(py_root / "projects" / "demo" / "overwatch" / "actions.log")
+    sh_tails = _record_tails(sh_root / "projects" / "demo" / "overwatch" / "actions.log")
+    assert py_tails == sh_tails, f"the two writers disagree under LC_ALL={locale}"
+    for case, tail in zip(_PATH_FIELD_CASES, py_tails, strict=True):
+        value, stored = _PATH_FIELD_CASES[case]
+        path = (value if stored is None else stored).encode()
+        assert tail == b"\t".join([b"check-x", path, b"fix", path, b"why"]), (case, tail)

@@ -28,7 +28,9 @@ Coverage:
      skipped-unresolved-project line, printed before the dev-tree gate.
      ``already-cancelled`` is recorded with its leftover ``in_progress``
      per-RC record closed and archived: a re-run closes a record an earlier,
-     part-way run left open.
+     part-way run left open. Approval-gate retirement is applied over the
+     recording: the confirmation plan names it, a cancel narrates that no
+     gate was there to retire, and --help lists the gate READMEs it touches.
   3. The REST twin on its own sandbox: for the scenarios an HTTP caller can
      reach (always confirmed), the response's exit code, stdout and stderr
      and every on-disk effect equal the CLI's recorded ones.
@@ -44,7 +46,8 @@ Coverage:
 Every root and repository is a throwaway directory under ``tmp_path``. No
 scenario configures an ``origin`` remote: ``git ls-remote origin`` fails
 locally, every ``push_to_remote = true`` scenario runs under a non-CM
-``PGAI_AGENT_ROLE`` so the fetch is skipped, and the only ``origin/<main>``
+``PGAI_AGENT_ROLE`` so the fetch and the origin branch check are skipped,
+and the only ``origin/<main>``
 ref is a local one written with ``git update-ref``. The push-gate tests put
 the git network stub ahead of git on PATH, so their network verbs are
 logged and reach nothing. Nothing reaches a network.
@@ -419,7 +422,12 @@ _REMOTE_NAME_HELP_CHANGES = (
     ),
     (
         "    origin/rc/<version>          deleted (git push origin --delete)\n",
-        "    <remote>/rc/<version>        deleted (git push <remote> --delete)\n",
+        "    <remote>/rc/<version>        deleted (git push <remote> --delete) only when\n"
+        "                                 push_to_remote is not false (in a registered\n"
+        "                                 project with a dev_tree_path), PGAI_AGENT_ROLE\n"
+        "                                 is cm (any case) or unset, and the branch is\n"
+        "                                 present on <remote>; otherwise skipped with a\n"
+        "                                 line saying why\n",
     ),
     (
         "fast-forward pulled from origin when push_to_remote=true\n",
@@ -432,12 +440,68 @@ _REMOTE_NAME_HELP_CHANGES = (
 )
 
 
+# A cancel retires the version's approval gates once the RC is no longer
+# active: the confirmation plan names the step, the run narrates it (no
+# recorded scenario has a gate), and --help lists the gate READMEs.
+_GATE_RETIREMENT_CHANGES = (
+    (
+        "\n\nThis does NOT touch main",
+        f"\n  - Retire the approval gates of {_VERSION}, so no later cut of it counts them\n\nThis does NOT touch main",
+    ),
+    (
+        "/release-state.md\nSwitching to ",
+        f"/release-state.md\n  No approval gate of {_VERSION} to retire.\nSwitching to ",
+    ),
+    (
+        "skipping release-state.md reset (idempotent).\n",
+        f"skipping release-state.md reset (idempotent).\n  No approval gate of {_VERSION} to retire.\n",
+    ),
+    (
+        "when push_to_remote=true\n\n  DOES NOT TOUCH:",
+        "when push_to_remote=true\n"
+        "    HUMAN-APPROVE-<version>-NNN  each approval gate of the version is retired:\n"
+        "                                 its README gains a ## Retired section, so no\n"
+        "                                 later cut of the version counts it; its\n"
+        "                                 status.md and State are left as they are\n\n  DOES NOT TOUCH:",
+    ),
+    (
+        "    task folders / status.md     not modified;",
+        "    other task folders, status.md\n                                 not modified;",
+    ),
+)
+
+
+# Under a non-CM PGAI_AGENT_ROLE the origin branch check (git ls-remote) is
+# skipped as the fetch is: one narrated line after the fetch's, and the
+# remote delete, its answer unknown, is skipped with a line saying so.
+# Applied to the scenarios whose environment names such a role.
+def _non_cm_remote_probe_changes(role: str) -> tuple[tuple[str, str], ...]:
+    rc = f"rc/{_VERSION}"
+    fetch_skip = "(only the cm role touches the remote; local refs are used as-is).\n"
+    return (
+        (
+            fetch_skip,
+            fetch_skip + f"PGAI_AGENT_ROLE={role} — skipping git ls-remote --heads origin {rc} "
+            "(only the cm role touches the remote; its answer is treated as unknown).\n",
+        ),
+        (
+            f"  {rc} not found on origin — skipping remote delete (idempotent).\n",
+            f"  {rc} on origin is unknown (not asked) — skipping remote delete; only the cm role touches it.\n",
+        ),
+    )
+
+
 def expected(name: str) -> dict:
-    """The recorded pre-port outcome of *name*, with the --force additions and
-    the --help remote-name changes applied."""
+    """The recorded pre-port outcome of *name*, with the --force additions,
+    the --help remote-name changes, the approval-gate retirement and the
+    non-CM remote-probe skip applied."""
     recorded = dict(_golden()["scenarios"][name])
+    changes = _FORCE_FLAG_ADDITIONS + _REMOTE_NAME_HELP_CHANGES + _GATE_RETIREMENT_CHANGES
+    role = _SCENARIOS[name].get("env", {}).get("PGAI_AGENT_ROLE", "")
+    if role and role.lower() != "cm":
+        changes += _non_cm_remote_probe_changes(role)
     for stream in ("stdout", "stderr"):
-        for old, new in _FORCE_FLAG_ADDITIONS + _REMOTE_NAME_HELP_CHANGES:
+        for old, new in changes:
             recorded[stream] = recorded[stream].replace(old, new)
     return recorded
 
@@ -471,7 +535,7 @@ def test_route_and_cli_reach_cm_cancel_cancel_rc(tmp_path: pathlib.Path) -> None
     assert result.target.dotted == "pgai_agent_kanban.cm.cancel.cancel_rc"
     assert result.cli is not None
     body = result.response.json()
-    assert result.response.status_code == 500, body
+    assert result.response.status_code == 409, body
     assert body["exit_code"] == result.cli.completed.returncode == 1
     assert normalise(body["stdout"], rest_root, rest_repo) == normalise(result.cli.completed.stdout, cli_root, cli_repo)
     assert normalise(body["stderr"], rest_root, rest_repo) == normalise(result.cli.completed.stderr, cli_root, cli_repo)
@@ -518,7 +582,8 @@ def test_rest_twin_matches_the_recorded_cli_behaviour(
     recorded = expected(name)
 
     assert body["exit_code"] == recorded["rc"], body
-    assert response.status_code == (200 if recorded["rc"] == 0 else 500), body
+    # A refusal by design answers 409 (adapter.http_status_for).
+    assert response.status_code == (200 if recorded["rc"] == 0 else 409), body
     assert normalise(body["stdout"], root, repo) == recorded["stdout"]
     assert normalise(body["stderr"], root, repo) == recorded["stderr"]
     assert snapshot(root, repo) == recorded["after"]

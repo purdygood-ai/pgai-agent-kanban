@@ -1,0 +1,11 @@
+[0;36mTotal:[0m 6 tickets
+[0;36mDone:[0m    2     [0;32m██████░░░░░░░░░░░░░░[0m  33%
+[0;33mWorking:[0m 1     [0;31mBlocked:[0m 1
+Waiting: 1     Backlog: 1
+
+[0;36mLast 5 done:[0m
+[0;32m✓[0m golden-wontdo             [2m(CODER)[0m
+[0;32m✓[0m golden-done               [2m(CODER)[0m
+
+[0;36mLast 5 shipped:[0m
+  [0;32mv0.1.0        [0m [2m<ELAPSED> ago[0m

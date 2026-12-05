@@ -4,9 +4,9 @@
 # and that a COPY --from=<stage> flag (unrelated to --chmod) is ignored by
 # the chmod check.
 
-FROM node:20-bookworm AS nodejs
+FROM docker.io/library/node:20-bookworm AS nodejs
 
-FROM python:3.12-bookworm
+FROM docker.io/library/python:3.12-bookworm
 
 COPY --from=nodejs /usr/local/bin/node /usr/local/bin/node
 COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh

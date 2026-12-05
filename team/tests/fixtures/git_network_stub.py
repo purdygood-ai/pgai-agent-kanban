@@ -119,6 +119,8 @@ def install_git_network_stub(
     *,
     succeed_verbs: tuple[str, ...] = (),
     fail_stderr: str = "",
+    hang_verbs: tuple[str, ...] = (),
+    hang_seconds: int = 600,
 ) -> dict[str, str]:
     """Write a network-intercepting ``git`` stub into *bin_dir*.
 
@@ -144,6 +146,14 @@ def install_git_network_stub(
         verb, standing in for git's own error message -- for a script under
         test that must report that text. Default: a failing verb writes
         nothing.
+    hang_verbs:
+        Network-capable verbs the stub answers like a remote that never
+        responds: it logs the invocation, sleeps *hang_seconds* (no CPU is
+        spent), then -- only if nothing stopped it -- logs
+        ``answered after <N>s: git ...`` and fails or succeeds as above. For
+        proving a caller gives up on a contact. Default: none.
+    hang_seconds:
+        How long a hanging verb sleeps before answering. Default: 600.
 
     Returns
     -------
@@ -162,10 +172,11 @@ def install_git_network_stub(
     skip here, consistent with every other guarded binary in this test
     estate, never a raised exception.
     """
-    unknown = sorted(set(succeed_verbs) - set(NETWORK_CAPABLE_VERBS))
+    unknown = sorted((set(succeed_verbs) | set(hang_verbs)) - set(NETWORK_CAPABLE_VERBS))
     if unknown:
         raise ValueError(
-            f"succeed_verbs {unknown} are not network-capable verbs; " f"choose from {list(NETWORK_CAPABLE_VERBS)}"
+            f"succeed_verbs/hang_verbs {unknown} are not network-capable verbs; "
+            f"choose from {list(NETWORK_CAPABLE_VERBS)}"
         )
     real_git = _resolve_unshimmed_git("git-network-stub")
 
@@ -174,14 +185,16 @@ def install_git_network_stub(
 
     verb_pattern = "|".join(NETWORK_CAPABLE_VERBS)
     succeed_pattern = "|".join(succeed_verbs) or "''"
+    hang_pattern = "|".join(hang_verbs) or "''"
     fail_line = f"printf '%s\\n' {shlex.quote(fail_stderr)} >&2" if fail_stderr else ":"
     stub_script = f"""#!/usr/bin/env bash
 # Test-only git interceptor (network-stub fixture).
 # Logs any network-capable invocation ({", ".join(NETWORK_CAPABLE_VERBS)})
 # to LOG_FILE and returns WITHOUT reaching the network: exit 0 for a verb in
 # the succeed list ({", ".join(succeed_verbs) or "none"}), else an
-# offline-safe failure. Every other invocation delegates unchanged to the
-# real git binary.
+# offline-safe failure; a verb in the hang list ({", ".join(hang_verbs) or "none"})
+# first sleeps {hang_seconds}s, like a remote that never answers. Every other
+# invocation delegates unchanged to the real git binary.
 set -u
 REAL_GIT={real_git!r}
 LOG_FILE={str(log_file)!r}
@@ -189,6 +202,12 @@ for _arg in "$@"; do
   case "$_arg" in
     {verb_pattern})
       printf '%s\\n' "git $*" >> "$LOG_FILE"
+      case "$_arg" in
+        {hang_pattern})
+          sleep {int(hang_seconds)}
+          printf '%s\\n' "answered after {int(hang_seconds)}s: git $*" >> "$LOG_FILE"
+          ;;
+      esac
       case "$_arg" in
         {succeed_pattern}) exit 0 ;;
       esac

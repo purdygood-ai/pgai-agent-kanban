@@ -503,6 +503,42 @@ class TestCliRestAgentMetricsParity:
         assert resp.status_code == 200
         assert resp.json()["agents"] == []
 
+    def test_a_role_recorded_under_two_spellings_is_one_merged_row_on_both_surfaces(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Agent names carrying list or key markup are normalised on read, so 'tester' and
+        '- agent: tester' are one tester row whose totals include both, on the CLI and in REST."""
+        _write_projects_cfg(tmp_path, [("demo", 1)])
+        _write_rc_json(
+            _rc_dir(tmp_path, "demo"),
+            "v1.0.0",
+            {
+                "tasks": {"by_agent": {"tester": 1, "- agent: tester": 2}},
+                "tokens": {
+                    "by_agent": {
+                        "tester": {"input": 100, "output": 0, "cache_read": 0, "cache_write": 0},
+                        "- agent: tester": {"input": 50, "output": 0, "cache_read": 0, "cache_write": 0},
+                    }
+                },
+            },
+        )
+
+        cli = _cli_agent_metrics(tmp_path, "demo", ["--window", "10"])
+        with _make_client(tmp_path, monkeypatch) as client:
+            body = _rest_body(client, "demo", {"window": 10})
+        _assert_pair_agrees(cli, body, "merged names")
+        assert _rest_agents(body) == {
+            "tester": {
+                "avg_wall_minutes": None,
+                "avg_tokens": 150.0,
+                "avg_tasks": 3.0,
+                "total_tokens": 150,
+                "total_tasks": 3,
+            }
+        }
+
     def test_changing_the_fixture_data_changes_both_surfaces_in_lockstep(
         self,
         tmp_path: pathlib.Path,

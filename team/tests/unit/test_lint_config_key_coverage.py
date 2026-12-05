@@ -201,6 +201,16 @@ def test_deprecated_registry_key_is_not_reported_as_unscaffolded(tmp_path: pathl
     }
 
 
+def test_retired_key_read_only_to_narrate_it_is_not_reported_as_unscaffolded(tmp_path: pathlib.Path) -> None:
+    # paths:gone_key is read (to say it is retired) and scaffolded nowhere;
+    # listed in _CONFIG_LOADER_RETIRED_KEYS it draws no finding.
+    reader = '    note="$(read_ini "$cfg" paths gone_key "")"\n}\n'
+    registry = _REGISTRY.rstrip("}\n") + "\n" + reader
+    retired = registry + "_CONFIG_LOADER_RETIRED_KEYS=(\n    paths:gone_key\n)\n"
+    assert _kinds(_tree(tmp_path, registry=retired)) == set()
+    assert _kinds(_tree(tmp_path / "b", registry=registry)) == {("read_not_scaffolded", "paths", "gone_key")}
+
+
 def test_wrapper_key_resolves_through_literal_callers(tmp_path: pathlib.Path) -> None:
     registry = _REGISTRY.replace(
         '    export MAX_TASKS_PER_WAKE="$(read_ini "$cfg" wake max_tasks_per_wake 5)"\n',
@@ -220,6 +230,51 @@ def test_wrapper_key_resolves_through_literal_callers(tmp_path: pathlib.Path) ->
     # Drop the caller: max_tasks_per_wake is then read by nothing.
     no_caller = registry.replace('    _export_wake_integer "$cfg" max_tasks_per_wake MAX_TASKS_PER_WAKE 5\n', "")
     assert ("example_not_read", "wake", "max_tasks_per_wake") in _kinds(_tree(tmp_path / "b", registry=no_caller))
+
+
+def test_read_into_readers_count_as_reads_and_the_env_first_one_as_an_export(tmp_path: pathlib.Path) -> None:
+    """read_ini_into and _config_loader_env_first read as read_ini does, one word later."""
+    registry = _REGISTRY.replace(
+        '    export MAX_TASKS_PER_WAKE="$(read_ini "$cfg" wake max_tasks_per_wake 5)"\n',
+        '    _config_loader_env_first MAX_TASKS_PER_WAKE "$cfg" wake max_tasks_per_wake 5\n',
+    ).replace(
+        '    export STOP_FILE="$(read_ini "$cfg" wake stop_file "")"\n',
+        '    _wake_value "$cfg" stop_file\n    export STOP_FILE\n',
+    ) + (
+        "_wake_value() {\n"
+        '    local cfg="$1" key="$2"\n'
+        '    read_ini_into STOP_FILE "$cfg" wake "$key" ""\n'
+        "}\n"
+    )
+    assert lint.run(_tree(tmp_path, registry=registry)).findings == []
+    # Nothing mentions the variable the env-first read exports.
+    unconsumed = _tree(tmp_path / "b", registry=registry, extra={"team/scripts/consumer.sh": "#!/usr/bin/env bash\n"})
+    assert ("read_but_unconsumed", "wake", "max_tasks_per_wake") in _kinds(unconsumed)
+
+
+def test_quoted_value_reader_counts_as_a_read_and_an_unread_key_is_still_reported(tmp_path: pathlib.Path) -> None:
+    """read_ini_quoted reads as read_ini does; it does not make an unread key look read."""
+    quoted_reader = (
+        "#!/usr/bin/env bash\n"
+        'cfg="${KANBAN_ROOT}/kanban.cfg"\n'
+        'name="$(source "${lib_dir}/ini_parser.sh" && read_ini_quoted "${cfg}" dashboard session_name "" 2>/dev/null)" \\\n'
+        '    || name=""\n'
+    )
+    assert _kinds(_tree(tmp_path, extra={"team/scripts/reader.sh": quoted_reader})) == set()
+    # With no read at all, session_name is reported by both checks.
+    unread = _tree(tmp_path / "b", extra={"team/scripts/reader.sh": "#!/usr/bin/env bash\n"})
+    assert _kinds(unread) == {
+        ("example_not_read", "dashboard", "session_name"),
+        ("registry_not_read", "dashboard", "session_name"),
+    }
+    # A key scaffolded and registered next to the quoted read, read by nothing.
+    example = _EXAMPLE + "\n# Unused tunable. Default: 3\nrefresh_seconds = 3\n"
+    registry = _REGISTRY.replace("dashboard:session_name\n", "dashboard:session_name dashboard:refresh_seconds\n")
+    beside = _tree(tmp_path / "c", example=example, registry=registry, extra={"team/scripts/reader.sh": quoted_reader})
+    assert _kinds(beside) == {
+        ("example_not_read", "dashboard", "refresh_seconds"),
+        ("registry_not_read", "dashboard", "refresh_seconds"),
+    }
 
 
 def test_registry_array_is_not_evidence_for_a_wholly_variable_read(tmp_path: pathlib.Path) -> None:
@@ -331,7 +386,7 @@ def _comment_block(lines: list[str], key_line: int) -> list[str]:
 
 def test_fresh_install_seeds_every_read_key_with_a_comment_naming_its_default(tmp_path: pathlib.Path) -> None:
     # Every key this checkout reads from kanban.cfg (minus registry-DEPRECATED
-    # fallbacks, which are deliberately not scaffolded) must reach a fresh
+    # fallbacks and retired keys, which are deliberately not scaffolded) must reach a fresh
     # install's kanban.cfg, documented by a comment block naming its default.
     root = tmp_path / "root"
     env = build_scrubbed_env(
@@ -356,7 +411,8 @@ def test_fresh_install_seeds_every_read_key_with_a_comment_naming_its_default(tm
     assert result.returncode == 0 and seeded.is_file(), _diagnostic(result)
 
     _, deprecated = lint.parse_registry(_REPO_ROOT / lint.REGISTRY_REL)
-    read_keys = lint.run(_REPO_ROOT).kanban_read_keys - deprecated
+    retired = lint.parse_retired_keys(_REPO_ROOT / lint.REGISTRY_REL)
+    read_keys = lint.run(_REPO_ROOT).kanban_read_keys - deprecated - retired
     assert len(read_keys) > 50, f"the lint found implausibly few kanban.cfg reads: {sorted(read_keys)}"
 
     scaffolded = lint.parse_example(seeded)
@@ -535,6 +591,37 @@ def test_commented_value_that_is_not_the_default_is_reported(tmp_path: pathlib.P
     shows_default = template.replace("# ship_posture = always", "# ship_posture = matrix")
     root_b = _project_tree(tmp_path / "b", template=shows_default, reader=reader)
     assert _cli_findings(root_b, tmp_path / "b") == []
+
+
+_LIST_TEMPLATE = "[codegraph]\n# doc_exclude: doc files not read.\n# Default: {default}\n# doc_exclude = {shown}\n"
+_LIST_REGISTRY = _PROJECT_REGISTRY.format(max_patch="21").replace(
+    "# [release]\n", "# [codegraph]\n#   doc_exclude             OPTIONAL  {default}\n# [release]\n"
+)
+
+
+def test_list_default_is_compared_whole_with_or_without_blanks_after_the_commas(tmp_path: pathlib.Path) -> None:
+    assert lint.normalize_default("CHANGELOG.md, release-notes/*") == "CHANGELOG.md,release-notes/*"
+    assert lint.normalize_default("CHANGELOG.md,release-notes/*") == "CHANGELOG.md,release-notes/*"
+    assert lint.normalize_default("a.md , b/*. Then prose") == "a.md,b/*"
+    # An item of two or more words is prose: the value still ends at its comma.
+    assert lint.normalize_default("3, the value shipped") == "3"
+
+    reader = 'raw="$(_pp_read_cfg_key "$cfg_file" codegraph doc_exclude "")"\n'
+    for default in ("CHANGELOG.md, release-notes/*", "CHANGELOG.md,release-notes/*"):
+        for source in ("stated", "registry"):
+            label = f"{source}-{'blank' if ' ' in default else 'tight'}"
+            # The registry, when it carries the key, is the default a commented line is held to.
+            registry = _LIST_REGISTRY.replace("{default}", default)
+            extra = {"team/scripts/lib/project_paths.sh": registry} if source == "registry" else {}
+            for shown, expected in (
+                ("CHANGELOG.md,release-notes/*", []),
+                ("CHANGELOG.md", [("commented_value_not_default", "doc_exclude")]),
+            ):
+                where = tmp_path / label / shown.replace("/", "_").replace("*", "x")
+                template = _LIST_TEMPLATE.format(default=default, shown=shown)
+                root = _project_tree(where, template=template, reader=reader, extra=extra)
+                findings = _cli_findings(root, where)
+                assert _entries(findings) == expected, (label, shown, findings)
 
 
 def test_key_read_only_into_an_export_nothing_reads_is_reported(tmp_path: pathlib.Path) -> None:

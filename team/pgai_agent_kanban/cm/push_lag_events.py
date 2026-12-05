@@ -60,7 +60,7 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
-from pgai_agent_kanban import task_status as ts  # noqa: E402
+from pgai_agent_kanban.cm.release_state_records import record_blocks  # noqa: E402
 from pgai_agent_kanban.lib import semver  # noqa: E402
 from pgai_agent_kanban.lib.text import one_line  # noqa: E402
 
@@ -88,20 +88,8 @@ class RcBranchDecision:
 
 
 def _event_blocks(text: str) -> list[list[str]]:
-    """The body lines of every ``## Push Lag Event`` section, in file order.
-
-    Each body is read by the one section reader; its span only moves the
-    read past that event to the next one under the same repeated heading.
-    """
-    blocks: list[list[str]] = []
-    rest = text.replace("\r\n", "\n")
-    while True:
-        body = ts.read_section(rest, _EVENT_HEADING)
-        span = ts.section_span(rest, _EVENT_HEADING)
-        if body is None or span is None:
-            return blocks
-        blocks.append(body.splitlines())
-        rest = rest[span.body_end :]
+    """The body lines of every ``## Push Lag Event`` section, in file order."""
+    return record_blocks(text, _EVENT_HEADING)
 
 
 def _field(lines: list[str], pattern: re.Pattern[str]) -> str:

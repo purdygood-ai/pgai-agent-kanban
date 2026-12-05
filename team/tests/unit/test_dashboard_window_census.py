@@ -24,6 +24,10 @@ Acceptance criteria exercised:
      every census window, participates in --check, and reports drift both
      when a rendered entry is hand-edited and when a census window is
      added without re-rendering.
+  7. Every C record's redraw value is read by both readers and printed in
+     the pane tables; pane_redraw_findings reports a refresh pane whose
+     value is missing or unknown, and a stream or shell pane carrying
+     anything but '-'.
 
 All filesystem mutation happens under tmp_path (pytest-managed) or on
 throwaway in-memory copies -- the checked-in tree is only ever read, never
@@ -48,16 +52,23 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 from pgai_agent_kanban.dashboard.window_census import (  # noqa: E402
+    NO_RENDER_LOOP_CADENCES,
+    REDRAW_CLASSES,
+    REDRAW_NONE,
     CensusFormatError,
     Window,
     default_census_path,
     load_census,
+    load_pane_cadence,
+    pane_redraw_findings,
 )
 
 _GENERATOR = _TEAM_DIR / "scripts" / "dashboard" / "generate_window_docs.py"
 _REAL_CREATE_SH = _TEAM_DIR / "scripts" / "dashboard" / "create.sh"
 _REAL_DASHBOARD_PANES = _TEAM_DIR.parent / "docs" / "DASHBOARD-PANES.md"
 _REAL_DASHBOARD_MD = _TEAM_DIR.parent / "docs" / "dashboard.md"
+_BASH_READER = _TEAM_DIR / "scripts" / "lib" / "dashboard_window_census.sh"
+_WINDOW_CENSUS_CLI = _TEAM_DIR / "scripts" / "dashboard" / "window-census.sh"
 
 
 def _import_generator():
@@ -610,3 +621,236 @@ def test_describe_window_tour_drift_names_the_added_window() -> None:
     messages = generator._describe_window_tour_drift(stale_block, full_block)
     assert any("beta" in m for m in messages)
     assert any("entry count mismatch" in m for m in messages)
+
+
+# ---------------------------------------------------------------------------
+# 7 -- the C record's redraw field
+# ---------------------------------------------------------------------------
+
+
+def _diagnostic(result: subprocess.CompletedProcess) -> str:
+    return f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
+
+
+def _census_with_c_record(tmp_path: pathlib.Path, key: str, replacement: str) -> pathlib.Path:
+    """A copy of the real census with the C record starting *key* (its
+    sigil, tmux_index, variant and pane_seq, tab-separated) replaced by
+    *replacement*. Only the copy is written."""
+    lines = default_census_path().read_text(encoding="utf-8").splitlines()
+    matches = [i for i, line in enumerate(lines) if line.startswith(key + "\t")]
+    assert len(matches) == 1, f"expected one C record starting {key!r}; found {len(matches)}"
+    lines[matches[0]] = replacement
+    census = tmp_path / "dashboard_windows.census"
+    census.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return census
+
+
+def test_checked_in_census_declares_a_redraw_value_fit_for_every_pane() -> None:
+    """Every refresh pane names a redraw class; every stream or shell pane
+    names '-'. The class itself is the census's to choose -- this checks
+    the rule, not a second copy of the class list."""
+    cadences = load_pane_cadence()
+    panes = [(p.tmux_index, p.variant, p.pane_seq) for w in load_census() for p in w.panes]
+    assert sorted(cadences) == sorted(panes)
+    for key, record in cadences.items():
+        if record.cadence in NO_RENDER_LOOP_CADENCES:
+            assert record.redraw == REDRAW_NONE, (key, record)
+        else:
+            assert record.redraw in REDRAW_CLASSES, (key, record)
+    assert pane_redraw_findings() == []
+
+
+def test_c_record_without_a_redraw_field_reads_as_none(tmp_path: pathlib.Path) -> None:
+    census = _census_with_c_record(tmp_path, "C\t3\t-\t0", "C\t3\t-\t0\trefresh\tpause")
+    record = load_pane_cadence(census)[(3, "-", 0)]
+    assert (record.cadence, record.when_hidden, record.redraw) == ("refresh", "pause", None)
+
+
+@pytest.mark.parametrize(
+    ("key", "replacement", "expected"),
+    [
+        pytest.param(
+            "C\t3\t-\t0",
+            "C\t3\t-\t0\trefresh\tpause",
+            "window attention (index 3, variant -) pane 0 has no redraw value",
+            id="refresh-pane-missing",
+        ),
+        pytest.param(
+            "C\t3\t-\t0",
+            "C\t3\t-\t0\trefresh\tpause\t",
+            "window attention (index 3, variant -) pane 0 has no redraw value",
+            id="refresh-pane-empty",
+        ),
+        pytest.param(
+            "C\t5\t-\t0",
+            "C\t5\t-\t0\t10\tpause\tsometimes",
+            "window git (index 5, variant -) pane 0 declares redraw 'sometimes'",
+            id="refresh-pane-unknown",
+        ),
+        pytest.param(
+            "C\t5\t-\t0",
+            "C\t5\t-\t0\t10\tpause\t-",
+            "window git (index 5, variant -) pane 0 declares redraw '-'",
+            id="refresh-pane-no-loop-value",
+        ),
+        pytest.param(
+            "C\t9\t-\t0",
+            "C\t9\t-\t0\tstream\tpause\tchange",
+            "window logs (index 9, variant -) pane 0 has cadence 'stream' (no render loop) but declares redraw 'change'",
+            id="stream-pane-with-a-class",
+        ),
+        pytest.param(
+            "C\t12\t-\t1",
+            "C\t12\t-\t1\t-\tpause\tperiodic",
+            "window terminal (index 12, variant -) pane 1 has cadence '-' (no render loop) but declares redraw 'periodic'",
+            id="shell-pane-with-a-class",
+        ),
+        pytest.param(
+            "C\t9\t-\t0",
+            "C\t9\t-\t0\tstream\tpause",
+            "window logs (index 9, variant -) pane 0 has no redraw value; add one of '-'",
+            id="stream-pane-missing",
+        ),
+    ],
+)
+def test_pane_redraw_findings_names_the_pane(tmp_path: pathlib.Path, key: str, replacement: str, expected: str) -> None:
+    findings = pane_redraw_findings(_census_with_c_record(tmp_path, key, replacement))
+    assert len(findings) == 1, findings
+    assert findings[0].startswith(expected), findings
+
+
+def test_pane_table_prints_each_panes_redraw_value() -> None:
+    """The Redraw column carries the census value: a class code-formatted,
+    '-' plain, and an empty cell for a pane with no C record."""
+    generator = _import_generator()
+    window = _window("git")
+    cadences = load_pane_cadence()
+    rows = generator.render_pane_table(window, cadences).splitlines()
+    assert rows[0] == "| Pane position | Populating script | Standalone command | Redraw |"
+    for pane, row in zip(window.panes, rows[2:], strict=True):
+        assert row.endswith(f"| `{cadences[(pane.tmux_index, pane.variant, pane.pane_seq)].redraw}` |"), row
+
+    terminal = _window("terminal")
+    terminal_rows = generator.render_pane_table(terminal, cadences).splitlines()[2:]
+    assert all(row.endswith(f"| {REDRAW_NONE} |") for row in terminal_rows), terminal_rows
+
+    bare_rows = generator.render_pane_table(window, {}).splitlines()[2:]
+    assert all(row.endswith("|  |") for row in bare_rows), bare_rows
+
+
+def test_check_catches_a_changed_redraw_value_and_clears_after_render(tmp_path: pathlib.Path) -> None:
+    """Changing one pane's redraw value in the census without re-rendering
+    makes --check name that window; a render clears it."""
+    census = _census_with_c_record(tmp_path, "C\t6\t-\t0", "C\t6\t-\t0\t10\tpause\tperiodic")
+    create_sh = tmp_path / "create.sh"
+    create_sh.write_text(_REAL_CREATE_SH.read_text(encoding="utf-8"), encoding="utf-8")
+    dashboard_panes = tmp_path / "DASHBOARD-PANES.md"
+    dashboard_panes.write_text(_REAL_DASHBOARD_PANES.read_text(encoding="utf-8"), encoding="utf-8")
+    dashboard_md = tmp_path / "dashboard.md"
+    dashboard_md.write_text(_REAL_DASHBOARD_MD.read_text(encoding="utf-8"), encoding="utf-8")
+
+    dirty = _run_check(tmp_path, census, create_sh, dashboard_panes, dashboard_md)
+    assert dirty.returncode == 1, _diagnostic(dirty)
+    assert "window=6 name='metadata'" in dirty.stderr, _diagnostic(dirty)
+
+    rendered = subprocess.run(
+        [
+            sys.executable,
+            str(_GENERATOR),
+            "--census",
+            str(census),
+            "--create-sh",
+            str(create_sh),
+            "--dashboard-panes",
+            str(dashboard_panes),
+            "--dashboard-md",
+            str(dashboard_md),
+        ],
+        cwd=str(_TEAM_DIR),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert rendered.returncode == 0, _diagnostic(rendered)
+    assert "| `metadata.sh --kanban-root $PGAI_AGENT_KANBAN_ROOT_PATH` | `periodic` |" in dashboard_panes.read_text(
+        encoding="utf-8"
+    )
+    clean = _run_check(tmp_path, census, create_sh, dashboard_panes, dashboard_md)
+    assert clean.returncode == 0, _diagnostic(clean)
+
+
+def _run_bash_reader(function_call: str, cwd: pathlib.Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", f'source "$1" && {function_call}', "bash", str(_BASH_READER)],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_bash_reader_redraw_agrees_with_the_python_reader(tmp_path: pathlib.Path) -> None:
+    """dwc_pane_redraw prints '<pane_seq><TAB><redraw>' per C record of the
+    window, matching load_pane_cadence() for every census window."""
+    cadences = load_pane_cadence()
+    for window in load_census():
+        result = _run_bash_reader(f"dwc_pane_redraw {window.tmux_index} '{window.variant}'", tmp_path)
+        assert result.returncode == 0, _diagnostic(result)
+        expected = [
+            f"{pane.pane_seq}\t{cadences[(pane.tmux_index, pane.variant, pane.pane_seq)].redraw}"
+            for pane in window.panes
+        ]
+        assert result.stdout.splitlines() == expected, (window.name, window.variant, _diagnostic(result))
+
+
+def test_bash_reader_redraw_of_a_record_without_the_field_is_empty(tmp_path: pathlib.Path) -> None:
+    census = _census_with_c_record(tmp_path, "C\t3\t-\t0", "C\t3\t-\t0\trefresh\tpause")
+    result = _run_bash_reader(f"dwc_pane_redraw 3 - '{census}'", tmp_path)
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout == "0\t\n", _diagnostic(result)
+
+
+def _run_cli(*args: str, cwd: pathlib.Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(_WINDOW_CENSUS_CLI), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_window_census_cli_prints_each_panes_redraw_value(tmp_path: pathlib.Path) -> None:
+    result = _run_cli("--redraw", "5", cwd=tmp_path)
+    assert result.returncode == 0, _diagnostic(result)
+    cadences = load_pane_cadence()
+    assert result.stdout.splitlines() == [
+        f"{pane.pane_seq}\t{cadences[(5, '-', pane.pane_seq)].redraw}" for pane in _window("git").panes
+    ]
+
+    merged = _run_cli("--redraw", "1", "merged", cwd=tmp_path)
+    assert merged.returncode == 0, _diagnostic(merged)
+    assert len(merged.stdout.splitlines()) == _window("operator", "merged").pane_count
+
+    missing = _run_cli("--redraw", "99", cwd=tmp_path)
+    assert missing.returncode == 2, _diagnostic(missing)
+    assert "no panes found for tmux_index=99" in missing.stderr
+
+    usage = _run_cli("--redraw", cwd=tmp_path)
+    assert usage.returncode == 1, _diagnostic(usage)
+
+
+def test_window_census_cli_list_and_panes_output_is_unchanged(tmp_path: pathlib.Path) -> None:
+    """--list and --panes print what they printed before the redraw field
+    existed: window ids and names, and '<pane_seq><TAB><script>' rows."""
+    listed = _run_cli("--list", cwd=tmp_path)
+    assert listed.returncode == 0, _diagnostic(listed)
+    assert listed.stdout.splitlines() == [
+        f"{w.tmux_index} {w.name}" if w.variant == "-" else f"{w.tmux_index} {w.name} [{w.variant}]"
+        for w in load_census()
+    ]
+
+    for window in load_census():
+        panes = _run_cli("--panes", str(window.tmux_index), window.variant, cwd=tmp_path)
+        assert panes.returncode == 0, _diagnostic(panes)
+        assert panes.stdout.splitlines() == [f"{p.pane_seq}\t{p.script}" for p in window.panes], _diagnostic(panes)

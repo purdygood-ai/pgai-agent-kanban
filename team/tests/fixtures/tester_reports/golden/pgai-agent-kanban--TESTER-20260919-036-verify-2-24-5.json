@@ -57,7 +57,7 @@
       "title": "BUG-0338 — why.sh refusal-surface filter",
       "heading": "Finding 3: BUG-0338 — why.sh refusal-surface filter",
       "level": 3,
-      "body": "**Category:** pass\n\n`_why_details_refusal_is_install_scoped` in `team/scripts/lib/why_details.sh` was exercised\ndirectly through `why_details_render_discovery_skip` against four seeded ledger records:\n\n| Case | Expected | Actual |\n|---|---|---|\n| `Context: install`, message names a path under the kanban root | render | rendered, all five fields |\n| `Context: test`, same in-root path | skip | `no discovery/gate refusal recorded for this project` |\n| no `Context:` bullet at all, message names `/tmp/pgai_kanban_tmp/tests/pytest-of-rocky/…lock` | skip | `no discovery/gate refusal recorded for this project` |\n| no `Context:` bullet, in-root path, remedy carrying an ordinary *relative* path (`create projects/demo/bugs/`) | render | rendered |\n\nThe third case is the load-bearing one: it proves the path check works independently of the\ncontext field, so a record predating the field is still caught. The fourth guards the\nfalse-positive the CODER's own status notes catching during implementation — the token must\nitself *start* with `/`, so an embedded slash in a relative-path remedy does not misfire.\nA skipped record's output names neither its timestamp nor its path, as the criterion requires.\n`bash -n team/scripts/lib/why_details.sh` passes.",
+      "body": "**Category:** pass\n\n`_why_details_refusal_is_install_scoped` in `team/scripts/lib/why_details.sh` was exercised\ndirectly through `why_details_render_discovery_skip` against four seeded ledger records:\n\n| Case | Expected | Actual |\n|---|---|---|\n| `Context: install`, message names a path under the kanban root | render | rendered, all five fields |\n| `Context: test`, same in-root path | skip | `no discovery/gate refusal recorded for this project` |\n| no `Context:` bullet at all, message names `/tmp/pgai_kanban_tmp/tests/pytest-of-op/…lock` | skip | `no discovery/gate refusal recorded for this project` |\n| no `Context:` bullet, in-root path, remedy carrying an ordinary *relative* path (`create projects/demo/bugs/`) | render | rendered |\n\nThe third case is the load-bearing one: it proves the path check works independently of the\ncontext field, so a record predating the field is still caught. The fourth guards the\nfalse-positive the CODER's own status notes catching during implementation — the token must\nitself *start* with `/`, so an embedded slash in a relative-path remedy does not misfire.\nA skipped record's output names neither its timestamp nor its path, as the criterion requires.\n`bash -n team/scripts/lib/why_details.sh` passes.",
       "filed_as": null,
       "filed_by": null,
       "severity": null,
@@ -181,5 +181,6 @@
   "raw": {
     "recommendation": "SHIP-WITH-CONCERNS",
     "systemic_risk": "medium"
-  }
+  },
+  "integration_tests": null
 }

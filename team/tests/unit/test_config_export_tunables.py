@@ -4,9 +4,11 @@ test_config_export_tunables.py
 The operator tunables that used to be environment-only are kanban.cfg keys
 read by config_loader.sh, with the environment still winning:
 
-  1. config_export_tunables exports each of the five from kanban.cfg when
+  1. config_export_tunables exports each of the eight from kanban.cfg when
      the environment does not set it, keeps a value the environment sets,
-     and falls back to the documented default when neither does.
+     and falls back to the documented default when neither does. A value
+     that is not of the key's type is exported as written, as it is for
+     every key here: each consumer validates its own.
   2. config_cleanup_tunables resolves [cleanup] task_retention_days into
      PGAI_CLEANUP_TASK_RETENTION_DAYS the same way.
   3. Every key and default here is the one kanban.cfg_example scaffolds.
@@ -41,9 +43,25 @@ _TUNABLES = {
     "PGAI_DISCOVERY_REJECT_THRESHOLD": ("discovery", "reject_threshold", "3"),
     "PGAI_DASHBOARD_STATUS_MAX_WIDTH": ("dashboard", "status_max_width", "320"),
     "PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS": ("dashboard", "arm_timeout_seconds", "20"),
+    "PGAI_DASHBOARD_REDRAW_ON_CHANGE": ("dashboard", "redraw_on_change", "true"),
+    "PGAI_DASHBOARD_SLOW_REFRESH_SECONDS": ("dashboard", "slow_refresh_seconds", "30"),
+    "PGAI_DASHBOARD_FULL_REPAINT_SECONDS": ("dashboard", "full_repaint_seconds", "60"),
     "PGAI_DEEP_VERIFY_FRESHNESS_WINDOW_DAYS": ("release", "deep_verify_freshness_window_days", "7"),
     "PGAI_CLEANUP_TASK_RETENTION_DAYS": ("cleanup", "task_retention_days", "7"),
 }
+
+#: tunables whose value is true|false; every other one is a whole number
+_BOOLEANS = {"PGAI_DASHBOARD_REDRAW_ON_CHANGE"}
+
+
+def _cfg_value(name: str, number: int) -> str:
+    """A kanban.cfg value of *name*'s type that differs from its default."""
+    return "false" if name in _BOOLEANS else str(number)
+
+
+def _env_value(name: str) -> str:
+    """An environment value of *name*'s type that differs from the kanban.cfg one."""
+    return "true" if name in _BOOLEANS else "9"
 
 
 def _resolve(tmp_path: pathlib.Path, cfg_text: str | None, env: dict[str, str]) -> dict[str, str]:
@@ -72,20 +90,20 @@ def _resolve(tmp_path: pathlib.Path, cfg_text: str | None, env: dict[str, str]) 
 
 def _cfg_setting_every_key() -> str:
     sections: dict[str, list[str]] = {}
-    for number, (_name, (section, key, _default)) in enumerate(sorted(_TUNABLES.items()), start=41):
-        sections.setdefault(section, []).append(f"{key} = {number}")
+    for number, (name, (section, key, _default)) in enumerate(sorted(_TUNABLES.items()), start=41):
+        sections.setdefault(section, []).append(f"{key} = {_cfg_value(name, number)}")
     return "".join(f"[{s}]\n" + "\n".join(lines) + "\n\n" for s, lines in sections.items())
 
 
 def test_each_tunable_is_read_from_kanban_cfg(tmp_path) -> None:
     values = _resolve(tmp_path, _cfg_setting_every_key(), {})
 
-    expected = {name: str(n) for n, name in enumerate(sorted(_TUNABLES), start=41)}
+    expected = {name: _cfg_value(name, n) for n, name in enumerate(sorted(_TUNABLES), start=41)}
     assert values == expected
 
 
 def test_the_environment_wins_over_kanban_cfg(tmp_path) -> None:
-    env = {name: "9" for name in _TUNABLES}
+    env = {name: _env_value(name) for name in _TUNABLES}
 
     values = _resolve(tmp_path, _cfg_setting_every_key(), env)
 
@@ -96,6 +114,34 @@ def test_each_tunable_defaults_without_a_key(tmp_path) -> None:
     values = _resolve(tmp_path, None, {})
 
     assert values == {name: default for name, (_s, _k, default) in _TUNABLES.items()}
+
+
+@pytest.mark.parametrize(
+    "name, malformed",
+    [
+        ("PGAI_DASHBOARD_STATUS_MAX_WIDTH", "wide"),
+        ("PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS", "20s"),
+        ("PGAI_DASHBOARD_SLOW_REFRESH_SECONDS", "30s"),
+        ("PGAI_DASHBOARD_SLOW_REFRESH_SECONDS", "-5"),
+        ("PGAI_DASHBOARD_FULL_REPAINT_SECONDS", "1.5"),
+        ("PGAI_DASHBOARD_FULL_REPAINT_SECONDS", "a minute"),
+        ("PGAI_DASHBOARD_REDRAW_ON_CHANGE", "on"),
+        ("PGAI_DASHBOARD_REDRAW_ON_CHANGE", "True"),
+        ("PGAI_DASHBOARD_REDRAW_ON_CHANGE", "1"),
+    ],
+)
+@pytest.mark.parametrize("source", ["kanban.cfg", "environment"])
+def test_a_malformed_dashboard_value_is_exported_as_written(tmp_path, name, malformed, source) -> None:
+    """A [dashboard] value of the wrong type neither refuses nor falls back here:
+    it reaches the consumer as written, which validates it, for the new keys as
+    for status_max_width and arm_timeout_seconds."""
+    section, key, _default = _TUNABLES[name]
+    cfg_text = f"[{section}]\n{key} = {malformed}\n" if source == "kanban.cfg" else None
+    env = {name: malformed} if source == "environment" else {}
+
+    values = _resolve(tmp_path, cfg_text, env)
+
+    assert values[name] == malformed
 
 
 @pytest.mark.parametrize("name", sorted(_TUNABLES))

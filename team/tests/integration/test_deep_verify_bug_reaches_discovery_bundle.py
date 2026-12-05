@@ -11,9 +11,9 @@ hand-authored bug file.
 
 This test composes two real subprocess invocations against the same
 temporary kanban tree, in order:
-  1. team/scripts/deep-verify.sh --project <name>, with the cold lane
-     stubbed to fail -- files a real BUG-NNNN report via the same code
-     path team/tests/integration/test_deep_verify_run.py exercises.
+  1. team/scripts/deep-verify.sh --project <name>, whose kanban-side hook
+     reports one failed check -- files a real BUG-NNNN report via the same
+     code path team/tests/integration/test_deep_verify_run.py exercises.
   2. The discovery pipeline (discovery_run_pipeline), against the SAME
      project -- bundles the just-filed bug into requirements/.
 
@@ -21,11 +21,8 @@ No seam is mocked between the two steps: the bug file deep-verify.sh wrote
 is read from disk by discovery exactly as an operator's cron-driven pipeline
 would read it.
 
-No test invokes a real container build -- the cold lane is stubbed via the
-PGAI_DEEP_VERIFY_COLD_LANE_CMD seam. tmp_path is redirected under
-$PGAI_AGENT_KANBAN_TEMP_DIR by team/tests/conftest.py's pytest_configure,
-so every fixture path this file creates already satisfies the framework's
-temp-file hygiene rule.
+No test builds an image or starts a container engine: the hook is a short
+script that prints one DEEP-VERIFY-FAIL line.
 
 Test names describe behaviour under test, never bug/task IDs (team/roles/TESTER.md,
 Test Authoring Guidelines, anti-pattern 6).
@@ -46,32 +43,31 @@ _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _SCRIPTS_LIB = _TEAM_DIR / "scripts" / "lib"
 _DEEP_VERIFY_SCRIPT = _TEAM_DIR / "scripts" / "deep-verify.sh"
 
-_STUB_DOCKERFILE_FAILURE = """\
+_HOOK_FAILING_CHECK = """\
 #!/usr/bin/env bash
-echo "E       Failed: docker build of docker/claude-code/Dockerfile failed (exit 1) at step: RUN npm ci; base-image reachability was confirmed" 1>&2
-echo "Cold-build lane FAILED (exit code: 1)" 1>&2
+echo "DEEP-VERIFY-FAIL smoke :: the smoke run printed the wrong banner ::"
 exit 1
 """
 
 
-def _write_stub(tmp_path: pathlib.Path) -> pathlib.Path:
-    stub = tmp_path / "stub_fail.sh"
-    stub.write_text(_STUB_DOCKERFILE_FAILURE, encoding="utf-8")
-    stub.chmod(0o755)
-    return stub
+def _write_hook(kanban_root: pathlib.Path, project: str) -> pathlib.Path:
+    hook = kanban_root / "projects" / project / "hooks" / "deep-verify.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(_HOOK_FAILING_CHECK, encoding="utf-8")
+    hook.chmod(0o755)
+    return hook
 
 
-def _file_deep_verify_bug(kanban_root: pathlib.Path, project: str, stub: pathlib.Path) -> subprocess.CompletedProcess:
+def _file_deep_verify_bug(kanban_root: pathlib.Path, project: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env.pop("PGAI_PROJECT_NAME", None)
-    env["PGAI_DEEP_VERIFY_COLD_LANE_CMD"] = str(stub)
-    # The stubbed lane stands in for the container tier, which runs only
-    # with operator authorization and never inside an agent wake.
+    # The fixture project's dev_tree_path is not a directory, so the commit
+    # under test is the tree this script ships from.
+    env.pop("PGAI_DEV_TREE_PATH", None)
     scrub_agent_scoped_env(env)
-    env["PGAI_CONTAINER_TIER"] = "1"
     return subprocess.run(
-        ["bash", str(_DEEP_VERIFY_SCRIPT), "--project", project, "--image", "all"],
+        ["bash", str(_DEEP_VERIFY_SCRIPT), "--project", project],
         capture_output=True,
         text=True,
         env=env,
@@ -114,12 +110,12 @@ def _run_discovery(kanban_root: pathlib.Path, project_name: str) -> subprocess.C
 
 
 def test_deep_verify_filed_bug_is_bundled_by_the_next_discovery_scan(
-    two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    two_project_root: pathlib.Path,
 ) -> None:
     kanban_root = two_project_root
-    stub = _write_stub(tmp_path)
+    _write_hook(kanban_root, PROJECT_A)
 
-    filing = _file_deep_verify_bug(kanban_root, PROJECT_A, stub)
+    filing = _file_deep_verify_bug(kanban_root, PROJECT_A)
     assert filing.returncode == 1, filing.stderr
 
     bugs_dir = kanban_root / "projects" / PROJECT_A / "bugs"

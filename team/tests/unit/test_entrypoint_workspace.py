@@ -14,6 +14,12 @@ supervised scheduler. See test_entrypoint_mount_contract.py for the
 dedicated coverage of the three refusal conditions; this module focuses on
 the cd + exec bash -l behavior of the satisfied-contract path.
 
+On a terminal (stdin and stderr a tty) the shell is instead
+`bash --rcfile team/scripts/lib/container_prompt.sh -i`, which reads the
+login start-up files and then sets the container prompt; the tests at the
+end run the entrypoint on a pseudo-terminal with a scratch home whose
+~/.bashrc sets its own PS1 and read the prompt bash draws.
+
 These tests invoke docker/entrypoint.sh directly via bash in a subprocess.
 No docker daemon is required: the script only touches the filesystem and
 environment, so its full logic (including the final `exec bash -l`) can be
@@ -25,8 +31,15 @@ Test naming describes behavior, never bug IDs or scaffolding labels.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import pty
+import select
 import stat
+import subprocess
+import time
+
+import pytest
 
 from tests.unit.shell_harness import run_bash
 
@@ -234,3 +247,110 @@ def test_valid_root_replaces_the_process_not_a_subshell(tmp_path: pathlib.Path) 
         "exec did not replace the process — the login shell has a different "
         f"PID than the shell that called entrypoint.sh: {parent_pid!r} vs {child_pid!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# The container prompt on a terminal
+# ---------------------------------------------------------------------------
+
+
+def _run_on_a_terminal(tmp_path: pathlib.Path, root: pathlib.Path, home: pathlib.Path, typed: str) -> str:
+    """Run the entrypoint with a pseudo-terminal as stdin, stdout and stderr,
+    type *typed* into it, and return everything the terminal showed."""
+    master, slave = pty.openpty()
+    env = dict(os.environ)
+    env.update({"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "HOME": str(home), "TERM": "dumb"})
+    proc = subprocess.Popen(
+        ["bash", str(_ENTRYPOINT_ABS)],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    os.close(slave)
+    os.write(master, typed.encode())
+    shown = b""
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # EIO: the terminal's last writer exited
+                break
+            if not chunk:
+                break
+            shown += chunk
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+        os.close(master)
+    return shown.decode("utf-8", errors="replace")
+
+
+def _home_with_its_own_prompt(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A scratch home whose ~/.bashrc sets its own PS1, read through ~/.bash_profile."""
+    home = _isolated_home(tmp_path)
+    (home / ".bashrc").write_text("PS1='user-prompt> '\n", encoding="utf-8")
+    (home / ".bash_profile").write_text('source "$HOME/.bashrc"\n', encoding="utf-8")
+    return home
+
+
+_BLUE = "\x1b[34m"
+_PURPLE = "\x1b[35m"
+_RESET = "\x1b[0m"
+
+
+@pytest.mark.parametrize(
+    "cfg_text, name",
+    [(None, "pgai-kanban"), ("[docker]\ncontainer_name = board-two\n", "board-two")],
+    ids=["default-name", "container-name"],
+)
+def test_terminal_shell_shows_the_container_name_in_blue_and_the_directory_in_purple(
+    tmp_path: pathlib.Path, cfg_text: str | None, name: str
+) -> None:
+    root = _install_shaped_root(tmp_path)
+    if cfg_text is not None:
+        (root / "kanban.cfg").write_text(cfg_text, encoding="utf-8")
+    shown = _run_on_a_terminal(tmp_path, root, _home_with_its_own_prompt(tmp_path), "exit 0\n")
+
+    assert f"[{_BLUE}{name}{_RESET} {_PURPLE}{root.name}{_RESET}]$ " in shown, repr(shown)
+    assert "user-prompt> " not in shown, repr(shown)
+
+
+@pytest.mark.parametrize(
+    "value, drawn",
+    [('"box(\\W)> "', "box(kanban-root)> "), ("none", "user-prompt> ")],
+    ids=["configured", "none"],
+)
+def test_terminal_shell_shows_the_configured_prompt_or_the_users_under_none(
+    tmp_path: pathlib.Path, value: str, drawn: str
+) -> None:
+    root = _install_shaped_root(tmp_path)
+    (root / "kanban.cfg").write_text(f"[docker]\nshell_prompt = {value}\n", encoding="utf-8")
+    shown = _run_on_a_terminal(tmp_path, root, _home_with_its_own_prompt(tmp_path), "exit 0\n")
+
+    assert drawn in shown, repr(shown)
+    assert _BLUE not in shown, repr(shown)
+
+
+def test_piped_shell_keeps_the_users_prompt_and_stays_a_login_shell(tmp_path: pathlib.Path) -> None:
+    """With stdin not a terminal the entrypoint still execs bash -l: no
+    container prompt is set, so no script's output changes."""
+    root = _install_shaped_root(tmp_path)
+    result = run_bash(
+        tmp_path,
+        f"bash {_ENTRYPOINT_ABS!s}",
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "HOME": str(_home_with_its_own_prompt(tmp_path))},
+        stdin='shopt -q login_shell && echo LOGIN; printf "PS1=<%s>\\n" "$PS1"\n',
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-2:] == ["LOGIN", "PS1=<user-prompt> >"], result.stdout

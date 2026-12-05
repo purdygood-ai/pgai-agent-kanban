@@ -1,0 +1,2 @@
+[H[2J[3J[1;1HPROJECT: [38;2;55;138;221m■[0m project-a  [38;2;216;90;48m■[0m project-b   |   STATUS: [0;37mopen[0m  [0;33mrunning[0m  [0;32mdone[0m  [0;32mwont-do[0m  [0;31mblocked[0m  [0;35mneeds-operator[0m  [0;37m↻ carried[0m[K
+[J

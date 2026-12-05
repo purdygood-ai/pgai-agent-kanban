@@ -33,11 +33,29 @@
 #   Fails closed: when KANBAN_ROOT is unset or the resolver cannot run or
 #   answers with something unrecognised, the decision is "unresolved" with
 #   PP_PUSH_MISSING=resolver -- never "push".
+#
+# pp_push_lag_setting <cfg_file>
+#   Prints the config's [project] push_to_remote as check-push-lag.sh acts on
+#   it: lower-cased, double quotes and whitespace removed, or "unset" when
+#   the file or key is absent, the value is blank, or the config reader
+#   (_pp_read_cfg_key, project_paths.sh) is not loaded. The push-lag check
+#   pushes a lagging main or tag only when this prints "true"; the release
+#   reads the same answer before it says whether a push the remote refused
+#   is retried (cm_release_push_lag_retry, cm/release_resolve.sh).
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_PP_PUSH_DECISION_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PP_PUSH_DECISION_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PP_PUSH_DECISION_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PP_PUSH_DECISION_LIB_DIR}/path_builtins.sh"
+path_dirname_into _PP_PUSH_DECISION_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=pp_run_ops.sh
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
-    source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+    source "${_PP_PUSH_DECISION_LIB_DIR}/pp_run_ops.sh"
 fi
+unset _PP_PUSH_DECISION_LIB_DIR
 
 pp_push_decision() {
     local _ppd_project="${1:-}"
@@ -94,4 +112,14 @@ pp_push_decision() {
             ;;
     esac
     return 0
+}
+
+pp_push_lag_setting() {
+    local _ppls_cfg="${1:-}" _ppls_raw=""
+    if [[ -n "${_ppls_cfg}" && -f "${_ppls_cfg}" ]] && declare -F _pp_read_cfg_key >/dev/null 2>&1; then
+        _ppls_raw="$(_pp_read_cfg_key "${_ppls_cfg}" project push_to_remote "")"
+    fi
+    _ppls_raw="${_ppls_raw//\"/}"
+    _ppls_raw="$(tr '[:upper:]' '[:lower:]' <<< "${_ppls_raw}" | tr -d '[:space:]')"
+    printf '%s\n' "${_ppls_raw:-unset}"
 }

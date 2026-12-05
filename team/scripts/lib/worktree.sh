@@ -5,10 +5,12 @@
 # Provides:
 #   pgai_worktree_base                               — resolve the worktree base dir (SOT)
 #   pgai_worktree_path <task_id>                     — resolve the per-task worktree path
+#   pgai_worktree_legacy_path <task_id>              — the path an override base gave before it was per project
+#   pgai_worktree_existing_path <task_id> [dev_tree] — the task's worktree as it is on disk (either layout)
 #   pgai_worktree_path_strictly_inside <path> <base> — canonicalised inside-base predicate
 #   create_task_worktree <task_id> <rc_branch> <feature_branch> [dev_tree] [resume]
 #   create_detached_worktree <task_id> <ref> [dev_tree]
-#   teardown_task_worktree <task_id> [dev_tree]
+#   teardown_task_worktree <task_id> [dev_tree]          — also removes the worktree's code-graph cache
 #
 # Source this file to get the functions in your shell:
 #   source "$(dirname "${BASH_SOURCE[0]}")/worktree.sh"
@@ -40,11 +42,13 @@
 # different callers compute different base paths.
 #
 # Resolution order for pgai_worktree_base (highest precedence first):
-#   1. PGAI_WORKTREE_BASE env var — direct override (e.g. set by the operator
-#      or a test harness).  This is a FULL-PATH override; the per-project
-#      layout does not apply.
-#   2. worktree_base key under [paths] in kanban.cfg — config-driven override.
-#      This is also a FULL-PATH override.
+#   1. PGAI_WORKTREE_BASE env var — override base (e.g. set by the operator
+#      or a test harness).
+#   2. worktree_base key under [paths] in kanban.cfg — config-driven override
+#      base.
+#      Under either override the base is <override>/<PP_project_name> when
+#      PP_project_name is set, so two projects with a task of the same id
+#      never share a worktree; <override> itself with no project context.
 #   3. Default: per-project subtree when PP_project_name is set:
 #        $(pgai_temp_dir)/projects/<PP_project_name>/worktrees
 #      PP_project_name is exported by pp_load_config (the existing PP project-
@@ -52,11 +56,13 @@
 #   3b. Fallback when PP_project_name is unset: $(pgai_temp_dir)/worktrees
 #       (non-project context, e.g. standalone test or operator invocation).
 #
-# Only the DEFAULT (Tier 3) becomes per-project.  Tiers 1 and 2 remain as
-# explicit full-path overrides and are honored exactly as before.
-#
 # The per-task path is always:
 #   $(pgai_worktree_base)/<task_id>
+#
+# A worktree an earlier version made under an override at <override>/<task_id>
+# (pgai_worktree_legacy_path) is still found for teardown and by reset.sh:
+# pgai_worktree_existing_path answers it when the per-project path does not
+# exist and the dev tree has it registered.
 #
 # BLOCKED-path feature-branch retention policy
 # --------------------------------------------
@@ -71,9 +77,10 @@
 #   3. Leave the worktree in place so the operator can inspect partial work.
 #   4. Optionally log the worktree path in status.md ## Artifacts so the
 #      operator can locate it.
-#   5. On the next wake cycle, if the task is still BLOCKED, the wake script
-#      may call teardown_task_worktree to reclaim space — by then the operator
-#      has had a chance to inspect.
+#   5. No later wake reclaims a BLOCKED worktree: the reconcile sweep
+#      (reconcile_terminal_worktrees, wake_reconcile_sweeps.sh) tears down
+#      only the worktrees of DONE and WONT-DO tasks and leaves every BLOCKED
+#      one in place.
 #
 # teardown_task_worktree does NOT delete the git feature branch. On a BLOCKED
 # path the feature branch must be preserved on the main worktree so the operator
@@ -104,17 +111,28 @@
 #     on failure (no silent rm -rf fallback). Logs "torn down" ONLY after verifying
 #     the directory is gone and git registration pruned.
 #   - teardown_task_worktree: never deletes the git feature branch.
+#   - teardown_task_worktree: once the worktree is gone, removes its
+#     code-graph root cache (best-effort; a failure never changes the return
+#     code). A worktree whose removal failed keeps its cache.
 #   - No top-level side effects when sourced (only function definitions +
-#     include guard + one _WORKTREE_SH_DIR capture + conditional sourcing of
-#     the two function-only sibling libs, temp.sh and error_contract.sh).
+#     include guard + one _WORKTREE_SH_DIR capture through the function-only
+#     path_builtins.sh + conditional sourcing of the two function-only
+#     sibling libs, temp.sh and error_contract.sh;
+#     pp_run_ops.sh is sourced only when a cache removal first needs it).
 #
 # Include guard: safe to source multiple times (only loads once).
 [[ -n "${_PGAI_WORKTREE_SH_LOADED:-}" ]] && return 0
 _PGAI_WORKTREE_SH_LOADED=1
 
 # Capture the directory of this file at source time so we can locate temp.sh
-# relative to this library without relying on BASH_SOURCE inside a function.
-_WORKTREE_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# relative to this library without relying on BASH_SOURCE inside a function:
+# BASH_SOURCE[0] by parameter expansion finds the path helpers
+# (path_builtins.sh), which then give that directory as an absolute path.
+_WORKTREE_SH_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WORKTREE_SH_DIR}" == "${BASH_SOURCE[0]}" ]] && _WORKTREE_SH_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WORKTREE_SH_DIR}/path_builtins.sh"
+path_abs_dir_into _WORKTREE_SH_DIR "${BASH_SOURCE[0]}"
 
 # Ensure temp.sh is loaded (idempotent — temp.sh has its own include guard).
 if ! command -v pgai_temp_dir >/dev/null 2>&1; then
@@ -130,6 +148,29 @@ if ! command -v pgai_emit_error_contract >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
+# _wt_override_base
+#
+# Print the override base -- PGAI_WORKTREE_BASE, else kanban.cfg [paths]
+# worktree_base under PGAI_AGENT_KANBAN_ROOT_PATH -- without a trailing
+# slash, or nothing when neither is set (or either names '/').
+# ---------------------------------------------------------------------------
+_wt_override_base() {
+    local base="${PGAI_WORKTREE_BASE:-}"
+    if [[ -z "$base" ]]; then
+        local _cfg_dir="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+        if [[ -n "$_cfg_dir" && -r "${_cfg_dir}/kanban.cfg" ]]; then
+            if ! command -v read_ini >/dev/null 2>&1; then
+                # shellcheck source=ini_parser.sh
+                source "${_WORKTREE_SH_DIR}/ini_parser.sh"
+            fi
+            base="$(read_ini "${_cfg_dir}/kanban.cfg" paths worktree_base "")"
+        fi
+    fi
+    [[ "$base" == "/" ]] && base=""
+    printf '%s' "${base%/}"
+}
+
+# ---------------------------------------------------------------------------
 # pgai_worktree_base
 #
 # Resolve and echo the base directory under which ALL task worktrees live.
@@ -138,8 +179,10 @@ fi
 # this function rather than inlining any path.
 #
 # Resolution order (highest precedence first):
-#   1. PGAI_WORKTREE_BASE env var — direct FULL-PATH override.
-#   2. worktree_base key under [paths] in kanban.cfg — direct FULL-PATH override.
+#   1. PGAI_WORKTREE_BASE env var — override base.
+#   2. worktree_base key under [paths] in kanban.cfg — override base.
+#      Under either: <override>/<PP_project_name> when PP_project_name is set,
+#      else <override>.
 #   3. Default (per-project layout):
 #        $(pgai_temp_dir)/projects/<PP_project_name>/worktrees
 #      PP_project_name is resolved from the PP_project_name env var (exported
@@ -148,8 +191,8 @@ fi
 #        $(pgai_temp_dir)/worktrees
 #      This ensures standalone/test callers without a project context still work.
 #
-# Only Tier 3 is per-project. Tiers 1 and 2 remain as explicit full-path
-# overrides — a caller that sets PGAI_WORKTREE_BASE controls the absolute path.
+# The Python twin is _worktree_base in pgai_agent_kanban/ops/write.py; both
+# give the same path for the same inputs.
 #
 # The resolved directory is created (mkdir -p) before being echoed.
 # Never returns empty or '/'.
@@ -158,39 +201,21 @@ fi
 #   base=$(pgai_worktree_base)
 # ---------------------------------------------------------------------------
 pgai_worktree_base() {
-    local base
+    local base override
+    override="$(_wt_override_base)"
 
-    # Tier 1: env-var override (explicit full-path; per-project layout does not apply).
-    if [[ -n "${PGAI_WORKTREE_BASE:-}" ]]; then
-        base="${PGAI_WORKTREE_BASE}"
+    if [[ -n "$override" ]]; then
+        # Tiers 1-2: the override, separated per project.
+        base="$override"
+        [[ -n "${PP_project_name:-}" ]] && base="${override}/${PP_project_name}"
+    elif [[ -n "${PP_project_name:-}" ]]; then
+        # Tier 3: default — per-project subtree. The project subtree comes
+        # from pgai_project_temp_dir, which creates it with its owner marker.
+        base="$(pgai_project_temp_dir "${PP_project_name}")/worktrees"
     else
-        # Tier 2: read worktree_base from kanban.cfg [paths] (explicit full-path override).
-        local _cfg_dir="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
-        local _cfg_val=""
-        if [[ -n "$_cfg_dir" && -r "${_cfg_dir}/kanban.cfg" ]]; then
-            if ! command -v read_ini >/dev/null 2>&1; then
-                # shellcheck source=ini_parser.sh
-                source "${_WORKTREE_SH_DIR}/ini_parser.sh"
-            fi
-            _cfg_val="$(read_ini "${_cfg_dir}/kanban.cfg" paths worktree_base "")"
-        fi
-
-        if [[ -n "$_cfg_val" ]]; then
-            base="$_cfg_val"
-        else
-            # Tier 3: default — per-project subtree when PP_project_name is set.
-            # PP_project_name is exported by pp_load_config (the PP project-resolution path).
-            # With a project context the base is:
-            #   $(pgai_temp_dir)/projects/<PP_project_name>/worktrees
-            # Without a project context (PP_project_name unset) fall back to the
-            # shared base so standalone callers and tests that do not load a project config
-            # continue to work without error.
-            if [[ -n "${PP_project_name:-}" ]]; then
-                base="$(pgai_temp_dir)/projects/${PP_project_name}/worktrees"
-            else
-                base="$(pgai_temp_dir)/worktrees"
-            fi
-        fi
+        # Tier 3b: no project context — the shared base, so standalone
+        # callers and tests that load no project config still work.
+        base="$(pgai_temp_dir)/worktrees"
     fi
 
     # Safety invariant: resolver must never return empty or root '/'.
@@ -200,6 +225,51 @@ pgai_worktree_base() {
 
     mkdir -p "$base"
     printf '%s\n' "$base"
+}
+
+# ---------------------------------------------------------------------------
+# pgai_worktree_legacy_path <task_id>
+#
+# Print <override>/<task_id>: where an override base put a task's worktree
+# before the base was separated per project. Returns 1, printing nothing,
+# when no override is set or no project context is loaded (the two layouts
+# are then the same path).
+# ---------------------------------------------------------------------------
+pgai_worktree_legacy_path() {
+    local task_id="${1:-}" override
+    [[ -n "$task_id" && -n "${PP_project_name:-}" ]] || return 1
+    override="$(_wt_override_base)"
+    [[ -n "$override" ]] || return 1
+    printf '%s\n' "${override}/${task_id}"
+}
+
+# ---------------------------------------------------------------------------
+# pgai_worktree_existing_path <task_id> [dev_tree]
+#
+# Print the task's worktree as it is on disk: pgai_worktree_path's answer,
+# unless nothing is there and the legacy path (pgai_worktree_legacy_path)
+# is a directory -- registered as a worktree of <dev_tree> when one is
+# given, so another project's worktree of the same task id is never
+# answered. Returns 1 only when pgai_worktree_path fails.
+# ---------------------------------------------------------------------------
+pgai_worktree_existing_path() {
+    local task_id="${1:-}" dev_tree="${2:-}" path legacy
+    path="$(pgai_worktree_path "$task_id")" || return 1
+    if [[ ! -e "$path" ]] && legacy="$(pgai_worktree_legacy_path "$task_id")" && [[ -d "$legacy" ]]; then
+        if [[ -z "$dev_tree" ]] || _wt_registered_in "$dev_tree" "$legacy"; then
+            path="$legacy"
+        fi
+    fi
+    printf '%s\n' "$path"
+}
+
+# _wt_registered_in <dev_tree> <path>: 0 when 'git worktree list' in
+# <dev_tree> names <path> (as given or canonicalised).
+_wt_registered_in() {
+    local dev_tree="$1" path="$2" canon listed
+    canon="$(realpath -m -- "$path" 2>/dev/null)" || canon="$path"
+    listed="$(git -C "$dev_tree" worktree list --porcelain 2>/dev/null)" || return 1
+    grep -Fxq -e "worktree ${path}" -e "worktree ${canon}" <<< "$listed"
 }
 
 # ---------------------------------------------------------------------------
@@ -649,12 +719,57 @@ create_detached_worktree() {
 }
 
 # ---------------------------------------------------------------------------
+# _wt_remove_root_cache <root> (private)
+#
+# Remove the code-graph cache of checkout <root> -- its
+# projects/<project>/codegraph/roots/<hash>/ directory and index.tsv line --
+# through the builder module's `remove-root` (pgai_agent_kanban.codegraph.builder,
+# run through pp_run_ops).
+# The project is PP_project_name (exported by pp_load_config), else the
+# wake's _CURRENT_PROJECT; with neither, every project's cache is searched.
+# The kanban root is KANBAN_ROOT, else PGAI_AGENT_KANBAN_ROOT_PATH.
+#
+# Runs nothing when no kanban root is set or no cache directory exists for
+# the project (or, with no project, for any project). Prints one stderr line
+# per cache removed and passes on the module's warning for one it could not
+# remove. Always returns 0.
+# ---------------------------------------------------------------------------
+_wt_remove_root_cache() {
+    local root="${1:-}"
+    local kanban="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+    [[ -n "$root" && -n "$kanban" ]] || return 0
+    local project="${PP_project_name:-${_CURRENT_PROJECT:-}}"
+    local -a args=(remove-root --root "$root" --kanban-root "$kanban")
+    if [[ -n "$project" ]]; then
+        [[ -d "${kanban}/projects/${project}/codegraph/roots" ]] || return 0
+        args+=(--project "$project")
+    else
+        compgen -G "${kanban}/projects/*/codegraph/roots" >/dev/null || return 0
+    fi
+    if ! command -v pp_run_ops >/dev/null 2>&1; then
+        # shellcheck source=pp_run_ops.sh
+        source "${_WORKTREE_SH_DIR}/pp_run_ops.sh" || return 0
+    fi
+    local out="" rc=0 line
+    out="$(pp_run_ops pgai_agent_kanban.codegraph.builder "${args[@]}" </dev/null)" || rc=$?
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && echo "worktree.sh: teardown_task_worktree: removed code-graph cache ${line}" >&2
+    done <<< "$out"
+    if [[ $rc -ne 0 ]]; then
+        echo "worktree.sh: teardown_task_worktree: WARNING: code-graph cache removal for '${root}' exited ${rc}; the teardown result is unchanged and cleanup.sh sweeps a cache whose root is gone" >&2
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # teardown_task_worktree <task_id> [dev_tree]
 #
 # Remove the git worktree for the given task.
 #
-# Path resolution: uses pgai_worktree_path() — the same SOT resolver used at
-# creation time — so the removal always targets the correct directory.
+# Path resolution: uses pgai_worktree_existing_path() — the SOT resolver used
+# at creation time, falling back to a legacy <override>/<task_id> worktree this
+# dev tree has registered — so the removal always targets the correct
+# directory.
 #
 # Removal: 'git worktree remove --force' is the primary and only mechanism.
 # There is NO silent rm -rf fallback.  If removal fails, the function logs
@@ -671,6 +786,11 @@ create_detached_worktree() {
 # must be preserved on the BLOCKED path (see BLOCKED-path policy above).
 # On the success path, CODER PHASE 2 deletes the feature branch explicitly
 # with 'git branch -d' after a successful merge.
+#
+# Code-graph cache: once the worktree is gone (removed here, or already
+# absent), its root cache under projects/<project>/codegraph/roots/ is
+# removed with its index.tsv line (_wt_remove_root_cache). Best-effort: a
+# failure prints one warning on stderr and the return code is unchanged.
 #
 # Arguments:
 #   task_id   — the same task_id that was passed to create_task_worktree
@@ -699,10 +819,12 @@ teardown_task_worktree() {
         # should always supply the dev_tree for correct CWD-independent behaviour.
     fi
 
-    # --- Resolve the expected worktree path via the single SOT resolver ---
-    # pgai_worktree_path uses pgai_worktree_base (env > kanban.cfg > default).
+    # --- Resolve the worktree path via the single SOT resolver ---
+    # pgai_worktree_existing_path: pgai_worktree_path (env > kanban.cfg >
+    # default), or the legacy <override>/<task_id> worktree registered in
+    # this dev tree when only that one exists.
     local worktree_path
-    if ! worktree_path="$(pgai_worktree_path "$task_id")"; then
+    if ! worktree_path="$(pgai_worktree_existing_path "$task_id" "$dev_tree")"; then
         echo "worktree.sh: teardown_task_worktree: pgai_worktree_path failed for task '${task_id}'" >&2
         return 1
     fi
@@ -720,6 +842,7 @@ teardown_task_worktree() {
     if [[ ! -d "$worktree_path" ]]; then
         # Prune stale worktree metadata even when the directory is gone.
         _wt_git worktree prune 2>/dev/null || true
+        _wt_remove_root_cache "$worktree_path"
         return 0
     fi
 
@@ -744,5 +867,6 @@ teardown_task_worktree() {
         return 1
     fi
 
+    _wt_remove_root_cache "$worktree_path"
     return 0
 }

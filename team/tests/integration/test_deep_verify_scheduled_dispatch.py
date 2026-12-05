@@ -5,27 +5,33 @@ End-to-end integration tests for team/scripts/deep-verify.sh --scheduled --
 the DEEP-VERIFY tier's weekly, off-hours dispatch mode.
 
 These tests invoke the real script via subprocess against a temporary
-kanban root (PGAI_AGENT_KANBAN_ROOT_PATH redirected to tmp_path). No test
-invokes a real container build: the cold lane is stubbed via the
-PGAI_DEEP_VERIFY_COLD_LANE_CMD seam deep-verify.sh's own header documents.
-The clock is injected via PGAI_DEEP_VERIFY_NOW (also documented in the
+kanban root (PGAI_AGENT_KANBAN_ROOT_PATH redirected to tmp_path). Every
+fixture project has a kanban-side deep-verify hook that passes, so a due
+run writes a passed record, and names its own empty dev tree under
+tmp_path, so no run reads the checkout's in-repo hook; no test builds an
+image or starts a container engine. The clock is injected via PGAI_DEEP_VERIFY_NOW (also documented in the
 script's own header) rather than depending on the wall-clock date of the
 test run.
 
 Coverage:
   - A fixture project configured deep_verify = weekly whose ledger records
-    a run eight days ago: the scheduled invocation runs the lane and
+    a run eight days ago: the scheduled invocation runs the hook and
     writes a new record.
   - The same fixture with a record from two days ago: the scheduled
-    invocation exits 0, invokes no lane, writes no new record, and logs
+    invocation exits 0, runs no hook, writes no new record, and logs
     one line naming the project and when it is next due.
-  - A fixture project configured deep_verify = off never runs the lane on
+  - A fixture project configured deep_verify = off never runs the hook on
     the scheduled path regardless of ledger age, and a fixture with an
     unrecognized value refuses dual-channel and runs nothing.
   - A fixture project that has never been deep-verified is treated as due
     on its first scheduled invocation.
   - --scheduled with no --project fans out over every active registered
     project from a single invocation.
+  - A project with no hook is skipped with one line before its due-check
+    and writes nothing; the fan-out still runs the others.
+  - A due run passes the hook [hooks] deep_verify_scheduled_args, split as
+    shell words, ahead of the words after --; a value that is not shell
+    words refuses dual-channel; a run that is not due never reads it.
 
 Test names describe behaviour under test, never bug/task IDs (team/roles/TESTER.md,
 Test Authoring Guidelines, anti-pattern 6).
@@ -49,12 +55,7 @@ _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _SCRIPTS_DIR = _TEAM_DIR / "scripts"
 _DEEP_VERIFY_SCRIPT = _SCRIPTS_DIR / "deep-verify.sh"
 
-_STUB_GREEN = """\
-#!/usr/bin/env bash
-echo "[cold-build] [docker] [claude-code] Image built successfully: tag:test"
-echo "Cold-build lane PASSED"
-exit 0
-"""
+_HOOK_PASS = "#!/usr/bin/env bash\nexit 0\n"
 
 # A fixed "now" that always falls inside the shipped default off-hours
 # window (03:00-03:59 UTC) -- every test below injects this (or an offset
@@ -68,7 +69,11 @@ _NOW_IN_WINDOW = "2026-09-10T03:15:00+00:00"
 
 
 def _make_kanban_root(tmp_path: pathlib.Path, *, projects: dict) -> pathlib.Path:
-    """projects: {name: {"deep_verify": "weekly"|"off"|None|<raw>, "priority": int}}"""
+    """projects: {name: {"deep_verify": "weekly"|"off"|None|<raw>, "priority": int,
+    "ledger_last_run": iso, "hook": text|None (None: no hook), "scheduled_args": raw}}
+
+    Each project's project.cfg names an empty dev tree under *tmp_path*, which holds
+    no in-repo hook, so hook resolution never reaches the checkout this script ships from."""
     root = tmp_path / "kanban_root"
     (root / "projects").mkdir(parents=True, exist_ok=True)
 
@@ -76,16 +81,26 @@ def _make_kanban_root(tmp_path: pathlib.Path, *, projects: dict) -> pathlib.Path
     for name, opts in projects.items():
         proj_dir = root / "projects" / name
         proj_dir.mkdir(parents=True, exist_ok=True)
+        dev_tree = tmp_path / "dev_trees" / name
+        dev_tree.mkdir(parents=True, exist_ok=True)
+        hook_text = opts.get("hook", _HOOK_PASS)
+        if hook_text is not None:
+            hook = proj_dir / "hooks" / "deep-verify.sh"
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            hook.write_text(hook_text, encoding="utf-8")
+            hook.chmod(0o755)
         cfg_lines.append(f"[project:{name}]")
         cfg_lines.append(f"priority = {opts.get('priority', 1)}")
         cfg_lines.append("")
 
         deep_verify = opts.get("deep_verify")
+        scheduled_args = opts.get("scheduled_args")
+        project_cfg = f"[project]\nproject_name = {name}\ndev_tree_path = {dev_tree}\n"
         if deep_verify is not None:
-            (proj_dir / "project.cfg").write_text(
-                f"[project]\nproject_name = {name}\n\n[release]\ndeep_verify = {deep_verify}\n",
-                encoding="utf-8",
-            )
+            project_cfg += f"\n[release]\ndeep_verify = {deep_verify}\n"
+        if scheduled_args is not None:
+            project_cfg += f"\n[hooks]\ndeep_verify_scheduled_args = {scheduled_args}\n"
+        (proj_dir / "project.cfg").write_text(project_cfg, encoding="utf-8")
 
         ledger_last_run = opts.get("ledger_last_run")
         if ledger_last_run is not None:
@@ -102,35 +117,27 @@ def _make_kanban_root(tmp_path: pathlib.Path, *, projects: dict) -> pathlib.Path
     return root
 
 
-def _write_stub(tmp_path: pathlib.Path) -> pathlib.Path:
-    stub = tmp_path / "stub_green.sh"
-    stub.write_text(_STUB_GREEN, encoding="utf-8")
-    stub.chmod(0o755)
-    return stub
-
-
 def _run_scheduled(
     kanban_root: pathlib.Path,
-    stub_lane: pathlib.Path,
     *,
     project: str | None = None,
     now: str = _NOW_IN_WINDOW,
+    hook_args: list | None = None,
 ) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
-    env["PGAI_DEEP_VERIFY_COLD_LANE_CMD"] = str(stub_lane)
-    # The stubbed lane stands in for the container tier, which runs only
-    # with operator authorization and never inside an agent wake.
     scrub_agent_scoped_env(env)
-    env["PGAI_CONTAINER_TIER"] = "1"
     env["PGAI_DEEP_VERIFY_NOW"] = now
     env.pop("PGAI_PROJECT_NAME", None)
+    # The commit under test is each project's own dev_tree_path, never one
+    # inherited from the caller's environment.
+    env.pop("PGAI_DEV_TREE_PATH", None)
 
-    # An operator's scheduled entry names the images it builds; without a
-    # selection a due run lists the images and runs nothing.
-    args = ["bash", str(_DEEP_VERIFY_SCRIPT), "--scheduled", "--image", "all"]
+    args = ["bash", str(_DEEP_VERIFY_SCRIPT), "--scheduled"]
     if project is not None:
         args += ["--project", project]
+    if hook_args is not None:
+        args += ["--", *hook_args]
 
     return subprocess.run(args, capture_output=True, text=True, env=env, timeout=60)
 
@@ -163,16 +170,15 @@ def test_ledger_eight_days_old_is_due_and_writes_a_new_record(
             }
         },
     )
-    stub = _write_stub(tmp_path)
 
     assert _record_count(root, "demo") == 1
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert "running now" in result.stdout
     assert _record_count(root, "demo") == 2
     ledger_text = _ledger_path(root, "demo").read_text(encoding="utf-8")
-    assert "- Verdict: built" in ledger_text
+    assert "- Verdict: passed" in ledger_text
 
 
 # ---------------------------------------------------------------------------
@@ -192,9 +198,8 @@ def test_ledger_two_days_old_is_not_due_and_costs_nothing(
             }
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert _record_count(root, "demo") == 1  # unchanged -- no new record
@@ -214,10 +219,9 @@ def test_never_verified_project_is_due_on_first_scheduled_invocation(
     tmp_path: pathlib.Path,
 ) -> None:
     root = _make_kanban_root(tmp_path, projects={"demo": {"deep_verify": "weekly"}})
-    stub = _write_stub(tmp_path)
 
     assert not _ledger_path(root, "demo").exists()
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert "never deep-verified before" in result.stdout
@@ -233,10 +237,9 @@ def test_never_verified_project_is_due_on_first_scheduled_invocation(
 
 def test_true_alias_reaches_due_evaluation_like_weekly(tmp_path: pathlib.Path) -> None:
     root = _make_kanban_root(tmp_path, projects={"demo": {"deep_verify": "true"}})
-    stub = _write_stub(tmp_path)
 
     assert not _ledger_path(root, "demo").exists()
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert "deep_verify.invalid_schedule_mode" not in result.stderr
@@ -244,7 +247,7 @@ def test_true_alias_reaches_due_evaluation_like_weekly(tmp_path: pathlib.Path) -
     assert _record_count(root, "demo") == 1
 
 
-def test_false_alias_skips_the_lane_like_off(tmp_path: pathlib.Path) -> None:
+def test_false_alias_skips_the_run_like_off(tmp_path: pathlib.Path) -> None:
     root = _make_kanban_root(
         tmp_path,
         projects={
@@ -254,9 +257,8 @@ def test_false_alias_skips_the_lane_like_off(tmp_path: pathlib.Path) -> None:
             }
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert "deep_verify.invalid_schedule_mode" not in result.stderr
@@ -279,9 +281,8 @@ def test_off_mode_never_runs_regardless_of_stale_ledger(tmp_path: pathlib.Path) 
             }
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 0, result.stderr
     assert "deep_verify=off" in result.stdout
@@ -305,9 +306,8 @@ def test_unrecognized_deep_verify_value_refuses_dual_channel_and_runs_nothing(
             }
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project="demo")
+    result = _run_scheduled(root, project="demo")
 
     assert result.returncode == 1
     assert "error:" in result.stderr
@@ -332,9 +332,8 @@ def test_fanout_with_no_project_evaluates_every_active_project(
             "beta": {"deep_verify": "off", "ledger_last_run": "2020-01-01T00:00:00+00:00"},
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project=None)
+    result = _run_scheduled(root, project=None)
 
     assert result.returncode == 0, result.stderr
     assert _record_count(root, "alpha") == 1  # never run before -> ran, one new record
@@ -355,9 +354,122 @@ def test_fanout_continues_past_one_projects_invalid_config(
             "bad": {"deep_verify": "not-a-real-mode"},
         },
     )
-    stub = _write_stub(tmp_path)
 
-    result = _run_scheduled(root, stub, project=None)
+    result = _run_scheduled(root, project=None)
 
     assert result.returncode == 1  # non-zero: at least one project failed
     assert _record_count(root, "good") == 1  # still ran despite bad's refusal
+
+
+# ---------------------------------------------------------------------------
+# No hook: skipped with one line before the due-check, at no cost
+# ---------------------------------------------------------------------------
+
+
+def test_project_with_no_hook_is_skipped_with_one_line_and_writes_nothing(tmp_path: pathlib.Path) -> None:
+    root = _make_kanban_root(tmp_path, projects={"demo": {"deep_verify": "weekly", "hook": None}})
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stderr
+    assert [line for line in result.stdout.splitlines() if line.strip()] == ["deep-verify hook: none configured"]
+    assert not _ledger_path(root, "demo").exists()
+    assert not (root / "projects" / "demo" / "logs").exists()
+
+
+def test_fanout_skips_the_hookless_project_and_runs_the_other(tmp_path: pathlib.Path) -> None:
+    root = _make_kanban_root(
+        tmp_path,
+        projects={"hookless": {"deep_verify": "weekly", "hook": None}, "hooked": {"deep_verify": "weekly"}},
+    )
+
+    result = _run_scheduled(root, project=None)
+
+    assert result.returncode == 0, result.stderr
+    assert "deep-verify hook: none configured" in result.stdout
+    assert _record_count(root, "hookless") == 0
+    assert _record_count(root, "hooked") == 1
+
+
+# ---------------------------------------------------------------------------
+# [hooks] deep_verify_scheduled_args: the words a due scheduled run passes
+# ---------------------------------------------------------------------------
+
+_ARGV_HOOK = "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > '{capture}'\n"
+
+
+def test_due_scheduled_run_passes_the_configured_scheduled_args_as_shell_words(tmp_path: pathlib.Path) -> None:
+    capture = tmp_path / "hook-argv.txt"
+    root = _make_kanban_root(
+        tmp_path,
+        projects={
+            "demo": {
+                "deep_verify": "weekly",
+                "hook": _ARGV_HOOK.format(capture=capture),
+                "scheduled_args": "--image all 'two words'",
+            }
+        },
+    )
+
+    result = _run_scheduled(root, project="demo", hook_args=["extra"])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert capture.read_text(encoding="utf-8").splitlines() == ["--image", "all", "two words", "extra"]
+    assert '- Hook Arguments: ["--image", "all", "two words", "extra"]' in _ledger_path(root, "demo").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_due_scheduled_run_with_no_scheduled_args_passes_the_hook_nothing(tmp_path: pathlib.Path) -> None:
+    capture = tmp_path / "hook-argv.txt"
+    root = _make_kanban_root(
+        tmp_path, projects={"demo": {"deep_verify": "weekly", "hook": _ARGV_HOOK.format(capture=capture)}}
+    )
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert capture.read_text(encoding="utf-8") == "\n"  # printf with no arguments prints one empty line
+
+
+def test_not_due_scheduled_run_never_reaches_the_hook_or_its_scheduled_args(tmp_path: pathlib.Path) -> None:
+    capture = tmp_path / "hook-argv.txt"
+    root = _make_kanban_root(
+        tmp_path,
+        projects={
+            "demo": {
+                "deep_verify": "weekly",
+                "ledger_last_run": "2026-09-08T03:15:00+00:00",  # 2 days before _NOW_IN_WINDOW
+                "hook": _ARGV_HOOK.format(capture=capture),
+                "scheduled_args": "--image 'unclosed",
+            }
+        },
+    )
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len([line for line in result.stdout.splitlines() if line.strip()]) == 1
+    assert not capture.exists()
+
+
+def test_scheduled_args_that_are_not_shell_words_refuse_dual_channel_and_run_nothing(tmp_path: pathlib.Path) -> None:
+    capture = tmp_path / "hook-argv.txt"
+    root = _make_kanban_root(
+        tmp_path,
+        projects={
+            "demo": {
+                "deep_verify": "weekly",
+                "hook": _ARGV_HOOK.format(capture=capture),
+                "scheduled_args": "--image 'unclosed",
+            }
+        },
+    )
+
+    result = _run_scheduled(root, project="demo")
+
+    assert result.returncode == 1
+    assert "error:   deep_verify.scheduled_args_unreadable" in result.stderr
+    assert "message:" in result.stderr and "remedy:" in result.stderr
+    assert not capture.exists()
+    assert not _ledger_path(root, "demo").exists()

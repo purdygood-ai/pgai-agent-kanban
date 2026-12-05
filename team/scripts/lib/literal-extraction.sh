@@ -12,7 +12,8 @@
 #
 # Functions
 # ---------
-#   literal_extract_from_diff  DIFF_TEXT  — echo changed literals, one per line
+#   literal_extract_from_diff  DIFF_TEXT  — echo literals the diff removed or
+#                                            changed, one per line
 #   literal_is_noise            LITERAL    — returns 0 (true) if literal is a
 #                                            false-positive candidate (filter it)
 #   literal_grep_tests          LITERAL  TEST_DIRS... — grep test dirs for literal
@@ -30,22 +31,32 @@
 #   - The boolean/null tokens: true, false, null, None, True, False
 #
 # Literal extraction rules:
-#   - Inspects BOTH added (+) and removed (-) lines in the diff to detect old
-#     values that tests may still be asserting on.
-#   - Skips diff header lines (+++ and --- which mark file boundaries)
+#   - Only literals the diff removed or changed are candidates: a literal on a
+#     removed (-) line that no added (+) line in the same diff carries.
+#   - A literal found only on added (+) lines is never emitted: a value the
+#     diff introduces cannot be stale anywhere else.
+#   - A literal on both a removed and an added line (a reflowed or moved
+#     line whose value did not change) is not emitted either: the value is
+#     still in the production code.
+#   - Skips the diff's ---/+++ file-header lines, recognized by position:
+#     outside a hunk (before the first @@ of a file, or once a hunk's line
+#     counts are used up).  Inside a hunk every -/+ line is content, so a
+#     removed line whose own text starts with '--' ('--- comment "x"') or
+#     an added one starting with '++' is read like any other.
 #   - Extracts double-quoted strings: "..."  (non-empty, content >= 4 chars)
 #   - Extracts single-quoted strings: '...'  (non-empty, content >= 4 chars)
 #   - Extracts integer constants with 4+ digits
 #   - Does NOT extract variables, function calls, or regex patterns
-#   - Deduplicates across added and removed lines
+#   - Deduplicates across the whole diff
 #
 # Stale literal detection rationale:
 #   A stale assertion happens when production code changes a value (e.g., a
 #   version string from "0.0.1" to "0.0.2") but a test file still asserts the
 #   old value.  To catch this, the script extracts literals from REMOVED lines
-#   (old values) in the diff, then greps test files for those old values
-#   appearing in assertion contexts.  Literals from ADDED lines are also
-#   extracted in case tests have been written ahead of production changes.
+#   (old values) in the diff, drops any the diff adds back, then greps test
+#   files for the rest appearing in assertion contexts.  An added-only
+#   literal is new to production, so no test holding it is stale; reporting
+#   it would only list every test that already agrees with the change.
 
 set -euo pipefail
 
@@ -117,17 +128,23 @@ literal_is_noise() {
 # Internal helper: extract literals from diff lines starting with LINE_PREFIX.
 # LINE_PREFIX is '+' for added lines or '-' for removed lines.
 # Outputs unique literals (with surrounding quotes), one per line.
+#
+# File headers are told from content by position, not by their first three
+# characters: a "@@ -a,b +c,d @@" hunk header opens a hunk holding b old and
+# d new lines (an omitted count is 1), and every line inside it is content.
+# A "diff " line, or the counts running out, leaves the hunk; outside one, a
+# line starting with '---' or '+++' is a file header and is skipped.  A hunk
+# header whose counts cannot be read keeps the hunk open until the next
+# "diff " or "@@" line.  Lines outside a hunk that are not headers are still
+# read, so hand-written diffs with loose counts lose nothing.
 # ---------------------------------------------------------------------------
 _literal_extract_from_lines() {
     local line_prefix="$1"
     local diff_text="$2"
 
-    # Determine the first character of lines to process and the header to skip.
-    # We use string comparison (not regex) to avoid ERE metacharacter issues
-    # with '+' and '-' in [[ =~ ]] patterns.
+    # We use string comparison (not regex) on the prefix to avoid ERE
+    # metacharacter issues with '+' and '-' in [[ =~ ]] patterns.
     local first_char="$line_prefix"
-
-    # Header lines to skip: '+++' for added context, '---' for removed context
     local header_triple
     if [[ "$first_char" == "+" ]]; then
         header_triple="+++"
@@ -135,12 +152,47 @@ _literal_extract_from_lines() {
         header_triple="---"
     fi
 
+    # Hunk header, e.g. "@@ -12,7 +12,8 @@ optional context"; groups 2 and 4
+    # are the old and new line counts when present.
+    local hunk_re='^@@[[:space:]]+-[0-9]+(,([0-9]+))?[[:space:]]+[+][0-9]+(,([0-9]+))?[[:space:]]+@@'
+    local in_hunk=0 counts_known=0 old_left=0 new_left=0
+
     declare -A seen_locals
 
     local line
     while IFS= read -r line; do
-        # Skip diff header lines (+++/--- file boundary markers)
-        [[ "${line:0:3}" == "$header_triple" ]] && continue
+        if [[ "$line" == "diff "* ]]; then
+            in_hunk=0
+            continue
+        fi
+        if [[ "$line" == "@@"* ]]; then
+            in_hunk=1
+            if [[ "$line" =~ $hunk_re ]]; then
+                counts_known=1
+                old_left="${BASH_REMATCH[2]:-1}"
+                new_left="${BASH_REMATCH[4]:-1}"
+                (( old_left > 0 || new_left > 0 )) || in_hunk=0
+            else
+                counts_known=0
+            fi
+            continue
+        fi
+
+        if (( in_hunk )); then
+            if (( counts_known )); then
+                case "${line:0:1}" in
+                    "-") old_left=$(( old_left - 1 )) ;;
+                    "+") new_left=$(( new_left - 1 )) ;;
+                    "\\") ;;
+                    *) old_left=$(( old_left - 1 )); new_left=$(( new_left - 1 )) ;;
+                esac
+                (( old_left > 0 || new_left > 0 )) || in_hunk=0
+            fi
+        else
+            # Outside a hunk: the ---/+++ file-boundary headers.
+            [[ "${line:0:3}" == "$header_triple" ]] && continue
+        fi
+
         # Only process lines starting with the requested prefix character
         [[ "${line:0:1}" == "$first_char" ]] || continue
 
@@ -184,41 +236,38 @@ _literal_extract_from_lines() {
 
 # ---------------------------------------------------------------------------
 # literal_extract_from_diff DIFF_TEXT
-# Parse added/changed lines from a git diff and emit one literal per line.
-# Literals are raw values including quotes (e.g., "0.0.2" or '0.0.2' or 1234).
+# Parse a git diff and emit each literal the diff removed or changed, one
+# per line.  Literals are raw values including quotes (e.g., "0.0.1" or
+# '0.0.1' or 1234).
 #
 # Input:  full text of a git diff (from git diff or a file), passed as argument
 # Output: unique literals, one per line, with surrounding quotes preserved
 #
-# Extracts from BOTH removed (old) and added (new) lines.  Old-value literals
-# are the primary stale-detection signal — a test asserting an old removed
-# value is definitively stale.  New-value literals catch tests written against
-# expectations that may not yet exist in production.
+# A literal is emitted when it appears on a removed (-) line and on no
+# added (+) line of the same diff: the old value of a changed line, or a
+# value the diff deleted outright.  Added-only literals and literals the
+# diff both removes and adds back are not emitted (see the header's
+# "Literal extraction rules").
 # ---------------------------------------------------------------------------
 literal_extract_from_diff() {
     local diff_text="$1"
 
-    declare -A all_literals
-
-    # Extract from removed lines (old values — primary stale-detection signal)
-    local removed_lit
-    while IFS= read -r removed_lit; do
-        [[ -z "$removed_lit" ]] && continue
-        all_literals["$removed_lit"]=1
-    done < <(_literal_extract_from_lines "-" "$diff_text")
-
-    # Extract from added lines (new values — catches ahead-of-production tests)
+    # Literals still present on added lines: the diff keeps or introduces
+    # these values, so a test holding one is not stale.
+    declare -A added_literals
     local added_lit
     while IFS= read -r added_lit; do
         [[ -z "$added_lit" ]] && continue
-        all_literals["$added_lit"]=1
+        added_literals["$added_lit"]=1
     done < <(_literal_extract_from_lines "+" "$diff_text")
 
-    # Emit unique literals
-    local lit
-    for lit in "${!all_literals[@]}"; do
-        echo "$lit"
-    done
+    # Emit removed-line literals the diff did not add back.
+    local removed_lit
+    while IFS= read -r removed_lit; do
+        [[ -z "$removed_lit" ]] && continue
+        [[ -n "${added_literals["$removed_lit"]+set}" ]] && continue
+        echo "$removed_lit"
+    done < <(_literal_extract_from_lines "-" "$diff_text")
 }
 
 # ---------------------------------------------------------------------------

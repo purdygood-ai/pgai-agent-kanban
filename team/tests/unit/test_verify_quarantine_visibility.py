@@ -20,6 +20,11 @@ exits 1). This module asserts:
   2. Pointed at the shipped tree, the verifier still passes every check,
      exits 0 and leaves the temp root empty.
   3. The verifier script parses (bash -n).
+  4. With no kanban root named (no --kanban-root, PGAI_AGENT_KANBAN_ROOT_PATH
+     unset, no install shell-env exporting one) the run is refused with the
+     ``verify_quarantine_visibility.kanban_root_unset`` contract before any
+     root is read or any check runs, ignoring a decoy root under HOME; an
+     installed copy reads the root its install's shell-env exports.
 
 Every run uses a sandbox root under pytest's tmp_path with all five
 live-install names set or cleared together (docs/test-authoring-guidelines.md
@@ -189,3 +194,88 @@ def test_dev_tree_defaults_to_the_projects_dev_tree_path(tmp_path):
     # The run checked the configured tree: its missing lib is what Step C reports.
     assert "verify_quarantine_visibility.dev_tree_unresolved" not in result.stderr, _diagnostic(result)
     assert f"{dev_tree}/team/scripts/lib/ini_parser.sh" in result.stdout, _diagnostic(result)
+
+
+_ROOT_UNSET_KEY = "verify_quarantine_visibility.kanban_root_unset"
+
+
+def _run_with_no_root_named(tmp_path: pathlib.Path, args: str = "", verifier: pathlib.Path = _VERIFIER):
+    """Run the verifier with no kanban root named: PGAI_AGENT_KANBAN_ROOT_PATH
+    and KANBAN_ROOT unset, no --kanban-root, and a scratch HOME holding a
+    decoy pgai_agent_kanban/ whose project.cfg names a dev tree, so a run that
+    fell back to HOME would find a root and a dev tree there. Return the
+    result and the decoy root."""
+    home = tmp_path / "home"
+    decoy = home / "pgai_agent_kanban"
+    decoy_project = decoy / "projects" / "pgai-agent-kanban"
+    decoy_project.mkdir(parents=True)
+    decoy_dev = tmp_path / "decoy-dev"
+    decoy_dev.mkdir()
+    (decoy_project / "project.cfg").write_text(
+        f"[project]\nproject_name = pgai-agent-kanban\ndev_tree_path = {decoy_dev}\n", encoding="utf-8"
+    )
+    (decoy / "shell-env").write_text(f'export PGAI_AGENT_KANBAN_ROOT_PATH="{decoy}"\n', encoding="utf-8")
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    script = (
+        "env -u PGAI_TASKS_DIR -u PGAI_PROJECT_ROOT -u PGAI_PROJECT_NAME -u PGAI_DEV_TREE_PATH "
+        "-u PGAI_AGENT_KANBAN_ROOT_PATH -u KANBAN_ROOT "
+        f'HOME="{home}" PGAI_AGENT_KANBAN_TEMP_DIR="{temp_root}" '
+        f'bash "{verifier}" {args}'
+    )
+    return run_bash(tmp_path, script, timeout=180, cwd=tmp_path), decoy
+
+
+@pytest.mark.parametrize("args", ["", "--dev-tree /srv/develop/my-app"])
+def test_no_kanban_root_named_is_refused_before_any_root_is_read(tmp_path, args):
+    result, decoy = _run_with_no_root_named(tmp_path, args)
+
+    assert result.returncode != 0, _diagnostic(result)
+    stderr_lines = result.stderr.splitlines()
+    assert any(
+        line.startswith("error:") and line.split(":", 1)[1].strip() == _ROOT_UNSET_KEY for line in stderr_lines
+    ), _diagnostic(result)
+    for field in ("message:", "remedy:"):
+        values = [line.split(":", 1)[1].strip() for line in stderr_lines if line.startswith(field)]
+        assert values and all(values), f"blank or missing {field} line\n{_diagnostic(result)}"
+    remedy = next(line for line in stderr_lines if line.startswith("remedy:"))
+    assert "<" not in remedy and ">" not in remedy, remedy
+    assert "--kanban-root /srv/pgai_agent_kanban" in remedy, remedy
+    # The decoy under HOME is neither used nor named, and no check ran.
+    assert str(decoy) not in result.stdout + result.stderr, _diagnostic(result)
+    assert "verify_quarantine_visibility.dev_tree_unresolved" not in result.stderr, _diagnostic(result)
+    assert "=== STEP" not in result.stdout, _diagnostic(result)
+
+
+def test_no_kanban_root_refusal_runs_the_remedy_as_printed(tmp_path):
+    # The remedy's --kanban-root example clears the refusal: the run moves on
+    # to resolving its dev tree (and, with none configured there, refuses
+    # for that reason instead).
+    result, _decoy = _run_with_no_root_named(tmp_path, "--kanban-root /srv/pgai_agent_kanban")
+
+    assert _ROOT_UNSET_KEY not in result.stderr, _diagnostic(result)
+    assert "verify_quarantine_visibility.dev_tree_unresolved" in result.stderr, _diagnostic(result)
+    assert "=== STEP" not in result.stdout, _diagnostic(result)
+
+
+def test_kanban_root_is_read_from_the_install_shell_env(tmp_path):
+    # Installed as <root>/verification/, the verifier reads the root the
+    # install's <root>/shell-env exports when nothing else names one.
+    install = tmp_path / "install"
+    shutil.copytree(_TEAM_ROOT / "verification", install / "verification")
+    shutil.copytree(_TEAM_ROOT / "scripts" / "lib", install / "scripts" / "lib")
+    configured_dev = tmp_path / "configured-dev"
+    configured_dev.mkdir()
+    project_dir = install / "projects" / "pgai-agent-kanban"
+    project_dir.mkdir(parents=True)
+    (project_dir / "project.cfg").write_text(
+        f"[project]\nproject_name = pgai-agent-kanban\ndev_tree_path = {configured_dev}\n", encoding="utf-8"
+    )
+    (install / "shell-env").write_text(f'export PGAI_AGENT_KANBAN_ROOT_PATH="{install}"\n', encoding="utf-8")
+
+    result, decoy = _run_with_no_root_named(tmp_path, verifier=install / "verification" / _VERIFIER.name)
+
+    assert _ROOT_UNSET_KEY not in result.stderr, _diagnostic(result)
+    # The run checked the dev tree the install's project.cfg names.
+    assert f"{configured_dev}/team/scripts/lib/ini_parser.sh" in result.stdout, _diagnostic(result)
+    assert str(decoy) not in result.stdout + result.stderr, _diagnostic(result)

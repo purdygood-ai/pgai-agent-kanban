@@ -62,8 +62,14 @@
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_READ_ORDER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _READ_ORDER_LIB_DIR=""
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet.
+_READ_ORDER_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_READ_ORDER_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _READ_ORDER_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_READ_ORDER_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _READ_ORDER_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _READ_ORDER_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # _read_order_default_root (private)

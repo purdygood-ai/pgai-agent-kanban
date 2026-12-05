@@ -18,7 +18,8 @@ install-skills verb lists through, called in process:
     operator-added.
   - ``provider_skills_home`` resolves each home from this server process's
     environment: claude ``$CLAUDE_CONFIG_DIR/skills`` (default
-    ``$HOME/.claude/skills``), codex ``$HOME/.codex/skills``.
+    ``$HOME/.claude/skills``), codex ``$CODEX_HOME/skills`` (default
+    ``$HOME/.codex/skills``).
 
 The route only reads. It never writes, creates or removes anything under the
 staging directory or any provider home, and it does not skip a provider whose
@@ -84,7 +85,17 @@ class SkillsRefusal(BaseModel):
     responses={
         HTTP_UNPROCESSABLE_ENTITY: {
             "model": SkillsRefusal,
-            "description": "The skills module refused the staging directory's layout or shipped-skills record.",
+            "description": (
+                "The skills module refused the staging directory's layout or shipped-skills record: "
+                "skills_install.flat_needs_one_provider (skills sit directly under skills/), "
+                "skills_install.source_missing (skills is not a directory), "
+                "skills_install.source_unsearchable (the staging directory or an entry beneath it lies beneath "
+                "a directory that cannot be searched), skills_install.shipped_manifest_unreadable "
+                "(.installed-skills cannot be read, or cannot be checked because the kanban root cannot be "
+                "searched) or skills_install.path_unreadable (any other path the listing reads, such as the "
+                "staging directory, an installed skill or a provider skill home, cannot be read; the "
+                "message names that path)."
+            ),
         }
     },
     response_description="JSON body with source, providers (each with home, provider and skills) and warnings.",
@@ -132,8 +143,15 @@ def get_skills(
     The skills module's own triple: ``skills_install.flat_needs_one_provider``
     when skills sit directly under ``skills/`` instead of under a provider
     directory, ``skills_install.source_missing`` when ``skills`` exists but
-    is not a directory, and ``skills_install.shipped_manifest_unreadable``
-    when ``.installed-skills`` exists but cannot be read.
+    is not a directory, ``skills_install.source_unsearchable`` when
+    ``skills`` or an entry beneath it cannot be checked because a directory
+    above it cannot be searched,
+    ``skills_install.shipped_manifest_unreadable`` when ``.installed-skills``
+    exists but cannot be read, or cannot be checked because a directory
+    above it cannot be searched, and ``skills_install.path_unreadable`` when
+    any other path the listing reads -- the staging directory, an installed
+    skill or a provider skill home, say -- cannot be read; its message
+    names the path the operating system reported.
     """
     kanban_root = route_kanban_root(request)
     try:
@@ -141,8 +159,9 @@ def get_skills(
         listing = skills_install.list_skills(kanban_root / skills_install.STAGING_DIR, shipped=shipped, missing_ok=True)
     except skills_install.SkillsUsageError as exc:
         # BLOCK-WORTHY: relays the skills module's own usage refusal (censused
-        # at its CLI site, skills-install-usage-01); a staging directory the
-        # module cannot read as laid out has no listing to return.
+        # at the CLI's shared usage emitter, provider-install-usage-01); a
+        # staging directory the module cannot read as laid out, or cannot
+        # search, has no listing to return.
         return JSONResponse(
             content={
                 "error": exc.error,

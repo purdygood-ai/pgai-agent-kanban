@@ -18,10 +18,25 @@ performs the end-of-chain release.
     lock until the end-of-chain release drops it.
   - When the chain's lock record no longer names this process, the write
     hook refuses: nothing is written and the chain marks the lock lost.
+  - A stop file, a provider usage-limit pause or a project HALT that appears
+    while discovery runs holds the post-discovery dispatch, and the log
+    names the check that held it.
+  - A batch or project time budget spent while discovery runs holds the
+    post-discovery dispatch, and the log names the budget; with time left
+    in both the dispatch runs.
+  - A chain that skipped the model preflight at its start (no dispatchable
+    task) runs it once before the post-discovery dispatch, and a failing
+    preflight holds that dispatch with "model-preflight FAILED", refused
+    dual-channel with one operator-inbox entry; a chain that ran it at its
+    start does not run it again.
 
 How it is observed. The "other chains" are flock(1) processes blocked on
 the lock file (each started with the chain's fd closed, so none inherits
-the hold); /proc/locks confirms they are queued before discovery starts.
+the hold). Each first makes a short timed attempt on the lock; one that
+waits and times out has found the chain's hold, notes itself queued, and
+then blocks until the lock is free. Every chain is noted queued before
+discovery starts, a count that reads the same on any host, whatever its
+/proc/locks reports.
 After the chain has taken its lock, pgai_lock_acquire is replaced by a
 recorder that refuses, so any second acquisition on the chain path is both
 recorded and fatal to the write. Recording wrappers around the three
@@ -74,6 +89,14 @@ source scripts/lib/project_paths.sh
 source scripts/lib/discovery.sh
 source scripts/lib/lock_provenance.sh
 source scripts/lib/wake_driver_discovery.sh
+# The checks before a dispatch: time budgets and the refused model preflight.
+source scripts/lib/wake_task_budget.sh
+source scripts/lib/wake_dispatch_gates.sh
+# The dispatch stop checks: wake_dispatch_stopped and the checks it makes.
+source scripts/lib/wake_project.sh
+source scripts/lib/wake_provider_pause.sh
+# wake_stop_file_present alone, from wake_common.sh (which runs the wake when sourced).
+eval "$(sed -n '/^wake_stop_file_present() {/,/^}/p' scripts/lib/wake_common.sh)"
 AGENT=pm
 P="$PGAI_PROJECT_NAME"
 T_LOCK="$(pp_repo_lock_path "$P")"
@@ -93,25 +116,44 @@ for _t_fn in reconcile_stale_active reconcile_terminal_worktrees \
     eval "${_t_fn}() { :; }"
 done
 process_one_task() { echo "process_one_task $(_t_holds)" >> "$T_REC"; return 1; }
+# The provider's model preflight: recorded, exiting T_PREFLIGHT_EXIT.
+provider_model_preflight() { echo "provider_model_preflight" >> "$T_REC"; return "${T_PREFLIGHT_EXIT:-0}"; }
 TASKS_COMPLETED=0
 
-# Blocked flock waiters on the lock file's current inode, from /proc/locks.
+T_QUEUED="${T_REC}.queued"
+# One other wake chain. A timed attempt that waits and times out has found
+# the lock held, so the chain notes itself queued; it then blocks until the
+# lock is free and records its turn. An attempt that gets the lock at once
+# notes nothing, so a lock nobody holds never reads as queued waiters.
+_t_other_chain() {
+    if ! flock -x -w 0.05 "$T_LOCK" true; then
+        echo "other-chain-$1" >> "$T_QUEUED"
+    fi
+    flock -x "$T_LOCK" -c "echo other-chain-$1 >> \"\$T_REC\""
+}
+# Other chains that found the lock held and went on to wait for it.
 _t_queued_waiters() {
-    local _ino
-    _ino="$(stat -c %i "$T_LOCK" 2>/dev/null)" || { echo 0; return 0; }
-    grep -E -- "->.*:${_ino} " /proc/locks 2>/dev/null | wc -l
+    if [[ -f "$T_QUEUED" ]]; then wc -l < "$T_QUEUED"; else echo 0; fi
 }
 
 # One PM wake firing on this project: take the chain lock, queue the other
 # chains behind it, run discovery, release at the end of the chain.
 # T_TAMPER=1 rewrites the lock record's pid before discovery runs.
+# T_CHAIN_START=empty mirrors a chain that found no dispatchable task and
+# skipped the model preflight; =dispatchable one that ran it at its start.
 _t_firing() {
     local _project_lock_file="$T_LOCK" _project_lock_fd="" _project_lock_lost=false
     local _dispatch_gated=false STOP_REASON="no more BACKLOG tasks in pm queue"
+    local _no_dispatchable_task=false _preflight_model=""
+    case "${T_CHAIN_START:-}" in
+        empty) _no_dispatchable_task=true ;;
+        dispatchable) provider_model_preflight "$_preflight_model" /dev/stderr ;;
+    esac
     local _i _waiter_pids=()
+    : > "$T_QUEUED"
     pgai_lock_acquire "$_project_lock_file" pm "$$" "wake-chain:$P" none _project_lock_fd
     for (( _i = 1; _i <= T_WAITERS; _i++ )); do
-        eval "flock -x \"\$_project_lock_file\" -c 'echo other-chain-$_i >> \"\$T_REC\"' ${_project_lock_fd}>&- &"
+        eval "_t_other_chain $_i ${_project_lock_fd}>&- &"
         _waiter_pids+=("$!")
     done
     for _i in $(seq 1 200); do
@@ -126,6 +168,7 @@ _t_firing() {
     wd_run_pm_discovery "$P"
     echo "discovery_status=${DISCOVERY_LAST_STATUS}"
     echo "lock_lost=${_project_lock_lost}"
+    echo "stop_reason=${STOP_REASON}"
     echo "after_discovery $(_t_holds)" >> "$T_REC"
     echo "end_of_chain_release" >> "$T_REC"
     if [[ "$_project_lock_lost" == "true" ]]; then
@@ -186,12 +229,17 @@ def _lock_file(root: pathlib.Path) -> pathlib.Path:
     return root / "locks" / f"repo-wake-{_PROJECT}.lock"
 
 
-def _run(root: pathlib.Path, tmp_path: pathlib.Path, body: str, *, tamper: bool = False):
+def _run(
+    root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    body: str,
+    *,
+    tamper: bool = False,
+    extra_env: dict[str, str] | None = None,
+):
     """Run *body* after the prelude against *root*; return the result and
     the record file's lines."""
     require_binary("flock", label="pm-discovery-keeps-chain-lock")
-    if not pathlib.Path("/proc/locks").exists():
-        pytest.skip("/proc/locks is not available; queued waiters cannot be confirmed")
     record = tmp_path / "chain.rec"
     env = build_scrubbed_env(
         home_dir=tmp_path,
@@ -204,6 +252,7 @@ def _run(root: pathlib.Path, tmp_path: pathlib.Path, body: str, *, tamper: bool 
             "T_REC": str(record),
             "T_WAITERS": str(_WAITERS),
             "T_TAMPER": "1" if tamper else "0",
+            **(extra_env or {}),
         },
     )
     result = run_bash(tmp_path, _PRELUDE + body, base_env=env, timeout=120)
@@ -352,3 +401,178 @@ def test_write_hook_refuses_when_the_chain_no_longer_owns_the_lock(two_project_r
     ], recorded
     assert _bundles(root) == []
     assert "## Status\nopen" in bug.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Stop checks: a stop that appears while discovery runs holds its dispatch
+# ---------------------------------------------------------------------------
+
+# Run by the bundle write, so each stop appears after discovery has started.
+_STOP_DURING_DISCOVERY = r"""
+eval "$(declare -f _disc_write_bundle | sed '1s/^_disc_write_bundle/_t_unstopped_disc_write_bundle/')"
+_disc_write_bundle() { eval "$T_STOP_CMD"; _t_unstopped_disc_write_bundle "$@"; }
+( _t_firing )
+"""
+
+
+@pytest.mark.parametrize("stop", ["stop_file", "provider_pause", "project_halt"])
+def test_a_stop_that_appears_during_discovery_holds_the_post_discovery_dispatch(two_project_root, tmp_path, stop):
+    root = two_project_root
+    _add_bug(root)
+    stop_file = tmp_path / "STOP"
+    marker = root / "provider-pause" / "claude.pause"
+    halt = _project(root) / "HALT"
+    commands = {
+        "stop_file": f": > '{stop_file}'",
+        "provider_pause": (
+            f"mkdir -p '{marker.parent}' && printf '%s\\n' provider=claude "
+            "resumes_at=2099-01-01T00:00:00+00:00 source=stated 'signature=usage limit reached' "
+            f"> '{marker}'"
+        ),
+        "project_halt": f"echo 'operator halt' > '{halt}'",
+    }
+    held_by = {
+        "stop_file": f"stop file present at {stop_file} (left in place; remove it to resume dispatch)",
+        "provider_pause": "provider claude paused at its usage limit until 2099-01-01T00:00:00+00:00 -- not dispatching",
+        "project_halt": f"per-project HALT flag detected at {halt}",
+    }
+
+    result, recorded = _run(
+        root,
+        tmp_path,
+        _STOP_DURING_DISCOVERY,
+        extra_env={"STOP_FILE": str(stop_file), "T_STOP_CMD": commands[stop]},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "discovery_status=produced_work" in result.stdout, result.stdout + result.stderr
+    assert "_disc_write_bundle HELD" in recorded, recorded
+    assert not [line for line in recorded if line.startswith("process_one_task")], recorded
+    assert (
+        f"project {_PROJECT}: post-discovery iteration: {held_by[stop]}, skipping task dispatch" in result.stderr
+    ), result.stderr
+    assert "chain idle and discovery produced work, processing" not in result.stderr
+    assert len(_bundles(root)) == 1
+    if stop == "stop_file":
+        assert stop_file.exists(), "the stop file is the operator's: the check leaves it in place"
+    assert not _lock_file(root).exists(), "the end-of-chain release must drop the chain lock"
+
+
+# ---------------------------------------------------------------------------
+# Time budgets: one spent while discovery runs holds its dispatch
+# ---------------------------------------------------------------------------
+
+# Run by the bundle write: moves the batch's or the project's start back, as
+# if discovery's remote contacts had taken two minutes.
+_SPEND_DURING_DISCOVERY = {
+    "batch": "WAKE_START_EPOCH=$(( EPOCHSECONDS - 120 ))",
+    "project": "_project_start_epoch=$(( EPOCHSECONDS - 120 )); _eff_project=60",
+}
+
+
+@pytest.mark.parametrize("budget", ["batch", "project"])
+def test_a_budget_spent_during_discovery_holds_the_post_discovery_dispatch(two_project_root, tmp_path, budget):
+    root = two_project_root
+    _add_bug(root)
+    held_by = {
+        "batch": "reached MAX_RUNTIME_SECONDS (batch) (60s, batch_elapsed=",
+        "project": "reached MAX_PROJECT_SECONDS (project) (60s, project_elapsed=",
+    }
+
+    result, recorded = _run(
+        root,
+        tmp_path,
+        "WAKE_START_EPOCH=$EPOCHSECONDS _project_start_epoch=$EPOCHSECONDS\n" + _STOP_DURING_DISCOVERY,
+        extra_env={"MAX_RUNTIME_SECONDS": "60", "T_STOP_CMD": _SPEND_DURING_DISCOVERY[budget]},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "discovery_status=produced_work" in result.stdout, result.stdout + result.stderr
+    assert "_disc_write_bundle HELD" in recorded, recorded
+    assert not [line for line in recorded if line.startswith("process_one_task")], recorded
+    held = [line for line in result.stderr.splitlines() if "post-discovery iteration: reached" in line]
+    assert len(held) == 1 and held_by[budget] in held[0], result.stderr
+    assert held[0].endswith("s), skipping task dispatch"), held
+    assert f"stop_reason={held_by[budget]}" in result.stdout, result.stdout
+    assert "chain idle and discovery produced work, processing" not in result.stderr
+    assert len(_bundles(root)) == 1, "discovery's own writes stand; only the dispatch is held"
+    assert not _lock_file(root).exists(), "the end-of-chain release must drop the chain lock"
+
+
+def test_with_budget_left_the_post_discovery_dispatch_runs(two_project_root, tmp_path):
+    root = two_project_root
+    _add_bug(root)
+
+    result, recorded = _run(
+        root,
+        tmp_path,
+        "WAKE_START_EPOCH=$EPOCHSECONDS _project_start_epoch=$EPOCHSECONDS _eff_project=3600\n( _t_firing )\n",
+        extra_env={"MAX_RUNTIME_SECONDS": "3600"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "discovery_status=produced_work" in result.stdout, result.stdout + result.stderr
+    assert "process_one_task HELD" in recorded, recorded
+    assert "chain idle and discovery produced work, processing" in result.stderr, result.stderr
+    assert "post-discovery iteration: reached" not in result.stderr, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Model preflight: run before the post-discovery dispatch only when the chain
+# skipped it at its start, and at most once per chain
+# ---------------------------------------------------------------------------
+
+_PREFLIGHT_FAILED = (
+    f"project {_PROJECT}: model-preflight FAILED — skipping task processing for this wake "
+    "(tasks remain queued; fix model config and retry)"
+)
+
+
+def test_failing_preflight_after_an_empty_chain_start_holds_the_post_discovery_dispatch(two_project_root, tmp_path):
+    root = two_project_root
+    _add_bug(root)
+
+    result, recorded = _run(
+        root,
+        tmp_path,
+        "( _t_firing )\n",
+        extra_env={"T_CHAIN_START": "empty", "T_PREFLIGHT_EXIT": "1"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "discovery_status=produced_work" in result.stdout, result.stdout + result.stderr
+    assert recorded.count("provider_model_preflight") == 1, recorded
+    assert not [line for line in recorded if line.startswith("process_one_task")], recorded
+    assert _PREFLIGHT_FAILED in result.stderr, result.stderr
+    assert "chain idle and discovery produced work, processing" not in result.stderr
+    assert "stop_reason=model-preflight failed before the task discovery produced" in result.stdout, result.stdout
+    assert "error:   wake.model_preflight_failed" in result.stderr, result.stderr
+    inbox = (_project(root) / "operator-inbox.md").read_text(encoding="utf-8")
+    assert inbox.count("### INBOX-") == 1 and "Source:** wake" in inbox, inbox
+    assert len(_bundles(root)) == 1, "discovery's own writes stand; only the dispatch is held"
+    assert not _lock_file(root).exists(), "the end-of-chain release must drop the chain lock"
+
+
+@pytest.mark.parametrize(
+    ("chain_start", "preflight_before_dispatch"),
+    [("empty", True), ("dispatchable", False)],
+    ids=["skipped-at-chain-start", "ran-at-chain-start"],
+)
+def test_passing_preflight_runs_once_per_chain_before_the_post_discovery_dispatch(
+    two_project_root, tmp_path, chain_start, preflight_before_dispatch
+):
+    root = two_project_root
+    _add_bug(root)
+
+    result, recorded = _run(root, tmp_path, "( _t_firing )\n", extra_env={"T_CHAIN_START": chain_start})
+
+    assert result.returncode == 0, result.stderr
+    assert "discovery_status=produced_work" in result.stdout, result.stdout + result.stderr
+    assert recorded.count("provider_model_preflight") == 1, f"one preflight per chain; record: {recorded}"
+    dispatch = recorded.index("process_one_task HELD")
+    preflight = recorded.index("provider_model_preflight")
+    if preflight_before_dispatch:
+        assert recorded.index("_disc_write_bundle HELD") < preflight < dispatch, recorded
+    else:
+        assert preflight < recorded.index("_disc_write_bundle HELD"), recorded
+    assert "model-preflight FAILED" not in result.stderr

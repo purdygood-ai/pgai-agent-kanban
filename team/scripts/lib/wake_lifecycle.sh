@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # team/scripts/lib/wake_lifecycle.sh
 #
-# Wake task-completion-lifecycle stage: the post-exit WORKING handler, the
-# CODER/WRITER completion gate, and the finalize=report intake-closure
-# machinery (per-task closure plus the per-wake sweep that heals stranded
-# items). Extracted from team/scripts/lib/wake_common.sh's former inline
-# body so wake_common.sh's own remaining code stays a thinner shell over
-# sourced lib stages. Behavior-preserving: no stdout/stderr line, exit code,
-# state-transition semantics, or on-disk file content changes as a result of
-# this file existing — it is one stage split out of a larger driver so
-# each stays a focused, independently testable unit.
+# Wake task-completion-lifecycle stage: the post-exit WORKING handler, the CODER/WRITER completion
+# gate, and the finalize=report intake-closure machinery (per-task closure plus the per-wake sweep
+# that heals stranded items). Extracted from team/scripts/lib/wake_common.sh's former inline body so
+# wake_common.sh's own remaining code stays a thinner shell over sourced lib stages.
+# Behavior-preserving: no stdout/stderr line, exit code, state-transition semantics, or on-disk file
+# content changes as a result of this file existing — it is one stage split out of a larger driver
+# so each stays a focused, independently testable unit.
 #
 # Public entry point
 # -------------------
@@ -20,9 +18,10 @@
 #       the feature branch is merged into its target, the worktree is
 #       clean, and the feature branch's own commits carry no empty
 #       non-merge commit, BEFORE the DONE transition is accepted anywhere
-#       else in wake reconciliation. Called by both wake provider scripts
-#       (claude.sh, codex.sh) immediately after final_state is read from the
-#       task's status.md. Censused refusal site (AGENT-RESOLVABLE class;
+#       else in wake reconciliation. Called by wd_finalize_task
+#       (wake_driver_finalize.sh) immediately after final_state is read from
+#       the task's status.md, and by the reconcile sweep for a DONE task its
+#       wake never finalized (wake_reconcile_sweeps.sh). Censused refusal site (AGENT-RESOLVABLE class;
 #       docs/blocking-site-census.md rows 6-7, plus the
 #       completion-gate-empty-commit-01 inventory entry for check 3) —
 #       classification, dual-channel emissions (pgai_format_error_contract),
@@ -60,24 +59,29 @@
 #                          counter shared with reconcile_stale_active).
 #     error_contract.sh  — pgai_format_error_contract.
 #     workflow.sh        — wf_load_plugin, WF_MANIFEST_FINALIZE.
-#     pp_run_ops.sh      — pp_run_ops (intake closure, the signature clip).
+#     pp_run_ops.sh      — pp_run_ops (intake census and closure, the
+#                          signature clip).
 #     provider_signatures.sh — provider_signature_is / _pattern, the transient
 #                          detection (loaded by overwatch_load_module_runner).
 #     block_record.sh    — each BLOCKED write also records ## Block Record
 #                          (transient_api_error, gate_merge_not_found,
 #                          gate_merge_evidence_not_found, gate_dirty_worktree,
 #                          gate_empty_commit); a refused write only logs.
-#   md_field.sh          — read_md_field, every ## section read here (task
-#                          README ## Inputs, sibling status.md ## State,
-#                          requirement ## Status and ## Workflow Type);
-#                          loaded by wake_task_state.sh's task-id gate, and
-#                          self-sourced below when the caller has not.
+#   md_field.sh          — read_md_field, every ## section read here (task README ## Inputs,
+#                          requirement ## Status and ## Workflow Type; the census reads its own);
+#                          loaded by wake_task_state.sh's task-id gate, and self-sourced below, from
+#                          this file's directory (path_builtins.sh), when the caller has not.
 #
 # python3 must be on PATH (the section reader and the lints run as Python).
 # Sourced by wake_common.sh immediately after wake_task_state.sh.
 
+[[ "${BASH_SOURCE[0]}" == */* ]] && _WAKE_LIFECYCLE_LIB_DIR="${BASH_SOURCE[0]%/*}" || _WAKE_LIFECYCLE_LIB_DIR="."
+source "${_WAKE_LIFECYCLE_LIB_DIR}/path_builtins.sh"
+path_dirname_into _WAKE_LIFECYCLE_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=md_field.sh
-declare -F read_md_field >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/md_field.sh"
+declare -F read_md_field >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/md_field.sh"
+# shellcheck source=wake_agent_block_scan.sh
+declare -F agent_block_provider_lines >/dev/null || source "${_WAKE_LIFECYCLE_LIB_DIR}/wake_agent_block_scan.sh"
 
 # ---------------------------------------------------------------------------
 # handle_working_after_exit <task_id> <task_status> <log_file> <agent_exit> [agent-block]
@@ -85,9 +89,8 @@ declare -F read_md_field >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/md
 # Provider-neutral WORKING-after-exit handler.  Called by both claude.sh and
 # codex.sh when a task is still in WORKING state after the agent process exits.
 # With a fifth argument "agent-block" it checks a task its agent left BLOCKED
-# with reason_code agent_unclassified (wake_agent_block_scan.sh): a tail whose
-# provider error lines (that file's header names them) class transient takes
-# step 2 below and also rewrites the Block Record; without one it
+# with reason_code agent_unclassified (wake_agent_block_scan.sh): a transient
+# tail takes step 2 below and also rewrites the Block Record; without one it
 # changes nothing, prints nothing and returns 1 (step 3 never runs).
 #
 # This is the ONE controller that classifies and records transient
@@ -100,7 +103,11 @@ declare -F read_md_field >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/md
 #   1. Class the tail of <log_file> against the provider-error signature table
 #      (config/provider-error-signatures.txt, via provider_signatures.sh). Only
 #      a transient class retries; billing (insufficient_quota and the like) and
-#      refusal signatures never do.
+#      refusal signatures never do. The tail is transient only when it classes
+#      transient as a whole AND the provider's own error lines in it
+#      (agent_block_provider_lines, wake_agent_block_scan.sh) class transient
+#      alone: the agent's closing text is in the same log, and its prose
+#      ("429 passed", a file named rate_limit.sh) is never a provider error.
 #   2. If a transient signature is found, read the previous retry_count from the
 #      durable ## Transient Retry record (never from ## Blocked Reason prose —
 #      that section is promotion-erased and human-narrative-only), increment
@@ -147,14 +154,16 @@ handle_working_after_exit() {
   # signature table through provider_signatures.sh (its header, and the
   # table's, say what each class means). Only a tail whose class is transient
   # takes the retry path below: a billing or refusal signature outranks a 5xx
-  # beside it. A table that cannot be read is logged, and the tail is treated
-  # as carrying no transient signature.
+  # beside it. The provider's own error lines must then class transient by
+  # themselves, so the agent's text in the log never does. A table that
+  # cannot be read is logged, and the tail is treated as carrying no
+  # transient signature.
   if [[ -f "$log_file" ]]; then
     local _tail_lines _class_rc=0
     _tail_lines="$(tail -50 "$log_file" 2>/dev/null || true)"
     overwatch_load_module_runner || true  # the signature reader; pp_run_ops: clip counts characters, cut -c bytes
     provider_signature_is transient "$_tail_lines" || _class_rc=$?
-    if [[ "$_origin" == "agent-block" && "$_class_rc" -eq 0 ]]; then  # the provider's own lines only (wake_agent_block_scan.sh)
+    if [[ "$_class_rc" -eq 0 ]]; then  # the provider's own lines only (wake_agent_block_scan.sh)
       _tail_lines="$(agent_block_provider_lines "$_tail_lines")"
       provider_signature_is transient "$_tail_lines" || _class_rc=$?
     fi
@@ -212,6 +221,8 @@ handle_working_after_exit() {
       set_block "$task_status" "Needs Human" "yes"
     fi
     block_record_write "$task_status" transient_api_error "$(block_record_owner_role "$task_status" "${role:-}" "${SUBAGENT:-}")" "$(block_record_evidence --task-dir "$(dirname "$task_status")" --diag-log "$log_file")" || log "task ${task_id}: WARNING: Block Record not written"
+    # Commits the interrupted session made are kept for the retry (wake_task_budget.sh).
+    ! declare -F wd_record_branch_resume_if_committed >/dev/null || wd_record_branch_resume_if_committed "$task_id" "$task_status"
   elif [[ "$_origin" == "agent-block" ]]; then
     return 1  # no transient tail: the agent's own block stands as written
   else
@@ -235,11 +246,13 @@ handle_working_after_exit() {
 # coder_writer_completion_gate <task_id> <task_status> <subagent>
 #                               <feature_branch> <source_branch> <worktree_path>
 #
-# Mechanical completion gate for CODER/WRITER DONE-claims. Called by both
-# claude.sh and codex.sh immediately after final_state is read from the
-# task's status.md, BEFORE the DONE transition is accepted anywhere else in
+# Mechanical completion gate for CODER/WRITER DONE-claims. Called by
+# wd_finalize_task (wake_driver_finalize.sh) immediately after final_state is
+# read from the task's status.md, and by _sweep_gate_unfinalized_done
+# (wake_reconcile_sweeps.sh) for a DONE task its wake never finalized,
+# BEFORE the DONE transition is accepted anywhere else in
 # wake reconciliation (mark_backlog, the on-BLOCK overwatch trigger, the
-# training-corpus copy, worktree teardown). Verifies the completion contract
+# task-notes copy, worktree teardown). Verifies the completion contract
 # mechanically instead of trusting the agent's own done-claim:
 #
 #   1. Merge check — the task's feature branch must be merged into its
@@ -491,43 +504,15 @@ _intake_requirement_path() {
 # ---------------------------------------------------------------------------
 # _intake_sibling_census <tasks_root> <req_path>
 #
-# Counts the task folders under <tasks_root> (queues/ excluded; each needs a
-# README.md and a status.md) whose README ## Inputs body contains
-# <req_path>, and prints "ok:<count>" when every one's ## State is DONE or
-# WONT-DO, else "skip:<count> sibling(s), <n> non-terminal: <id>:<STATE>,
-# ...". Folders are visited in byte order of their names. A status.md that
-# cannot be read, or has no ## State or an empty one, counts as UNKNOWN; a
-# README that cannot be read, or has no ## Inputs, is not a sibling. A
-# README is read only when it names <req_path> somewhere (a plain
-# substring check), so the reader runs for siblings, not every folder.
-# Returns 0.
+# The completion census over the task folders under <tasks_root> whose
+# README ## Inputs cite <req_path>, compared after both paths are resolved
+# the same way (pgai_agent_kanban.lib.intake_census, which states the rules):
+# prints "ok:<count>" when every citing task is DONE or WONT-DO ("ok:0":
+# none cites it), else "skip:<count> sibling(s), <n> non-terminal:
+# <id>:<STATE>, ...". Returns the module's exit status.
 # ---------------------------------------------------------------------------
 _intake_sibling_census() {
-  local tasks_root="$1" req_path="$2"
-  local total=0 task_dir inputs state
-  local -a open=()
-  while IFS= read -r task_dir; do
-    [[ -d "$task_dir" && "${task_dir##*/}" != "queues" ]] || continue
-    [[ -f "${task_dir}/README.md" && -f "${task_dir}/status.md" ]] || continue
-    grep -qF -- "$req_path" "${task_dir}/README.md" 2>/dev/null || continue
-    inputs="$(read_md_field --end-at-subheading "${task_dir}/README.md" Inputs 2>/dev/null)" || continue
-    [[ "$inputs" == *"$req_path"* ]] || continue
-    total=$((total + 1))
-    state="$(read_md_field "${task_dir}/status.md" State 2>/dev/null)" || state=""
-    read -r state _ <<< "$state"
-    state="${state^^}"
-    case "${state:-UNKNOWN}" in
-      DONE|WONT-DO) ;;
-      *) open+=("${task_dir##*/}:${state:-UNKNOWN}") ;;
-    esac
-  done < <(printf '%s\n' "$tasks_root"/* | LC_ALL=C sort)
-  if [[ ${#open[@]} -eq 0 ]]; then
-    printf 'ok:%s\n' "$total"
-    return 0
-  fi
-  local summary
-  summary="$(printf '%s, ' "${open[@]}")"
-  printf 'skip:%s sibling(s), %s non-terminal: %s\n' "$total" "${#open[@]}" "${summary%, }"
+  pp_run_ops pgai_agent_kanban.lib.intake_census sibling-census "$1" "$2"
 }
 
 # _intake_close_item <log_prefix> <project_root> <key>: close_item, logged.
@@ -566,7 +551,9 @@ _intake_close_item() {
 #      absolute-path entry in <task_readme>'s ## Inputs section is used
 #      (requirements file prepended by create_task_folder).
 #   3. Completion census: scan ALL task folders under <tasks_root> whose
-#      README ## Inputs cite the same requirements path.  Terminal states are
+#      README ## Inputs cite the same requirements path (compared resolved,
+#      so a symlinked root's spelling matches).  No citing task at all is not
+#      "all terminal": the item stays running.  Terminal states are
 #      exactly {DONE, WONT-DO}; all others (WORKING, BACKLOG, WAITING,
 #      BLOCKED) are non-terminal.  If every sibling is terminal, proceed to
 #      closure.  Otherwise log the census result (counts, non-terminal siblings
@@ -642,6 +629,10 @@ close_intake_on_finalize_report() {
   fi
 
   # Parse census result: "ok:N" means all siblings are terminal; "skip:..." means not.
+  if [[ "$_census_result" == "ok:0" ]]; then
+    log "${_log_pfx} no task cites ${_req_path} — item stays running; skipping intake closure"
+    return 0
+  fi
   if [[ -z "$_census_result" || "$_census_result" == skip:* ]]; then
     local _census_detail="${_census_result#skip:}"
     log "${_log_pfx} census incomplete — skipping intake closure (${_census_detail:-tasks_root not found or unreadable})"
@@ -687,22 +678,21 @@ close_intake_on_finalize_report() {
 #   TASKS_ROOT — tasks/ directory for this project
 #
 # Resolution: workflow type and finalize capability are resolved PER ITEM from
-# each requirements doc's "## Workflow Type" field (not from project.cfg).
-# A project whose cfg lacks workflow_type, or a project hosting items of mixed
-# workflow types, is handled correctly: each item is evaluated independently.
-# project.cfg is at most a hint; it is never the gate.
+# each requirements doc's "## Workflow Type" field, never gated on project.cfg,
+# so a cfg without workflow_type or a project of mixed types is handled per item.
 #
-# Plugin cache: wf_load_plugin is called at most once per distinct workflow
-# type per wake — an associative array keyed by type memoises the finalize
-# value within this function's scope so repeated items of the same type do
-# not repeat the plugin load.
+# Plugin cache: wf_load_plugin runs at most once per distinct workflow type per
+# wake; an associative array keyed by type memoises the finalize value.
 #
-# Narration: every item-level outcome is logged at the standard log level so
-# there is always at least one sweep-census line per wake when running items
-# exist.  Silent early returns are eliminated.
+# Narration: every item-level outcome is logged at the standard log level, so
+# a wake with running items logs at least one sweep-census line.
 #
-# Guard (one glob): if the requirements directory is absent or empty the
-# function logs a skip line and returns after one directory iteration.
+# Prefilter (one program): one grep over requirements/*.md lists, in glob
+# order, each file with a line that could carry a running ## Status value --
+# the word after nothing but non-alphanumerics (the reader strips whitespace,
+# Unicode included), or on a "##" line (an inline value); any case, and a
+# two-byte letter allowed where bash lowercases U+0130 to "i". It may
+# over-select, never miss: Python (read_md_field) starts only for those files.
 #
 # For each running intake item where finalize=report the existing
 # close_intake_on_finalize_report census logic runs: all sibling tasks must
@@ -726,10 +716,10 @@ sweep_running_intake_census() {
   # failure is cached and not retried for subsequent items of the same type.
   declare -A _swc_finalize_cache
 
-  # Iterate over requirements files (one glob); check each for running status.
-  local _swc_found_running=false
-  local _swc_req_file
-  for _swc_req_file in "$_swc_req_dir"/*.md; do
+  local _swc_found_running=false _swc_req_file _swc_candidates=()
+  mapfile -d '' -t _swc_candidates < <(LC_ALL=C grep -alsZiE -e '^[^[:alnum:]]*runn.{1,2}ng' \
+    -e '##.*runn.{1,2}ng' -- "$_swc_req_dir"/*.md)
+  for _swc_req_file in "${_swc_candidates[@]}"; do
     [[ -f "$_swc_req_file" ]] || continue
 
     # Read ## Status from the requirements doc.

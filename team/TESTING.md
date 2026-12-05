@@ -2,7 +2,7 @@
 
 ## Why this file exists
 
-The v1.0.0 moat is autonomous reliability — the system must run unattended without an operator catching its mistakes. Tests are the only thing standing between an autonomous chain and a regression that ships. Six recurring failure modes shipped because tests passed against a *convenient* condition rather than the *real* breaking condition. This document names those six failure modes, fixes the convention for each, and points at the reusable helper that makes the correct-fidelity test the easy one to write. The conventions close the class. Test authoring policy itself lives in `docs/test-authoring-guidelines.md` — the anti-patterns that sit alongside these failure modes (pattern-scan, environment-coupling, order-dependence, production-coupling, side-effect leakage), and the contracts binding a test that reaches outside its own process (guarded external binaries, explicit subprocess cwd, subprocess output surfaced on failure, entry-point acceptance coverage, framework temp paths, order independence). Read the rules there; do not duplicate them here.
+The kanban's central promise is autonomous reliability — the system must run unattended without an operator catching its mistakes. Tests are the only thing standing between an autonomous chain and a regression that ships. Six recurring failure modes let a regression through because a test passes against a *convenient* condition rather than the *real* breaking condition. This document names those six failure modes, fixes the convention for each, and points at the reusable helper that makes the correct-fidelity test the easy one to write. The conventions close the class. Test authoring policy itself lives in `docs/test-authoring-guidelines.md` — the anti-patterns that sit alongside these failure modes (pattern-scan, environment-coupling, order-dependence, production-coupling, side-effect leakage), and the contracts binding a test that reaches outside its own process (guarded external binaries, explicit subprocess cwd, subprocess output surfaced on failure, entry-point acceptance coverage, framework temp paths, order independence). Read the rules there; do not duplicate them here.
 
 ## The six failure modes
 
@@ -151,7 +151,7 @@ Every interface-layer test written now is a test the next adapter — a web laye
 | `monkeypatch` + `_block_live_kanban_writes` autouse fixture in `team/tests/conftest.py` | `team/tests/conftest.py` | 5 (env-var resolution); enforces in-harness sandbox for all six modes |
 | Temp-root discipline: `PGAI_AGENT_KANBAN_ROOT_PATH="$(mktemp -d)"` | operator practice (see role files) | 6 (live-install pollution) |
 | `require_binary(name, label=...)` / `require_docker_daemon(label=...)` / `BinaryGuard.teardown()` | `team/tests/fixtures/binary_guard.py` | host portability: an external binary or container daemon the host lacks |
-| `build_scrubbed_env(home_dir=..., extra_path_dirs=..., lang=..., extra_env=...)` | `team/tests/fixtures/scrubbed_subprocess_env.py` | environment-coupled fixtures (test-authoring-guidelines anti-pattern 2): any test that launches a subprocess and needs its environment decided by the tree, not by the invoking shell. Reach for it whenever the test asserts against what the subprocess produced — most of all when the assertion is a comparison against a committed golden, which is the pairing `lint_test_anti_patterns.py` flags as `AP7`. It builds `PATH`/`HOME`/`LANG` from an explicit set and layers case-specific values on top; it never merges `os.environ` |
+| `build_scrubbed_env(home_dir=..., extra_path_dirs=..., lang=..., extra_env=...)` | `team/tests/fixtures/scrubbed_subprocess_env.py` | environment-coupled fixtures (test-authoring-guidelines anti-pattern 2): any test that launches a subprocess and needs its environment decided by the tree, not by the invoking shell. Reach for it whenever the test asserts against what the subprocess produced — most of all when the assertion is a comparison against a committed golden, which is the pairing `lint_test_anti_patterns.py` flags as `AP7`. It builds `PATH`/`HOME`/`LANG` from an explicit set and layers case-specific values on top; it never merges `os.environ`, carrying only the test run's own scratch root `PGAI_TEST_TEMP_PARENT` when that is set |
 | `build_synthetic_kanban_root` / `scrubbed_wake_env` / `run_wake_entrypoint` / `make_foreign_cwd` | `team/tests/integration/wake_entrypoint_acceptance_harness.py` | 1, 5 and 6 at the acceptance layer: the real entry point, foreign cwd, rebuilt environment. `scrubbed_wake_env` is the wake-specific layer built on top of `build_scrubbed_env` above. |
 
 The rule each of those helpers exists to satisfy is in `docs/test-authoring-guidelines.md`, not here.
@@ -181,6 +181,48 @@ Exit 0 means the run matched the golden; exit 1 means it diverged and the printe
 It invokes no model. The harness performs the CODER and TESTER legs itself — writing the `hello.py` / `test_hello.py` content the intake doc already fixes, and running the intake's acceptance commands directly — rather than dispatching through a role prompt, because a live model on a suite path would be slow and non-deterministic. That bounds the claim. A green run says the engine still turns the crank the same way; it does not say a role file still tells its agent everything that agent needed. **A rewritten role file that quietly drops a procedure is not caught here.**
 
 **It is not `engine-behavior-baseline.sh`.** That harness is kept, not superseded, and answers a narrower question: did three operator-facing *render* surfaces — the dashboard queue render, wake-log line shapes, the CM ship-summary text — change byte-for-byte, captured from synthetic single-step fixtures. `helloworld-flow-check.sh` exercises none of those three surfaces, and `engine-behavior-baseline.sh` runs no end-to-end flow. Both scripts' headers state this resolution. If a successor ever captures the render surfaces too, retire `engine-behavior-baseline.sh` at that point rather than letting the overlap re-open.
+
+## Which check answers "does the kanban still install and run in every setup"
+
+`team/scripts/harness/setup-matrix-check.sh`.
+
+**What it covers.** Every other check runs in one setup: one install, no space in any path, a terminal, the shell and cron seeing the same `PATH`, a current `python3`. The setup matrix installs the kanban from the checkout into twelve throwaway setups ("cells") — `plain`, `space-in-root`, `two-installs`, `root-option`, `foreign-cwd`, `no-terminal`, `cron-path`, `old-python`, `commented-settings`, `project-variants`, `container-commands`, `upgrade-from-public` — and runs the same probe list of real commands in each: create a project, intake, one PM wake up to the provider call, the read verbs, cleanup, halt and unhalt, the dashboard. Each cell adds its own assertions. Provider tools, container engines and `crontab` are stubs inside the cell, so it calls no model, makes no network call, starts no container, and writes nothing outside its scratch folder. The kanban's own deep-verify hook runs it on every run.
+
+**How to run it.** From a checkout's root, never from inside the live kanban root:
+
+```bash
+bash team/scripts/harness/setup-matrix-check.sh                              # every cell
+bash team/scripts/harness/setup-matrix-check.sh --cell space-in-root --keep  # one cell, scratch folder kept
+```
+
+It prints `PASS`, `FAIL` (with the first failing probe and the cell's log) or `SKIPPED` per cell, then a summary. A full run installs the kanban at least once per cell, so start it through `run-detached.sh`. Flags, output and exit codes: `docs/operator-commands.md`, "setup-matrix-check".
+
+**How to add a cell.** Define one function per cell in a cell-group file, `team/scripts/harness/lib/setup-matrix-cells-<group>.sh`: it adjusts the cell before its install (the variables `lib/setup-matrix-cell.sh` says "A cell may change"), runs `setup_matrix_probe_install` and `setup_matrix_probe_list`, then adds its own assertions. Register it with `setup_matrix_register_cell <name> <function> "<setup>"`. The plain cell's file, `setup-matrix-cells-plain.sh`, is the pattern. A new group file goes into `SETUP_MATRIX_CELL_LIBS` in the harness, and every new cell is listed under "Cells" in its `--help`. `team/tests/integration/test_setup_matrix_check.py` is the harness's own test.
+
+## The slow tier and the integration level
+
+**The `slow` marker.** `@pytest.mark.slow`, registered in `team/pyproject.toml`, marks a test too costly for every release candidate's gated run. Both gated runners deselect it by default (`-m "not quarantine and not slow"`, `--files` runs included). Each file that holds slow tests keeps representative cases in the default run and says beside them which cases stay and what they cover (`tests/integration/test_rc_lifecycle.py`, `tests/integration/test_wake_driver_codegraph_dispatch.py`).
+
+**The integration runner's two flags.**
+
+```bash
+bash team/scripts/run-integration-tests.sh --full     # certification run, slow tier included (-m "not quarantine")
+bash team/scripts/run-integration-tests.sh --count    # collection only: prints how many tests the selection holds
+```
+
+`--files <path> --full` runs a named file's slow tests too, and `--count --full` counts the whole suite. `--full --quarantined` is a usage error. A `--full` result and a default result never reuse each other's green-ledger record.
+
+**The three levels.** `[testing] integration_tests` in a project's `project.cfg` decides what `run-gated-suites.sh` runs:
+
+| Level | What runs |
+|---|---|
+| `off` | Unit tests only, with the whole worker budget; the integration suite is not run. |
+| `standard` | The default: both suites, integration without the slow tier. |
+| `full` | Both suites, integration with `--full` — the level for the verification before a public release. |
+
+`--integration off|standard|full` on the command line outranks `PGAI_INTEGRATION_TESTS`, which outranks the project's key. A value outside the three reads `standard` with one warning. No level changes an exit code.
+
+**The level record.** Each `run-gated-suites.sh` run writes `<level> <not-run count>` to `integration.level` in its output directory (and, when `PGAI_TASKS_DIR` and `PGAI_TASK_ID` name an existing task folder, to its `artifacts/integration-level.txt`), and prints `Integration tests: level ...` before its `Gated suites: ...` line. `cm/release.sh` copies it into the per-RC JSON as `integration_tests` and prints `Verification: integration tests at level <level>, <N> not run.` in its closing summary. It is a record, never a gate; `docs/cm-release-reference.md`, "The integration test level in full", has the details.
 
 ## Verification
 

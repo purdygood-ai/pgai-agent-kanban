@@ -36,9 +36,11 @@
 # scratch tree -- see team/scripts/lib/container_tier.sh.
 #
 # Options:
-#   --image NAME    Base image for the gitless and tmuxless hosts, from
-#                   team/config/container-images.txt. Repeatable; --image all
-#                   selects every declared image. Default: kanban.cfg
+#   --image NAME    Base image for the gitless and tmuxless hosts: a flavor
+#                   team/config/container-images.txt declares, or any other
+#                   docker/<flavor>/Dockerfile named explicitly. Repeatable;
+#                   --image all selects every declared image only. Default:
+#                   kanban.cfg
 #                   [release] container_images. With neither, and a
 #                   container host requested, the available images are
 #                   listed and nothing is built (exit 0). The dev host needs
@@ -77,7 +79,7 @@
 #        resource was missing) -- or an internal setup step (temp root,
 #        dev-tree resolution, argument parsing) could not proceed.
 #   3  = refused: an image name team/config/container-images.txt does not
-#        declare (nothing built).
+#        declare and no docker/<flavor>/Dockerfile provides (nothing built).
 #
 # Cleanup:
 # Every image and scratch tree this script creates is removed before it
@@ -87,7 +89,7 @@
 # printed report so a reader does not have to take the claim on faith.
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 
 # --- Bootstrap: self-locate → source shell-env → fail loud ---
 # shellcheck source=lib/env_bootstrap.sh
@@ -117,6 +119,8 @@ source "${_RTM_SCRIPT_DIR}/lib/temp.sh"
 source "${_RTM_SCRIPT_DIR}/lib/docker_engine.sh"
 # shellcheck source=lib/script_common.sh
 source "${_RTM_SCRIPT_DIR}/lib/script_common.sh"
+# shellcheck source=lib/gated_runner_lint.sh
+source "${_RTM_SCRIPT_DIR}/lib/gated_runner_lint.sh"
 
 # Self-locate fallback for dev tree.
 _RTM_SELF_ROOT="$(cd "${_RTM_SCRIPT_DIR}/../.." && pwd)"
@@ -126,8 +130,21 @@ if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RTM_SELF_ROOT}" ]]; then
     export PGAI_DEV_TREE_PATH="${_RTM_SELF_ROOT}"
 fi
 unset _RTM_SELF_ROOT
-require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
-REPO_ROOT="${PGAI_DEV_TREE_PATH}"
+# A help invocation (--help/-h) is decided here, ahead of the dev-tree
+# check: it only prints usage, so it needs no dev tree and sets no
+# REPO_ROOT. The parse loop's --help|-h arm prints the usage and exits 0.
+# --image, --host and --engine take values, so a help-shaped argument can
+# be consumed as one instead; the check skipped here then runs right after
+# the parse loop.
+_RTM_HELP_ONLY=false
+if gated_runner_argv_requests_help "$@"; then
+    _RTM_HELP_ONLY=true
+fi
+REPO_ROOT=""
+if [[ "$_RTM_HELP_ONLY" != "true" ]]; then
+    require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+    REPO_ROOT="${PGAI_DEV_TREE_PATH}"
+fi
 
 # --- Now enable strict mode ---
 set -uo pipefail
@@ -217,6 +234,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# --- A help-shaped argument the loop above did not answer (consumed as an
+# --image, --host or --engine value) was not a help invocation: run the
+# dev-tree check skipped at start-up, before the gate ---
+if [[ "$_RTM_HELP_ONLY" == "true" ]]; then
+    require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+    REPO_ROOT="${PGAI_DEV_TREE_PATH}"
+fi
+unset _RTM_HELP_ONLY
+
 if [[ "${#HOSTS[@]}" -eq 0 ]]; then
     HOSTS=(dev gitless tmuxless)
 fi
@@ -242,6 +268,7 @@ for _h in "${HOSTS[@]}"; do
 done
 unset _h
 if [[ "$_RTM_NEEDS_IMAGE" == "true" ]]; then
+    CONTAINER_TIER_DOCKER_DIR="${REPO_ROOT}/docker"
     container_tier_select_images "${BASH_SOURCE[0]}" ${_RTM_ORIG_ARGS[@]+"${_RTM_ORIG_ARGS[@]}"}
     docker_use_session_begin "run-three-host-matrix.sh" "$(IFS=,; echo "${CONTAINER_TIER_IMAGES[*]}")"
 fi

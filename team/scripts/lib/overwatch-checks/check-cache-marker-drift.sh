@@ -35,8 +35,8 @@
 #   KANBAN_ROOT      — absolute path to the kanban root
 #   OVERWATCH_PROJECT — project name (e.g. "pgai-agent-kanban")
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
 #
 # Usage:

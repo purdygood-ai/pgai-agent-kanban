@@ -23,15 +23,16 @@
 # -------------------
 #   wake_bootstrap_init
 #       Runs the full bootstrap sequence exactly once, in the exact order
-#       the trap below preserves: lib sourcing (project_paths, projects,
+#       the trap below preserves: lib sourcing (path_builtins, project_paths, projects,
 #       task_ids, discovery, workflow, config_loader, dev_tree, pp_run_ops,
 #       overwatch_protocol, error_contract) -> env_bootstrap.sh ->
 #       shell-env -> Python >=3.12 guard -> AI_AUTH_MODE pre-read ->
-#       secrets -> operator INI overrides -> load_config ->
+#       secrets (its mode checked first) -> operator INI overrides -> load_config ->
 #       container-tier authorization scrub -> coverage switch scrub
 #       (PGAI_TESTING_COVERAGE) -> strict mode (`set -euo pipefail`) enabled for the remainder of the wake process
 #       -> script_common.sh + EXIT/SIGTERM/SIGINT/SIGHUP traps -> tunables ->
 #       paths -> log directory/lock directory creation -> log() defined ->
+#       secrets-mode warning logged (when the file is open to group/others) ->
 #       CLI background-wait ceiling derived (BASH_MAX_TIMEOUT_MS, from
 #       MAX_TASK_SECONDS + KILL_GRACE_SECONDS; skipped when an operator
 #       override is already set, or when MAX_TASK_SECONDS=0).
@@ -61,8 +62,9 @@
 #   discovery.sh, workflow.sh, config_loader.sh, dev_tree.sh, pp_run_ops.sh,
 #   overwatch_protocol.sh, error_contract.sh, env_bootstrap.sh,
 #   script_common.sh (all resolved relative to SCRIPT_DIR, exactly as
-#   before). read_ini (sourced transitively via project_paths.sh ->
-#   ini_parser.sh) must be available before the AI_AUTH_MODE pre-read below.
+#   before). ini_parser.sh's load scope and read_ini_into (sourced
+#   transitively via project_paths.sh) must be available before the
+#   AI_AUTH_MODE pre-read below.
 #
 # Sourced by team/scripts/lib/wake_common.sh immediately after the caller's
 # contract variables are set. Must be sourced before wake_task_state.sh and
@@ -81,10 +83,17 @@ set +euo pipefail
 # Only the canonical name PGAI_AGENT_KANBAN_ROOT_PATH is honored.
 # name is honored.
 
+# --- Path, clock and case helpers (path_dirname_into, clock_*_into, ...) ---
+# Sourced first, before the first path or time computation below.
+# shellcheck source=scripts/lib/path_builtins.sh
+source "${SCRIPT_DIR}/../lib/path_builtins.sh"
+
 # --- Resolve script and repo team directories (for autonomous scan helpers) ---
 # SCRIPT_DIR is set by the caller (the wake script itself).
-# REPO_TEAM_DIR: the team/ directory in the repository checkout, one level up.
-REPO_TEAM_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# REPO_TEAM_DIR: the team/ directory in the repository checkout, one level up
+# (what `cd "${SCRIPT_DIR}/.." && pwd` prints: the helper resolves the
+# directory holding the path it is given).
+path_abs_dir_into REPO_TEAM_DIR "${SCRIPT_DIR}/../."
 
 # KANBAN_ROOT is required by lib/project_paths.sh pp_* helpers.
 export KANBAN_ROOT="$TEAM_ROOT"
@@ -183,19 +192,21 @@ fi
 #   walk to land at scripts/lib/ (not a recognized scripts-layer dir), produce
 #   a wrong candidate, and fail loud — breaking cron's protected entry point.
 #
-#   By pre-exporting from TEAM_ROOT (already resolved by the caller via
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}), we trigger
-#   env_bootstrap.sh's idempotency guard: it absolutizes the pre-set value and
-#   returns 0 immediately without walking BASH_SOURCE or sourcing shell-env.
-#   The result: env_bootstrap.sh handles absolutization for all its callers in
-#   a single consistent path; wake gets the same treatment without a separate
-#   implementation.
+#   By pre-exporting from TEAM_ROOT (already resolved by lib/wake_entry.sh:
+#   the exported root, else the install's own shell-env) and naming it in
+#   _PGAI_ENV_BOOTSTRAP_ROOT, we take env_bootstrap.sh's already-settled
+#   path: it absolutizes the pre-set value and returns 0 without walking
+#   BASH_SOURCE or sourcing shell-env and claude-env, which this function
+#   sources itself just below. The result: env_bootstrap.sh handles
+#   absolutization for all its callers in a single consistent path; wake
+#   gets the same treatment without a separate implementation.
 #
 #   Operator-env-wins is preserved: if PGAI_AGENT_KANBAN_ROOT_PATH was already
 #   set by the operator (cron, explicit export), the ${:-} below is a no-op and
 #   env_bootstrap.sh absolutizes the operator's value; TEAM_ROOT carries the
-#   default and never overwrites the operator's choice.
+#   same value and never overwrites the operator's choice.
 export PGAI_AGENT_KANBAN_ROOT_PATH="${PGAI_AGENT_KANBAN_ROOT_PATH:-$TEAM_ROOT}"
+_PGAI_ENV_BOOTSTRAP_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 # shellcheck source=scripts/lib/env_bootstrap.sh
 source "${SCRIPT_DIR}/../lib/env_bootstrap.sh"
 
@@ -208,12 +219,10 @@ source "${SCRIPT_DIR}/../lib/env_bootstrap.sh"
 
 # --- Source optional claude-env for provider-runtime tuning ---
 # env_bootstrap.sh's own claude-env sourcing block (lib/env_bootstrap.sh,
-# "Source claude-env when present") is unreachable from the source call two
-# blocks above: this function always pre-exports PGAI_AGENT_KANBAN_ROOT_PATH
-# from TEAM_ROOT before sourcing env_bootstrap.sh (see the "Why pre-export"
-# comment above), which trips env_bootstrap.sh's own idempotency guard --
-# "already set -> absolutize, export, return 0 immediately" -- the exact
-# early-return branch that sits BEFORE the claude-env block in that file.
+# "Source claude-env when present") is skipped by the source call two
+# blocks above: this function names the root in _PGAI_ENV_BOOTSTRAP_ROOT
+# before sourcing env_bootstrap.sh (see the "Why pre-export" comment above),
+# so env_bootstrap.sh treats the root as settled and sources neither file.
 # claude-env is documented (claude-env_example) to be sourced "on every
 # entry path that resolves PGAI_AGENT_KANBAN_ROOT_PATH -- including a cron
 # or pseudocron firing", so the wake path needs its own direct source here,
@@ -245,45 +254,43 @@ if [[ -f "$TEAM_ROOT/claude-env" ]]; then
 fi
 
 # --- Python >= 3.12 guard (after shell-env so post-venv interpreter is checked) ---
-# The version is read from `python3 --version` ("Python X.Y.Z", a suffix such
-# as "rc1" or "+" after Z ignored); no python3 on PATH, or output with no
-# X.Y.Z in it, reads as 0.0.0.
-_py_ver="0.0.0"
-_py_maj=0
-_py_min=0
-if [[ "$(python3 --version 2>&1)" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-    _py_maj="${BASH_REMATCH[1]}"
-    _py_min="${BASH_REMATCH[2]}"
-    _py_ver="${_py_maj}.${_py_min}.${BASH_REMATCH[3]}"
-fi
-if [[ "$_py_maj" -lt 3 ]] || [[ "$_py_maj" -eq 3 && "$_py_min" -lt 12 ]]; then
-    echo "FATAL: pgai-agent-kanban requires Python 3.12+. Found: ${_py_ver}." >&2
+# pgai_python_version_check (python_version_guard.sh) prints the FATAL line.
+# shellcheck source=scripts/lib/python_version_guard.sh
+source "${SCRIPT_DIR}/../lib/python_version_guard.sh"
+if ! pgai_python_version_check; then
     # BLOCK-WORTHY: the wake substrate requires Python 3.12+ throughout --
     # continuing on an older interpreter risks silent, hard-to-diagnose
     # failures deeper in the chain rather than one clear stop here.
     # CENSUS-ANCHOR: wake-bootstrap-python-version-01
     exit 1
 fi
-unset _py_ver _py_maj _py_min
 
-# --- Read ai_auth_mode from kanban.cfg BEFORE sourcing secrets ---
-# This is the ONE legitimate pre-loader bootstrap read_ini call in this file.
-# AI_AUTH_MODE must be set before secrets is sourced so the secrets file can
-# branch on its value (e.g. to skip or set ANTHROPIC_API_KEY).
-# load_config (called below, after secrets) will re-export AI_AUTH_MODE with
-# the same value; the ${AI_AUTH_MODE:-...} precedence rule means this earlier
-# assignment wins and load_config's export is a no-op.
-# read_ini is available here because project_paths.sh sources ini_parser.sh.
-# Default: oauth — backward-compatible; existing installs using `claude login`
-# continue to work without modification.
-export AI_AUTH_MODE="${AI_AUTH_MODE:-$(read_ini "${TEAM_ROOT}/kanban.cfg" providers ai_auth_mode oauth)}"
-
-# --- Source optional secrets (OAuth tokens, API keys) ---
-# secrets is a dedicated file for credentials, gitignored. Sourced after
+# --- AI_AUTH_MODE pre-read, then the optional secrets file ---
+# wake_secrets_source (lib/wake_secrets.sh, the one implementation; the
+# provider-status probes load the same environment through it) reads
+# kanban.cfg [providers] ai_auth_mode BEFORE the secrets file is sourced,
+# so the secrets file can branch on its value (e.g. to skip or set
+# ANTHROPIC_API_KEY). This is the ONE legitimate pre-loader bootstrap
+# kanban.cfg read here. load_config (called below, after secrets) will
+# re-export AI_AUTH_MODE with the same value; the environment wins (a set,
+# non-empty AI_AUTH_MODE is kept and the file is not read), so this earlier
+# assignment wins and load_config's export is a no-op. Default: oauth --
+# existing installs using `claude login` keep working unchanged.
+#
+# secrets is a dedicated file for credentials, gitignored, sourced after
 # shell-env so credentials are available to any tool launched downstream.
-# Optional — wake scripts work without it if credentials are provided
-# through some other mechanism (e.g. ~/.claude/credentials from claude login).
-[[ -f "$TEAM_ROOT/secrets" ]] && source "$TEAM_ROOT/secrets"
+# Optional -- wake scripts work without it if credentials are provided
+# through some other mechanism (e.g. ~/.claude/credentials from claude
+# login). Its mode is checked first: when group or others have any
+# permission bit, the warning naming the file and the chmod that corrects
+# it is logged once log() exists (below) -- once per batch, since this
+# bootstrap runs once per batch process. The wake still runs. Only the
+# mode is read; the file's contents are never printed.
+# shellcheck source=scripts/lib/wake_secrets.sh
+source "${SCRIPT_DIR}/../lib/wake_secrets.sh"
+wake_secrets_source "$TEAM_ROOT"
+_wake_secrets_mode_warning="${WAKE_SECRETS_MODE_WARNING}"
+unset WAKE_SECRETS_MODE_WARNING
 
 # --- Operator user config (optional, rarely used), then [chain] pm_mode ---
 # config_startup_prelude is config_loader.sh's (sourced above).
@@ -345,20 +352,30 @@ _REASONING_TRACE_DEPRECATION_WARNED=false
 # like any other. Whichever signal lands, cleanup_on_exit first stops the
 # provider's process group (CLEANUP_ON_EXIT_PROCESS_GROUP, set by
 # wake_driver_invoke.sh while a provider runs) and only then runs the
-# pre-hook that releases this wake's locks (lock_provenance.sh).
+# pre-hook that releases this wake's locks (lock_provenance.sh). Each
+# signal trap names its signal, so a stopped wake exits 143, 130 or 129
+# (128 plus the signal number) rather than the 0 of its last command.
 # shellcheck source=scripts/lib/script_common.sh
 source "${SCRIPT_DIR}/../lib/script_common.sh"
 # shellcheck source=scripts/lib/exit_trap.sh
 source "${SCRIPT_DIR}/../lib/exit_trap.sh"
 exit_trap_add cleanup_on_exit
-trap cleanup_on_exit SIGTERM SIGINT SIGHUP
+trap 'cleanup_on_exit TERM' SIGTERM
+trap 'cleanup_on_exit INT' SIGINT
+trap 'cleanup_on_exit HUP' SIGHUP
 
 # --- Tunables ---
 MAX_TASKS_PER_WAKE="${MAX_TASKS_PER_WAKE:-5}"
 MAX_RUNTIME_SECONDS="${MAX_RUNTIME_SECONDS:-$(config_wake_max_runtime_seconds_default)}"
 PAUSE_BETWEEN_TASKS="${PAUSE_BETWEEN_TASKS:-5}"
 STOP_ON_BLOCKED="${STOP_ON_BLOCKED:-false}"
-STOP_FILE="${STOP_FILE:-${PGAI_AGENT_KANBAN_TEMP_DIR}/wakeup/stop}"
+# The stop file defaults to <kanban root>/STOP; load_config has already
+# exported STOP_FILE and the source that gave it (STOP_FILE_SOURCE), and a
+# blank value takes the default here (the root exported above, absolute).
+if [[ -z "${STOP_FILE:-}" ]]; then
+    STOP_FILE="${PGAI_AGENT_KANBAN_ROOT_PATH}/STOP"
+    STOP_FILE_SOURCE="default"
+fi
 MAX_TASK_SECONDS="${MAX_TASK_SECONDS:-$(config_wake_max_task_seconds_default)}"
 MAX_PROJECT_SECONDS="${MAX_PROJECT_SECONDS:-${MAX_RUNTIME_SECONDS}}"
 KILL_GRACE_SECONDS="${KILL_GRACE_SECONDS:-30}"
@@ -366,7 +383,11 @@ KILL_GRACE_SECONDS="${KILL_GRACE_SECONDS:-30}"
 # CLI options override environment / config-file tunables
 [[ -n "${_CLI_MAX_TASKS:-}" ]] && MAX_TASKS_PER_WAKE="$_CLI_MAX_TASKS"
 
-mkdir -p "$(dirname "$STOP_FILE")"
+# The folder a configured stop file goes in exists, so the operator can
+# create the file there; the file itself is only ever the operator's.
+path_dirname_into _wake_stop_dir "$STOP_FILE"
+mkdir -p "$_wake_stop_dir"
+unset _wake_stop_dir
 
 # --- Paths (initial values; overridden per-project by run_project_chain) ---
 # Resolution: honor PGAI_PROJECT_NAME if already set in the environment;
@@ -402,32 +423,55 @@ unset PGAI_WAKE_BATCH_PROJECT
 # here rather than under the task folder, wd_invoke_task records which
 # batch log (and which byte span of it) each dispatch wrote in the task's
 # own logs/dispatch.jsonl — see dispatch_record_* in overwatch_protocol.sh.
+# The file name's stamp and WAKE_START_EPOCH (below) come from one clock
+# read, so they name the same second.
 LOG_DIR="${KANBAN_ROOT}/logs/agents"
 _wake_log_project=""
 [[ "$WAKE_BATCH_PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] && _wake_log_project="-${WAKE_BATCH_PROJECT}"
-LOG_FILE="${LOG_DIR}/${AGENT}-batch-$(date +%Y%m%d-%H%M%S)${_wake_log_project}.log"
-unset _wake_log_project
+clock_epoch_into _wake_start_now
+clock_compact_stamp_into _wake_log_stamp "$_wake_start_now"
+LOG_FILE="${LOG_DIR}/${AGENT}-batch-${_wake_log_stamp}${_wake_log_project}.log"
+unset _wake_log_project _wake_log_stamp
 
 # --- Lock paths ---
 LOCK_DIR="${TEAM_ROOT}/locks"
 
 mkdir -p "$LOG_DIR" "$LOCK_DIR"
 
-WAKE_START_EPOCH=$(date +%s)
+WAKE_START_EPOCH="$_wake_start_now"
+unset _wake_start_now
 
 # log() is the narration channel every sourced stage (discovery included)
 # calls into. It must never write to real stdout: any function whose
 # result a caller captures via `$(...)` — discovery_step_bugs collecting a
 # list of bundled item paths is the sharpest example — would otherwise get
 # a narration line spliced into its data, indistinguishable from a real
-# path until something downstream tries to read it. `tee`'s own stdout
-# copy is therefore redirected to stderr (`>&2`): the line still reaches
+# path until something downstream tries to read it. The line is therefore
+# written to stderr (`>&2`) and appended to the log file: it still reaches
 # the log file AND the operator's terminal/cron log (cron redirects both
 # streams to the same file), it just never reaches fd 1, so it can never
-# contaminate a command substitution.
+# contaminate a command substitution. A failed write (a removed log
+# directory, a full disk) is never fatal: the line still reaches stderr,
+# the shell names the failed append there, and the caller goes on.
 log() {
-  echo "[$(date -Iseconds)] wake(${AGENT}): $*" | tee -a "$LOG_FILE" >&2
+  local _log_line _log_stamp
+  clock_iso_seconds_into _log_stamp
+  _log_line="[${_log_stamp}] wake(${AGENT}): $*"
+  printf '%s\n' "$_log_line" >&2 || true
+  printf '%s\n' "$_log_line" >> "$LOG_FILE" || true
 }
+
+# The secrets-mode warning computed before the file was sourced (above).
+if [[ -n "$_wake_secrets_mode_warning" ]]; then
+  log "$_wake_secrets_mode_warning"
+fi
+unset _wake_secrets_mode_warning
+
+# The operator user config config_startup_prelude sourced (above), named so a
+# setting it overrides is traceable from the batch log.
+if [[ -n "${CONFIG_STARTUP_USER_CFG_SOURCED:-}" ]]; then
+  log "settings: sourced the user config ${CONFIG_STARTUP_USER_CFG_SOURCED}; its assignments run before kanban.cfg is read and win over it (PGAI_KANBAN_PM_MODE over [chain] pm_mode, for one)"
+fi
 
 # --- CLI background-wait ceiling (derived from the per-task budget) ---
 # The installed Claude CLI enforces its own background-wait ceiling via
@@ -497,7 +541,9 @@ _resolve_debug_gate() {
         # to the parent shell, so the caller is responsible for setting the guard
         # after the first $(...) call returns (see call site in process_one_task).
         if [[ "${_VERBOSE_MODE_DEPRECATION_WARNED}" != "true" ]]; then
-            local _warn_msg="[$(date -Iseconds)] wake(${AGENT:-wake}): WARNING: PGAI_VERBOSE_MODE env var is deprecated; move per-project debug control to project.cfg [debug] verbose_mode"
+            local _warn_stamp _warn_msg
+            clock_iso_seconds_into _warn_stamp
+            _warn_msg="[${_warn_stamp}] wake(${AGENT:-wake}): WARNING: PGAI_VERBOSE_MODE env var is deprecated; move per-project debug control to project.cfg [debug] verbose_mode"
             # Write to stderr only — never via log()/tee — so stdout stays clean.
             # Also append to LOG_FILE directly so the warning still lands in the log.
             echo "${_warn_msg}" >&2
@@ -520,7 +566,7 @@ _resolve_debug_gate() {
     # grep -q stopping at its first match cannot SIGPIPE a still-writing stage.
     # The sentinel keeps trailing empty entries that $(...) would strip.
     local va_lines
-    va_lines="$(printf '%s\n' "$va" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; printf x)"
+    va_lines="$(printf '%s\n' "${va//,/$'\n'}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; printf x)"
     va_lines="${va_lines%$'\n'x}"
     if grep -qx "$agent" <<< "$va_lines"; then
         echo "true"
@@ -554,7 +600,9 @@ _resolve_training_gate() {
         # back to the parent shell, so the caller is responsible for setting the
         # guard after the first $(...) call returns (see call site in process_one_task).
         if [[ "${_REASONING_TRACE_DEPRECATION_WARNED}" != "true" ]]; then
-            local _warn_msg="[$(date -Iseconds)] wake(${AGENT:-wake}): WARNING: PGAI_REASONING_TRACE env var is deprecated; move per-project training control to project.cfg [training] reasoning_trace and training_agents"
+            local _warn_stamp _warn_msg
+            clock_iso_seconds_into _warn_stamp
+            _warn_msg="[${_warn_stamp}] wake(${AGENT:-wake}): WARNING: PGAI_REASONING_TRACE env var is deprecated; move per-project training control to project.cfg [training] reasoning_trace and training_agents"
             # Write to stderr only — never via log()/tee — so stdout stays clean.
             # Also append to LOG_FILE directly so the warning still lands in the log.
             echo "${_warn_msg}" >&2
@@ -580,7 +628,7 @@ _resolve_training_gate() {
     # grep -q stopping at its first match cannot SIGPIPE a still-writing stage.
     # The sentinel keeps trailing empty entries that $(...) would strip.
     local ta_lines
-    ta_lines="$(printf '%s\n' "$ta" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; printf x)"
+    ta_lines="$(printf '%s\n' "${ta//,/$'\n'}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; printf x)"
     ta_lines="${ta_lines%$'\n'x}"
     if grep -qx "$agent" <<< "$ta_lines"; then
         echo "true"

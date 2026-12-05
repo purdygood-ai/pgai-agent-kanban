@@ -6,10 +6,9 @@ End-to-end tests for cm-release.sh under the per-project ship posture
 cm-release.sh against a synthetic git repository and kanban root under
 tmp_path.
 
-"Under always" below means both ship_posture = always in project.cfg and
-the default: the key absent from project.cfg and kanban.cfg, which on these
-push_to_remote = false lanes resolves to always. Each always outcome is
-checked for both.
+"Under always" below means ship_posture = always in project.cfg. The key
+has no built-in value, so a lane with it absent runs under matrix
+(test_cm_release_decide_only.py covers that lane end to end).
 
 Coverage:
   - Trigger 2 (the shape of a real report: SHIP-WITH-SERIOUS-CONCERNS,
@@ -30,7 +29,10 @@ Coverage:
     matrix; under always it files exactly one bug naming the pattern
     through the ship-policy bug filer, records that bug in the Auto-Ship
     Event, writes no HALT file and ships FUNCTIONAL, with the trigger-8
-    auto-ship line as its whole Known Issues section.
+    auto-ship line as its whole Known Issues section. WRITER-authored notes
+    that already read FUNCTIONAL keep that Status as written and still ship
+    the same auto-ship line, plus the Bugs Skipped table for a skipped bug,
+    as notes that started with the placeholder.
   - The mechanical triggers reachable on a local-only lane (4 pre-squash
     hook, 5 squash conflict, 9 notes status heading, 10 strict pollution
     guard, 11 fidelity gate) write the same project HALT file with the same
@@ -88,9 +90,8 @@ _KEY_T8 = "cm-release.trigger-8.last-3-rcs-non-functional"
 _TESTER_TASK = "TESTER-20260601-001-verify-release"
 
 
-# The project.cfg values that resolve to always on a local-only lane: set
-# explicitly, and the key left out (the default).
-_ALWAYS_POSTURES = {"always": "always", "key_absent": None}
+# The project.cfg values that resolve to always.
+_ALWAYS_POSTURES = {"always": "always"}
 
 
 def _auto_ship_line(trigger: int, error_key: str) -> str:
@@ -109,7 +110,8 @@ class Lane:
         self.version = version
         self.repo = tmp_path / "dev_repo"
         _init_git_repo_with_remote(self.repo, tmp_path / "bare_remote.git")
-        self.root = _build_kanban_root(tmp_path, _PROJECT, self.repo, push_to_remote="false")
+        # The posture under test is the project.cfg value alone; None leaves the key out of both files.
+        self.root = _build_kanban_root(tmp_path, _PROJECT, self.repo, push_to_remote="false", ship_posture=None)
         self.proj = self.root / "projects" / _PROJECT
         (self.proj / "bugs").mkdir(parents=True, exist_ok=True)
         if posture is not None:
@@ -382,6 +384,45 @@ def test_trigger_eight_files_one_pattern_bug_and_ships_under_always(tmp_path, po
     assert _section(notes, "Known Issues") == _auto_ship_line(8, _KEY_T8), notes
 
 
+_SKIPPED_FINDING = """### Finding 1: Dashboard legend misaligned
+
+**Category:** bug
+**Fix Effort:** small
+**Systemic Risk:** low
+**Filed As:** BUG-0081
+"""
+
+_LEGEND_SYMPTOM = "The dashboard legend is misaligned on narrow terminals."
+
+
+@pytest.mark.parametrize("posture_id", sorted(_ALWAYS_POSTURES))
+def test_trigger_eight_notes_already_reading_the_decision_still_get_the_ship_records(tmp_path, posture_id):
+    lane = _trigger_8_lane(tmp_path, _ALWAYS_POSTURES[posture_id])
+    lane.bug("BUG-0081", "legend-misaligned", _LEGEND_SYMPTOM)
+    lane.tester_task(findings=_SKIPPED_FINDING)
+    _git_local(lane.repo, "checkout", lane.rc_branch)
+    (lane.repo / "release-notes" / f"{lane.version}.md").write_text(
+        f"# Release Notes: {_PROJECT} {lane.version}\n\n## Status\nFUNCTIONAL\n\n"
+        "## Features\n- RC work\n\n## Known Issues\nNone.\n",
+        encoding="utf-8",
+    )
+    _git_local(lane.repo, "add", f"release-notes/{lane.version}.md")
+    _git_local(lane.repo, "commit", "-m", "docs: release notes stamped by hand")
+    _git_local(lane.repo, "checkout", "main")
+
+    result = lane.release()
+
+    assert result.returncode == 0, _diag(result)
+    assert lane.halt_key() is None, _diag(result)
+    assert _git_tag_exists(lane.repo, lane.version), _diag(result)
+    assert "## Status already reads the ship decision's FUNCTIONAL; left as written" in result.stdout, _diag(result)
+    notes = lane.notes_on_main()
+    assert _section(notes, "Status") == "FUNCTIONAL", notes
+    assert _section(notes, "Known Issues") == _auto_ship_line(8, _KEY_T8), notes
+    assert _LEGEND_SYMPTOM.rstrip(".") in _section(notes, "Bugs Skipped"), notes
+    assert notes.count(_auto_ship_line(8, _KEY_T8)) == 1, notes
+
+
 # ---------------------------------------------------------------------------
 # Every other HALT halts identically under always
 # ---------------------------------------------------------------------------
@@ -402,6 +443,10 @@ def _working_tester(lane: Lane) -> dict | None:
 
 
 def _failing_pre_squash_hook(lane: Lane) -> dict | None:
+    # An in-repo hook runs only when the project opts in; without the key the
+    # release logs it as not allowed and ships instead of halting.
+    cfg = lane.proj / "project.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "\n[hooks]\nallow_in_repo_hooks = true\n", encoding="utf-8")
     lane.open_rc()
     lane.rc_work()
     _commit_in_repo_hook(

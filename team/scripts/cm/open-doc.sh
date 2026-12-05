@@ -17,7 +17,7 @@
 #   2. PGAI_TARGET_VERSION env var — set by materializer / CM agent at runtime
 #
 # Behavior:
-#   1. Resolve KANBAN_ROOT from env (PGAI_AGENT_KANBAN_ROOT_PATH or ~/pgai_agent_kanban)
+#   1. Resolve KANBAN_ROOT from PGAI_AGENT_KANBAN_ROOT_PATH (else this install's shell-env)
 #   2. Validate project name
 #   3. Resolve the document version from PGAI_TARGET_VERSION / $2 (semver)
 #   4. Compute the task-local scratch directory under PGAI_AGENT_KANBAN_TEMP_DIR:
@@ -50,7 +50,7 @@
 #     projects/<name>/artifacts/ — not written by this script (publish is in finalize)
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH   — kanban root (defaults to ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH   — kanban root (when unset, read from this install's shell-env)
 #   KANBAN_ROOT                   — alias (if PGAI_AGENT_KANBAN_ROOT_PATH not set)
 #   PGAI_TARGET_VERSION           — semver version for this document run (e.g. v0.0.1)
 #   PGAI_AGENT_KANBAN_TEMP_DIR    — temp dir root override (resolved via temp.sh resolver)
@@ -93,7 +93,7 @@ Example:
   PGAI_TARGET_VERSION=v0.0.1 scripts/cm/open-doc.sh kids-story-creek
 
 Configuration:
-  PGAI_AGENT_KANBAN_ROOT_PATH  kanban root (default: ~/pgai_agent_kanban)
+  PGAI_AGENT_KANBAN_ROOT_PATH  kanban root (when unset, read from this install's shell-env)
   PGAI_TARGET_VERSION          semver version (when not passed as \$2)
   PGAI_AGENT_KANBAN_TEMP_DIR   temp dir root override
 HELPTEXT
@@ -122,7 +122,7 @@ if [[ -z "$PROJECT_NAME" ]]; then
 fi
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve kanban root ---
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
@@ -146,6 +146,8 @@ source "${_OPEN_DOC_SCRIPT_DIR}/../lib/temp.sh"
 # shellcheck source=../lib/projects_cfg.sh
 source "${_OPEN_DOC_SCRIPT_DIR}/../lib/projects_cfg.sh"
 unset _OPEN_DOC_SCRIPT_DIR
+# This script's own path, named by the refusal remedies below.
+_CM_OPEN_DOC_SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 
 # --- Enable strict mode ---
 set -euo pipefail
@@ -164,6 +166,12 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/common.sh"
 if [[ ! "$PROJECT_NAME" =~ $PROJECTS_CFG_NAME_RE ]]; then
   echo "ERROR: invalid project name: '$PROJECT_NAME'" >&2
   echo "Project names must match ${PROJECTS_CFG_NAME_RE} (lowercase letters, digits, hyphens only)" >&2
+  pgai_emit_error_contract "cm-open-doc.project-name-invalid" \
+    "'$PROJECT_NAME' is not a project name (lowercase letters, digits and hyphens), so no document version was opened and nothing was changed. Re-run with the project's registered name; kids-story-creek and v0.0.1 in the remedy are examples." \
+    "'$_CM_OPEN_DOC_SELF' kids-story-creek v0.0.1"
+  # BLOCK-WORTHY: an argument-validation refusal -- the name builds the
+  # scratch and release-state paths; nothing has been read or written.
+  # CENSUS-ANCHOR: open-doc-project-name-invalid-01
   exit 1
 fi
 
@@ -174,6 +182,13 @@ TARGET_VERSION="${VERSION_ARG:-${PGAI_TARGET_VERSION:-}}"
 if [[ -z "$TARGET_VERSION" ]]; then
   echo "ERROR: document version not found." >&2
   echo "Set PGAI_TARGET_VERSION (e.g. export PGAI_TARGET_VERSION=v0.0.1) or pass as \$2." >&2
+  pgai_emit_error_contract "cm-open-doc.version-missing" \
+    "open-doc.sh was given no document version (no second argument and no PGAI_TARGET_VERSION), so no version of project '$PROJECT_NAME' was opened and nothing was changed. Re-run with the version to open; v0.0.1 in the remedy is an example." \
+    "'$_CM_OPEN_DOC_SELF' '$PROJECT_NAME' v0.0.1" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: with no version there is no scratch directory to create
+  # and no Active RC to record; nothing has been written.
+  # CENSUS-ANCHOR: open-doc-version-missing-01
   exit 1
 fi
 
@@ -185,6 +200,13 @@ SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
 if [[ ! "$TARGET_VERSION" =~ $SEMVER_RE ]]; then
   echo "ERROR: invalid semver version: '$TARGET_VERSION'" >&2
   echo "Expected format: vX.Y.Z (e.g. v0.0.1, v1.2.3)" >&2
+  pgai_emit_error_contract "cm-open-doc.version-invalid" \
+    "'$TARGET_VERSION' is not a version of the form vX.Y.Z, so no version of project '$PROJECT_NAME' was opened and nothing was changed. Re-run with the version you meant; v0.0.1 in the remedy is an example." \
+    "'$_CM_OPEN_DOC_SELF' '$PROJECT_NAME' v0.0.1" \
+    "$PROJECT_NAME"
+  # BLOCK-WORTHY: an argument-validation refusal -- a malformed version
+  # cannot name the scratch directory or the Active RC.
+  # CENSUS-ANCHOR: open-doc-version-invalid-01
   exit 1
 fi
 
@@ -253,7 +275,7 @@ if [[ -d "${DOC_WORK_DIR}/input" && -d "${DOC_WORK_DIR}/working" && -d "${DOC_WO
   RC_STATE_JSON="${RC_STATE_DIR}/${TARGET_VERSION}.json"
   OPENED_AT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   mkdir -p "$RC_STATE_DIR"
-  python3 "$KANBAN_ROOT/pgai_agent_kanban/cm/write_rc_state.py" open \
+  pp_run_ops pgai_agent_kanban.cm.write_rc_state open \
       "$TARGET_VERSION" "$OPENED_AT_UTC" > "$RC_STATE_JSON" || \
     echo "[cm-open-doc] WARNING: could not write per-RC release-state JSON at $RC_STATE_JSON" >&2
 
@@ -287,7 +309,7 @@ RC_STATE_DIR="${KANBAN_ROOT}/projects/${PROJECT_NAME}/release-state"
 RC_STATE_JSON="${RC_STATE_DIR}/${TARGET_VERSION}.json"
 OPENED_AT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p "$RC_STATE_DIR"
-python3 "$KANBAN_ROOT/pgai_agent_kanban/cm/write_rc_state.py" open \
+pp_run_ops pgai_agent_kanban.cm.write_rc_state open \
     "$TARGET_VERSION" "$OPENED_AT_UTC" > "$RC_STATE_JSON" || \
   echo "[cm-open-doc] WARNING: could not write per-RC release-state JSON at $RC_STATE_JSON" >&2
 echo "  Per-RC release-state JSON written: $RC_STATE_JSON"

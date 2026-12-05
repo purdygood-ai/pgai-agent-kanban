@@ -30,6 +30,11 @@ the two CLI paths the wake's status readers and writers call:
       record section, the default for an absent/empty/``none`` record or
       field, a missing file read as empty, an unreadable file exit 1, and
       --raw / a missing --section refused.
+  (I) summary_with_wake_note, append_wake_note and ``render --wake-note``:
+      a requeue's note goes below the agent's Summary as a ``[wake]`` line,
+      each further requeue adds one more, an empty or ``none`` body becomes
+      the note alone, and past the size limit the oldest wake notes are
+      dropped first while the agent's text and the newest note stay.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -43,13 +48,16 @@ import pytest
 
 from pgai_agent_kanban.task_status import (
     EXIT_SECTION_ABSENT,
+    SUMMARY_NOTE_LIMIT,
     TaskStatusError,
     append_to_section,
+    append_wake_note,
     collapse_blank_lines,
     main,
     record_field,
     replace_sections,
     set_or_append_section,
+    summary_with_wake_note,
     upsert_section,
 )
 
@@ -494,3 +502,93 @@ def test_read_field_refuses_bad_combinations(
     path = _file(tmp_path, _RECORD_TEXT)
     assert main(["read", str(path), *argv_tail]) == 1
     assert message in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# (I) wake notes on ## Summary
+# ---------------------------------------------------------------------------
+
+_AGENT_SUMMARY = "Agent: CODER. Steps 1-3 done; resume at step 4 (the merge)."
+
+
+def test_a_wake_note_goes_below_the_agents_summary() -> None:
+    body = summary_with_wake_note(_AGENT_SUMMARY, "Reset to BACKLOG by wake reconciliation: x (cycle 1/3).")
+    assert body == f"{_AGENT_SUMMARY}\n\n[wake] Reset to BACKLOG by wake reconciliation: x (cycle 1/3)."
+
+
+def test_three_requeues_keep_the_agents_summary_and_three_notes() -> None:
+    body = _AGENT_SUMMARY
+    for cycle in (1, 2, 3):
+        body = summary_with_wake_note(body, f"Reset to BACKLOG (cycle {cycle}/5).")
+
+    assert body.split("\n\n") == [
+        _AGENT_SUMMARY,
+        "[wake] Reset to BACKLOG (cycle 1/5).",
+        "[wake] Reset to BACKLOG (cycle 2/5).",
+        "[wake] Reset to BACKLOG (cycle 3/5).",
+    ]
+
+
+@pytest.mark.parametrize("body", ["", "  \n", "none", "None\n"], ids=["empty", "blank", "none", "none-capital"])
+def test_a_wake_note_replaces_an_empty_or_none_summary(body: str) -> None:
+    assert summary_with_wake_note(body, "Promoted.") == "[wake] Promoted."
+
+
+def test_a_multi_line_note_is_written_as_one_line() -> None:
+    assert summary_with_wake_note("x", "first\n  second\tthird") == "x\n\n[wake] first second third"
+
+
+def test_past_the_limit_the_oldest_wake_notes_leave_first() -> None:
+    agent = "Agent text.\n\nSecond agent paragraph, kept as written."
+    body = agent
+    for cycle in range(1, 6):
+        body = summary_with_wake_note(body, f"note {cycle} " + "x" * 30, limit=len(agent) + 120)
+
+    assert body.startswith(agent + "\n\n"), body
+    assert len(body) <= len(agent) + 120
+    notes = body[len(agent) :].split()
+    assert "4" in notes and "5" in notes and "1" not in notes and "2" not in notes
+
+
+def test_the_agents_text_stays_even_past_the_limit() -> None:
+    agent = "A" * 300
+    body = summary_with_wake_note(f"{agent}\n\n[wake] old note", "new note", limit=100)
+    assert body == f"{agent}\n\n[wake] new note"
+
+
+def test_the_default_limit_is_a_fixed_size() -> None:
+    body = "Agent text."
+    for cycle in range(200):
+        body = summary_with_wake_note(body, f"requeue {cycle} " + "y" * 60)
+    assert body.startswith("Agent text.\n\n[wake] requeue ")
+    assert len(body) <= SUMMARY_NOTE_LIMIT
+    assert body.endswith("requeue 199 " + "y" * 60)
+
+
+def test_append_wake_note_keeps_every_other_section(tmp_path: Path) -> None:
+    out = append_wake_note(_TEXT, "Reset.")
+    assert out == _TEXT.replace("## Summary\nold summary\n", "## Summary\nold summary\n\n[wake] Reset.\n")
+
+
+def test_append_wake_note_refuses_a_file_without_a_summary() -> None:
+    with pytest.raises(TaskStatusError):
+        append_wake_note("## State\nX\n", "Reset.")
+
+
+def test_render_wake_note_applies_after_the_section_rewrites(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _file(tmp_path)
+    assert main(["render", str(path), "--section=State", "--body=BACKLOG", "--wake-note=Reset."]) == 0
+    assert capsys.readouterr().out == append_wake_note(replace_sections(_TEXT, {"State": "BACKLOG"}), "Reset.")
+    assert path.read_text(encoding="utf-8") == _TEXT
+
+
+def test_render_wake_note_without_a_summary_fails_unless_skip_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _file(tmp_path, "## State\nWORKING\n")
+    assert main(["render", str(path), "--wake-note=Reset."]) == 1
+    assert capsys.readouterr().err == "Could not update ## Summary block\n"
+    assert main(["render", str(path), "--wake-note=Reset.", "--skip-missing"]) == 0
+    assert capsys.readouterr().out == "## State\nWORKING\n"

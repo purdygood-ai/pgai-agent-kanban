@@ -212,6 +212,64 @@ def test_http_status_for_nonzero_is_500() -> None:
         assert http_status_for(code) == 500, f"Expected 500 for exit code {code}"
 
 
+def _status_cases() -> list:
+    from pgai_agent_kanban.cm.unwind import UnwindRcError
+    from pgai_agent_kanban.ops.errors import (
+        ContractError,
+        IoError,
+        NotFound,
+        OpsError,
+        Refused,
+    )
+
+    return [
+        # A refusal carrying its own key is never 500 unless it names a fault.
+        (
+            "typed-cm-refusal",
+            {"error_key": "unwind_rc.refused", "error": UnwindRcError("unwind_rc.refused", "x")},
+            409,
+        ),
+        ("typed-cm-unreadable", {"error": UnwindRcError("unwind_rc.state_unreadable", "x")}, 500),
+        ("carried-block-key", {"error_key": "archive.restore_not_archived"}, 409),
+        ("carried-lock-busy", {"error_key": "archive.repo_lock_busy"}, 409),
+        ("carried-wrong-target", {"error_key": "wontdo.not_a_task", "error": OpsError("block")}, 422),
+        ("carried-unknown-agent", {"error_key": "wake_now.unknown_agent"}, 409),
+        ("contract-error", {"error": ContractError("x.something_else", "m", "r")}, 409),
+        (
+            "no-clobber",
+            {"error_key": "intake.refused", "error": OpsError("x: target already exists (no clobber): p")},
+            409,
+        ),
+        ("refused-over-a-malformed-value", {"error_key": "defer.until_malformed", "error": Refused("m")}, 422),
+        # An approval gate that is not DONE is a state that does not allow the ship, whatever carried it.
+        ("approval-gate-not-done", {"error_key": "cm-release.approval-gate-not-done"}, 409),
+        (
+            "approval-gate-not-done-over-a-plain-error",
+            {"error_key": "cm-release.approval-gate-not-done", "error": OpsError("plain")},
+            409,
+        ),
+        (
+            "approval-gate-not-done-over-not-found",
+            {"error_key": "cm-release.approval-gate-not-done", "error": NotFound("m")},
+            409,
+        ),
+        # Faults stay 500.
+        ("io-error", {"error_key": "close.refused", "error": IoError("disk")}, 500),
+        ("io-error-with-key", {"error_key": "x.not_found", "error": IoError("disk")}, 500),
+        ("failed-step", {"error_key": "cancel_rc.git_failed"}, 500),
+        ("failed-run", {"error_key": "archive.run_failed"}, 500),
+        ("unloadable", {"error_key": "verify_rc_state.project_config_unloadable"}, 500),
+        ("generic-fallback-plain-error", {"error_key": "close.refused", "error": OpsError("plain")}, 500),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"), [case[1:] for case in _status_cases()], ids=[case[0] for case in _status_cases()]
+)
+def test_a_keyed_refusal_that_is_not_an_io_failure_is_never_500(kwargs: dict, status: int) -> None:
+    assert http_status_for(1, **kwargs) == status
+
+
 # ---------------------------------------------------------------------------
 # Integration: shell_out passes flags to the script argv
 # ---------------------------------------------------------------------------

@@ -22,7 +22,13 @@ Test suites:
   4. **Live-install shape tests** (``TestIcdLiveInstallShape``):
      Assert that the API app reports the real contract version when the package
      is imported from a layout with no ``docs/`` directory and no ``team/``
-     prefix — the topology used by every live install.
+     prefix — the topology used by every live install, where ``scripts/lib/``
+     sits beside the package.
+
+No test here writes a checked-in file: direct ``generate_icd`` calls pass
+``package_version_file=None``, the wrapper runs from a scratch copy of the
+repository, and an autouse fixture fails any test that writes either
+checked-in ICD_VERSION copy.
 
 All temp files are written under the framework temp root
 (PGAI_AGENT_KANBAN_TEMP_DIR), never directly to /tmp.
@@ -35,6 +41,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -55,6 +62,63 @@ _ICD_ARTIFACT = _DEV_TREE_ROOT / "docs" / "api" / "icd.json"
 # Package-data copy — lives alongside app.py in the api/ package directory.
 _PACKAGE_API_DIR = _THIS_FILE.parent.parent  # team/pgai_agent_kanban/api/
 _PACKAGE_DATA_VERSION_FILE = _PACKAGE_API_DIR / "ICD_VERSION"
+_SCRIPTS_LIB_DIR = _TEAM_DIR / "scripts" / "lib"
+_WRAPPER = _TEAM_DIR / "scripts" / "generate-icd.sh"
+_IGNORE_CACHES = shutil.ignore_patterns("__pycache__", "*.pyc")
+
+
+def _copy_package_and_scripts_lib(root: pathlib.Path) -> None:
+    """Copy the package and ``scripts/lib/`` side by side under *root*.
+
+    That is the layout both a dev tree's ``team/`` and a live install have: the
+    package reads ``scripts/lib/cm/internal_id_scrub.py`` from its parent at
+    import time.
+    """
+    shutil.copytree(_PACKAGE_API_DIR.parent, root / "pgai_agent_kanban", ignore=_IGNORE_CACHES)
+    shutil.copytree(_SCRIPTS_LIB_DIR, root / "scripts" / "lib", ignore=_IGNORE_CACHES)
+
+
+def _file_state(path: pathlib.Path) -> tuple[bytes, int] | None:
+    """*path*'s bytes and modification time, or ``None`` when it is absent."""
+    try:
+        return path.read_bytes(), path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _checked_in_version_files_are_never_written():
+    """Fail any test in this module that writes a checked-in ICD_VERSION copy.
+
+    A write, even of identical bytes, moves the modification time; a test that
+    syncs the package copy from the docs copy would hide a drift between them
+    from the parity test.
+    """
+    watched = (_PACKAGE_DATA_VERSION_FILE, _ICD_VERSION_FILE)
+    before = {path: _file_state(path) for path in watched}
+    yield
+    written = [str(path) for path in watched if _file_state(path) != before[path]]
+    assert not written, (
+        f"this test wrote checked-in file(s) {written}; a generate_icd call here must pass "
+        "package_version_file=None, and the wrapper must run from the scratch_repo copy"
+    )
+
+
+@pytest.fixture(scope="module")
+def scratch_repo(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """A scratch copy of the repository surface generate-icd.sh runs on.
+
+    ``team/scripts/generate-icd.sh``, the package and ``team/scripts/lib/``,
+    and ``docs/api/ICD_VERSION``: the wrapper resolves the repository from its
+    own location, so the package-data copy it syncs is this copy's, never the
+    checked-in one.
+    """
+    root = tmp_path_factory.mktemp("icd-scratch-repo")
+    _copy_package_and_scripts_lib(root / "team")
+    shutil.copy2(_WRAPPER, root / "team" / "scripts" / "generate-icd.sh")
+    (root / "docs" / "api").mkdir(parents=True)
+    shutil.copy2(_ICD_VERSION_FILE, root / "docs" / "api" / "ICD_VERSION")
+    return root
 
 
 def _expected_icd_version() -> str:
@@ -105,8 +169,8 @@ class TestIcdGeneratorDeterminism:
         out1 = tmp_path / "icd_run1.json"
         out2 = tmp_path / "icd_run2.json"
 
-        generate_icd(output_path=out1, icd_version_file=_ICD_VERSION_FILE)
-        generate_icd(output_path=out2, icd_version_file=_ICD_VERSION_FILE)
+        generate_icd(output_path=out1, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
+        generate_icd(output_path=out2, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
 
         bytes1 = out1.read_bytes()
         bytes2 = out2.read_bytes()
@@ -133,7 +197,7 @@ class TestIcdGeneratorDeterminism:
         from pgai_agent_kanban.api.generate_icd import generate_icd
 
         out = tmp_path / "icd_sorted.json"
-        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE)
+        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
 
         raw = out.read_text(encoding="utf-8")
         parsed = json.loads(raw)
@@ -157,7 +221,7 @@ class TestIcdGeneratorDeterminism:
         from pgai_agent_kanban.api.generate_icd import generate_icd
 
         out = tmp_path / "icd_newline.json"
-        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE)
+        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
 
         raw_bytes = out.read_bytes()
         assert raw_bytes.endswith(b"\n"), (
@@ -210,7 +274,7 @@ class TestIcdVersionSource:
         from pgai_agent_kanban.api.generate_icd import generate_icd
 
         out = tmp_path / "icd_version_check.json"
-        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE)
+        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
 
         artifact = json.loads(out.read_text(encoding="utf-8"))
         actual_version = artifact.get("info", {}).get("version")
@@ -238,7 +302,7 @@ class TestIcdVersionSource:
         from pgai_agent_kanban.api.generate_icd import generate_icd
 
         out = tmp_path / "icd_v_match.json"
-        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE)
+        generate_icd(output_path=out, icd_version_file=_ICD_VERSION_FILE, package_version_file=None)
 
         artifact = json.loads(out.read_text(encoding="utf-8"))
         artifact_version = artifact.get("info", {}).get("version")
@@ -359,19 +423,12 @@ class TestIcdWrapperCwdRegression:
     tests never exercised this path (they import the Python module directly),
     which allowed the wrapper defect to ship undetected.
 
-    All output is diverted to the framework temp root; the committed
-    docs/api/icd.json is not modified by these tests.
+    Each runs the wrapper of a scratch copy of the repository (``scratch_repo``)
+    from that copy's root, so the package-data ICD_VERSION it syncs is the
+    copy's; output is diverted to the framework temp root.
     """
 
-    def _wrapper_path(self) -> pathlib.Path:
-        """Return the absolute path to the generate-icd.sh wrapper.
-
-        Returns:
-            Path to team/scripts/generate-icd.sh relative to the dev tree root.
-        """
-        return _TEAM_DIR / "scripts" / "generate-icd.sh"
-
-    def test_wrapper_exits_0_from_repo_root(self, tmp_path: pathlib.Path) -> None:
+    def test_wrapper_exits_0_from_repo_root(self, tmp_path: pathlib.Path, scratch_repo: pathlib.Path) -> None:
         """Invoking generate-icd.sh from the repo root exits 0.
 
         The wrapper sets PYTHONPATH itself before invoking the generator, so
@@ -387,25 +444,27 @@ class TestIcdWrapperCwdRegression:
             tmp_path: pytest-provided temp directory.
         """
         out = tmp_path / "icd_cwd_test.json"
-        wrapper = self._wrapper_path()
+        wrapper = scratch_repo / "team" / "scripts" / "generate-icd.sh"
 
         result = subprocess.run(
             ["bash", str(wrapper), "--output", str(out)],
-            cwd=str(_DEV_TREE_ROOT),
+            cwd=str(scratch_repo),
             capture_output=True,
             text=True,
         )
 
         assert result.returncode == 0, (
             "generate-icd.sh exited non-zero when invoked from the repo root.\n"
-            f"CWD: {_DEV_TREE_ROOT}\n"
+            f"CWD: {scratch_repo}\n"
             f"Wrapper: {wrapper}\n"
             f"stdout: {result.stdout!r}\n"
             f"stderr: {result.stderr!r}\n"
             "Ensure PYTHONPATH includes team/ before the exec python3 -m call."
         )
 
-    def test_wrapper_output_matches_committed_artifact(self, tmp_path: pathlib.Path) -> None:
+    def test_wrapper_output_matches_committed_artifact(
+        self, tmp_path: pathlib.Path, scratch_repo: pathlib.Path
+    ) -> None:
         """Wrapper output from the repo root is byte-identical to the committed artifact.
 
         This verifies that the fix does not alter the generator output — the
@@ -415,11 +474,11 @@ class TestIcdWrapperCwdRegression:
             tmp_path: pytest-provided temp directory.
         """
         out = tmp_path / "icd_cwd_compare.json"
-        wrapper = self._wrapper_path()
+        wrapper = scratch_repo / "team" / "scripts" / "generate-icd.sh"
 
         result = subprocess.run(
             ["bash", str(wrapper), "--output", str(out)],
-            cwd=str(_DEV_TREE_ROOT),
+            cwd=str(scratch_repo),
             capture_output=True,
             text=True,
         )
@@ -438,7 +497,9 @@ class TestIcdWrapperCwdRegression:
             "docs/api/icd.json if the schema changed."
         )
 
-    def test_wrapper_two_runs_byte_identical_from_repo_root(self, tmp_path: pathlib.Path) -> None:
+    def test_wrapper_two_runs_byte_identical_from_repo_root(
+        self, tmp_path: pathlib.Path, scratch_repo: pathlib.Path
+    ) -> None:
         """Two consecutive wrapper invocations from the repo root produce byte-identical output.
 
         Verifies that determinism holds end-to-end through the wrapper, not only
@@ -449,12 +510,12 @@ class TestIcdWrapperCwdRegression:
         """
         out1 = tmp_path / "icd_cwd_run1.json"
         out2 = tmp_path / "icd_cwd_run2.json"
-        wrapper = self._wrapper_path()
+        wrapper = scratch_repo / "team" / "scripts" / "generate-icd.sh"
 
         for out in (out1, out2):
             result = subprocess.run(
                 ["bash", str(wrapper), "--output", str(out)],
-                cwd=str(_DEV_TREE_ROOT),
+                cwd=str(scratch_repo),
                 capture_output=True,
                 text=True,
             )
@@ -582,12 +643,58 @@ class TestIcdLiveInstallShape:
     These tests verify the package-data lookup end-to-end:
 
     1. A subprocess test that imports the package from a live-install-shaped
-       temp tree (no ``docs/``, no ``team/`` prefix) and asserts the real version
-       is served.
+       temp tree (no ``docs/``, no ``team/`` prefix, ``scripts/lib/`` beside the
+       package) and asserts the real version is served.
 
-    2. A unit test that directly calls ``create_app()`` and verifies the version
+    2. The same tree without the package-data ICD_VERSION serves no version:
+       nothing else in it can supply one, so a package that read its version
+       from a dev-tree path would fail test 1.
+
+    3. A unit test that directly calls ``create_app()`` and verifies the version
        is the real one (not ``"unknown"``), relying on the package-data resource.
     """
+
+    @staticmethod
+    def _live_install_tree(tmp_path: pathlib.Path) -> pathlib.Path:
+        """Build a live install's layout under *tmp_path* and return its root.
+
+        ``install.sh`` flattens ``team/`` onto the kanban root, so the package
+        and ``scripts/lib/`` sit side by side there, with no ``team/`` prefix and
+        no ``docs/`` anywhere above the package.
+        """
+        root = tmp_path / "install"
+        _copy_package_and_scripts_lib(root)
+        app_py = root / "pgai_agent_kanban" / "api" / "app.py"
+        for ancestor in app_py.parents:
+            assert not (ancestor / "docs" / "api" / "ICD_VERSION").exists(), (
+                f"fixture precondition: {ancestor / 'docs' / 'api' / 'ICD_VERSION'} would let a dev-tree "
+                "version read pass on the live-install shape"
+            )
+        return root
+
+    @staticmethod
+    def _serve_version(root: pathlib.Path, expected_version: str) -> subprocess.CompletedProcess:
+        """Import the API app from *root* in a subprocess and check the version it serves."""
+        check_script = (
+            "import sys, importlib\n"
+            "from pgai_agent_kanban.api.app import create_app\n"
+            "from pgai_agent_kanban.api.config import ApiConfig\n"
+            "app = create_app(cfg=ApiConfig())\n"
+            "v = app.openapi().get('info', {}).get('version', 'MISSING')\n"
+            f"expected = {expected_version!r}\n"
+            "if v == 'unknown':\n"
+            "    sys.exit(f'FAIL: version is unknown (live-install-shape fixture)')\n"
+            "if v != expected:\n"
+            "    sys.exit(f'FAIL: version {v!r} != expected {expected!r}')\n"
+            "print(f'PASS: version={v!r}')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", check_script],
+            cwd=str(root),
+            env={**os.environ, "PYTHONPATH": str(root)},
+            capture_output=True,
+            text=True,
+        )
 
     def test_create_app_serves_real_version_not_unknown(self) -> None:
         """create_app() serves the real contract version, not 'unknown'.
@@ -620,58 +727,49 @@ class TestIcdLiveInstallShape:
     def test_live_install_shape_subprocess(self, tmp_path: pathlib.Path) -> None:
         """App serves the real version when run from a live-install-shaped tree.
 
-        Copies the pgai_agent_kanban package out of ``team/`` into a temp
-        directory (no ``team/`` prefix, no ``docs/`` sibling), then invokes
-        a subprocess that imports the package from that temp location.  The
-        subprocess asserts that ``create_app().openapi()['info']['version']``
-        is not ``'unknown'`` and equals the expected version.
-
-        This is the closest in-test approximation of a live deployment where
-        the dev tree layout is absent.
+        Copies the package and ``scripts/lib/`` out of ``team/`` into a temp
+        directory (no ``team/`` prefix, no ``docs/`` sibling), then invokes a
+        subprocess that imports the package from that temp location and asserts
+        that ``create_app().openapi()['info']['version']`` is not ``'unknown'``
+        and equals the expected version.
 
         Args:
             tmp_path: pytest-provided temp directory.
         """
-        import shutil
-
-        # Build a live-install-shaped tree: copy the package to a temp dir
-        # without any surrounding team/ prefix or docs/ directory.
-        src_package = _PACKAGE_API_DIR.parent  # team/pgai_agent_kanban/
-        dst_package = tmp_path / "pgai_agent_kanban"
-        shutil.copytree(str(src_package), str(dst_package))
-
+        root = self._live_install_tree(tmp_path)
         expected_version = _ICD_VERSION_FILE.read_text(encoding="utf-8").strip()
 
-        # Script that imports from the relocated package and checks the version.
-        check_script = (
-            "import sys, importlib\n"
-            "from pgai_agent_kanban.api.app import create_app\n"
-            "from pgai_agent_kanban.api.config import ApiConfig\n"
-            "app = create_app(cfg=ApiConfig())\n"
-            "v = app.openapi().get('info', {}).get('version', 'MISSING')\n"
-            f"expected = {expected_version!r}\n"
-            "if v == 'unknown':\n"
-            "    sys.exit(f'FAIL: version is unknown (live-install-shape fixture)')\n"
-            "if v != expected:\n"
-            "    sys.exit(f'FAIL: version {{v!r}} != expected {{expected!r}}')\n"
-            "print(f'PASS: version={{v!r}}')\n"
-        )
-
-        result = subprocess.run(
-            [sys.executable, "-c", check_script],
-            cwd=str(tmp_path),
-            env={**os.environ, "PYTHONPATH": str(tmp_path)},
-            capture_output=True,
-            text=True,
-        )
+        result = self._serve_version(root, expected_version)
 
         assert result.returncode == 0, (
             "Live-install-shaped fixture subprocess failed.\n"
-            f"  Tree root: {tmp_path}\n"
+            f"  Tree root: {root}\n"
             f"  Expected version: {expected_version!r}\n"
             f"  stdout: {result.stdout!r}\n"
             f"  stderr: {result.stderr!r}\n"
             "The app factory must read ICD_VERSION from package data, not a dev-tree path."
+        )
+
+    def test_live_install_shape_without_package_data_serves_no_version(self, tmp_path: pathlib.Path) -> None:
+        """Without its package-data ICD_VERSION the live-install tree serves 'unknown'.
+
+        Proves the fixture leaves no other source of the version: a package that
+        read its version from a dev-tree path would fail the live-install test.
+
+        Args:
+            tmp_path: pytest-provided temp directory.
+        """
+        root = self._live_install_tree(tmp_path)
+        (root / "pgai_agent_kanban" / "api" / "ICD_VERSION").unlink()
+        expected_version = _ICD_VERSION_FILE.read_text(encoding="utf-8").strip()
+
+        result = self._serve_version(root, expected_version)
+
+        assert result.returncode != 0 and "version is unknown" in result.stderr, (
+            "The live-install-shaped tree served a version with its package-data ICD_VERSION removed, "
+            "so something other than package data supplies it there.\n"
+            f"  Tree root: {root}\n"
+            f"  rc: {result.returncode}\n  stdout: {result.stdout!r}\n  stderr: {result.stderr!r}"
         )
 
 
@@ -919,11 +1017,14 @@ class TestIcdBaselineImmutability:
         assert baseline.read_bytes() == published
         assert kw["output_path"].exists()
 
-    def test_wrapper_help_documents_refreeze_and_accepts_the_flag(self, tmp_path: pathlib.Path) -> None:
+    def test_wrapper_help_documents_refreeze_and_accepts_the_flag(
+        self, tmp_path: pathlib.Path, scratch_repo: pathlib.Path
+    ) -> None:
         """generate-icd.sh forwards --refreeze and its --help names the flag.
 
-        Runs with a non-canonical --output so no baseline in the dev tree is
-        consulted; the point is that the flag reaches the module unchanged.
+        Runs the scratch repository's wrapper with a non-canonical --output so
+        no baseline is consulted and no checked-in file is written; the point is
+        that the flag reaches the module unchanged.
         """
         wrapper = _TEAM_DIR / "scripts" / "generate-icd.sh"
         header = wrapper.read_text(encoding="utf-8")
@@ -940,8 +1041,8 @@ class TestIcdBaselineImmutability:
 
         out = tmp_path / "icd_refreeze_flag.json"
         run = subprocess.run(
-            ["bash", str(wrapper), "--refreeze", "--output", str(out)],
-            cwd=str(_DEV_TREE_ROOT),
+            ["bash", str(scratch_repo / "team" / "scripts" / "generate-icd.sh"), "--refreeze", "--output", str(out)],
+            cwd=str(scratch_repo),
             capture_output=True,
             text=True,
         )

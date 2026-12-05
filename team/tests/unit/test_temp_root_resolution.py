@@ -20,8 +20,8 @@ helper quietly.
 
 Every scenario sources the real temp.sh under bash (tests/unit/
 shell_harness.run_bash) and reads the value the function prints; the
-self-locate and last-resort tiers copy temp.sh (and the ini_parser.sh it
-self-locates) into a scratch install layout so ``_PGAI_TEMP_SH_DIR`` really
+self-locate and last-resort tiers copy temp.sh (and the ini_parser.sh and
+path_builtins.sh it self-locates) into a scratch install layout so ``_PGAI_TEMP_SH_DIR`` really
 does resolve two directories up to a root this test controls.
 
 Covers:
@@ -59,6 +59,7 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _LIB_DIR = _TEAM_DIR / "scripts" / "lib"
 _TEMP_SH = _LIB_DIR / "temp.sh"
 _INI_PARSER = _LIB_DIR / "ini_parser.sh"
+_PATH_BUILTINS = _LIB_DIR / "path_builtins.sh"
 
 # anti-pattern-allowlist: 2 (justification: this module asserts temp.sh's own
 # documented tier-3 fallback and the sentinel it substitutes for a value the
@@ -73,7 +74,7 @@ def _write_cfg(root: pathlib.Path, tmp_root: str, tmp_subdir: str) -> None:
 
 
 def _scratch_install(tmp_path: pathlib.Path, name: str) -> tuple[pathlib.Path, pathlib.Path]:
-    """Copy temp.sh and ini_parser.sh into <tmp_path>/<name>/scripts/lib so
+    """Copy temp.sh, ini_parser.sh and path_builtins.sh into <tmp_path>/<name>/scripts/lib so
     the copy's self-locate tier resolves its install root to
     <tmp_path>/<name>. Returns (install root, path of the copied temp.sh)."""
     install = tmp_path / name
@@ -81,6 +82,8 @@ def _scratch_install(tmp_path: pathlib.Path, name: str) -> tuple[pathlib.Path, p
     lib.mkdir(parents=True)
     shutil.copy(_TEMP_SH, lib / "temp.sh")
     shutil.copy(_INI_PARSER, lib / "ini_parser.sh")
+    # The path helpers temp.sh sources from its own directory.
+    shutil.copy(_PATH_BUILTINS, lib / "path_builtins.sh")
     return install, lib / "temp.sh"
 
 
@@ -95,11 +98,13 @@ def _resolve(
     """Source *temp_sh* with PGAI_AGENT_KANBAN_ROOT_PATH / PGAI_AGENT_KANBAN_TEMP_DIR
     set to the given values (None = unset) and print what *call* echoes.
 
-    Both variables are unset inside the script first, so the ambient values
-    the pytest process inherited (conftest redirects the root; a wake
-    exports the temp dir) never leak into what "unset" means here.
+    Both variables, and the test run's PGAI_TEST_TEMP_PARENT, are unset
+    inside the script first, so the ambient values the pytest process
+    inherited (conftest redirects the root; a wake exports the temp dir; the
+    unit runner names its scratch root) never leak into what "unset" means
+    here.
     """
-    lines = ["unset PGAI_AGENT_KANBAN_ROOT_PATH PGAI_AGENT_KANBAN_TEMP_DIR"]
+    lines = ["unset PGAI_AGENT_KANBAN_ROOT_PATH PGAI_AGENT_KANBAN_TEMP_DIR PGAI_TEST_TEMP_PARENT"]
     if root_path is not None:
         lines.append(f'export PGAI_AGENT_KANBAN_ROOT_PATH="{root_path}"')
     if override is not None:

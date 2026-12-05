@@ -60,8 +60,9 @@ _MIG_SCRIPT_PATH="${_MIG_SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=../lib/error_contract.sh
 source "${_MIG_SCRIPT_DIR}/../lib/error_contract.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     # BLOCK-WORTHY: with no kanban root there is no kanban.cfg to migrate,
     # and reporting success would let an upgrade claim the new defaults
     # reached an install this script never saw.
@@ -146,7 +147,7 @@ fi
 _MIG_ARGS=(
     --kanban-root "$KANBAN_ROOT"
     --change release ship_posture matrix always
-        "ship-policy triggers 2, 3 and 8 ship the release marked NON-FUNCTIONAL instead of halting (a push_to_remote = true project also needs ship_posture_confirm_remote = true)"
+        "ship-policy triggers 2, 3 and 8 ship the release marked NON-FUNCTIONAL instead of halting"
     --change wake stop_on_blocked true false
         "a BLOCKED task parks only itself and its dependants; the rest of the batch carries on"
     --project-key release ship_posture

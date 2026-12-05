@@ -74,8 +74,9 @@ _MIG_SCRIPT_PATH="${_MIG_SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=../lib/error_contract.sh
 source "${_MIG_SCRIPT_DIR}/../lib/error_contract.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     # BLOCK-WORTHY: with no kanban root there is no project.cfg to seed, and
     # reporting success would let an upgrade claim the keys reached an
     # install this script never saw.

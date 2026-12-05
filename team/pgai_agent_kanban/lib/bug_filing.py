@@ -36,7 +36,10 @@ from that bug's slug only by re-file markers at its start or end (a
 re-file word, an ordinal of two or more, or a trailing counter).  A
 filer's own dedup key is checked first; this rule is the general one,
 consulted after the key finds nothing and before a slot is claimed
-(find_same_defect_for_draft).
+(find_same_defect_for_draft).  The intake deposit path also refuses a
+draft that is a copy of a closed bug's file -- same slug, same body apart
+from its ID lines and the sections the pipeline writes
+(find_closed_redraft).
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from pathlib import Path
 from collections.abc import Iterator
 
 from pgai_agent_kanban.lib.terminal_states import ACTIVE_INTAKE_STATES
-from pgai_agent_kanban.task_status import section_lines, section_value
+from pgai_agent_kanban.task_status import remove_section, section_lines, section_value
 
 _BUG_FILENAME_RE = re.compile(r"^(BUG-\d{4,})-.+\.md$", re.IGNORECASE)
 
@@ -73,7 +76,11 @@ def read_status(text: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class LiveBug:
-    """One live bug file: its ID, file name, path, '## Status' and text."""
+    """One bug file: its ID, file name, path, '## Status' and text.
+
+    iter_live_bugs yields only live ones; iter_bug_files yields every one,
+    closed bugs included.
+    """
 
     bug_id: str
     name: str
@@ -82,10 +89,9 @@ class LiveBug:
     text: str
 
 
-def iter_live_bugs(bugs_dir: str) -> Iterator[LiveBug]:
+def iter_bug_files(bugs_dir: str) -> Iterator[LiveBug]:
     """Yield a LiveBug for every 'BUG-NNNN-*.md' file directly inside
-    *bugs_dir* whose '## Status' is live (ELIGIBLE_DEDUP_STATUSES), in
-    filename-sorted order for deterministic dedup scanning.
+    *bugs_dir*, whatever its '## Status', in filename-sorted order.
 
     A missing *bugs_dir* yields nothing -- a fresh project's first filing
     has no bugs/ directory yet, which is not an error.  An unreadable file
@@ -103,10 +109,20 @@ def iter_live_bugs(bugs_dir: str) -> Iterator[LiveBug]:
                 text = handle.read()
         except OSError:
             continue
-        status = read_status(text)
-        if status not in ELIGIBLE_DEDUP_STATUSES:
-            continue
-        yield LiveBug(match.group(1).upper(), name, path, status, text)
+        yield LiveBug(match.group(1).upper(), name, path, read_status(text), text)
+
+
+def iter_live_bugs(bugs_dir: str) -> Iterator[LiveBug]:
+    """Yield a LiveBug for every 'BUG-NNNN-*.md' file directly inside
+    *bugs_dir* whose '## Status' is live (ELIGIBLE_DEDUP_STATUSES), in
+    filename-sorted order for deterministic dedup scanning.
+
+    A missing *bugs_dir* yields nothing; an unreadable file is skipped
+    (iter_bug_files).
+    """
+    for bug in iter_bug_files(bugs_dir):
+        if bug.status in ELIGIBLE_DEDUP_STATUSES:
+            yield bug
 
 
 def iter_open_or_running_bugs(bugs_dir: str) -> Iterator[tuple]:
@@ -325,12 +341,15 @@ def slugs_differ_only_by_count_words(slug_a: str, slug_b: str) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class SameDefect:
-    """A live bug a new draft reports the same defect as.
+    """A bug a new draft reports the same defect as.
 
     Fields:
-        bug:  The live bug (LiveBug) the draft matches.
-        rule: ``"cites"`` -- the draft's body cites the bug as its defect --
-              or ``"slug"`` -- the slugs differ only by re-file markers.
+        bug:  The bug (LiveBug) the draft matches: a live one for
+              ``"cites"`` and ``"slug"``, a closed one for ``"redraft"``.
+        rule: ``"cites"`` -- the draft's body cites the bug as its defect --,
+              ``"slug"`` -- the slugs differ only by re-file markers -- or
+              ``"redraft"`` -- the draft is a copy of a closed bug's file
+              (find_closed_redraft).
         why:  One plain sentence naming the match, for a refusal message.
     """
 
@@ -429,6 +448,77 @@ def same_defect_matches(bugs: list[LiveBug]) -> list[tuple[LiveBug, SameDefect]]
             if match is not None:
                 found.append((bug, match))
     return found
+
+
+#: Sections the pipeline writes onto a bug file after intake -- its status,
+#: the release that fixed it, a close note, the operator's answers.  A
+#: closed bug's file differs from the draft it was filed from by these and
+#: by its ID lines, so find_closed_redraft compares bodies without them.
+PIPELINE_WRITTEN_SECTIONS = ("Status", "Fixed In", "Close Note", "Operator Answers")
+
+# The first "# BUG-NNNN..." title line and "**Bug ID:** BUG-NNNN..." line
+# carry the number intake may have renumbered; a redraft comparison skips them.
+_TITLE_LINE_RE = re.compile(r"^[ \t]*#[ \t]+BUG-[0-9]", re.IGNORECASE)
+_BUG_ID_LINE_RE = re.compile(r"^[ \t]*\*\*[ \t]*Bug[ \t]+ID[ \t]*:[ \t]*\*\*", re.IGNORECASE)
+
+
+def redraft_body(text: str) -> tuple[str, ...]:
+    """Return the lines of a bug file's text that a redraft must repeat.
+
+    Drops every PIPELINE_WRITTEN_SECTIONS section, the first bug title line
+    and the first **Bug ID:** line, then trailing whitespace and blank
+    lines; what is left is the report as its author wrote it.  Two texts
+    with equal results differ only by their ID and what the pipeline wrote.
+    """
+    for heading in PIPELINE_WRITTEN_SECTIONS:
+        while True:
+            shorter = remove_section(text, heading)
+            if shorter == text:
+                break
+            text = shorter
+    kept: list[str] = []
+    title_seen = id_seen = False
+    for line in text.splitlines():
+        if not title_seen and _TITLE_LINE_RE.match(line):
+            title_seen = True
+            continue
+        if not id_seen and _BUG_ID_LINE_RE.match(line):
+            id_seen = True
+            continue
+        stripped = line.rstrip()
+        if stripped:
+            kept.append(stripped)
+    return tuple(kept)
+
+
+def find_closed_redraft(bugs_dir: str, filename: str, text: str) -> SameDefect | None:
+    """Return the closed bug a new draft is a copy of, or None.
+
+    A draft named *filename* (a ``BUG-NNNN[-YYYYMMDD]-<slug>.md`` basename)
+    with body *text* is a redraft of a bug in *bugs_dir* whose status is not
+    live (done, wont-do, duplicate...) when both slugs are equal and both
+    bodies are equal apart from the ID lines and the pipeline-written
+    sections (redraft_body) -- a stale draft left over from the run that
+    filed that bug.  A draft with the same slug and a changed body is a new
+    report and is not matched.  Bugs are taken in filename order.  Reads
+    *bugs_dir* only; writes nothing.
+    """
+    slug = bug_slug(filename)
+    if slug is None:
+        return None
+    body = None
+    for bug in iter_bug_files(bugs_dir):
+        if bug.status in ELIGIBLE_DEDUP_STATUSES or bug_slug(bug.name) != slug:
+            continue
+        if body is None:
+            body = redraft_body(text)
+        if redraft_body(bug.text) == body:
+            return SameDefect(
+                bug,
+                "redraft",
+                f"its slug '{slug}' and its body are those of {bug.bug_id}, closed as {bug.status}",
+            )
+    return None
 
 
 #: The ID an autonomous filer names its draft with when it consults the

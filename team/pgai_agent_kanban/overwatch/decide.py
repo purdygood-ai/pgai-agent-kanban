@@ -208,8 +208,10 @@ FACT_VERIFICATION_VERSION = "verification_version"
 FACT_VERIFICATION_RETRY_SPENT = "verification_retry_spent"
 FACT_VERIFICATION_CAUSE = "verification_cause"
 
-#: Stands in for the kanban root in a command when the caller names none.
-_ROOT_FALLBACK = '"${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"'
+#: Stands in for the kanban root in a command when the caller names none: the
+#: root variable with no default, so a shell without it exported stops with a
+#: message naming the variable instead of running against some other install.
+_ROOT_FALLBACK = '"${PGAI_AGENT_KANBAN_ROOT_PATH:?export PGAI_AGENT_KANBAN_ROOT_PATH as the kanban root first}"'
 
 # Stable keys naming why an outcome came out as it did.
 WHY_SUBJECT_UNKNOWN = "decide.subject-unknown"
@@ -397,7 +399,7 @@ def _task_commands(inputs: DecisionInput) -> str:
     target = f"--project {shlex.quote(inputs.project)} --key {shlex.quote(inputs.task_id or '')}"
     return (
         f"then return the task to BACKLOG with `{tool} {target} --state BACKLOG --needs-human no`, "
-        f"or, if it is no longer wanted, close it with `{tool} {target} --state WONT-DO --needs-human yes "
+        f"or, if it is no longer wanted, close it with `{tool} {target} --state WONT-DO --needs-human no "
         f"--summary 'Closed after an operator inbox question'`"
     )
 

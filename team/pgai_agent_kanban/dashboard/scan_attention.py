@@ -127,6 +127,7 @@ from pgai_agent_kanban.dashboard._rejected import (  # noqa: E402
     quarantined_files,
 )
 from pgai_agent_kanban.dashboard.rejected_listing import RECOVER_HINT  # noqa: E402
+from pgai_agent_kanban.dashboard.scan_human_approvals import reject_command  # noqa: E402
 from pgai_agent_kanban.lib import ini  # noqa: E402
 from pgai_agent_kanban.lib.wake_budget import MAX_TASK_SECONDS_DEFAULT  # noqa: E402
 from pgai_agent_kanban.task_status import read_section, section_lines  # noqa: E402
@@ -796,7 +797,7 @@ def scan_pending_approvals_attention(kanban_root: str, use_color: bool) -> None:
         ✋  HUMAN-APPROVE-v1.10.0-001  [proj-name]
            RC: v1.10.0
            Approve: scripts/close.sh --project proj-name --key HUMAN-APPROVE-v1.10.0-001
-           Reject:  scripts/wontdo.sh --project proj-name --key HUMAN-APPROVE-v1.10.0-001
+           Reject:  scripts/wontdo.sh --project proj-name --key HUMAN-APPROVE-v1.10.0-001 --note '<reason>'
 
     When no pending gates exist, emits a "(no pending approvals)" message so the
     section is always present in the pane.
@@ -866,7 +867,7 @@ def scan_pending_approvals_attention(kanban_root: str, use_color: bool) -> None:
             print(f"   RC: {C_CYAN}{release_ver}{RESET}" f"   state: {C_DIM}{state}{RESET}")
             # Approve / reject commands
             print(f"   {C_GRN}Approve:{RESET}  " f"scripts/close.sh --project {proj_name} --key {task_id}")
-            print(f"   {C_RED}Reject: {RESET}  " f"scripts/wontdo.sh --project {proj_name} --key {task_id}")
+            print(f"   {C_RED}Reject: {RESET}  {reject_command(proj_name, task_id)}")
             print("")
 
     if not found_any:

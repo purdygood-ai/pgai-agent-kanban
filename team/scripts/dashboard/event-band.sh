@@ -49,12 +49,34 @@
 #
 # Options:
 #   --kanban-root <path>   Override the kanban root (default:
-#                          PGAI_AGENT_KANBAN_ROOT_PATH or ~/pgai_agent_kanban)
+#                          PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)
 #   --no-color             Disable ANSI color output
 #   -h, --help             Show this help and exit
 #
 # Log path pattern read per agent:
 #   $KANBAN_ROOT/logs/cron-<agent>.log
+#
+# Cost of a pass: each agent's log is read only as its last N lines
+# (`tail -n`, the read bound below), so a pass costs the same on a cron
+# log of any size. grep, sed and grep keep the signal lines, each untimed
+# one led by the time it inherits; one awk pass, a sort and a second awk
+# pass turn them into the band. bash never loops over a log line itself,
+# and the pass runs in the C locale. Five 20,000-line tails, two thirds
+# of them today's signal lines, measured at about three quarters of a
+# second of CPU.
+#
+# Skip on unchanged input: the band depends only on the signal lines and
+# the time each untimed one inherits (Step 1 below), today's date, the
+# color setting and the renderer's own code, so a pass
+# fingerprints those (SHA-256) and keeps its fingerprint and output in
+#   <dashboard state folder>/event-band/last-pass
+# (lib/state_dir.sh: <kanban root>/logs/dashboard). When the next pass's
+# fingerprint matches -- the bounded tails hold the same signal lines,
+# whatever boilerplate was appended -- it prints the kept output and does
+# no line work at all:
+# no awk, no sort. Any new signal line changes the fingerprint, so it is
+# always rendered. With no logs/ folder, no sha256sum, or no writable
+# state folder every pass renders in full; the output is the same.
 #
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root directory
@@ -75,6 +97,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -97,6 +120,11 @@ source "${SCRIPT_DIR}/../lib/exit_trap.sh"
 # defines no pattern list, no grep list, and no regex array of its own.
 # shellcheck source=lib/event_signal_patterns.sh
 source "${SCRIPT_DIR}/lib/event_signal_patterns.sh"
+
+# Source the dashboard state folder resolver: the last pass's fingerprint
+# and output are kept there (see Step 2 below).
+# shellcheck source=lib/state_dir.sh
+source "${SCRIPT_DIR}/lib/state_dir.sh"
 
 # Source read_ini so the per-agent read bound (below) is an operator
 # config value rather than a hardcoded constant -- safe to source
@@ -159,29 +187,11 @@ AGENT_COLOR[cm]="$(ansi_code magenta)"
 AGENT_ORDER=(pm coder writer tester cm)
 
 # ---------------------------------------------------------------------------
-# Merge every agent's log into one sortable-by-timestamp scratch file,
-# keeping only SIGNAL lines from today. Each scratch row is:
-#   <sort_key>\t<agent>\t<display_time>\t<line text after its own timestamp>
+# One pass. Each step below is a single C-level program run over a bounded
+# input -- tail, grep, sed, awk, sort -- and bash itself never loops over
+# a log line, so a pass costs the same on a cron log of any size.
 # ---------------------------------------------------------------------------
 TODAY="$(date +%F)"
-# A global counter, incremented once per row written to MERGE_FILE
-# across every agent, zero-padded into the sort key below (see the
-# printf near the bottom of the per-line loop). It is what makes the
-# render a pure function of its input: appended after the row's
-# date+time, it gives every row a distinct sort key even when two rows
-# share the same HH:MM:SS, so `sort` has no tie to break arbitrarily and
-# the merged stream comes out in the exact order the rows were written
-# -- each agent in AGENT_ORDER, each agent's own lines in file order --
-# every time, for identical input. Ten digits comfortably covers any
-# READ_BOUND × agent-count product an operator could configure.
-MERGE_SEQ=0
-MERGE_FILE="$(pgai_mktemp event-band)"
-# One reusable scratch file the per-agent prefilter writes into and the
-# per-line loop below reads back from -- see the SIGNAL_FILE note ahead
-# of that loop for why a real file replaces the process-substitution
-# pipe it used to read from directly.
-SIGNAL_FILE="$(pgai_mktemp event-band-signal)"
-exit_trap_add 'rm -f "$MERGE_FILE" "$SIGNAL_FILE"'
 
 # READ_BOUND caps each agent's log to its last N lines via `tail -n`,
 # which (GNU coreutils) seeks backward from the end of a regular file
@@ -201,14 +211,9 @@ exit_trap_add 'rm -f "$MERGE_FILE" "$SIGNAL_FILE"'
 # live cron-<agent>.log files append roughly 28,000 lines/day between
 # them, an average of ~5,600 lines/day per agent. 20,000 gives roughly
 # 3.5x headroom over that per-agent average -- enough for one agent's
-# day to run far busier than the fleet norm -- while staying small
-# enough that even a pathological all-signal tail (every surviving line
-# reaching the per-line bash classifier below, never realistic in
-# practice since real wake cycles are mostly idle-cycle boilerplate, but
-# worth bounding against) still clears comfortably inside a few seconds.
-# A 20,000-line tail is a read of well under 1 MB against logs already
-# measured in the hundreds of MB, so the bound adds negligible time
-# regardless of how large the historical file grows.
+# day to run far busier than the fleet norm. A 20,000-line tail is a read
+# of well under 1 MB against logs already measured in the hundreds of MB,
+# and even an all-signal tail is one awk pass over at most 100,000 lines.
 READ_BOUND="${PGAI_DASHBOARD_EVENT_BAND_READ_BOUND_LINES:-}"
 if [[ -z "$READ_BOUND" ]]; then
   if [[ -f "${KANBAN_ROOT}/kanban.cfg" ]]; then
@@ -223,338 +228,423 @@ fi
 
 # One extended-regex alternation built from the shared pattern array
 # (lib/event_signal_patterns.sh) -- never a pattern list of this script's
-# own. Piping each agent's bounded tail through `grep -E` this way lets a
-# fast C-level scan discard boilerplate candidates before they ever reach
-# the per-line bash loop below.
-#
-# This ERE is the join of the exact same POSIX-extended-regex fragments
+# own. It is the join of the exact same POSIX-extended-regex fragments
 # dashboard_event_signal_is_signal iterates one at a time, so a line
-# surviving this grep has already matched at least one of them -- the
-# classifier's per-line answer is provably identical to grep's, never a
-# mere approximation of it (both speak the same regex dialect; none of
-# the fragments carries a top-level `|` of its own for the join to
-# mis-group, and the three `^`-anchored fragments anchor per-alternative
-# under POSIX ERE, exactly as they do standing alone). A per-line
-# re-classification of a line this grep already accepted can therefore
-# only ever confirm a foregone conclusion, and measurement against
-# production-diverse input found that foregone-conclusion recheck (the
-# thirteen-pattern walk on every line the single-pattern fast path
-# missed, which is most of a production root's diverse traffic) to be
-# the dominant per-line cost once thousands of today's SIGNAL lines
-# survive the read-bound prefilter. Trusting
-# this prefilter as authoritative -- rather than re-asking the same
-# question inside the loop -- is the fix: it removes the cost instead of
-# shaving it.
+# surviving `grep -E` with it has already matched at least one of them:
+# grep's answer IS the classifier's (both speak the same regex dialect;
+# none of the fragments carries a top-level `|` of its own for the join to
+# mis-group, and the `^`-anchored fragments anchor per-alternative under
+# POSIX ERE, exactly as they do standing alone). Nothing after the grep
+# classifies a line again.
 EVENT_SIGNAL_ERE="$(dashboard_event_signal_ere)"
 
 # Placeholder written to the scratch file's collapse-key column for a
-# line with no collapse identity (see the sentinel note below). A
-# capture from EVENT_SIGNAL_COLLAPSE_KEYS always starts with its
-# pattern's own literal text (e.g. "sweep-census:"), so a bare hyphen
-# never collides with a real identity.
+# line with no collapse identity. A capture from EVENT_SIGNAL_COLLAPSE_KEYS
+# always starts with its pattern's own literal text (e.g.
+# "sweep-census:"), so a bare hyphen never collides with a real identity.
 NO_COLLAPSE_KEY="-"
 
-# Memoizes dashboard_event_signal_collapse_key's result per distinct
-# post-timestamp line text (declared once, reused by every agent's
-# loop below). Necessary, not cosmetic: consuming the accessor's
-# printed identity requires command substitution ($(...)), and bash
-# forks a subshell for every command substitution -- calling it fresh
-# for each of a repeated class's whole-day occurrences (the exact
-# volume this feature exists to fold) would pay one fork per
-# occurrence merely to discover they all share one identity. A repeated
-# line's text past its own timestamp is identical on every occurrence
-# by definition (that sameness is what makes it foldable), so caching
-# on that text turns a fork-per-occurrence cost into a fork-per-
-# DISTINCT-identity cost -- the accessor itself is still the only place
-# that ever computes an identity, this only avoids asking it the same
-# question twice.
-declare -A COLLAPSE_KEY_CACHE=()
-
-# Open the merge scratch file once and hold the descriptor for every
-# line this loop writes, rather than letting `printf … >> "$MERGE_FILE"`
-# reopen (open+seek-to-end+close) the file on every single surviving
-# line -- a real cost once thousands of today's SIGNAL lines survive
-# the read-bound prefilter. One `exec` here still yields the identical
-# byte stream in the identical order; only when the file is opened
-# changes, never what is written to it.
-exec {MERGE_FD}>>"$MERGE_FILE"
-
-for agent in "${AGENT_ORDER[@]}"; do
-  log_file="${LOG_DIR}/cron-${agent}.log"
-  [[ -f "$log_file" ]] || continue
-
-  # The most recently parsed leading timestamp in THIS agent's file,
-  # reset per agent since a bare continuation line only ever belongs to
-  # the timestamped parent line immediately above it in the same log
-  # file -- carrying a value across agents would attribute a
-  # continuation line to an unrelated agent's timestamp. Empty until
-  # this agent's first timestamped line is read.
-  last_date_part=""
-  last_time_part=""
-
-  # Materialize this agent's prefiltered candidates into SIGNAL_FILE, a
-  # real seekable file, rather than piping them straight into the while
-  # loop via process substitution: bash's `read` builtin has no way to
-  # know a delimiter is coming from an unseekable descriptor without
-  # consuming past it, so on a pipe it falls back to a read(2) syscall
-  # PER BYTE rather than the buffered block reads it uses on a regular
-  # file -- roughly 20x slower per line against production-shaped
-  # today volume, measured directly, and the dominant remaining cost
-  # once the classifier and the merge-file writes were fixed. The
-  # candidate set and its order are unchanged; only how the loop below
-  # reads them is.
-  #
-  # grep exits 1 when a boilerplate-only tail has no signal candidates
-  # at all -- expected, not a failure, so `|| true` keeps it from
-  # tripping `set -e`.
-  tail -n "$READ_BOUND" "$log_file" | grep -E "$EVENT_SIGNAL_ERE" > "$SIGNAL_FILE" || true
-
-  # mapfile reads the whole (already read-bounded, already
-  # signal-prefiltered) file in one block read rather than the
-  # line-at-a-time `read` builtin -- a second, smaller instance of the
-  # same read-pattern cost the SIGNAL_FILE change above addresses, worth
-  # taking here since SIGNAL_FILE's line count is exactly the volume
-  # the read bound limits.
-  mapfile -t _agent_signal_lines < "$SIGNAL_FILE"
-
-  _asl_count=${#_agent_signal_lines[@]}
-  for (( _asl_idx=0; _asl_idx<_asl_count; _asl_idx++ )); do
-    line="${_agent_signal_lines[_asl_idx]}"
-    [[ -z "$line" ]] && continue
-    # No re-classification here: every line in _agent_signal_lines
-    # already survived the grep -E prefilter above against this exact
-    # same pattern set, which is proof enough it is SIGNAL (see the
-    # EVENT_SIGNAL_ERE comment). Re-testing it against the thirteen
-    # patterns one more time per line measured as the dominant per-line
-    # cost against production-diverse input; dropping the recheck
-    # removes that cost rather than shaving it.
-
-    # A wake-log line's own timestamp is a leading "[ISO8601] " prefix
-    # (team/scripts/lib/wake_bootstrap.sh's log() function). Tolerate the
-    # shape loosely: match the date+time and let everything after the
-    # closing bracket (offset, "Z", trailing space) vary.
-    if [[ "$line" =~ ^\[([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})[^]]*\][[:space:]]*(.*)$ ]]; then
-      date_part="${BASH_REMATCH[1]}"
-      time_part="${BASH_REMATCH[2]}"
-      rest="${BASH_REMATCH[3]}"
-      last_date_part="$date_part"
-      last_time_part="$time_part"
-    else
-      # No parseable leading timestamp — e.g. a dual-channel
-      # error:/message:/remedy: continuation line, which the wake log
-      # emits bare, directly under its own timestamped parent line.
-      # Inherit the parent's own date+time (the most recent timestamped
-      # line this same agent's file yielded, tracked in
-      # last_date_part/last_time_part above) so the row displays the
-      # time the event actually happened rather than the time it was
-      # rendered, and sorts adjacent to the parent it explains rather
-      # than to whatever second the render started in.
-      #
-      # A continuation line with no parent yet -- one that is somehow
-      # the very first candidate line in an agent's file -- has no
-      # timestamp to inherit. Drop it rather than inventing one: every
-      # real dual-channel continuation line is emitted directly under
-      # its own timestamped parent (wake_bootstrap.sh's log()
-      # function), so this case does not arise in practice, and
-      # synthesizing "now" for it would reintroduce a displayed
-      # timestamp absent from the input.
-      if [[ -z "$last_date_part" ]]; then
-        continue
-      fi
-      date_part="$last_date_part"
-      time_part="$last_time_part"
-      rest="$line"
-    fi
-
-    [[ "$date_part" == "$TODAY" ]] || continue
-
-    # Narration-rate display fold: lock_provenance.sh's own
-    # per-process memoization already caps how many TIMES the
-    # lock.provenance.contended / lock.stale_threshold.floor_enforced
-    # dual-channel blocks are written per process, but a long chain
-    # still spans many separate wake-firing processes across many
-    # agents, and each block is three physical lines
-    # (error:/message:/remedy:) that would otherwise render as three
-    # separate rows per occurrence. Recognizing the bare "error: <key>"
-    # line for exactly these two known keys and folding its immediately
-    # following message:/remedy: lines into it turns each occurrence
-    # into ONE row, collapsed by key across the whole day exactly like
-    # any other collapse identity below -- with the agent list shown
-    # (show_agents=1) since "which agents hit this" is the point of the
-    # count. Scoped to these two literal keys only: every OTHER
-    # dual-channel block (HALT, gate refusals, ...) is untouched and
-    # still renders all three lines exactly as before.
-    #
-    # Exact `case` string comparison, never `=~`: pgai_format_error_
-    # contract's house shape ("error:   <key>", three literal spaces,
-    # nothing else on the line) is fully machine-controlled -- this is
-    # this script's own producer, not human-edited text -- so there is
-    # no format variance to tolerate here, and a plain string compare
-    # costs no regex-engine invocation on the vast majority of lines
-    # that are not this shape at all (a per-line cost that matters at
-    # this script's measured production volume; see the collapse-key
-    # cache comments above for the sibling cost this mirrors).
-    show_agents=0
-    collapse_key=""
-    case "$rest" in
-      "error:   lock.provenance.contended")
-        collapse_key="lock.provenance.contended"
-        ;;
-      "error:   lock.stale_threshold.floor_enforced")
-        collapse_key="lock.stale_threshold.floor_enforced"
-        ;;
-    esac
-    if [[ -n "$collapse_key" ]]; then
-      rest="$collapse_key"
-      show_agents=1
-      # Consume the message: line immediately following, and (only when
-      # that message: line was itself found) the remedy: line after
-      # that -- the fixed order pgai_format_error_contract's house shape
-      # always writes them in. A block that is not immediately followed
-      # by its own message: line (a read-bound tail split mid-block, in
-      # practice never seen from a single log() call) is left as this
-      # bare key row alone; the file's raw lines are never lost, only
-      # this filtered/folded view stops short of merging them. Glob
-      # prefix match, not `=~`, for the same cost reason as above.
-      if (( _asl_idx + 1 < _asl_count )) \
-        && [[ "${_agent_signal_lines[_asl_idx + 1]}" == message:* ]]; then
-        _asl_idx=$(( _asl_idx + 1 ))
-        if (( _asl_idx + 1 < _asl_count )) \
-          && [[ "${_agent_signal_lines[_asl_idx + 1]}" == remedy:* ]]; then
-          _asl_idx=$(( _asl_idx + 1 ))
-        fi
-      fi
-      printf '%s#%010d\t%s\t%s\t%s\t%s\t%s\n' "${date_part}T${time_part}" "$MERGE_SEQ" "$agent" "$time_part" "$collapse_key" "$show_agents" "$rest" >&"$MERGE_FD"
-      MERGE_SEQ=$(( MERGE_SEQ + 1 ))
-      continue
-    fi
-
-    # Ask the shared library for this line's collapse identity -- never
-    # a pattern or regex of this script's own -- but only once per
-    # distinct $rest text (see the cache declaration above). Empty
-    # when the matching pattern declares no collapse metadata
-    # (dashboard_event_signal_collapse_key returns 1 and prints
-    # nothing), which means "never collapse, render every occurrence"
-    # and is the correct default for every class other than the ones
-    # that opt in. Stored in the scratch file as the NO_COLLAPSE_KEY
-    # sentinel rather than an empty field: `IFS=$'\t' read` treats runs
-    # of tab -- an IFS-whitespace character -- as ONE delimiter and
-    # silently drops empty fields between them, so a genuinely empty
-    # column here would shift every field after it.
-    # The cache-hit test below is `${COLLAPSE_KEY_CACHE[$rest]+set}`, not
-    # `-v "COLLAPSE_KEY_CACHE[$rest]"` -- deliberately, and this is load-
-    # bearing for the whole cache's O(distinct-identity) cost claim above.
-    # `-v` re-lexes its "arrname[subscript]" argument as a second pass of
-    # quote/word parsing over the already-expanded $rest text; a $rest
-    # value carrying an odd number of literal single-quote characters
-    # (any English sentence with a contraction or possessive -- "kanban.
-    # cfg's", "doesn't" -- and production's remedy:/message: text is full
-    # of these) leaves that inner re-lex with an unterminated quote, which
-    # `-v` resolves by silently reporting "not set" rather than erroring.
-    # A cache that reports a false miss on every repeat of such a line
-    # pays a fresh subshell fork for it every single occurrence instead of
-    # once per distinct identity -- exactly the fork-per-occurrence cost
-    # the cache exists to avoid, and the dominant real-world cost this
-    # ticket's budget fix removes. `${arr[$key]+set}` is plain parameter
-    # expansion: $rest is substituted once via normal word expansion with
-    # no second quote-parsing pass over its contents, so it reports the
-    # cache's true hit/miss state regardless of what punctuation $rest
-    # carries.
-    if [[ -n "${COLLAPSE_KEY_CACHE[$rest]+set}" ]]; then
-      collapse_key="${COLLAPSE_KEY_CACHE[$rest]}"
-    else
-      # The `_var` accessor, not the printing one: this branch already
-      # runs at most once per distinct $rest (the cache above), but a
-      # production root's diversity still means dozens to low hundreds
-      # of calls per render, and the printing accessor's `$(...)` forks
-      # a subshell on every one of them for no reason the caller needs
-      # -- writing straight into collapse_key costs no fork at all.
-      dashboard_event_signal_collapse_key_var "$line" collapse_key || true
-      [[ -n "$collapse_key" ]] || collapse_key="$NO_COLLAPSE_KEY"
-      # The capture stays free-form (lib/event_signal_patterns.sh is never
-      # narrowed to keep it tab-free), so collapse_key can itself carry a
-      # literal tab whenever the source line does -- and this column is
-      # NOT the last one in the scratch row, so an embedded tab here would
-      # split it into extra `read` fields and shift every column after it
-      # (an unescaped embedded tab corrupts the printed text and merges
-      # two distinct tab-bearing identities into one, dropping the
-      # second). Escape it for storage only: backslash first (so an
-      # already-escaped sequence can never be mistaken for one this step
-      # produces), then tab -- a bijective mapping, so two distinct raw
-      # captures always escape to two distinct strings and identity is
-      # preserved exactly. The escaped form is never displayed (this
-      # column only ever feeds the count/first-seen identity lookups the
-      # closing awk pass below performs), so there is no un-escaping
-      # step and no
-      # operator-visible text is touched.
-      collapse_key="${collapse_key//\\/\\\\}"
-      collapse_key="${collapse_key//$'\t'/\\t}"
-      COLLAPSE_KEY_CACHE["$rest"]="$collapse_key"
-    fi
-
-    # collapse_key sits before rest, not after: rest is free-form line
-    # text and belongs last so read's overflow-into-last-field behavior
-    # keeps working exactly as it did before this column was added.
-    # show_agents (set above; always 0 on this path) sits ahead of it
-    # for the same reason collapse_key does -- a fixed, never-free-form
-    # column belongs before the free-form one that swallows every
-    # field past it.
-    #
-    # The sort key is date+time PLUS the zero-padded MERGE_SEQ counter,
-    # not date+time alone: several rows -- a timestamped parent and
-    # every bare continuation line it carries forward its stamp to --
-    # legitimately share one HH:MM:SS, and the counter is what gives
-    # each of those rows its own distinct key so the sort below has
-    # nothing to arbitrate and reproduces this exact write order every
-    # time.
-    printf '%s#%010d\t%s\t%s\t%s\t%s\t%s\n' "${date_part}T${time_part}" "$MERGE_SEQ" "$agent" "$time_part" "$collapse_key" "$show_agents" "$rest" >&"$MERGE_FD"
-    MERGE_SEQ=$(( MERGE_SEQ + 1 ))
-  done
+# The library's collapse rules, handed to the line pass below as
+# alternating "<signal pattern>" / "<collapse regex>" lines in
+# EVENT_SIGNAL_PATTERNS order. Only patterns that declare collapse
+# metadata are listed: dashboard_event_signal_collapse_key_var walks the
+# patterns in this order and answers from the first one that matches AND
+# declares a collapse regex that matches, so a pattern with no metadata
+# never decides an identity. Passed through the environment, not `awk -v`,
+# because -v processes backslash escapes and would turn the regex `\[`
+# into a bracket expression.
+EVENT_BAND_COLLAPSE_RULES=""
+for _pattern in "${EVENT_SIGNAL_PATTERNS[@]}"; do
+  _collapse="${EVENT_SIGNAL_COLLAPSE_KEYS[$_pattern]:-}"
+  [[ -n "$_collapse" ]] || continue
+  EVENT_BAND_COLLAPSE_RULES+="${_pattern}"$'\n'"${_collapse}"$'\n'
 done
 
-# Close the held descriptor now that every agent's lines are written --
-# the file is complete on disk before anything below reads it.
-exec {MERGE_FD}>&-
+# Every program of the pass below -- grep, sed, awk, sort -- runs with
+# LC_ALL=C. In a UTF-8 locale grep and awk do multibyte work on every line
+# that costs several times the byte-wise work (measured: grep over 100,000
+# tail lines about 0.3s of CPU against 0.03s), and none of the pass needs
+# it: every pattern and every slice point is ASCII, the identity regex
+# returns the same bytes, and the sort keys all share one ASCII shape, so
+# byte order is collation order. Answers differ from a UTF-8 locale's in
+# two corners only: a byte that is not valid UTF-8 matches `.` here, where
+# a UTF-8 grep's `.` would not match it; and a non-ASCII Unicode space is
+# not [[:space:]] here, so it is neither stripped after a timestamp's "]"
+# nor a separator for the patterns that use the class.
+#
+# A wake-log line's own timestamp: a leading "[" and the date+time,
+# then a "]" somewhere after it (the offset or "Z" between may vary) --
+# the same test Step 3 applies. EVENT_BAND_TIME_ERE is the bare form
+# Step 1 writes for a time an untimed line inherits: a timestamped line
+# cut after its first "]", its stamp with no text after it, which no
+# signal pattern matches.
+EVENT_BAND_STAMP_ERE='^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}.*\]'
+EVENT_BAND_TIME_ERE='^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^]]*\]$'
 
-if [[ ! -s "$MERGE_FILE" ]]; then
-  echo "no wake events yet today"
-  exit 0
+# Step 1 -- each agent's bounded tail, reduced to its signal lines, into
+# its own file named for the agent (an empty file when the agent has no
+# log, which renders exactly as a missing log does: no rows). A signal
+# line with no timestamp of its own (a dual-channel error:/message:/
+# remedy: block, written bare under the line that logged it) takes the
+# time of the nearest timestamped line before it, signal or boilerplate,
+# so that time travels with it as a bare time line (that line's own
+# "[<date>T<time><offset>]" and nothing after it) written just ahead of
+# each run of untimed lines:
+#   - grep keeps the signal lines and every timestamped line, so every
+#     untimed line left is a signal line;
+#   - sed holds the last timestamped line and, before the first untimed
+#     line after it, prints it cut after its first "]" -- the cut runs
+#     only there, never once per timestamped line;
+#   - grep keeps the signal lines and the bare time lines, dropping the
+#     boilerplate.
+# A time line is written only ahead of an untimed signal line, so
+# boilerplate appended after the last signal line leaves the file as it
+# was (Step 2). grep exits 1 when a tail has no signal line at all --
+# expected, not a failure, so `|| true` keeps it from tripping `set -e`.
+SIGNAL_DIR="$(pgai_mktemp_d event-band-signal)"
+exit_trap_add 'rm -rf "$SIGNAL_DIR"'
+for agent in "${AGENT_ORDER[@]}"; do
+  log_file="${LOG_DIR}/cron-${agent}.log"
+  if [[ -f "$log_file" ]]; then
+    tail -n "$READ_BOUND" "$log_file" \
+      | LC_ALL=C grep -E "${EVENT_SIGNAL_ERE}|${EVENT_BAND_STAMP_ERE}" \
+      | LC_ALL=C sed -E -e "/${EVENT_BAND_STAMP_ERE}/{" -e 'h' -e 'b' -e '}' \
+          -e 'x' -e '/./{' -e 's/\].*/]/' -e 'p' -e 's/.*//' -e '}' -e 'x' \
+      | LC_ALL=C grep -E "${EVENT_SIGNAL_ERE}|${EVENT_BAND_TIME_ERE}" > "${SIGNAL_DIR}/${agent}" || true
+  else
+    : > "${SIGNAL_DIR}/${agent}"
+  fi
+done
+
+# Step 2 -- skip the line work when nothing it reads has changed. The band
+# is a pure function of today's date, the color setting, this script and
+# the signal library, and the five signal files above (the signal lines
+# and the inherited times written among them), so their SHA-256 digests
+# are the pass's fingerprint: tails holding the same signal lines leave it
+# the same, whatever boilerplate was appended. The last pass's
+# fingerprint and output are kept together in one file,
+# <dashboard state folder>/event-band/last-pass (lib/state_dir.sh), replaced
+# by rename, so a reader always sees a matching pair. A pass whose
+# fingerprint matches the stored one prints the stored output and exits:
+# no awk, no sort. Without sha256sum, a logs/ folder, or a writable state
+# folder, every pass renders in full -- the output is the same either way.
+PASS_FINGERPRINT=""
+PASS_STATE_FILE=""
+if [[ -d "$LOG_DIR" ]] && command -v sha256sum >/dev/null 2>&1 \
+  && _pass_state_dir="$(PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" dashboard_state_dir event-band 2>/dev/null)" \
+  && _pass_sums="$(sha256sum -- "$(readlink -f "${BASH_SOURCE[0]}")" \
+       "${SCRIPT_DIR}/lib/event_signal_patterns.sh" "${AGENT_ORDER[@]/#/${SIGNAL_DIR}/}")"; then
+  PASS_STATE_FILE="${_pass_state_dir}/last-pass"
+  PASS_FINGERPRINT="event-band pass today=${TODAY} color=${USE_COLOR}"
+  while read -r _pass_sum _; do
+    PASS_FINGERPRINT+=" ${_pass_sum#\\}"
+  done <<< "$_pass_sums"
+  if [[ -f "$PASS_STATE_FILE" ]]; then
+    # One open for both halves: `read` leaves the descriptor just past the
+    # fingerprint line, and cat prints the rest from there.
+    {
+      _last_fingerprint=""
+      IFS= read -r _last_fingerprint || true
+      if [[ "$_last_fingerprint" == "$PASS_FINGERPRINT" ]]; then
+        cat
+        exit 0
+      fi
+    } < "$PASS_STATE_FILE"
+  fi
 fi
 
-# Sort once into its own scratch file so the fold below can read the
-# chronologic stream twice: once to total each collapse identity's
-# whole-day occurrence count, once to print. A single-pass pipe can't do
-# both, since the first occurrence of a repeated identity must already
-# know its EVENTUAL total count -- including occurrences later in the
-# stream -- at the moment it is printed.
+# Step 3 -- the line work, one awk pass over the five signal files in
+# AGENT_ORDER (each preceded by an `agent=<name>` operand). It writes one
+# scratch row per surviving line:
+#   <sort_key>\t<agent>\t<display_time>\t<collapse_key>\t<show_agents>\t<line text after its own timestamp>
+#
+# - Timestamp: a wake-log line's own timestamp is a leading "[ISO8601] "
+#   prefix (team/scripts/lib/wake_bootstrap.sh's log() function); the
+#   date+time is read from it and everything up to the first "]" (offset,
+#   "Z") may vary. A line without one -- a dual-channel error:/message:/
+#   remedy: continuation line, which the wake log emits bare directly
+#   under the line that logged it -- inherits the date+time of the last
+#   timestamped line before it in the SAME agent's file: a signal line,
+#   or the bare time line Step 1 wrote for the nearest boilerplate one.
+#   So it displays the time the event happened and sorts next to the line
+#   that logged it. A bare time line sets that date+time and is not a row
+#   itself. One with no timestamped line before it in the bounded tail is
+#   dropped rather than stamped with "now", which would display a time
+#   absent from the input. Only lines dated TODAY are kept.
+# - Lock-narration fold: the bare "error:   <key>" line of lock_provenance.
+#   sh's two narrations (lock.provenance.contended, lock.stale_threshold.
+#   floor_enforced; exact text -- pgai_format_error_contract's house shape)
+#   absorbs the message: line right after it and, when that was found, the
+#   remedy: line after that, and becomes one row keyed by the narration
+#   name with show_agents=1. An error: line whose message: line did not
+#   follow it (a block cut by the read bound) is that bare key row alone.
+#   Every other dual-channel block renders line by line.
+# - Collapse identity: from the library's rules (EVENT_BAND_COLLAPSE_RULES
+#   above), computed once per distinct line text and remembered. The
+#   identity is what the rule's one capture group captures, found the way
+#   POSIX assigns it: the overall leftmost-longest match, then the text
+#   before the group as long as possible, then the group as long as
+#   possible. NO_COLLAPSE_KEY when no rule applies. Stored escaped
+#   (backslash first, then tab) because a literal tab in this column, which
+#   is not the last, would shift every column after it; the escaping is
+#   bijective, so two distinct identities never merge, and the column only
+#   feeds the fold's lookups, never the display.
+# - Sort key: date+time plus a zero-padded counter of rows written so far,
+#   across every agent, so no two rows share a key: `sort` below has no tie
+#   to break and rows of one second land in write order -- each agent in
+#   AGENT_ORDER, each agent's own lines in file order -- every time.
+#
+# Like every program of the pass, it runs with LC_ALL=C (see Step 1).
+MERGE_FILE="$(pgai_mktemp event-band)"
 SORTED_FILE="$(pgai_mktemp event-band-sorted)"
-exit_trap_add 'rm -f "$SORTED_FILE"'
-# The MERGE_SEQ suffix folded into field 1 (see the printf above) makes
-# every row's sort key distinct, so this sort never has a tie to break:
-# rows land in ascending date+time order, and rows that share a
-# date+time -- a timestamped parent and the bare continuation lines
-# that inherited its stamp -- land in the exact order they were written
-# (ascending MERGE_SEQ), which is their original source-file order. -s
-# (stable) costs nothing and is kept as a second line of defense should
-# a future change ever produce two equal keys.
-sort -s -t "$(printf '\t')" -k1,1 "$MERGE_FILE" > "$SORTED_FILE"
+RENDER_FILE="$(pgai_mktemp event-band-render)"
+exit_trap_add 'rm -f "$MERGE_FILE" "$SORTED_FILE" "$RENDER_FILE"'
+_ingest_operands=()
+for agent in "${AGENT_ORDER[@]}"; do
+  _ingest_operands+=("agent=${agent}" "${SIGNAL_DIR}/${agent}")
+done
+EVENT_BAND_COLLAPSE_RULES="$EVENT_BAND_COLLAPSE_RULES" LC_ALL=C awk \
+    -v today="$TODAY" \
+    -v no_collapse_key="$NO_COLLAPSE_KEY" '
+  # Splits re around its first capture group into G_PRE, G_BODY and
+  # G_POST; returns 0 when re has no group. Bracket expressions and
+  # backslash escapes are skipped so a "(" inside them is not a group.
+  function split_group(re,    n, i, c, depth, start, in_bracket, first, close_at) {
+    n = length(re)
+    depth = 0
+    start = 0
+    in_bracket = 0
+    for (i = 1; i <= n; i++) {
+      c = substr(re, i, 1)
+      if (in_bracket) {
+        if (c == "[" && substr(re, i + 1, 1) ~ /[:.=]/) {
+          close_at = index(substr(re, i + 2), substr(re, i + 1, 1) "]")
+          if (close_at > 0) {
+            i = i + close_at + 2
+            continue
+          }
+        }
+        if (c == "]" && i > first) {
+          in_bracket = 0
+        }
+        continue
+      }
+      if (c == "\\") {
+        i++
+        continue
+      }
+      if (c == "[") {
+        in_bracket = 1
+        first = i + 1
+        if (substr(re, first, 1) == "^") {
+          first++
+        }
+        continue
+      }
+      if (c == "(") {
+        if (start == 0) {
+          start = i
+        }
+        depth++
+        continue
+      }
+      if (c == ")" && start > 0) {
+        depth--
+        if (depth == 0) {
+          G_PRE = substr(re, 1, start - 1)
+          G_BODY = substr(re, start + 1, i - start - 1)
+          G_POST = substr(re, i + 1)
+          return 1
+        }
+      }
+    }
+    return 0
+  }
 
-# Fold and print in one awk pass over SORTED_FILE rather than two bash
-# `while read` passes over it: awk's own field-splitting and array
-# lookups run at C speed, and buffering every row into an awk array
-# during the single read still lets the END block find each identity's
-# EVENTUAL whole-day count -- the same requirement the old two-pass
-# split existed to satisfy -- before it prints that identity's first
-# occurrence, without re-reading the file a second time to get there.
-# A bash `while read` loop over production's tens of thousands of
-# surviving rows was measured as a real per-row cost in its own right
-# (on top of the ingest loop above); this removes it rather than
-# shaving it, the same single-pass shape as the ingest loop above.
+  # The text rule r captures from line, or "" when it captures nothing.
+  function capture(line, r,    m, len, i, j, found) {
+    if (!rule_ok[r] || !match(line, rule_collapse[r])) {
+      return ""
+    }
+    m = substr(line, RSTART, RLENGTH)
+    len = length(m)
+    found = -1
+    for (i = (rule_pre[r] == "" ? 0 : len); i >= 0; i--) {
+      if ((rule_pre[r] == "" || substr(m, 1, i) ~ rule_pre_re[r]) && substr(m, i + 1) ~ rule_rest_re[r]) {
+        found = i
+        break
+      }
+    }
+    if (found < 0) {
+      return ""
+    }
+    for (j = len - found; j >= 0; j--) {
+      if (substr(m, found + 1, j) ~ rule_body_re[r] \
+          && (rule_post[r] == "" ? found + j == len : substr(m, found + 1 + j) ~ rule_post_re[r])) {
+        return substr(m, found + 1, j)
+      }
+    }
+    return ""
+  }
+
+  # dashboard_event_signal_collapse_key_var: the first rule whose signal
+  # pattern and collapse regex both match line answers.
+  function collapse_key(line,    r) {
+    for (r = 1; r <= nrules; r++) {
+      if (line ~ rule_pattern[r] && line ~ rule_collapse[r]) {
+        return capture(line, r)
+      }
+    }
+    return ""
+  }
+
+  # Backslash, then tab, written as two-character escapes.
+  function escape_key(s,    out, p) {
+    out = ""
+    while ((p = index(s, "\\")) > 0) {
+      out = out substr(s, 1, p - 1) "\\\\"
+      s = substr(s, p + 1)
+    }
+    s = out s
+    out = ""
+    while ((p = index(s, "\t")) > 0) {
+      out = out substr(s, 1, p - 1) "\\t"
+      s = substr(s, p + 1)
+    }
+    return out s
+  }
+
+  function emit(date_part, time_part, key, show_agents, rest) {
+    printf "%s#%010d\t%s\t%s\t%s\t%s\t%s\n", date_part "T" time_part, seq, file_agent, time_part, key, show_agents, rest
+    seq++
+  }
+
+  # One agent file, held in lines[1..nlines]: the lock-narration fold
+  # looks one and two lines ahead within the same file.
+  function flush(    i, line, rest, after, close_at, date_part, time_part, last_date, last_time, key) {
+    last_date = ""
+    last_time = ""
+    for (i = 1; i <= nlines; i++) {
+      line = lines[i]
+      if (line == "") {
+        continue
+      }
+      date_part = ""
+      if (substr(line, 1, 1) == "[" && substr(line, 2, 19) ~ stamp_re) {
+        after = substr(line, 21)
+        close_at = index(after, "]")
+        if (close_at > 0) {
+          date_part = substr(line, 2, 10)
+          time_part = substr(line, 13, 8)
+          rest = substr(after, close_at + 1)
+          sub(/^[[:space:]]+/, "", rest)
+          last_date = date_part
+          last_time = time_part
+          # A bare time line (Step 1) carries the time for the untimed
+          # lines after it and is not a row of its own.
+          if (rest == "") {
+            continue
+          }
+        }
+      }
+      if (date_part == "") {
+        if (last_date == "") {
+          continue
+        }
+        date_part = last_date
+        time_part = last_time
+        rest = line
+      }
+      if (date_part != today) {
+        continue
+      }
+      key = ""
+      if (rest == "error:   lock.provenance.contended") {
+        key = "lock.provenance.contended"
+      } else if (rest == "error:   lock.stale_threshold.floor_enforced") {
+        key = "lock.stale_threshold.floor_enforced"
+      }
+      if (key != "") {
+        if (i + 1 <= nlines && substr(lines[i + 1], 1, 8) == "message:") {
+          i++
+          if (i + 1 <= nlines && substr(lines[i + 1], 1, 7) == "remedy:") {
+            i++
+          }
+        }
+        emit(date_part, time_part, key, "1", key)
+        continue
+      }
+      if (!(rest in key_cache)) {
+        key = collapse_key(line)
+        key_cache[rest] = (key == "") ? no_collapse_key : escape_key(key)
+      }
+      emit(date_part, time_part, key_cache[rest], "0", rest)
+    }
+    split("", lines)
+    nlines = 0
+  }
+
+  BEGIN {
+    stamp_re = "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$"
+    nparts = split(ENVIRON["EVENT_BAND_COLLAPSE_RULES"], parts, "\n")
+    nrules = 0
+    for (p = 1; p + 1 <= nparts; p += 2) {
+      if (parts[p] == "" || parts[p + 1] == "") {
+        continue
+      }
+      nrules++
+      rule_pattern[nrules] = parts[p]
+      rule_collapse[nrules] = parts[p + 1]
+      rule_ok[nrules] = split_group(parts[p + 1])
+      if (rule_ok[nrules]) {
+        rule_pre[nrules] = G_PRE
+        rule_post[nrules] = G_POST
+        rule_pre_re[nrules] = "^(" G_PRE ")$"
+        rule_body_re[nrules] = "^(" G_BODY ")$"
+        rule_post_re[nrules] = "^(" G_POST ")$"
+        rule_rest_re[nrules] = "^(" G_BODY ")" (G_POST == "" ? "" : "(" G_POST ")") "$"
+      }
+    }
+    seq = 0
+    nlines = 0
+  }
+  FNR == 1 {
+    if (nlines > 0) {
+      flush()
+    }
+    file_agent = agent
+  }
+  {
+    lines[++nlines] = $0
+  }
+  END {
+    if (nlines > 0) {
+      flush()
+    }
+  }
+' "${_ingest_operands[@]}" > "$MERGE_FILE"
+
+# Step 4 -- sort, then fold and print. Sorted into its own scratch file so
+# the fold can know each collapse identity's EVENTUAL whole-day count --
+# including occurrences later in the stream -- before it prints that
+# identity's first occurrence. The counter suffix in each row's sort key
+# (Step 3) makes every key distinct, so this sort never has a tie to
+# break: rows land in ascending date+time order, and rows that share a
+# date+time -- a timestamped parent and the bare continuation lines that
+# inherited its stamp -- land in the order they were written, which is
+# their source-file order. -s (stable) costs nothing and is kept as a
+# second line of defense should a future change ever produce two equal
+# keys.
+LC_ALL=C sort -s -t "$(printf '\t')" -k1,1 "$MERGE_FILE" > "$SORTED_FILE"
+
+# One awk pass over SORTED_FILE: it buffers every row, and its END block
+# prints each identity's first occurrence with the whole-day count and
+# skips the rest. With no row at all it prints the empty state.
 #
 # Passed in rather than hardcoded so the awk program carries no color
 # table, agent roster, or sentinel of its own -- AGENT_COLOR, RESET,
 # USE_COLOR, and NO_COLLAPSE_KEY stay declared exactly once, above.
-awk -F '\t' \
+LC_ALL=C awk -F '\t' \
     -v use_color="$USE_COLOR" \
     -v no_collapse_key="$NO_COLLAPSE_KEY" \
     -v reset="$RESET" \
@@ -574,7 +664,7 @@ awk -F '\t' \
   {
     # Field 6 (rest) is free-form line text and may itself carry a
     # literal tab -- rebuild it from every field past the fifth,
-    # mirroring the bash `read` overflow-into-last-field behavior this
+    # mirroring the overflow-into-last-field behavior this
     # row shape was designed around (see the printf that writes it).
     # Field 5 (show_agents) is a fixed "0"/"1" flag, never free-form, so
     # it stays a single field exactly like collapse_key ahead of it.
@@ -607,6 +697,10 @@ awk -F '\t' \
     }
   }
   END {
+    if (n == 0) {
+      print "no wake events yet today"
+      exit
+    }
     # Whole-day totals above are complete now that every row has been
     # read once; this second walk is over the in-memory arrays just
     # built, never a second read of SORTED_FILE from disk.
@@ -636,4 +730,17 @@ awk -F '\t' \
       }
     }
   }
-' "$SORTED_FILE"
+' "$SORTED_FILE" > "$RENDER_FILE"
+
+# Step 5 -- print the band, then keep it with its fingerprint for the next
+# pass (Step 2). Written beside the state file and renamed over it, so a
+# pass that is killed, or one that races another, never leaves a
+# fingerprint paired with someone else's output.
+cat "$RENDER_FILE"
+if [[ -n "$PASS_FINGERPRINT" ]]; then
+  _pass_next="${PASS_STATE_FILE}.$$"
+  exit_trap_add 'rm -f "$_pass_next"'
+  if { printf '%s\n' "$PASS_FINGERPRINT"; cat "$RENDER_FILE"; } > "$_pass_next" 2>/dev/null; then
+    mv -f -- "$_pass_next" "$PASS_STATE_FILE" 2>/dev/null || true
+  fi
+fi

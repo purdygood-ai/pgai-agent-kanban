@@ -72,7 +72,17 @@ COVERAGE
     stamp, stays adjacent to it in source order, never carries a
     synthesized render-time "now", is dropped (not stamped) when no
     parent precedes it, and two renders of identical static input
-    produce byte-identical full stdout.
+    produce byte-identical full stdout. When the nearest timestamped line
+    before a bare block is boilerplate, the block takes that line's time
+    -- not an earlier signal line's -- and is shown even when no signal
+    line came before it today.
+  - Pass cost: one pass over five cron logs each several times the read
+    bound, with about 65,000 of today's signal lines in their bounded
+    tails, uses less than a second of CPU (own plus children, from
+    getrusage) and prints the committed golden band for those logs. A
+    second pass over unchanged logs, or
+    over logs that gained only boilerplate, starts no awk and no sort and
+    prints the same band; a pass after a new signal line renders it.
 """
 
 from __future__ import annotations
@@ -80,6 +90,8 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import resource
+import shutil
 import subprocess
 import time
 import warnings
@@ -88,6 +100,7 @@ import pytest
 
 from tests.fixtures.process_progress import require_procfs, run_until_exit
 from tests.fixtures.local_timestamps import local_at, shift, today_local_iso
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _THIS_FILE = pathlib.Path(__file__).resolve()
 _TEAM_DIR = _THIS_FILE.parent.parent.parent  # team/
@@ -131,13 +144,26 @@ def _write_log(path: pathlib.Path, lines: list[str]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _band_command(kanban_root: pathlib.Path) -> tuple[list[str], dict[str, str]]:
+def _band_command(
+    kanban_root: pathlib.Path,
+    extra_env: dict[str, str] | None = None,
+    path_dirs: tuple[pathlib.Path, ...] = (),
+) -> tuple[list[str], dict[str, str]]:
     """The argv and environment that run event-band.sh standalone (no
-    tmux, no color) against a fixture root."""
-    env = dict(os.environ)
-    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
-    env["NO_COLOR"] = "1"
-    env["TERM"] = "dumb"
+    tmux, no color) against a fixture root. The environment is built from
+    an explicit set of names, never inherited (this module compares a
+    render against a committed golden), with HOME beside the fixture root
+    and *path_dirs* ahead of the standard tools on PATH."""
+    env = build_scrubbed_env(
+        home_dir=kanban_root.parent / "home",
+        extra_path_dirs=path_dirs,
+        extra_env={
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root),
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+            **(extra_env or {}),
+        },
+    )
     return ["bash", str(_SCRIPT), "--kanban-root", str(kanban_root)], env
 
 
@@ -388,6 +414,44 @@ def test_no_rendered_timestamp_is_absent_from_the_input_logs(
         )
 
 
+@pytest.mark.parametrize("earlier_signal_line", [True, False], ids=["after-signal", "no-earlier-signal"])
+def test_untimed_block_takes_the_nearest_timestamped_line_time_even_when_boilerplate(
+    tmp_path: pathlib.Path, earlier_signal_line: bool
+) -> None:
+    """A bare error:/message:/remedy: block logged under a BOILERPLATE
+    timestamped line takes that line's time, not the time of an earlier
+    signal line further up the log; and with no signal line before it
+    today at all, the block is still shown at that time rather than the
+    band reading empty."""
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+
+    lines = [
+        f"[{today_local_iso(1, 0, 0)}] wake(coder): task CODER-X: transitioned to WORKING [A]",
+        f"[{today_local_iso(2, 30, 0)}] wake-batch(coder): slept 12s (--sleep stagger); starting batches",
+        "error:   wake_batch.previous_firing_running",
+        "message: wake-batch.sh: an earlier coder batch is still running",
+        "remedy:  ps -o pid,etime,args -p 1",
+    ]
+    if not earlier_signal_line:
+        lines = lines[1:]
+    _write_log(logs_dir / "cron-coder.log", lines)
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+
+    expected_block = [
+        "[coder 02:30:00] error:   wake_batch.previous_firing_running",
+        "[coder 02:30:00] message: wake-batch.sh: an earlier coder batch is still running",
+        "[coder 02:30:00] remedy:  ps -o pid,etime,args -p 1",
+    ]
+    expected = expected_block
+    if earlier_signal_line:
+        expected = ["[coder 01:00:00] wake(coder): task CODER-X: transitioned to WORKING [A]", *expected_block]
+    assert result.stdout.splitlines() == expected, result.stdout
+    assert "slept 12s" not in result.stdout, result.stdout
+
+
 # ---------------------------------------------------------------------------
 # Idle-versus-dispatch filtering
 # ---------------------------------------------------------------------------
@@ -405,7 +469,8 @@ def test_idle_cycle_filtered_dispatch_cycle_survives(tmp_path: pathlib.Path) -> 
         f"[{today_local_iso(8, 0, 2)}] wake(writer): " "re-checking BLOCKED tasks for cleared blockers...",
         f"[{today_local_iso(8, 0, 3)}] wake(writer): no BLOCKED tasks to re-check",
         f"[{today_local_iso(8, 0, 4)}] wake(writer): " "discovery_run_pipeline: no work pending, idle exit",
-        f"[{today_local_iso(8, 0, 5)}] wake(writer): " "sleeping 21s before work (--sleep stagger)",
+        f"[{today_local_iso(8, 0, 5)}] wake-batch(writer): "
+        "slept 21s (--sleep stagger); starting batches",
         f"[{today_local_iso(8, 0, 6)}] wake(writer): "
         "timing: work_begin=1785107882 work_end=1785107882 work_delta=0s",
         f"[{today_local_iso(8, 0, 7)}] wake(writer): project demo: "
@@ -433,7 +498,7 @@ def test_idle_cycle_filtered_dispatch_cycle_survives(tmp_path: pathlib.Path) -> 
         "no WAITING tasks",
         "no BLOCKED tasks",
         "idle exit",
-        "sleeping",
+        "slept",
         "stagger",
         "timing:",
     )
@@ -603,7 +668,7 @@ def _build_large_pre_today_log(agent: str) -> list[str]:
         "wake({agent}): re-checking BLOCKED tasks for cleared blockers...",
         "wake({agent}): no BLOCKED tasks to re-check",
         "wake({agent}): discovery_run_pipeline: no work pending, idle exit",
-        "wake({agent}): sleeping 21s before work (--sleep stagger)",
+        "wake-batch({agent}): slept 21s (--sleep stagger); starting batches",
         "wake({agent}): project demo: done: completed=0 project_elapsed=3s "
         'batch_elapsed=3s reason="no more BACKLOG tasks in {agent} queue"',
     ]
@@ -1399,3 +1464,237 @@ class TestLockNarrationEventBandFolding:
         assert any("error:   gate.refusal.example" in ln for ln in out_lines), out_lines
         assert any(ln.startswith("[pm") and "message: " in ln for ln in out_lines), out_lines
         assert any(ln.startswith("[pm") and "remedy:  " in ln for ln in out_lines), out_lines
+
+
+# ---------------------------------------------------------------------------
+# Pass cost -- bounded CPU on large logs, and no line work on unchanged input
+# ---------------------------------------------------------------------------
+
+# The per-agent read bound the pass-cost tests pin explicitly (it is also
+# the shipped default), so the committed golden does not move with an
+# operator's own override in the invoking shell.
+_PASS_COST_READ_BOUND = 20_000
+
+# Each pass-cost log carries this many prior-day lines ahead of today's,
+# so every log is several times the read bound: a pass whose cost followed
+# the file rather than its bounded tail would show it.
+_PASS_COST_PRIOR_DAY_LINES = 50_000
+
+# Today's events per agent log. Lock-narration and generic dual-channel
+# events write four lines each, so today's part alone also exceeds the
+# read bound, and about two thirds of every bounded tail is today's
+# signal lines -- the line work runs over roughly 65,000 of them.
+_PASS_COST_TODAY_EVENTS = 30_000
+
+# The CPU one pass may use, own plus children: well under the pane's
+# five-second refresh, so a pass is done long before the next one starts.
+_PASS_CPU_BUDGET_SECONDS = 1.0
+
+# The band for the logs _write_pass_cost_logs builds, each bare
+# error:/message:/remedy: block at the time of the boilerplate line that
+# logged it. Its rows carry only HH:MM:SS, so it holds on any day.
+_PASS_COST_GOLDEN = _TEAM_DIR / "tests" / "fixtures" / "golden" / "event_band_pass_cost.txt"
+
+
+def _write_pass_cost_logs(kanban_root: pathlib.Path) -> None:
+    """Five cron logs, each _PASS_COST_PRIOR_DAY_LINES prior-day lines
+    followed by _PASS_COST_TODAY_EVENTS of today's events, one a second
+    from 12:00:00. Today's events cycle through every shape the line work
+    handles: repeated sweep-census skips (seven identities shared by every
+    agent, a tab-bearing one among them), boilerplate, the two lock
+    narrations' error:/message:/remedy: blocks, a generic dual-channel
+    block that is not folded, and an occasional one-shot finished task."""
+    logs_dir = kanban_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    prior_anchor = local_at(days_ago=1, hour=12)
+    prior_stamps = [
+        shift(prior_anchor, seconds=-(_PASS_COST_PRIOR_DAY_LINES - i)).isoformat(timespec="seconds")
+        for i in range(_PASS_COST_PRIOR_DAY_LINES)
+    ]
+    today_anchor = local_at(0, 12, 0, 0)
+    today_stamps = [shift(today_anchor, seconds=k).isoformat(timespec="seconds") for k in range(_PASS_COST_TODAY_EVENTS)]
+    for agent in _FIXTURE_AGENT_ORDER:
+        lines: list[str] = []
+        for i, ts in enumerate(prior_stamps):
+            if i % 1000 == 0:
+                lines.append(f"[{ts}] wake({agent}): finished task {agent.upper()}-stale-{i} with state DONE")
+            else:
+                lines.append(f"[{ts}] wake({agent}): no WAITING tasks to re-check")
+        for k, ts in enumerate(today_stamps):
+            slot = k % 20
+            if slot < 12:
+                if k % 2000 == 5:
+                    lines.append(
+                        f"[{ts}] wake({agent}): sweep-census: skipped{_TAB}— /p/req/TAB-{(k // 2000) % 2}.md: finalize=tag"
+                    )
+                else:
+                    lines.append(
+                        f"[{ts}] wake({agent}): sweep-census: skipped — "
+                        f"/p/req/v3.{(k // 20) % 7}-bundle.md: finalize=tag — not report"
+                    )
+            elif slot == 16:
+                key = "lock.provenance.contended" if (k // 20) % 2 == 0 else "lock.stale_threshold.floor_enforced"
+                lines.append(f"[{ts}] wake({agent}): repo lock held by holder=cm pid=99 op=wake")
+                lines.append(f"error:   {key}")
+                lines.append(f"message: pgai_lock_acquire could not take /locks/demo.lock (probe {k % 7})")
+                lines.append("remedy:  If the holder is still legitimately working, wait and retry.")
+            elif slot == 18 and k % 1000 == 18:
+                lines.append(f"[{ts}] wake({agent}): finished task {agent.upper()}-pass-{k:05d} with state DONE")
+            elif slot == 19 and k % 2500 == 19:
+                lines.append(f"[{ts}] wake({agent}): gate refused CODER-{k:05d}")
+                lines.append(f"error:   gate.refusal.example-{k}")
+                lines.append(f"message: the gate refused probe {k}")
+                lines.append("remedy:  bash scripts/example.sh --project pgai-agent-kanban")
+            else:
+                lines.append(f"[{ts}] wake({agent}): re-checking BLOCKED tasks for cleared blockers...")
+        _write_log(logs_dir / f"cron-{agent}.log", lines)
+
+
+def _pass_command(
+    kanban_root: pathlib.Path, path_dirs: tuple[pathlib.Path, ...] = ()
+) -> tuple[list[str], dict[str, str]]:
+    """_band_command at the pinned read bound."""
+    return _band_command(
+        kanban_root,
+        extra_env={"PGAI_DASHBOARD_EVENT_BAND_READ_BOUND_LINES": str(_PASS_COST_READ_BOUND)},
+        path_dirs=path_dirs,
+    )
+
+
+def _children_cpu_seconds() -> float:
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def test_one_pass_over_large_logs_costs_under_a_second_of_cpu_and_matches_the_golden(
+    tmp_path: pathlib.Path,
+) -> None:
+    """One pass over five cron logs, each several times the read bound and
+    two thirds today's signal lines in its bounded tail, uses less than a
+    second of CPU -- the renderer's own and every child's, read from
+    getrusage, not the wall clock -- and prints exactly the committed
+    golden band for the same logs."""
+    require_procfs("event-band pass cost")
+    kanban_root = tmp_path / "kanroot"
+    _write_pass_cost_logs(kanban_root)
+    for agent in _FIXTURE_AGENT_ORDER:
+        log_lines = (kanban_root / "logs" / f"cron-{agent}.log").read_text(encoding="utf-8").count("\n")
+        assert log_lines > 4 * _PASS_COST_READ_BOUND, (agent, log_lines)
+
+    argv, env = _pass_command(kanban_root)
+    before = _children_cpu_seconds()
+    result = run_until_exit(
+        argv,
+        env=env,
+        own_process_group=True,
+        cpu_seconds_ceiling=_LARGE_RENDER_CPU_CEILING_SECONDS,
+    )
+    cpu_seconds = _children_cpu_seconds() - before
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _PASS_COST_GOLDEN.read_text(encoding="utf-8"), (
+        f"the band for the pass-cost logs differs from {_PASS_COST_GOLDEN}"
+    )
+    print(f"event-band pass over five large logs: {cpu_seconds:.2f}s of CPU (budget {_PASS_CPU_BUDGET_SECONDS:g}s)")
+    assert cpu_seconds < _PASS_CPU_BUDGET_SECONDS, (
+        f"one pass used {cpu_seconds:.2f}s of CPU (own plus children); the budget is "
+        f"{_PASS_CPU_BUDGET_SECONDS:g}s"
+    )
+
+
+def _write_counting_shims(bin_dir: pathlib.Path, log: pathlib.Path) -> None:
+    """awk and sort wrappers that note each start in *log*, then run the
+    real program: the pass's line work is exactly its awk and sort runs."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("awk", "sort"):
+        real = shutil.which(name)
+        assert real, f"{name} is not on PATH"
+        shim = bin_dir / name
+        shim.write_text(f'#!/bin/sh\nprintf "%s\\n" {name} >> "{log}"\nexec "{real}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+
+
+def _counted_pass(
+    tmp_path: pathlib.Path, kanban_root: pathlib.Path, count_log: pathlib.Path
+) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """One pass of event-band.sh with awk and sort counted; returns the
+    result and the programs it started, in order."""
+    count_log.write_text("", encoding="utf-8")
+    argv, env = _pass_command(kanban_root, (tmp_path / "shims",))
+    result = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_SECONDS,
+        env=env,
+    )
+    return result, count_log.read_text(encoding="utf-8").split()
+
+
+def _small_pass_logs(logs_dir: pathlib.Path) -> None:
+    _write_log(
+        logs_dir / "cron-coder.log",
+        [
+            f"[{today_local_iso(9, 0, 0)}] wake(coder): task CODER-a: transitioned to WORKING [A]",
+            f"[{today_local_iso(9, 0, 5)}] wake(coder): no WAITING tasks to re-check",
+            f"[{today_local_iso(9, 1, 0)}] wake(coder): finished task CODER-a with state DONE",
+        ],
+    )
+    _write_log(
+        logs_dir / "cron-pm.log",
+        [f"[{today_local_iso(9, 0, 30)}] wake(pm): {_SWEEP_CENSUS_SUFFIX}"],
+    )
+
+
+def test_a_pass_over_unchanged_logs_does_no_line_work(tmp_path: pathlib.Path) -> None:
+    """The second of two passes over the same logs starts no awk and no
+    sort -- it prints the band the first pass kept -- and prints it
+    byte for byte. Appending a line the band does not show leaves the
+    signal lines unchanged, so that pass skips the line work too."""
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _small_pass_logs(logs_dir)
+    count_log = tmp_path / "started.txt"
+    _write_counting_shims(tmp_path / "shims", count_log)
+
+    first, first_started = _counted_pass(tmp_path, kanban_root, count_log)
+    second, second_started = _counted_pass(tmp_path, kanban_root, count_log)
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    assert "awk" in first_started and "sort" in first_started, first_started
+    assert second_started == [], f"the pass over unchanged logs started {second_started}"
+    assert second.stdout == first.stdout
+    assert "finished task CODER-a with state DONE" in second.stdout, second.stdout
+
+    with (logs_dir / "cron-coder.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"[{today_local_iso(9, 2, 0)}] wake(coder): no BLOCKED tasks to re-check\n")
+    third, third_started = _counted_pass(tmp_path, kanban_root, count_log)
+    assert third.returncode == 0, third.stderr
+    assert third_started == [], f"a boilerplate-only append started {third_started}"
+    assert third.stdout == first.stdout
+
+
+def test_a_pass_after_a_new_signal_line_renders_it(tmp_path: pathlib.Path) -> None:
+    """The skip never hides a new event: after a pass has kept its band,
+    appending a signal line makes the next pass do the line work again
+    and show that line in its place."""
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _small_pass_logs(logs_dir)
+    count_log = tmp_path / "started.txt"
+    _write_counting_shims(tmp_path / "shims", count_log)
+
+    first, _ = _counted_pass(tmp_path, kanban_root, count_log)
+    assert first.returncode == 0, first.stderr
+    assert "CODER-b" not in first.stdout
+
+    with (logs_dir / "cron-coder.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"[{today_local_iso(9, 3, 0)}] wake(coder): finished task CODER-b with state BLOCKED\n")
+    second, second_started = _counted_pass(tmp_path, kanban_root, count_log)
+
+    assert second.returncode == 0, second.stderr
+    assert "awk" in second_started, second_started
+    lines = second.stdout.splitlines()
+    assert lines[:-1] == first.stdout.splitlines(), (first.stdout, second.stdout)
+    assert lines[-1] == "[coder 09:03:00] wake(coder): finished task CODER-b with state BLOCKED", lines

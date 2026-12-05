@@ -42,6 +42,7 @@ Test coverage:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -364,6 +365,35 @@ def test_task_status_sh_read_mode_returns_the_state(tmp_path: Path) -> None:
     result = _run_task_status_sh("read", str(path))
     assert result.returncode == 0, result.stderr
     assert result.stdout == "DONE\n"
+
+
+def test_task_status_sh_reads_its_install_root_with_nothing_exported(tmp_path: Path) -> None:
+    """An install's task-status.sh, run with no root variable, takes the root from its shell-env."""
+    root = tmp_path / "install"
+    for tree in ("scripts", "pgai_agent_kanban"):
+        shutil.copytree(_TEAM_DIR / tree, root / tree, ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "shell-env").write_text(f'export PGAI_AGENT_KANBAN_ROOT_PATH="{root}"\n', encoding="utf-8")
+    task = root / "projects" / "demo" / "tasks" / "CODER-20260101-001-blocked-task"
+    task.mkdir(parents=True)
+    (task / "status.md").write_text(
+        "# Status\n\n## Task\nCODER-20260101-001-blocked-task\n\n## State\nBLOCKED\n\n"
+        "## Needs Human\nyes\n\n## Summary\nx\n\n## Blockers\nx\n",
+        encoding="utf-8",
+    )
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "t")}
+
+    result = subprocess.run(
+        ["bash", str(root / "scripts" / "task-status.sh"), "--project", "demo", "--key", task.name]
+        + ["--state", "BACKLOG", "--needs-human", "no"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "## State\nBACKLOG\n" in (task / "status.md").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

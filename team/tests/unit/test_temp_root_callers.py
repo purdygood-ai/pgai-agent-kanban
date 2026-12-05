@@ -8,9 +8,13 @@ from ``pgai_agent_kanban.lib.temp_root.resolve_temp_root`` and nowhere else:
      unwind's own kanban root (``ctx.kanban_root``'s kanban.cfg), which is
      created when missing.
   2. ``ops.write._detect_stale_worktree`` -- the default worktree base is
-     ``<temp root>/projects/<PP_project_name>/worktrees`` (or
-     ``<temp root>/worktrees`` with no project), and ``PGAI_WORKTREE_BASE``
-     still outranks it.
+     ``<temp root>/projects/<project>/worktrees`` for the project the caller
+     names, whatever ``PP_project_name`` says (or ``<temp root>/worktrees``
+     with no project), and ``PGAI_WORKTREE_BASE`` and kanban.cfg ``[paths]
+     worktree_base`` still outrank it, as ``<override>/<project>``; a
+     worktree an earlier version made at ``<override>/<task id>`` is found
+     when the dev tree registers it, and the bash resolver gives the same
+     base for every tier.
   3. ``testing.pre_merge`` -- a run's scratch directory is made under the
      temp root, which is created when missing, and removed when the run ends.
   4. ``green_ledger.sh``'s ``green_ledger_path`` -- the ledger sits under
@@ -114,10 +118,12 @@ def test_unwind_reads_paths_from_its_own_kanban_root_when_no_override_is_set(
 # ---------------------------------------------------------------------------
 
 
-def _detect(tmp_path: pathlib.Path) -> ops_write.StaleWorktreeInfo:
+def _detect(
+    tmp_path: pathlib.Path, project: str = "demo-project", kanban_root: pathlib.Path | None = None
+) -> ops_write.StaleWorktreeInfo:
     dev_tree = tmp_path / "dev-tree"
     dev_tree.mkdir(exist_ok=True)
-    return ops_write._detect_stale_worktree(dev_tree, _TASK_ID, "ai_")
+    return ops_write._detect_stale_worktree(dev_tree, _TASK_ID, "ai_", project, kanban_root)
 
 
 def test_stale_worktree_default_base_is_the_project_subtree_of_the_temp_dir_override(
@@ -125,7 +131,6 @@ def test_stale_worktree_default_base_is_the_project_subtree_of_the_temp_dir_over
 ) -> None:
     sandbox = tmp_path / "override-sandbox"
     sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
-    sandboxed_env.setenv("PP_project_name", "demo-project")
     expected = sandbox / "projects" / "demo-project" / "worktrees" / _TASK_ID
 
     info = _detect(tmp_path)
@@ -136,13 +141,25 @@ def test_stale_worktree_default_base_is_the_project_subtree_of_the_temp_dir_over
     assert _detect(tmp_path).path_exists is True
 
 
+@pytest.mark.parametrize("pp_project_name", [None, "other-project"], ids=["unset", "another-project"])
+def test_stale_worktree_project_subtree_follows_the_named_project_not_the_environment(
+    tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch, pp_project_name: str | None
+) -> None:
+    sandbox = tmp_path / "override-sandbox"
+    sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
+    if pp_project_name is not None:
+        sandboxed_env.setenv("PP_project_name", pp_project_name)
+
+    assert _detect(tmp_path).worktree_path == str(sandbox / "projects" / "demo-project" / "worktrees" / _TASK_ID)
+
+
 def test_stale_worktree_default_base_without_a_project_is_the_temp_dir_worktrees(
     tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch
 ) -> None:
     sandbox = tmp_path / "override-sandbox"
     sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
 
-    assert _detect(tmp_path).worktree_path == str(sandbox / "worktrees" / _TASK_ID)
+    assert _detect(tmp_path, project="").worktree_path == str(sandbox / "worktrees" / _TASK_ID)
 
 
 def test_stale_worktree_default_base_honours_configured_paths(
@@ -151,22 +168,109 @@ def test_stale_worktree_default_base_honours_configured_paths(
     kanban_root = tmp_path / "configured-kanban"
     cfg_root = tmp_path / "configured-root"
     _write_paths(kanban_root, cfg_root, "kanban-scratch")
-    sandboxed_env.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(kanban_root))
-    sandboxed_env.setenv("PP_project_name", "demo-project")
+    expected = str(cfg_root / "kanban-scratch" / "projects" / "demo-project" / "worktrees" / _TASK_ID)
 
-    info = _detect(tmp_path)
-    assert info.worktree_path == str(cfg_root / "kanban-scratch" / "projects" / "demo-project" / "worktrees" / _TASK_ID)
+    # The caller's kanban root, and with none the environment's.
+    assert _detect(tmp_path, kanban_root=kanban_root).worktree_path == expected
+    sandboxed_env.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(kanban_root))
+    assert _detect(tmp_path).worktree_path == expected
+
+
+@pytest.mark.parametrize("via", ["kanban_root", "environment"])
+def test_configured_worktree_base_outranks_the_project_subtree(
+    tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch, via: str
+) -> None:
+    kanban_root = tmp_path / "configured-kanban"
+    kanban_root.mkdir()
+    configured_base = tmp_path / "configured-worktree-base"
+    (kanban_root / "kanban.cfg").write_text(f"[paths]\nworktree_base = {configured_base}\n", encoding="utf-8")
+    sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(tmp_path / "override-sandbox"))
+    if via == "environment":
+        sandboxed_env.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(kanban_root))
+        info = _detect(tmp_path)
+    else:
+        info = _detect(tmp_path, kanban_root=kanban_root)
+
+    assert info.worktree_path == str(configured_base / "demo-project" / _TASK_ID)
 
 
 def test_worktree_base_variable_still_outranks_the_temp_root(
     tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch
 ) -> None:
     sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(tmp_path / "override-sandbox"))
-    sandboxed_env.setenv("PP_project_name", "demo-project")
     explicit_base = tmp_path / "explicit-worktree-base"
     sandboxed_env.setenv("PGAI_WORKTREE_BASE", str(explicit_base))
+    kanban_root = tmp_path / "configured-kanban"
+    kanban_root.mkdir()
+    (kanban_root / "kanban.cfg").write_text(f"[paths]\nworktree_base = {tmp_path / 'cfg-base'}\n", encoding="utf-8")
 
-    assert _detect(tmp_path).worktree_path == str(explicit_base / _TASK_ID)
+    assert _detect(tmp_path, kanban_root=kanban_root).worktree_path == str(explicit_base / "demo-project" / _TASK_ID)
+    assert _detect(tmp_path, project="", kanban_root=kanban_root).worktree_path == str(explicit_base / _TASK_ID)
+
+
+def _register_worktree(dev_tree: pathlib.Path, task_id: str, path: pathlib.Path) -> None:
+    """The registration git keeps for a worktree at *path*: ``.git/worktrees/<task_id>/gitdir``."""
+    admin = dev_tree / ".git" / "worktrees" / task_id
+    admin.mkdir(parents=True, exist_ok=True)
+    (admin / "gitdir").write_text(f"{path}/.git\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("registered_here", [True, False], ids=["registered-here", "another-projects"])
+def test_a_worktree_under_the_old_override_layout_is_found_only_when_this_dev_tree_registers_it(
+    tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch, registered_here: bool
+) -> None:
+    base = tmp_path / "explicit-worktree-base"
+    sandboxed_env.setenv("PGAI_WORKTREE_BASE", str(base))
+    legacy = base / _TASK_ID
+    legacy.mkdir(parents=True)
+    dev_tree = tmp_path / "dev-tree"
+    _register_worktree(dev_tree, _TASK_ID, legacy if registered_here else tmp_path / "elsewhere" / _TASK_ID)
+
+    info = _detect(tmp_path)
+
+    if registered_here:
+        assert (info.worktree_path, info.path_exists) == (str(legacy), True)
+    else:
+        assert (info.worktree_path, info.path_exists) == (str(base / "demo-project" / _TASK_ID), False)
+    (base / "demo-project" / _TASK_ID).mkdir(parents=True)
+    assert _detect(tmp_path).worktree_path == str(base / "demo-project" / _TASK_ID), "the per-project path wins"
+
+
+def test_python_worktree_base_agrees_with_pgai_worktree_base(
+    tmp_path: pathlib.Path, sandboxed_env: pytest.MonkeyPatch
+) -> None:
+    """For each tier, the Python answer is the one worktree.sh gives the wake for the same project."""
+    require_binary("bash", label="worktree-base parity")
+    kanban_root = tmp_path / "parity-kanban"
+    kanban_root.mkdir()
+    sandbox = tmp_path / "override-sandbox"
+    sandboxed_env.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(sandbox))
+    sandboxed_env.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(kanban_root))
+    lib = _TEAM_DIR / "scripts" / "lib"
+    script = f"source '{lib}/temp.sh'; source '{lib}/worktree.sh'; PP_project_name=demo-project pgai_worktree_base"
+
+    def bash_answer(extra: dict[str, str] | None = None) -> str:
+        env = build_scrubbed_env(
+            home_dir=tmp_path,
+            extra_env={
+                "PGAI_AGENT_KANBAN_TEMP_DIR": str(sandbox),
+                "PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root),
+                "KANBAN_ROOT": str(kanban_root),
+                **(extra or {}),
+            },
+        )
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=True)
+        return out.stdout.strip()
+
+    assert ops_write._worktree_base("demo-project", kanban_root) == bash_answer()
+    (kanban_root / "kanban.cfg").write_text(f"[paths]\nworktree_base = {tmp_path / 'cfg-base'}/\n", encoding="utf-8")
+    assert ops_write._worktree_base("demo-project", kanban_root) == bash_answer() == str(
+        tmp_path / "cfg-base" / "demo-project"
+    )
+    env_base = str(tmp_path / "env-base")
+    sandboxed_env.setenv("PGAI_WORKTREE_BASE", env_base)
+    python_answer = ops_write._worktree_base("demo-project", kanban_root)
+    assert python_answer == bash_answer({"PGAI_WORKTREE_BASE": env_base}) == f"{env_base}/demo-project"
 
 
 # ---------------------------------------------------------------------------

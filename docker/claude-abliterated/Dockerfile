@@ -1,10 +1,12 @@
 # pgai-agent-kanban — Docker image Rocky10 - Claude Abliterated
 #
-# Operator-only flavor: not listed in team/config/container-images.txt, so no
-# container-tier harness ever builds it. Build it by hand (docs/docker.md,
-# "The claude-abliterated flavor") and run it with container-shell.sh --image-tag.
+# Flavor for running the kanban against private LLMs. Listed in
+# team/config/container-images.txt, so the container tier builds it like the
+# other flavors (container-build.sh --all / --image all, the cold-build lane,
+# deep-verify); see docs/docker.md, "The claude-abliterated flavor". Run it with
+# container-shell.sh --image-tag.
 
-FROM t2fn/claude-abliterated:latest-amd64
+FROM docker.io/t2fn/claude-abliterated:latest-amd64
 
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
@@ -17,8 +19,25 @@ ENV TERM=xterm-256color
 # ship a non-root default and silently break every install step below.
 USER root
 
-# install rpms
-RUN dnf module enable -y nodejs:20 \
+# The base ships /usr/bin/bash and /usr/bin/coreutils (the one binary behind
+# cat, ls, true, date and the rest) as packed executables that unpack
+# themselves on every start, so every shell and basic command the kanban
+# runs starts several times slower than in the other flavors. Reinstall both
+# packages from the distribution, then fail the build if either file still
+# holds the packer's UPX! marker.
+RUN dnf reinstall -y bash coreutils-single \
+    && dnf clean all \
+    && for packed in /usr/bin/bash /usr/bin/coreutils; do \
+        if grep -q 'UPX!' "${packed}"; then \
+            echo "${packed} still holds the UPX! packer marker after 'dnf reinstall bash coreutils-single' -- every shell and basic command in this image would start several times slower"; \
+            exit 1; \
+        fi; \
+    done
+
+# install rpms. Node comes from the nodejs:20 module stream where the base
+# has module streams (Enterprise Linux 9); on a base without them
+# (Enterprise Linux 10) the distribution's own nodejs package is installed.
+RUN if dnf -q module list nodejs; then dnf module enable -y nodejs:20; fi \
     && dnf install -y     \
     git                   \
     glibc-langpack-en     \
@@ -44,8 +63,15 @@ RUN alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
 # root; requirements-test.txt pulls in requirements.txt with "-r", resolved
 # beside it, so both files are copied into the same directory.
 WORKDIR /opt/requirements
-COPY requirements.txt requirements-test.txt ./
+COPY requirements.txt requirements-test.txt requirements-codegraph-languages.txt ./
 RUN python3 -m pip install --no-cache-dir -r requirements-test.txt
+
+# The optional code-graph language pack (C, Go, Java, JavaScript, Rust and
+# TypeScript). Binary wheels only: on a platform with no wheel the build stops
+# here instead of compiling every grammar. The wheel carries no grammars; each
+# one is downloaded on first use, into the cache of the user that runs the
+# code graph.
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: -r requirements-codegraph-languages.txt
 
 # The pinned CLI versions arrive as build args with no default -- see
 # docker/cli-versions.env for the single source of truth and
@@ -75,35 +101,38 @@ RUN npm install -g \
 RUN claude --version \
     && codex --version
 
-# Adopt-and-rename user block. UID/GID 1000 are fixed for this flavor --
-# not a build-time preference like the debian and rocky9 flavors' overridable
-# KANBAN_UID/KANBAN_GID build-args -- because the kanban launcher
+# Adopt-and-rename user block. The kanban launcher
 # (team/scripts/container-shell.sh) bind-mounts the operator's home and the
-# kanban root at matching host and container paths. Whatever this
-# third-party base image left at uid/gid 1000 on arrival, the image must end
-# up owning exactly those ids: reconcile rather than collide. Handles all
-# three arrival states and is idempotent -- rerunning this block once it has
-# already resolved to kanban:kanban at 1000:1000 is a no-op.
-RUN existing_group="$(getent group 1000 | cut -d: -f1)"; \
+# kanban root at matching host and container paths, so under docker the
+# image's user id must equal the host user's. KANBAN_UID/KANBAN_GID default
+# to 1000, as in the debian and rocky9 flavors; build for another id with
+# docker/build.sh claude-abliterated --uid N --gid N. Whatever this
+# third-party base image left at those ids on arrival, the image must end up
+# owning exactly them: reconcile rather than collide. Handles all three
+# arrival states and is idempotent -- rerunning this block once it has
+# already resolved to kanban:kanban at the requested ids is a no-op.
+ARG KANBAN_UID=1000
+ARG KANBAN_GID=1000
+RUN existing_group="$(getent group "${KANBAN_GID}" | cut -d: -f1)"; \
     if [ -z "${existing_group}" ]; then \
-        groupadd --gid 1000 kanban; \
+        groupadd --gid "${KANBAN_GID}" kanban; \
     elif [ "${existing_group}" != "kanban" ]; then \
         groupmod --new-name kanban "${existing_group}"; \
     fi; \
-    existing_user="$(getent passwd 1000 | cut -d: -f1)"; \
+    existing_user="$(getent passwd "${KANBAN_UID}" | cut -d: -f1)"; \
     if [ -z "${existing_user}" ]; then \
-        useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash kanban; \
+        useradd --uid "${KANBAN_UID}" --gid "${KANBAN_GID}" --create-home --shell /bin/bash kanban; \
     elif [ "${existing_user}" != "kanban" ]; then \
-        usermod --login kanban --gid 1000 --home /home/kanban --move-home "${existing_user}"; \
+        usermod --login kanban --gid "${KANBAN_GID}" --home /home/kanban --move-home "${existing_user}"; \
     fi
 
 # Fail loud, naming the ids actually resolved, unless the account this
-# block landed on owns exactly uid 1000 / gid 1000 -- the mount contract
-# container-shell.sh depends on, never a preference for this flavor.
+# block landed on owns exactly KANBAN_UID / KANBAN_GID -- the mount contract
+# container-shell.sh depends on.
 RUN resolved_uid="$(getent passwd kanban | cut -d: -f3)"; \
     resolved_gid="$(getent passwd kanban | cut -d: -f4)"; \
-    if [ "${resolved_uid}" != "1000" ] || [ "${resolved_gid}" != "1000" ]; then \
-        echo "kanban account resolved to uid=${resolved_uid:-MISSING} gid=${resolved_gid:-MISSING}, expected 1000:1000 -- container-shell.sh's bind-mount contract requires exactly these ids"; \
+    if [ "${resolved_uid}" != "${KANBAN_UID}" ] || [ "${resolved_gid}" != "${KANBAN_GID}" ]; then \
+        echo "kanban account resolved to uid=${resolved_uid:-MISSING} gid=${resolved_gid:-MISSING}, expected ${KANBAN_UID}:${KANBAN_GID} -- container-shell.sh's bind-mount contract requires exactly these ids"; \
         exit 1; \
     fi
 
@@ -114,6 +143,32 @@ RUN mkdir -p /home && chmod 0777 /home
 # COPY runs as root so the file is root-owned; USER switches below so the
 # non-root kanban user only needs read+exec on the entrypoint, never write.
 COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh
+# The entrypoint's refusals speak through the shared dual-channel emitter,
+# which it finds at team/scripts/lib/ under its own directory's parent; for
+# /entrypoint.sh that is /, so the emitter sits at its repository path.
+# The directory is made first. A directory that COPY creates on the way takes
+# the --chmod mode as well, and a directory without the execute bit cannot be
+# entered by the non-root kanban user.
+RUN mkdir -p /team/scripts/lib
+COPY --chmod=644 team/scripts/lib/error_contract.sh /team/scripts/lib/error_contract.sh
+# The start-up file the entrypoint gives a shell on a terminal, which sets
+# the container's prompt (kanban.cfg [docker] shell_prompt), and the INI
+# reader it reads kanban.cfg with, beside the emitter.
+COPY --chmod=644 team/scripts/lib/container_prompt.sh /team/scripts/lib/container_prompt.sh
+COPY --chmod=644 team/scripts/lib/ini_parser.sh /team/scripts/lib/ini_parser.sh
 ENTRYPOINT ["/entrypoint.sh"]
 
+# Marks every process in the container, a shell opened by a hand-typed
+# engine exec included, as running inside the kanban container; a user's
+# own start-up files can test it.
+ENV PGAI_KANBAN_CONTAINER=1
+
 USER kanban
+
+# The entrypoint sources the emitter as this user before it does anything
+# else, so an unreadable copy stops every container at start. Fail the build
+# instead.
+RUN test -r /team/scripts/lib/error_contract.sh
+# The same for the prompt's start-up file and the INI reader it sources.
+RUN test -r /team/scripts/lib/container_prompt.sh \
+    && test -r /team/scripts/lib/ini_parser.sh

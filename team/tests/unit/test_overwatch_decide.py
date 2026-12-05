@@ -42,6 +42,7 @@ import hashlib
 import io
 import os
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -213,6 +214,8 @@ def test_every_inbox_question_names_the_task_and_a_runnable_answer(code, table):
     assert f"bash {_ROOT}/scripts/task-status.sh --project {_PROJECT} --key {_TASK} --state BACKLOG" in (
         outcome.how_to_answer
     )
+    assert "--state WONT-DO --needs-human no --summary" in outcome.how_to_answer
+    assert "--state WONT-DO --needs-human yes" not in outcome.how_to_answer
 
 
 # ---------------------------------------------------------------------------
@@ -485,9 +488,22 @@ def test_unknown_subject_asks():
     assert outcome.kind == dc.OUTCOME_INBOX and outcome.why == dc.WHY_SUBJECT_UNKNOWN
 
 
-def test_inbox_answer_without_a_kanban_root_prints_the_root_variable(table):
+def test_inbox_answer_without_a_kanban_root_prints_the_root_variable_with_no_home_default(table):
     outcome = dc.decide(_inputs(_record("missing_readme"), kanban_root=""), table=table)
-    assert '"${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"/scripts/task-status.sh' in outcome.how_to_answer
+    texts = (outcome.question, outcome.how_to_answer, *outcome.evidence)
+    assert all("HOME" not in text and "~/" not in text for text in texts)
+    assert '"${PGAI_AGENT_KANBAN_ROOT_PATH:?' in outcome.how_to_answer
+    assert "}\"/scripts/task-status.sh --project" in outcome.how_to_answer
+
+
+def test_task_status_command_without_a_kanban_root_fails_loud_when_the_variable_is_unset(table, tmp_path):
+    outcome = dc.decide(_inputs(_record("missing_readme"), kanban_root=""), table=table)
+    command = re.search(r"`(bash [^`]+--state BACKLOG[^`]*)`", outcome.how_to_answer).group(1)
+    env = {key: value for key, value in os.environ.items() if key != "PGAI_AGENT_KANBAN_ROOT_PATH"}
+    env["HOME"] = str(tmp_path)
+    result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH" in result.stderr
 
 
 # ---------------------------------------------------------------------------

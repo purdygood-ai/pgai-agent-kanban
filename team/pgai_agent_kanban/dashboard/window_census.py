@@ -27,13 +27,20 @@ Public API
 
     load_pane_cadence(path=None) -> dict[tuple[int, str, int], PaneCadence]
         Parse the census's C (cadence) records, keyed by
-        (tmux_index, variant, pane_seq).
+        (tmux_index, variant, pane_seq). Each record carries the pane's
+        cadence, when_hidden and redraw values.
 
     pane_hidden_declaration_findings(path=None) -> list[str]
         One message per pane whose C record is missing, duplicated,
         malformed, or declares something other than "pause" or the
         window-0 "always-on" status surface; empty when every pane is
         declared correctly.
+
+    pane_redraw_findings(path=None) -> list[str]
+        One message per pane whose redraw value is missing, unknown, or
+        wrong for its kind: a refresh pane needs "change", "change+slow"
+        or "periodic"; a stream or shell pane needs "-". Empty when every
+        pane is declared correctly.
 """
 
 from __future__ import annotations
@@ -73,6 +80,14 @@ WHEN_HIDDEN_ALWAYS_ON = "always-on"
 ALWAYS_ON_WINDOW_INDEX = 0
 #: Symbolic cadence values besides a whole number of seconds.
 SYMBOLIC_CADENCES = frozenset({"refresh", "stream", "-"})
+#: Cadences of panes with no render loop: a stream renderer or a shell.
+NO_RENDER_LOOP_CADENCES = frozenset({"stream", "-"})
+#: The redraw classes a refresh pane may declare (cadence-loop.sh --redraw).
+REDRAW_CLASSES = ("change", "change+slow", "periodic")
+#: The redraw value of a pane with no render loop.
+REDRAW_NONE = "-"
+#: Field count of a C line, sigil included; one fewer means no redraw field.
+_C_RECORD_FIELDS = 7
 
 
 @dataclass(frozen=True)
@@ -84,6 +99,9 @@ class PaneCadence:
     pane_seq: int
     cadence: str
     when_hidden: str
+    #: "change", "change+slow", "periodic" or "-"; None when the record
+    #: carries no redraw field (pane_redraw_findings reports it).
+    redraw: str | None = None
 
 
 class CensusFormatError(ValueError):
@@ -231,7 +249,9 @@ def load_pane_cadence(path: pathlib.Path | None = None) -> dict[tuple[int, str, 
 
     A record with the wrong field count or a non-integer index raises
     CensusFormatError; a key that appears twice keeps its first record
-    (pane_hidden_declaration_findings reports the duplicate).
+    (pane_hidden_declaration_findings reports the duplicate). A record
+    with no redraw field (or an empty one) reads as ``redraw=None``, so
+    pane_redraw_findings can name the pane instead of the parse failing.
     """
     census_path = path or default_census_path()
     if not census_path.exists():
@@ -241,17 +261,20 @@ def load_pane_cadence(path: pathlib.Path | None = None) -> dict[tuple[int, str, 
         fields = raw_line.split("\t")
         if fields[0] != "C":
             continue
-        if len(fields) != 6:
+        if len(fields) not in (_C_RECORD_FIELDS - 1, _C_RECORD_FIELDS):
             raise CensusFormatError(
-                f"{census_path}:{lineno}: C record has {len(fields)} fields, expected 6: {raw_line!r}"
+                f"{census_path}:{lineno}: C record has {len(fields)} fields, "
+                f"expected {_C_RECORD_FIELDS}: {raw_line!r}"
             )
-        _, idx_str, variant, seq_str, cadence, when_hidden = fields
+        _, idx_str, variant, seq_str, cadence, when_hidden = fields[:6]
+        redraw = fields[6].strip() if len(fields) == _C_RECORD_FIELDS else ""
         record = PaneCadence(
             tmux_index=_parse_int(idx_str, census_path, lineno, "tmux_index"),
             variant=variant,
             pane_seq=_parse_int(seq_str, census_path, lineno, "pane_seq"),
             cadence=cadence.strip(),
             when_hidden=when_hidden.strip(),
+            redraw=redraw or None,
         )
         records.setdefault((record.tmux_index, record.variant, record.pane_seq), record)
     return records
@@ -275,7 +298,7 @@ def pane_hidden_declaration_findings(path: pathlib.Path | None = None) -> list[s
     seen_keys: dict[tuple[int, str, int], int] = {}
     for raw_line in census_path.read_text(encoding="utf-8").splitlines():
         fields = raw_line.split("\t")
-        if fields[0] == "C" and len(fields) == 6:
+        if fields[0] == "C" and len(fields) in (_C_RECORD_FIELDS - 1, _C_RECORD_FIELDS):
             try:
                 key = (int(fields[1]), fields[2], int(fields[3]))
             except ValueError:
@@ -296,7 +319,7 @@ def pane_hidden_declaration_findings(path: pathlib.Path | None = None) -> list[s
             if record is None:
                 findings.append(
                     f"{label} has no C record; add 'C\t{pane.tmux_index}\t{pane.variant}\t"
-                    f"{pane.pane_seq}\t<cadence>\tpause' directly after its P record"
+                    f"{pane.pane_seq}\t<cadence>\tpause\t<redraw>' directly after its P record"
                 )
                 continue
             if record.cadence not in SYMBOLIC_CADENCES and not (record.cadence.isdigit() and int(record.cadence) > 0):
@@ -326,4 +349,42 @@ def pane_hidden_declaration_findings(path: pathlib.Path | None = None) -> list[s
         )
     for key in sorted(set(cadences) - pane_keys):
         findings.append(f"C record for pane {key} names no P record; remove it or fix its key")
+    return findings
+
+
+def pane_redraw_findings(path: pathlib.Path | None = None) -> list[str]:
+    """Check that every census pane declares a redraw value fit for its kind.
+
+    A refresh pane (cadence "refresh" or whole seconds) must declare one of
+    :data:`REDRAW_CLASSES`; a stream or interactive-shell pane (cadence
+    "stream" or "-") must declare "-". A missing value is reported on
+    either kind. A pane with no C record at all is left to
+    :func:`pane_hidden_declaration_findings`, which already reports it.
+    Returns one plain-language message per finding; an empty list means
+    every pane's redraw value is declared correctly.
+    """
+    census_path = path or default_census_path()
+    windows = load_census(census_path)
+    cadences = load_pane_cadence(census_path)
+    classes = ", ".join(f"'{name}'" for name in REDRAW_CLASSES)
+    findings: list[str] = []
+    for window in windows:
+        for pane in window.panes:
+            record = cadences.get((pane.tmux_index, pane.variant, pane.pane_seq))
+            if record is None:
+                continue
+            label = f"window {window.name} (index {pane.tmux_index}, variant {pane.variant}) pane {pane.pane_seq}"
+            no_loop = record.cadence in NO_RENDER_LOOP_CADENCES
+            expected = f"'{REDRAW_NONE}'" if no_loop else classes
+            if record.redraw is None:
+                findings.append(
+                    f"{label} has no redraw value; add one of {expected} as the last field of its C record"
+                )
+            elif no_loop and record.redraw != REDRAW_NONE:
+                findings.append(
+                    f"{label} has cadence {record.cadence!r} (no render loop) but declares redraw "
+                    f"{record.redraw!r}; declare '{REDRAW_NONE}'"
+                )
+            elif not no_loop and record.redraw not in REDRAW_CLASSES:
+                findings.append(f"{label} declares redraw {record.redraw!r}; expected one of {expected}")
     return findings

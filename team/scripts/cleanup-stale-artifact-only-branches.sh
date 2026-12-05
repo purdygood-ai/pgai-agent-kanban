@@ -19,8 +19,9 @@
 #
 # Options:
 #   --apply              Delete the candidate branches (default: dry-run, print only)
-#   --kanban-root DIR    Path to PGAI_AGENT_KANBAN_ROOT_PATH (default: env var or
-#                        $HOME/pgai_agent_kanban)
+#   --kanban-root DIR    The kanban root; wins over every other source (default:
+#                        PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT, else this
+#                        install's shell-env)
 #   --project-root DIR   Path to $PGAI_PROJECT_ROOT (default: auto-detected from
 #                        kanban-root + active project)
 #   --rc BRANCH          RC branch to compare against (default: auto-detected
@@ -59,6 +60,7 @@
 # the RC branch in all worktree configurations).
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # shellcheck source=lib/script_common.sh
@@ -166,7 +168,7 @@ branch_is_checked_out() {
 # ---------------------------------------------------------------------------
 
 APPLY=false
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 PROJECT_ROOT="${PGAI_PROJECT_ROOT:-}"
 RC_BRANCH=""
 

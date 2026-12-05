@@ -1,0 +1,21 @@
+[0;36m═══ project-a ═══[0m
+Active provider: claude
+[0;36mpm:     [0m[2m0/0[0m
+[0;36mcoder:  [0m[0;32m2/6[0m  [0;33m1W[0m [0;31m1B[0m [0;33m1Wa[0m           33%
+[0;36mwriter: [0m[2m0/0[0m
+[0;36mtester: [0m[2m0/0[0m
+[0;36mcm:     [0m[2m0/0[0m
+
+[2m— currently working —[0m
+golden-working
+  started: <TIME>
+  elapsed: <DURATION>
+
+[0;36m═══ project-b ═══[0m
+Active provider: claude
+[0;36mpm:     [0m[2m0/0[0m
+[0;36mcoder:  [0m[2m0/0[0m
+[0;36mwriter: [0m[2m0/0[0m
+[0;36mtester: [0m[2m0/0[0m
+[0;36mcm:     [0m[2m0/0[0m
+

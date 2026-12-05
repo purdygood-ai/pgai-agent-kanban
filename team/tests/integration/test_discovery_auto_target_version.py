@@ -1,9 +1,14 @@
 """
 test_discovery_auto_target_version.py
 =====================================
-An auto-sentinel ``## Target Version`` (auto, next-patch, empty or absent)
-is resolved once, by discovery Step 3, under the repo lock, and written into
-the requirements file before pm-agent.sh is launched:
+A requirements file's version is chosen once, by discovery Step 3, under
+the repo lock, and written into its ``## Target Version`` before
+pm-agent.sh is launched. The version in a ``vX.Y.Z-<slug>.md`` name is the
+target: a copy of the release template deposited by intake (placeholder,
+empty or absent section) is planned as that version, and the release-close
+lookup finds the file by it; a section naming another version is refused
+dual-channel and nothing is queued. ``auto`` and ``next-patch`` ask for the
+next free patch slot:
 
   - on a prefixed lane (branch_prefix = ai_) whose dev tree carries a bare
     v1.0.0 reachable from origin/main and ai_v2.5.0 on ai_main, the file
@@ -15,9 +20,18 @@ the requirements file before pm-agent.sh is launched:
     does not;
   - a resolved version above a max_* ceiling is skipped with the ceiling
     rejection log line, the file keeps its sentinel and PM is not launched;
-  - pm-agent.sh run by hand refuses a sentinel on a semver project
-    dual-channel and queues nothing, and carries an explicit version
-    written inline (``## Target Version: v2.5.1``) into the ticket.
+  - a failed PM launch gives the file its sentinel back for the retry;
+  - pm-agent.sh run by hand reads the file the same way: an empty, absent
+    or placeholder section is planned as the version in the name and that
+    version is written into the section; ``auto`` is refused naming
+    ``--auto``; another dotted version is refused as a mismatch and nothing
+    is written; an explicit version written inline
+    (``## Target Version: v2.5.1``) is carried into the ticket.
+
+A dotted section written without the ``v`` (``0.2.0``) is written back as
+``v0.2.0`` by discovery before PM is queued. The materializer command
+pm-agent.sh prints into the PM ticket runs as printed, with ``--dry-run``,
+under a kanban root whose path holds a space.
 
 Discovery launches ``$TEAM_ROOT/scripts/pm-agent.sh``; the fixture root's
 copy is a two-line wrapper that snapshots the requirements file and then
@@ -27,20 +41,27 @@ script into the throwaway root.
 
 from __future__ import annotations
 
+import json
 import pathlib
+import shlex
 import subprocess
 
 import pytest
 
+from pgai_agent_kanban.cm import ship
 from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from pgai_agent_kanban.lib.md_fields import field_value
+from pgai_agent_kanban.ops import write as ops_write
+from pgai_agent_kanban.ops.context import OpsContext
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.two_project import build_two_project_root
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _LIB = _TEAM_DIR / "scripts" / "lib"
 _PM_AGENT = _TEAM_DIR / "scripts" / "pm-agent.sh"
 _PROJECT = "project-a"
 _REQ_NAME = "v2.5.1-auto-feature.md"
+_RELEASE_TEMPLATE = _TEAM_DIR / "templates" / "project" / "release" / "REQUIREMENTS-TEMPLATE.md"
 
 
 # ---------------------------------------------------------------------------
@@ -110,10 +131,10 @@ def _configure(root: pathlib.Path, repo: pathlib.Path, max_major: int = 9) -> No
     cfg.write_text(text, encoding="utf-8")
 
 
-def _requirements(root: pathlib.Path, target_block: str) -> pathlib.Path:
+def _requirements(root: pathlib.Path, target_block: str, name: str = _REQ_NAME) -> pathlib.Path:
     req_dir = _project(root) / "requirements"
     req_dir.mkdir(parents=True, exist_ok=True)
-    path = req_dir / _REQ_NAME
+    path = req_dir / name
     path.write_text(
         "# Requirements: auto feature\n\n## Status\nopen\n\n"
         f"{target_block}"
@@ -200,10 +221,8 @@ def lane(two_project_root, tmp_path):
     [
         "## Target Version\n\nauto\n\n",
         "## Target Version\nnext-patch\n\n",
-        "## Target Version\n\n",
-        "",
     ],
-    ids=["auto", "next-patch", "empty", "absent"],
+    ids=["auto", "next-patch"],
 )
 def test_auto_version_is_written_before_pm_and_carried_into_the_ticket(lane, tmp_path, target_block):
     root, _repo, decoy, snapshot = lane
@@ -255,6 +274,87 @@ def test_auto_version_above_the_ceiling_is_skipped_with_the_rejection_line(lane,
     assert _pm_tickets(root) == []
 
 
+def test_a_failed_pm_launch_gives_an_auto_file_its_sentinel_back(lane, tmp_path):
+    root, _repo, decoy, _snapshot = lane
+    wrapper = root / "scripts" / "pm-agent.sh"
+    wrapper.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    req = _requirements(root, "## Target Version\n\nauto\n\n", name="v2.9.0-asks-next.md")
+
+    result = _run_discovery(root, tmp_path, decoy)
+
+    assert "resolved to v2.5.1" in result.stderr, result.stderr
+    assert "ERROR pm-agent failed" in result.stderr, result.stderr
+    text = req.read_text(encoding="utf-8")
+    assert field_value(text, "Target Version") == "auto", text
+    assert field_value(text, "Status") == "open", text
+
+
+# ---------------------------------------------------------------------------
+# The version in the file name is the target version
+# ---------------------------------------------------------------------------
+
+
+def _deposit_template(root: pathlib.Path, tmp_path: pathlib.Path, name: str, target: str | None) -> pathlib.Path:
+    """Copy the release template to *name* (Target Version set to *target*; None: as shipped) and intake it."""
+    staged = tmp_path / "staging" / name
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    text = _RELEASE_TEMPLATE.read_text(encoding="utf-8")
+    if target is not None:
+        text = text.replace("## Target Version\nvX.Y.Z\n", f"## Target Version\n{target}\n", 1)
+    staged.write_text(text, encoding="utf-8")
+    (_project(root) / "requirements").mkdir(parents=True, exist_ok=True)
+    return ops_write.deposit_intake(OpsContext(kanban_root=root), _PROJECT, staged)
+
+
+@pytest.mark.parametrize("target", [None, ""], ids=["template-placeholder", "empty"])
+def test_a_template_copy_is_planned_as_the_version_in_its_name(lane, tmp_path, target):
+    root, _repo, decoy, snapshot = lane
+    req = _deposit_template(root, tmp_path, "v2.7.0-big-feature.md", target)
+
+    result = _run_discovery(root, tmp_path, decoy)
+
+    assert result.returncode == 0, result.stderr
+    assert "DISCOVERY_STATUS=produced_work" in result.stdout, result.stderr
+    assert "auto-sentinel" not in result.stderr, result.stderr
+    assert field_value(snapshot.read_text(encoding="utf-8"), "Target Version") == "v2.7.0"
+    assert field_value(req.read_text(encoding="utf-8"), "Target Version") == "v2.7.0"
+    tickets = _pm_tickets(root)
+    assert len(tickets) == 1, tickets
+    readme = (tickets[0] / "README.md").read_text(encoding="utf-8")
+    assert field_value(readme, "Release Version") == "v2.7.0", readme
+    # The release close finds the file by the version it ships, so its ## Status reaches done.
+    assert ship._release_bundle_file(req.parent, "v2.7.0") == req
+
+
+def test_an_absent_section_is_planned_as_the_version_in_the_name(lane, tmp_path):
+    root, _repo, decoy, _snapshot = lane
+    req = _requirements(root, "", name="v2.7.0-no-section.md")
+
+    result = _run_discovery(root, tmp_path, decoy)
+
+    assert "DISCOVERY_STATUS=produced_work" in result.stdout, result.stderr
+    assert field_value(req.read_text(encoding="utf-8"), "Target Version") == "v2.7.0"
+
+
+def test_a_section_naming_another_version_is_refused_and_nothing_is_queued(lane, tmp_path):
+    root, _repo, decoy, snapshot = lane
+    req = _requirements(root, "## Target Version\nv2.8.0\n\n", name="v2.7.0-big-feature.md")
+    before = req.read_bytes()
+
+    result = _run_discovery(root, tmp_path, decoy)
+
+    assert result.returncode == 0, result.stderr
+    assert "DISCOVERY_STATUS=idle" in result.stdout, result.stderr
+    refusal = parse_error_contract(result.stderr[result.stderr.find("error:") :])
+    assert refusal is not None, result.stderr
+    assert refusal["error"] == "requirements.target_version_mismatch"
+    assert "v2.8.0" in refusal["message"] and "v2.7.0" in refusal["message"], refusal["message"]
+    assert shlex.join(["mv", str(req), str(req.parent / "v2.8.0-big-feature.md")]) in refusal["remedy"]
+    assert not snapshot.exists(), "PM must not be launched for a version mismatch"
+    assert req.read_bytes() == before
+    assert _pm_tickets(root) == []
+
+
 # ---------------------------------------------------------------------------
 # pm-agent.sh by hand
 # ---------------------------------------------------------------------------
@@ -275,9 +375,8 @@ def _run_pm_agent(root: pathlib.Path, tmp_path: pathlib.Path, decoy: pathlib.Pat
     "target_block",
     [
         "## Target Version\n\nauto\n\n",
-        "",
     ],
-    ids=["auto", "absent"],
+    ids=["auto"],
 )
 def test_manual_pm_agent_refuses_a_sentinel_and_queues_nothing(lane, tmp_path, target_block):
     root, _repo, decoy, _snapshot = lane
@@ -306,3 +405,149 @@ def test_manual_pm_agent_carries_an_inline_explicit_version(lane, tmp_path):
     assert len(tickets) == 1, tickets
     readme = (tickets[0] / "README.md").read_text(encoding="utf-8")
     assert field_value(readme, "Release Version") == "v2.5.1", readme
+
+
+@pytest.mark.parametrize(
+    "target_block",
+    ["## Target Version\n\n", "", "## Target Version\nvX.Y.Z\n\n"],
+    ids=["empty", "absent", "template-placeholder"],
+)
+def test_manual_pm_agent_takes_the_version_in_the_file_name(lane, tmp_path, target_block):
+    root, _repo, decoy, _snapshot = lane
+    req = _requirements(root, target_block, name="v0.3.0-x.md")
+
+    result = _run_pm_agent(root, tmp_path, decoy, req)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    tickets = _pm_tickets(root)
+    assert len(tickets) == 1, tickets
+    readme = (tickets[0] / "README.md").read_text(encoding="utf-8")
+    assert field_value(readme, "Release Version") == "v0.3.0", readme
+    assert field_value(req.read_text(encoding="utf-8"), "Target Version") == "v0.3.0"
+
+
+def test_manual_pm_agent_refuses_a_section_naming_another_version(lane, tmp_path):
+    root, _repo, decoy, _snapshot = lane
+    req = _requirements(root, "## Target Version\nv0.4.0\n\n", name="v0.3.0-x.md")
+    before = req.read_bytes()
+
+    result = _run_pm_agent(root, tmp_path, decoy, req)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    refusal = parse_error_contract(result.stderr[result.stderr.find("error:") :])
+    assert refusal is not None, result.stderr
+    assert refusal["error"] == "requirements.target_version_mismatch"
+    assert "v0.4.0" in refusal["message"] and "v0.3.0" in refusal["message"], refusal["message"]
+    assert shlex.join(["mv", str(req), str(req.parent / "v0.4.0-x.md")]) in refusal["remedy"]
+    assert req.read_bytes() == before
+    assert _pm_tickets(root) == []
+    assert _pm_backlog_entries(root) == []
+
+
+# ---------------------------------------------------------------------------
+# The PM ticket's materializer command
+# ---------------------------------------------------------------------------
+
+
+def _materializer_line(readme: str) -> str:
+    [line] = [l.strip() for l in readme.splitlines() if l.strip().startswith("python3 ") and "pm_materialize.py" in l]
+    return line
+
+
+def _dry_run_printed_materializer(root: pathlib.Path, tmp_path: pathlib.Path, ticket: pathlib.Path, target: str):
+    """Run the ticket README's materializer line, as printed, with --dry-run on a one-ticket plan for *target*."""
+    (root / "pm-agent").symlink_to(_TEAM_DIR / "pm-agent", target_is_directory=True)
+    plan = {
+        "project_name": _PROJECT,
+        "workflow_type": "release",
+        "target_version": target,
+        "test_required": "false",
+        "human_approval_required": "auto",
+        "tasks": [
+            {
+                "sequence": 1,
+                "slug": "the-change",
+                "title": "Make the change",
+                "role": "CODER",
+                "working_directory": "/dev/null",
+                "git_repo": "none",
+                "source_branch": "none",
+                "goal": "Make the change.",
+                "inputs": [],
+                "context_paths": [],
+                "required_output": "The change.",
+                "constraints": [],
+                "acceptance_criteria": ["It works."],
+                "depends_on": [],
+                "notes": "",
+            }
+        ],
+    }
+    (ticket / "artifacts").mkdir(exist_ok=True)
+    (ticket / "artifacts" / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    line = _materializer_line((ticket / "README.md").read_text(encoding="utf-8"))
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_env={
+            "KANBAN_ROOT": str(root),
+            "TEAM_ROOT": str(root),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "scratch"),
+            "PGAI_DEFERRED_BUGS": "false",
+            "TASK_DIR": str(ticket),
+        },
+    )
+    return line, subprocess.run(
+        ["bash", "-c", f"{line} --dry-run"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        timeout=180,
+    )
+
+
+def test_discovery_writes_a_target_version_without_the_v_back_in_the_v_form(two_project_root, tmp_path):
+    root = two_project_root
+    snapshot = tmp_path / "launch-snapshot.md"
+    _install_pm_wrapper(root, snapshot)
+    novee = _requirements(root, "## Target Version\n0.2.0\n\n", name="v0.2.0-novee.md")
+    canonical = _requirements(root, "## Target Version\nv0.3.0\n\n", name="v0.3.0-canonical.md")
+    canonical_before = canonical.read_bytes()
+
+    result = _run_discovery(root, tmp_path, tmp_path / "no-dev-tree")
+
+    assert "DISCOVERY_STATUS=produced_work" in result.stdout, result.stderr
+    assert field_value(snapshot.read_text(encoding="utf-8"), "Target Version") == "v0.2.0"
+    assert field_value(novee.read_text(encoding="utf-8"), "Target Version") == "v0.2.0"
+    assert canonical.read_bytes() == canonical_before, "a file already in the v form is not rewritten"
+    [ticket] = _pm_tickets(root)
+    readme = (ticket / "README.md").read_text(encoding="utf-8")
+    assert field_value(readme, "Release Version") == "v0.2.0", readme
+
+    _line, dry_run = _dry_run_printed_materializer(
+        root, tmp_path, ticket, field_value(novee.read_text(encoding="utf-8"), "Target Version")
+    )
+
+    assert dry_run.returncode == 0, dry_run.stdout + dry_run.stderr
+    assert "open-rc-0-2-0" in dry_run.stdout, dry_run.stdout
+
+
+@pytest.mark.parametrize("root_dir", [("sp ace", "my root"), ("plain", "root")], ids=["space", "no-space"])
+def test_the_printed_materializer_command_runs_as_printed(tmp_path, root_dir):
+    root = build_two_project_root(tmp_path / root_dir[0], root_dir[1])
+    req = _requirements(root, "## Target Version\nv0.3.0\n\n", name="v0.3.0-x.md")
+
+    queued = _run_pm_agent(root, tmp_path, tmp_path / "no-dev-tree", req)
+    assert queued.returncode == 0, queued.stdout + queued.stderr
+    [ticket] = _pm_tickets(root)
+
+    line, dry_run = _dry_run_printed_materializer(root, tmp_path, ticket, "v0.3.0")
+
+    assert dry_run.returncode == 0, f"{line}\n{dry_run.stdout}{dry_run.stderr}"
+    assert "open-rc-0-3-0" in dry_run.stdout, dry_run.stdout
+    if " " not in str(root):
+        assert line == (
+            "python3 $PGAI_AGENT_KANBAN_ROOT_PATH/pm-agent/pm_materialize.py "
+            f"--team-root {_project(root)} --requirements-path {req} ${{TASK_DIR}}/artifacts/plan.json"
+        )

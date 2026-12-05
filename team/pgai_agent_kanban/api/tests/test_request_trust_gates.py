@@ -260,3 +260,39 @@ def test_json_post_runs_route_to_completion(client: TestClient, tmp_path: pathli
     body = response.json()
     assert body["exit_code"] == 0, body
     assert (sandbox / "HALT").exists(), "the halt-global operation should have written the sentinel"
+
+
+# ---------------------------------------------------------------------------
+# 6. [api] localhost_only = false leaves the Host gate out
+# ---------------------------------------------------------------------------
+
+
+def test_localhost_only_false_accepts_requests_addressed_to_the_bound_host(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With localhost_only = false a request whose Host names the machine's own address reaches the route."""
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    sandbox = tmp_path / "exposed_sandbox"
+    sandbox.mkdir()
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(sandbox))
+    monkeypatch.setenv("KANBAN_ROOT", str(sandbox))
+    cfg = ApiConfig(host="0.0.0.0", port=8300, kanban_root=_TEAM_DIR, localhost_only=False)
+    exposed = TestClient(create_app(cfg=cfg), base_url="http://192.168.1.20:8300")
+
+    response = exposed.get("/health")
+    assert response.status_code == 200, response.text
+    assert response.json()["service"] == "pgai-agent-kanban-api"
+    # The content-type gate still applies to a mutating request.
+    with patch("pgai_agent_kanban.api.adapter.subprocess.run") as run:
+        refused = exposed.post(_MUTATING_ROUTE, content="agent=coder", headers={"Content-Type": "text/plain"})
+    assert refused.status_code == 415, refused.text
+    run.assert_not_called()
+
+
+def test_default_config_still_refuses_a_request_addressed_to_a_routable_host(client: TestClient) -> None:
+    """With the default localhost_only the same request is refused by the Host gate."""
+    response = client.get("/health", headers={"Host": "192.168.1.20:8300"})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "api.host_not_loopback"

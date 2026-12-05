@@ -432,6 +432,7 @@ def test_bash_side_heredoc_only_mention_does_not_violate(tmp_path: Path) -> None
         heredoc_sh,
         textwrap.dedent("""\
             #!/usr/bin/env bash
+            set -euo pipefail
             _help() {
               cat <<HELPTEXT
             Configuration:
@@ -662,6 +663,139 @@ def test_bash_side_wake_common_is_accepted_equivalent(tmp_path: Path) -> None:
 
     violation_paths = [v.path for v in violations]
     assert wake_sh not in violation_paths, "Script sourcing wake_common.sh was incorrectly flagged as a violation."
+
+
+# ---------------------------------------------------------------------------
+# Case 7b — Bash-side: root-needing entry points and a second shell-env source
+# ---------------------------------------------------------------------------
+
+_PRELUDE_SOURCE = 'source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"\n'
+
+
+@pytest.mark.parametrize(
+    "with_prelude, flagged",
+    [pytest.param(False, True, id="no-prelude-flagged"), pytest.param(True, False, id="prelude-clean")],
+)
+def test_bash_side_task_status_needs_the_prelude_without_naming_the_root(
+    tmp_path: Path, with_prelude: bool, flagged: bool
+) -> None:
+    scripts = _make_minimal_scripts_dir(tmp_path)
+    body = "#!/usr/bin/env bash\nset -euo pipefail\n"
+    body += _PRELUDE_SOURCE if with_prelude else ""
+    body += 'pp_run_ops pgai_agent_kanban.task_status "$@"\n'
+    script = _write_sh(scripts / "task-status.sh", body)
+
+    kinds = [v.kind for v in _lint.check_bash_side(scripts) if v.path == script]
+
+    assert kinds == (["bash-missing-prelude"] if flagged else [])
+
+
+@pytest.mark.parametrize(
+    "line, flagged",
+    [
+        pytest.param('[[ -f "$KANBAN_ROOT/shell-env" ]] && source "$KANBAN_ROOT/shell-env"', True, id="guarded"),
+        pytest.param('    source "${KANBAN_ROOT}/shell-env"', True, id="indented"),
+        pytest.param('. "$KANBAN_ROOT/shell-env"', True, id="dot-form"),
+        pytest.param('echo "    source ${KANBAN_ROOT}/shell-env"', False, id="echoed-hint"),
+        pytest.param('# source "$KANBAN_ROOT/shell-env"', False, id="comment"),
+    ],
+)
+def test_bash_side_flags_a_second_shell_env_source_after_the_prelude(
+    tmp_path: Path, line: str, flagged: bool
+) -> None:
+    scripts = _make_minimal_scripts_dir(tmp_path)
+    body = "#!/usr/bin/env bash\nset -euo pipefail\n" + _PRELUDE_SOURCE
+    body += 'KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"\n' + line + "\n"
+    script = _write_sh(scripts / "wake-now.sh", body)
+
+    found = [v for v in _lint.check_bash_side(scripts) if v.path == script]
+
+    if flagged:
+        assert [(v.kind, v.line) for v in found] == [("bash-second-shell-env", 5)]
+    else:
+        assert found == []
+
+
+def test_bash_side_wake_common_may_source_shell_env_itself(tmp_path: Path) -> None:
+    scripts = _make_minimal_scripts_dir(tmp_path)
+    body = (
+        "#!/usr/bin/env bash\n"
+        'source "$(dirname "${BASH_SOURCE[0]}")/lib/wake_common.sh"\n'
+        'source "$PGAI_AGENT_KANBAN_ROOT_PATH/shell-env"\n'
+    )
+    script = _write_sh(scripts / "wake-x.sh", body)
+
+    assert [v for v in _lint.check_bash_side(scripts) if v.path == script] == []
+
+
+def test_real_task_status_and_wake_now_pass_the_bash_side_check() -> None:
+    names = {"task-status.sh", "wake-now.sh"}
+    assert names <= {p.name for p in _REAL_SCRIPTS_DIR.glob("*.sh")}
+    flagged = [v for v in _lint.check_bash_side(_REAL_SCRIPTS_DIR) if v.path.name in names]
+    assert flagged == []
+
+
+# ---------------------------------------------------------------------------
+# Case 7c — Bash-side: a prelude source that does not stop on failure
+# ---------------------------------------------------------------------------
+
+_DASH_PRELUDE = 'source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"'
+
+
+@pytest.mark.parametrize(
+    "before, source_line, after, flagged_line",
+    [
+        pytest.param("set -uo pipefail\n", _DASH_PRELUDE, "", 3, id="no-stop-no-errexit"),
+        pytest.param("", _DASH_PRELUDE, "", 2, id="no-set-at-all"),
+        pytest.param("", _DASH_PRELUDE, "set -euo pipefail\n", 2, id="errexit-only-after"),
+        pytest.param("set -e\nset +e\n", _DASH_PRELUDE, "", 4, id="errexit-turned-off"),
+        pytest.param("", ". ${DIR}/lib/env_bootstrap.sh", "", 2, id="dot-form-unguarded"),
+        pytest.param("", _DASH_PRELUDE + " || true", "", 2, id="or-true-does-not-stop"),
+        pytest.param("", _DASH_PRELUDE + " || exit 1", "", None, id="or-exit"),
+        pytest.param("", _DASH_PRELUDE + " || return 1", "", None, id="or-return"),
+        pytest.param("", _DASH_PRELUDE + ' || { echo "no root" >&2; exit 2; }', "", None, id="or-block-exit"),
+        pytest.param("", _DASH_PRELUDE + " \\\n    || exit 1", "", None, id="continued-or-exit"),
+        pytest.param("set -e\n", _DASH_PRELUDE, "", None, id="set-e"),
+        pytest.param("set -euo pipefail\n", _DASH_PRELUDE, "", None, id="set-euo-pipefail"),
+        pytest.param("set -o errexit\n", _DASH_PRELUDE, "", None, id="set-o-errexit"),
+        pytest.param("", "# " + _DASH_PRELUDE, "", None, id="comment"),
+        pytest.param("cat <<EOF\n", _DASH_PRELUDE, "EOF\n", None, id="heredoc-body"),
+        pytest.param("f() {\n", "  " + _DASH_PRELUDE, "}\n", None, id="indented-not-top-level"),
+    ],
+)
+def test_bash_side_flags_a_prelude_source_that_does_not_stop_on_failure(
+    tmp_path: Path, before: str, source_line: str, after: str, flagged_line: int | None
+) -> None:
+    scripts = _make_minimal_scripts_dir(tmp_path)
+    body = "#!/usr/bin/env bash\n" + before + source_line + "\n" + after + 'echo "running on"\n'
+    script = _write_sh(scripts / "dashboard" / "pane.sh", body)
+
+    found = [(v.kind, v.line) for v in _lint.check_bash_side(scripts) if v.path == script]
+
+    assert found == ([("bash-unguarded-prelude", flagged_line)] if flagged_line else []), body
+
+
+def test_unguarded_prelude_finding_names_file_and_line_and_its_remedy_clears_it(tmp_path: Path) -> None:
+    team = _make_minimal_team_dir(tmp_path)
+    (team / "scripts" / "dashboard").mkdir()
+    script = _write_sh(
+        team / "scripts" / "dashboard" / "pane.sh",
+        f"#!/usr/bin/env bash\nset -uo pipefail\n{_DASH_PRELUDE}  # root prelude\necho running on\n",
+    )
+
+    rc, findings = run_main(_lint.main, ["--team-dir", str(team), "--bash-only"], tmp_path / "findings.json")
+
+    assert rc == 0
+    assert [(f["kind"], f["file"].endswith("scripts/dashboard/pane.sh"), f["line"]) for f in findings] == [
+        ("bash-unguarded-prelude", True, 3)
+    ], findings
+    assert "pane.sh" in findings[0]["cause"] and "line 3" in findings[0]["cause"], findings
+    assert "|| exit 1" in findings[0]["remedy"], findings
+    remedy = subprocess.run(findings[0]["remedy"], shell=True, capture_output=True, text=True)
+    assert remedy.returncode == 0, remedy.stdout + remedy.stderr
+    assert script.read_text(encoding="utf-8").splitlines()[2] == f"{_DASH_PRELUDE} || exit 1  # root prelude"
+    rc, after = run_main(_lint.main, ["--team-dir", str(team), "--bash-only"], tmp_path / "after.json")
+    assert rc == 0 and after == [], after
 
 
 # ---------------------------------------------------------------------------

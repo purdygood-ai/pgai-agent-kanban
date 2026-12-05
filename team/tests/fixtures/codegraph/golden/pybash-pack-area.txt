@@ -1,0 +1,10 @@
+function shapes.geometry.area shapes/geometry.py:4 def area(width, height)
+  doc: The area of a width-by-height rectangle.
+  callers: shapes.geometry.Rectangle.area shapes/geometry.py:22, shapes.report.describe shapes/report.py:8, tests.test_geometry.test_area tests/test_geometry.py:5
+  callees: (none)
+  tests: tests.test_geometry.test_area tests/test_geometry.py:5
+method shapes.geometry.Rectangle.area shapes/geometry.py:21 def area(self)
+  callers: shapes.report.describe shapes/report.py:8
+  callees: shapes.geometry.area shapes/geometry.py:4
+  tests: (none)
+coverage: python 100% bash 100%

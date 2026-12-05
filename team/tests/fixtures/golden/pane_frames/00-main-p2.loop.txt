@@ -1,0 +1,7 @@
+[H[2J[3J[1;1H[0;36m═══ project-a ═══[0m[K
+[0;36mProgress:[0m [0;32m██████░░░░░░░░░░░░░░[0m 33%  (2/6 done, 1 working, 1 blocked)[K
+[K
+[0;36m═══ project-b ═══[0m[K
+[0;36mProgress:[0m [0;32m░░░░░░░░░░░░░░░░░░░░[0m 0%  (0/0 done)[K
+[K
+[J

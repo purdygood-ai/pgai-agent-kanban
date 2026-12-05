@@ -18,8 +18,8 @@
 #   --help, -h         Show this help and exit.
 #
 # Environment:
-#   KANBAN_ROOT        Path to the live kanban install (default: $HOME/pgai_agent_kanban).
-#                      Also honoured via PGAI_AGENT_KANBAN_ROOT_PATH.
+#   KANBAN_ROOT        Path to the live kanban install; when unset,
+#                      PGAI_AGENT_KANBAN_ROOT_PATH, else read from this install's shell-env.
 #
 # Behaviour per project:
 #   1. Skip projects with a per-project HALT file (KANBAN_ROOT/projects/<name>/HALT).
@@ -76,7 +76,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 # ---------------------------------------------------------------------------
 # Resolve KANBAN_ROOT
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${KANBAN_ROOT:-$PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -121,7 +121,8 @@ Options:
 
 Environment:
   KANBAN_ROOT (or PGAI_AGENT_KANBAN_ROOT_PATH)
-    Path to the live kanban install root. Default: $HOME/pgai_agent_kanban
+    Path to the live kanban install root. KANBAN_ROOT wins; when neither is
+    set, the root is read from this install's shell-env (no fallback path).
 EOF
       exit 0
       ;;
@@ -144,11 +145,35 @@ done
 # literal string '[project' from INI headers and created a ghost
 # projects/[project/ directory on every cron tick.
 _LIB_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib" && pwd)"
+# The shared dual-channel emitter lives in that same lib directory, so it is
+# loaded only when present: a library-missing refusal below always prints
+# its plain ERROR: line, and adds the dual-channel block when it can.
+if [[ -f "${_LIB_DIR}/error_contract.sh" ]] && ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+    # shellcheck source=../lib/error_contract.sh
+    source "${_LIB_DIR}/error_contract.sh"
+fi
+
+# _watchdog_library_missing <library-file>
+#   Print the library-missing refusal: the plain ERROR: line, then the
+#   cm-push-watchdog.library-missing block when the emitter loaded. The
+#   caller exits 1.
+_watchdog_library_missing() {
+    local lib="$1"
+    echo "cm-push-watchdog: ERROR: ${lib} library not found at ${_LIB_DIR}/${lib}" >&2
+    if declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+        pgai_emit_error_contract "cm-push-watchdog.library-missing" \
+            "push-watchdog.sh could not load ${lib} from ${_LIB_DIR}, so no project was checked and nothing was pushed or deleted. The kanban install is incomplete: re-run install.sh from the kanban's dev tree, then re-run the watchdog. The remedy lists what the lib directory holds." \
+            "ls -la '${_LIB_DIR}'"
+    fi
+}
 if [[ -f "${_LIB_DIR}/projects.sh" ]]; then
     # shellcheck source=lib/projects.sh
     source "${_LIB_DIR}/projects.sh"
 else
-    echo "cm-push-watchdog: ERROR: projects.sh library not found at ${_LIB_DIR}/projects.sh" >&2
+    _watchdog_library_missing projects.sh
+    # BLOCK-WORTHY: an incomplete install -- a push run without one of its
+    # libraries could ignore push_to_remote or push the wrong refs.
+    # CENSUS-ANCHOR: push-watchdog-library-missing-projects-01
     exit 1
 fi
 # project_paths.sh provides pp_prefix_branch
@@ -156,7 +181,10 @@ if [[ -f "${_LIB_DIR}/project_paths.sh" ]]; then
     # shellcheck source=lib/project_paths.sh
     source "${_LIB_DIR}/project_paths.sh"
 else
-    echo "cm-push-watchdog: ERROR: project_paths.sh library not found at ${_LIB_DIR}/project_paths.sh" >&2
+    _watchdog_library_missing project_paths.sh
+    # BLOCK-WORTHY: an incomplete install -- a push run without one of its
+    # libraries could ignore push_to_remote or push the wrong refs.
+    # CENSUS-ANCHOR: push-watchdog-library-missing-project-paths-01
     exit 1
 fi
 # release_refs.sh provides the release-tag filter and the prefixed main
@@ -165,7 +193,10 @@ if [[ -f "${_LIB_DIR}/release_refs.sh" ]]; then
     # shellcheck source=../lib/release_refs.sh
     source "${_LIB_DIR}/release_refs.sh"
 else
-    echo "cm-push-watchdog: ERROR: release_refs.sh library not found at ${_LIB_DIR}/release_refs.sh" >&2
+    _watchdog_library_missing release_refs.sh
+    # BLOCK-WORTHY: an incomplete install -- a push run without one of its
+    # libraries could ignore push_to_remote or push the wrong refs.
+    # CENSUS-ANCHOR: push-watchdog-library-missing-release-refs-01
     exit 1
 fi
 # push_decision.sh provides pp_push_decision, the shared push-decision resolver
@@ -173,7 +204,10 @@ if [[ -f "${_LIB_DIR}/push_decision.sh" ]]; then
     # shellcheck source=../lib/push_decision.sh
     source "${_LIB_DIR}/push_decision.sh"
 else
-    echo "cm-push-watchdog: ERROR: push_decision.sh library not found at ${_LIB_DIR}/push_decision.sh" >&2
+    _watchdog_library_missing push_decision.sh
+    # BLOCK-WORTHY: an incomplete install -- a push run without one of its
+    # libraries could ignore push_to_remote or push the wrong refs.
+    # CENSUS-ANCHOR: push-watchdog-library-missing-push-decision-01
     exit 1
 fi
 # pp_run_ops, which runs the Push Lag Event reader

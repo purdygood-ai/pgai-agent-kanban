@@ -11,9 +11,9 @@
 #
 # Usage:
 #   pm-agent.sh <requirements.md>                          # queue PM ticket (ceiling enforced; on a
-#                                                          #  semver project ## Target Version must be
-#                                                          #  an explicit vX.Y.Z -- only --auto
-#                                                          #  resolves an auto version)
+#                                                          #  semver project the version in a
+#                                                          #  vX.Y.Z-<slug>.md name is the target --
+#                                                          #  only --auto resolves an auto version)
 #   pm-agent.sh <requirements.md> --dry-run                # preview only, don't write ticket
 #   pm-agent.sh <requirements.md> --max-tasks 10           # limit task count (stored in ticket)
 #   pm-agent.sh <requirements.md> --override-ceiling       # queue even if Target Version exceeds ceiling
@@ -22,8 +22,8 @@
 #                                                          #  looping until no more work or Active RC guard)
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
-#   PM_MAX_TASKS                         — max tasks to generate (default: 15)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
+#   PM_MAX_TASKS                         — task ceiling written into the PM ticket's Constraints (default: 15)
 #
 # Optional sourced files (in kanban root):
 #   bashrc  — personal shell config
@@ -40,7 +40,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" ||
 # PGAI_AGENT_KANBAN_ROOT_PATH is now set by env_bootstrap.sh or the operator.
 TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
-if [[ ! -d "$TEAM_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$TEAM_ROOT" && ! -d "$TEAM_ROOT" ]]; then
   echo "ERROR: kanban root not found: $TEAM_ROOT" >&2
   echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run install.sh" >&2
   exit 1
@@ -109,9 +110,11 @@ DRY_RUN=false
 REQUIREMENTS_FILE=""
 AUTO=false
 OVERRIDE_CEILING=false
+TARGET_AS_WRITTEN=false
 
 # --- Parse args ---
-# Value-taking flags: max-tasks.  Boolean flags: dry-run, override-ceiling, auto, help, h.
+# Value-taking flags: max-tasks.  Boolean flags: dry-run, override-ceiling,
+# target-as-written, auto, help, h.
 _pm_print_usage() {
   cat <<EOF
 Usage: pm-agent.sh <requirements.md> [options]
@@ -122,11 +125,15 @@ Three operating modes:
                    Queue a specific requirements doc for PM decomposition.
                    Bypasses the discovery pipeline but still enforces version
                    ceilings from project.cfg. Use --override-ceiling to bypass.
-                   On a semver project the doc's ## Target Version must be an
-                   explicit vX.Y.Z: an auto, next-patch, empty or absent value
-                   is refused (exit 1, nothing written), because only the
-                   discovery pipeline (--auto) resolves one, writing it into
-                   the doc before it queues PM.
+                   On a semver project the version in a vX.Y.Z-<slug>.md
+                   name is the target: an empty or absent ## Target Version,
+                   or the template's vX.Y.Z placeholder, takes it and it is
+                   written into the doc; a dotted version (v optional) is
+                   written back in the vX.Y.Z form. A dotted version other
+                   than the name's is refused (requirements.target_version_mismatch),
+                   and so are auto and next-patch (exit 1, nothing written),
+                   because only the discovery pipeline (--auto) resolves the
+                   next patch, writing it into the doc before it queues PM.
   2. One-shot:     pm-agent.sh --auto
                    Run the discovery pipeline until idle or blocked. Loops
                    through bugs/, priority/, and requirements/ in order,
@@ -148,7 +155,8 @@ Options:
   --auto               Run discovery pipeline until idle or blocked (no requirements file needed)
   --dry-run            Preview the ticket that would be created without writing anything
                        (manual mode only — has no effect with --auto)
-  --max-tasks N        Maximum number of tasks for the PM agent to generate (default: 15)
+  --max-tasks N        Task ceiling written into the PM ticket's Constraints (default: 15);
+                       a README constraint for the PM agent, not enforced by any script.
                        Also accepted as --max-tasks=N.
   --override-ceiling   Bypass the version ceiling check for this invocation. A warning
                        is emitted to stderr when the ceiling is exceeded but --override-ceiling
@@ -158,6 +166,10 @@ Options:
                        default 13, 0 or 21, and only 'none' lifts a cap), or whose project
                        has an unreadable ceiling value, causes the script to exit non-zero
                        without creating any task folder or backlog entry.
+  --target-as-written  Take a dotted ## Target Version as written even when it differs
+                       from the version in the file name, instead of refusing it. The
+                       discovery pipeline passes it: an auto file's resolved next patch
+                       may differ from its name's version.
   --project <name>     Project name (required when PGAI_PROJECT_NAME is not set)
   --help, -h           Show this help
 
@@ -187,7 +199,7 @@ fi
 # Reject unknown flags.
 for _flag in "${!ARGPARSE_FLAGS[@]}"; do
   case "$_flag" in
-    max-tasks|dry-run|override-ceiling|auto|help|h|project) ;;
+    max-tasks|dry-run|override-ceiling|target-as-written|auto|help|h|project) ;;
     *)
       echo "ERROR: Unknown option: --${_flag}" >&2
       exit 1 ;;
@@ -217,6 +229,7 @@ unset _pos
 # Extract boolean flags.
 if argparse_has "dry-run";           then DRY_RUN=true; fi
 if argparse_has "override-ceiling";  then OVERRIDE_CEILING=true; fi
+if argparse_has "target-as-written"; then TARGET_AS_WRITTEN=true; fi
 if argparse_has "auto";              then AUTO=true; fi
 
 # Extract value flags.
@@ -352,7 +365,7 @@ if [[ "$AUTO" == "true" ]]; then
           if [[ -f "${TEAM_ROOT}/HALT" ]]; then
             echo "--- project ${_pm_proj}: post-discovery iteration: HALT flag present, skipping ---"
           else
-            _pm_post_disc_active_rc="$(_disc_get_release_field "$_pm_proj" "Active RC" 2>/dev/null || echo "none")"
+            _pm_post_disc_active_rc="$(_disc_active_rc_value "$_pm_proj")" || _pm_post_disc_active_rc="unreadable"
             if [[ -n "$_pm_post_disc_active_rc" && "$_pm_post_disc_active_rc" != "none" ]]; then
               echo "--- project ${_pm_proj}: post-discovery iteration: Active RC=${_pm_post_disc_active_rc}, skipping (safety gate) ---"
             else
@@ -408,11 +421,13 @@ REQUIREMENTS_FILE="$(cd "$(dirname "$REQUIREMENTS_FILE")" && pwd)/$(basename "$R
 # Read through read_md_field (lib/md_field.sh), which tolerates the shapes an
 # editor leaves (blank lines before the value, an inline
 # "## Target Version: v1.2.3"); the value is the section's first line, with a
-# whole-line **bold** or __bold__ wrapper removed. A value starting v<digit>
-# (or V<digit>, written back as v) is the explicit version carried into the
-# ticket's ## Release Version; anything else reads as "none".
-# _RAW_TARGET_VERSION keeps the value as written for the auto-sentinel check
-# below; an absent field reads as empty.
+# whole-line **bold** or __bold__ wrapper removed. On a label project a
+# value starting v<digit> (or V<digit>, written back as v) is the version
+# carried into the ticket's ## Release Version and anything else reads as
+# "none"; a semver project reads it together with the file name below.
+# _PM_TARGET_SECTION keeps that line for the semver reading and
+# _RAW_TARGET_VERSION the line without whitespace; an absent field reads as
+# empty.
 if ! declare -F read_md_field >/dev/null 2>&1; then
     # shellcheck source=lib/md_field.sh
     source "${_SCRIPT_DIR}/lib/md_field.sh"
@@ -423,6 +438,7 @@ _RAW_TARGET_VERSION="${_RAW_TARGET_VERSION%"${_RAW_TARGET_VERSION##*[![:space:]]
 if [[ "$_RAW_TARGET_VERSION" =~ ^\*\*(.+)\*\*$ || "$_RAW_TARGET_VERSION" =~ ^__(.+)__$ ]]; then
     _RAW_TARGET_VERSION="${BASH_REMATCH[1]}"
 fi
+_PM_TARGET_SECTION="$_RAW_TARGET_VERSION"
 _RAW_TARGET_VERSION="$(printf '%s' "$_RAW_TARGET_VERSION" | tr -d '[:space:]')"
 if [[ "$_RAW_TARGET_VERSION" =~ ^[vV][0-9] ]]; then
     TARGET_VERSION="v${_RAW_TARGET_VERSION:1}"
@@ -463,24 +479,86 @@ else
     _pm_version_semantics="$(wf_version_semantics)"
 fi
 
-# --- Auto-sentinel refusal (manual mode) ---
-# An auto / next-patch / empty / absent ## Target Version on a semver project
-# is resolved only by discovery (--auto, or the cron pipeline), which writes
-# the explicit version into the file under the repo lock before it runs this
-# script. Queued as-is, the ticket would carry Release Version none and the
-# materializer would refuse the plan, so refuse here before writing anything.
-_raw_tv_lc="$(printf '%s' "$_RAW_TARGET_VERSION" | tr '[:upper:]' '[:lower:]')"
-if [[ "$_pm_version_semantics" == "semver" ]] \
-    && [[ -z "$_raw_tv_lc" || "$_raw_tv_lc" == "auto" || "$_raw_tv_lc" == "next-patch" ]]; then
-    # BLOCK-WORTHY: invariant by design -- only an explicit version reaches PM
-    # and the materializer; nothing has been written when this fires.
-    pgai_emit_error_contract \
-        "pm-agent.target-version-not-explicit" \
-        "pm-agent.sh will not queue PM for ${REQUIREMENTS_FILE}: its ## Target Version is '${_RAW_TARGET_VERSION:-(absent)}', not an explicit version (expected vX.Y.Z). Only discovery resolves an auto version, writing it into the file before PM is queued." \
-        "Let discovery resolve it and queue PM: ${_SCRIPT_DIR}/pm-agent.sh --auto --project ${_TARGET_PROJECT} -- or write an explicit version (for example v1.0.1) under ## Target Version in ${REQUIREMENTS_FILE} and re-run ${_SCRIPT_DIR}/pm-agent.sh ${REQUIREMENTS_FILE} --project ${_TARGET_PROJECT}" \
-        "${_TARGET_PROJECT}"
-    # CENSUS-ANCHOR: pm-agent-01
-    exit 1
+# --- Target Version on a semver project ---
+# The rule discovery and intake follow (requirements_target in
+# pgai_agent_kanban.lib.filename_contract): the version in a
+# vX.Y.Z-<slug>.md name is the target. An absent or empty section, the
+# template's vX.Y.Z placeholder or any other non-version value takes it; a
+# dotted section (v optional) names it; auto / next-patch -- or no version
+# anywhere -- ask for the next free patch, which only discovery resolves; a
+# dotted section other than the name's asks for two versions and is refused.
+# A name carrying no version whose section is some other text (a copied
+# template's comment) is queued as it always was, Release Version none.
+# The chosen vX.Y.Z goes into the ticket's ## Release Version and, when the
+# section does not already read it, into the section (below, once nothing
+# else can refuse) -- as discovery writes it before it runs this script.
+# --target-as-written (discovery's own call) takes a dotted section as
+# written even when it differs from the name: an auto file's resolved patch.
+_PM_TARGET_WRITE=""
+if [[ "$_pm_version_semantics" == "semver" ]]; then
+    declare -F pp_run_ops >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/pp_run_ops.sh"
+    _pm_target_kind="" _pm_target_chosen="" _pm_name_version="" _pm_mismatch_reason=""
+    {
+        IFS= read -r _pm_target_kind
+        IFS= read -r _pm_target_chosen
+        IFS= read -r _pm_name_version
+        IFS= read -r _pm_mismatch_reason || true
+    } < <(pp_run_ops pgai_agent_kanban.lib.filename_contract target \
+            "$(basename "$REQUIREMENTS_FILE")" "$_PM_TARGET_SECTION")
+    if [[ "$_pm_target_kind" == "mismatch" && "$TARGET_AS_WRITTEN" == "true" ]]; then
+        _pm_target_kind="explicit"
+    fi
+    case "$_pm_target_kind" in
+        explicit|from-name)
+            TARGET_VERSION="$_pm_target_chosen"
+            read -r _pm_section_token _ <<< "$_PM_TARGET_SECTION" || true
+            if [[ "${_pm_section_token:-}" != "$TARGET_VERSION" ]]; then
+                _PM_TARGET_WRITE="$TARGET_VERSION"
+            fi
+            ;;
+        mismatch)
+            _pm_req_base="$(basename "$REQUIREMENTS_FILE")"
+            _pm_renamed="$(dirname "$REQUIREMENTS_FILE")/${_pm_target_chosen}-${_pm_req_base#*-}"
+            # BLOCK-WORTHY: approval/invariant-by-design -- the file asks for
+            # two versions; planning either one releases the work under a
+            # version the operator did not name. Nothing has been written.
+            pgai_emit_error_contract \
+                "requirements.target_version_mismatch" \
+                "pm-agent.sh: refusing ${_pm_req_base}: ${_pm_mismatch_reason}. Nothing was written." \
+                "Rename the file to the version its ## Target Version names, then re-run: mv $(printf '%q' "$REQUIREMENTS_FILE") $(printf '%q' "$_pm_renamed") && $(printf '%q' "${_SCRIPT_DIR}/pm-agent.sh") $(printf '%q' "$_pm_renamed") --project $(printf '%q' "$_TARGET_PROJECT")" \
+                "${_TARGET_PROJECT}"
+            # CENSUS-ANCHOR: pm-agent-target-version-mismatch-01
+            exit 1
+            ;;
+        next-patch)
+            _raw_tv_lc="$(printf '%s' "$_RAW_TARGET_VERSION" | tr '[:upper:]' '[:lower:]')"
+            if [[ -z "$_pm_name_version" && -n "$_raw_tv_lc" && "$_raw_tv_lc" != "auto" && "$_raw_tv_lc" != "next-patch" ]]; then
+                # A name carrying no version and a section naming none (a
+                # copied template's comment): queued as before, with the
+                # version read from the section by the label rule above.
+                _pm_target_kind="as-read"
+            fi
+            ;;
+    esac
+    if [[ "$_pm_target_kind" != "as-read" && "$_pm_target_kind" != "explicit" && "$_pm_target_kind" != "from-name" ]]; then
+        _pm_not_explicit_why=""
+        [[ -z "$_pm_name_version" ]] && _pm_not_explicit_why=", and its file name carries no version to take"
+        # An auto / next-patch section, a name carrying no version with no
+        # dotted section, or an unreadable answer: only discovery (--auto,
+        # or the cron pipeline) resolves the next patch, writing it into
+        # the file under the repo lock before it runs this script. Queued
+        # as-is, the ticket would carry Release Version none and the
+        # materializer would refuse the plan, so refuse before writing.
+        # BLOCK-WORTHY: invariant by design -- only an explicit version reaches PM
+        # and the materializer; nothing has been written when this fires.
+        pgai_emit_error_contract \
+            "pm-agent.target-version-not-explicit" \
+            "pm-agent.sh will not queue PM for ${REQUIREMENTS_FILE}: its ## Target Version is '${_RAW_TARGET_VERSION:-(absent)}', not an explicit version (expected vX.Y.Z)${_pm_not_explicit_why}. Only discovery resolves an auto version, writing it into the file before PM is queued." \
+            "Let discovery resolve it and queue PM: ${_SCRIPT_DIR}/pm-agent.sh --auto --project ${_TARGET_PROJECT} -- or write an explicit version (for example v1.0.1) under ## Target Version in ${REQUIREMENTS_FILE} and re-run ${_SCRIPT_DIR}/pm-agent.sh ${REQUIREMENTS_FILE} --project ${_TARGET_PROJECT}" \
+            "${_TARGET_PROJECT}"
+        # CENSUS-ANCHOR: pm-agent-01
+        exit 1
+    fi
 fi
 
 # --- Version ceiling check (manual mode) ---
@@ -505,7 +583,7 @@ if [[ "$TARGET_VERSION" != "none" ]]; then
 
         _ceil_detail=""
         if [[ -n "$_ceil_unreadable" ]]; then
-            _ceil_detail="a version ceiling in the project config is unreadable (named above); inspect it with ${_SCRIPT_DIR}/set-version-ceiling.sh --project ${_TARGET_PROJECT} --show"
+            _ceil_detail="a version ceiling in the project config is unreadable (named above); inspect the ceiling lines with $(pp_version_ceiling_inspect_command "$_TARGET_PROJECT")"
         elif ! pp_version_within_ceiling "$_TARGET_PROJECT" "$TARGET_VERSION"; then
             # Semver project whose Target Version exceeds the ceiling in effect.
             # Determine which component was violated for a precise error message.
@@ -522,11 +600,11 @@ if [[ "$TARGET_VERSION" != "none" ]]; then
             # label suffix) is not a valid semver field; skip the per-component detail
             # and fall through to the generic ceiling message instead of crashing.
             if [[ "$_v_major" =~ ^[0-9]+$ && "$_v_minor" =~ ^[0-9]+$ && "$_v_patch" =~ ^[0-9]+$ ]]; then
-                if [[ -n "$_ceil_max_major" ]] && (( _v_major > _ceil_max_major )); then
+                if [[ -n "$_ceil_max_major" ]] && (( 10#$_v_major > 10#$_ceil_max_major )); then
                     _ceil_detail="major version ${_v_major} exceeds max_major=${_ceil_max_major}"
-                elif [[ -n "$_ceil_max_minor" ]] && (( _v_minor > _ceil_max_minor )); then
+                elif [[ -n "$_ceil_max_minor" ]] && (( 10#$_v_minor > 10#$_ceil_max_minor )); then
                     _ceil_detail="minor version ${_v_minor} exceeds max_minor=${_ceil_max_minor}"
-                elif [[ -n "$_ceil_max_patch" ]] && (( _v_patch > _ceil_max_patch )); then
+                elif [[ -n "$_ceil_max_patch" ]] && (( 10#$_v_patch > 10#$_ceil_max_patch )); then
                     _ceil_detail="patch version ${_v_patch} exceeds max_patch=${_ceil_max_patch}"
                 else
                     _ceil_detail="version exceeds configured project ceiling"
@@ -567,8 +645,8 @@ REQ_NOEXT="${REQ_BASENAME%.*}"
 SHORT_NAME="$(echo "$REQ_NOEXT" | tr '[:upper:]' '[:lower:]' | tr '_' '-' | tr -cs 'a-z0-9-' '-' | sed 's/--*/-/g; s/^-//; s/-$//' | cut -c1-30)"
 
 # Find next available sequence number using the shared task-ID helper.
-# The helper scans both old CLAUDE-PM-<date>-* folders and new PM-<date>-* folders
-# so that consecutive PM tasks on the same date receive distinct sequence numbers.
+# The helper scans the <ROLE>-<date>-* folders (here PM-<date>-*) so that
+# consecutive PM tasks on the same date receive distinct sequence numbers.
 TASKS_DIR="$(pp_tasks_dir "$_TARGET_PROJECT")"
 mkdir -p "$TASKS_DIR"
 TASK_ID="$(kanban_task_id "$TASKS_DIR" "PM" "$DATE_STAMP" "decompose-${SHORT_NAME}")"
@@ -588,6 +666,22 @@ TICKET_GOAL="Decompose this requirements file into kanban tickets"
 TICKET_INPUTS="- ${REQUIREMENTS_FILE}"
 TICKET_NOTES="Queued by pm-agent.sh on $(date -Iseconds). Requirements file: ${REQUIREMENTS_FILE}"
 
+# The materializer command the ticket tells PM to run, runnable as printed:
+# each literal path is quoted for the shell with %q, and the two variable
+# references PM's shell expands ($PGAI_AGENT_KANBAN_ROOT_PATH, ${TASK_DIR})
+# are double-quoted when the path they stand for needs quoting (a space in
+# the kanban root). With a root that needs none the line reads exactly as
+# the unquoted form always has.
+_pm_materializer_script='$PGAI_AGENT_KANBAN_ROOT_PATH/pm-agent/pm_materialize.py'
+_pm_plan_path='${TASK_DIR}/artifacts/plan.json'
+if [[ "$(printf '%q' "$TEAM_ROOT")" != "$TEAM_ROOT" ]]; then
+    _pm_materializer_script='"$PGAI_AGENT_KANBAN_ROOT_PATH"/pm-agent/pm_materialize.py'
+fi
+if [[ "$(printf '%q' "$TASK_DIR")" != "$TASK_DIR" ]]; then
+    _pm_plan_path='"${TASK_DIR}"/artifacts/plan.json'
+fi
+_PM_MATERIALIZE_CMD="python3 ${_pm_materializer_script} --team-root $(printf '%q' "$_BAKED_PROJECT_ROOT") --requirements-path $(printf '%q' "$REQUIREMENTS_FILE") ${_pm_plan_path}"
+
 # --- Preview in dry-run mode ---
 if [[ "$DRY_RUN" == "true" ]]; then
   echo "=== DRY-RUN: PM Ticket Preview ==="
@@ -597,6 +691,9 @@ if [[ "$DRY_RUN" == "true" ]]; then
   echo "Requirements: $REQUIREMENTS_FILE"
   echo "Max Tasks  : $MAX_TASKS"
   echo "PM Backlog : $PM_BACKLOG"
+  if [[ -n "$_PM_TARGET_WRITE" ]]; then
+    echo "Target Version: ${_PM_TARGET_WRITE} would be written into the requirements file"
+  fi
   echo ""
   echo "README.md would contain:"
   echo "---"
@@ -637,7 +734,7 @@ ${TICKET_INPUTS}
 
 ## Required Output
 Produce a JSON plan file at \${TASK_DIR}/artifacts/plan.json with the structure described in team/roles/PM.md "Output Format" section. After writing the JSON, you MUST invoke the materializer directly via Bash:
-  python3 \$PGAI_AGENT_KANBAN_ROOT_PATH/pm-agent/pm_materialize.py --team-root ${_BAKED_PROJECT_ROOT} --requirements-path ${REQUIREMENTS_FILE} \${TASK_DIR}/artifacts/plan.json
+  ${_PM_MATERIALIZE_CMD}
 The materializer will create the task folders in \$PGAI_PROJECT_ROOT/tasks/ and append entries to the appropriate per-agent queue files (writer_backlog.md, coder_backlog.md, etc.) AND inject CM bookends (cm-open-rc, cm-release) and TESTER tasks for release workflows. PM does NOT write task folders or queue files directly. PM does NOT inject bookends — that's the materializer's job. See team/roles/PM.md for full guidance.
 
 ## Release Version
@@ -662,6 +759,28 @@ EOF
   echo "Dry run complete. No files written."
   echo "To queue the ticket: run pm-agent.sh without --dry-run"
   exit 0
+fi
+
+# --- Write the chosen Target Version into the requirements file ---
+# Every later reader (PM, the materializer, the release close) then sees the
+# version this ticket carries, exactly as after discovery's own write.
+if [[ -n "$_PM_TARGET_WRITE" ]]; then
+    declare -F pgai_mktemp >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/temp.sh"
+    declare -F pgai_atomic_write >/dev/null 2>&1 || source "${_SCRIPT_DIR}/lib/atomic_write.sh"
+    if ! pgai_atomic_write "$REQUIREMENTS_FILE" pp_run_ops pgai_agent_kanban.lib.md_fields \
+            render-value "$REQUIREMENTS_FILE" "Target Version" "$_PM_TARGET_WRITE"; then
+        # BLOCK-WORTHY: state-corrupting -- a ticket queued while the file
+        # still names no version would hand PM, and through it the
+        # materializer, a version it refuses. No ticket has been written.
+        pgai_emit_error_contract \
+            "pm-agent.target-version-write-failed" \
+            "pm-agent.sh chose Target Version ${_PM_TARGET_WRITE} for ${REQUIREMENTS_FILE} but could not write it into the file, so no PM ticket was queued; the file is unchanged." \
+            "Check that the requirements directory is writable, then re-run: ls -ld $(printf '%q' "$(dirname "$REQUIREMENTS_FILE")") && $(printf '%q' "${_SCRIPT_DIR}/pm-agent.sh") $(printf '%q' "$REQUIREMENTS_FILE") --project $(printf '%q' "$_TARGET_PROJECT")" \
+            "${_TARGET_PROJECT}"
+        # CENSUS-ANCHOR: pm-agent-target-version-write-failed-01
+        exit 1
+    fi
+    echo "Target Version ${_PM_TARGET_WRITE} written into ${REQUIREMENTS_FILE}" >&2
 fi
 
 # --- Create the PM ticket ---
@@ -713,7 +832,7 @@ ${TICKET_INPUTS}
 
 ## Required Output
 Produce a JSON plan file at \${TASK_DIR}/artifacts/plan.json with the structure described in team/roles/PM.md "Output Format" section. After writing the JSON, you MUST invoke the materializer directly via Bash:
-  python3 \$PGAI_AGENT_KANBAN_ROOT_PATH/pm-agent/pm_materialize.py --team-root ${_BAKED_PROJECT_ROOT} --requirements-path ${REQUIREMENTS_FILE} \${TASK_DIR}/artifacts/plan.json
+  ${_PM_MATERIALIZE_CMD}
 The materializer will create the task folders in \$PGAI_PROJECT_ROOT/tasks/ and append entries to the appropriate per-agent queue files (writer_backlog.md, coder_backlog.md, etc.) AND inject CM bookends (cm-open-rc, cm-release) and TESTER tasks for release workflows. PM does NOT write task folders or queue files directly. PM does NOT inject bookends — that's the materializer's job. See team/roles/PM.md for full guidance.
 
 ## Release Version

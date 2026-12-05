@@ -23,6 +23,9 @@ Row field reference (shared shape for both endpoints):
                             rounded to 1 decimal place (omitted when denominator is zero)
     est_cost        float — total cost in USD from the RC usage file (omitted when the
                             usage/rc/<version>-tokens.json file is absent or has no cost)
+    codegraph_queries int — the code-graph verb runs the RC's tasks counted, the RC usage
+                            file's codegraph_queries.total; costs_rows_for_scope only, and
+                            omitted when that file carries no codegraph_queries block
 
 Absent or empty source fields produce omitted keys in the row dict, never null or zero fill.
 A real 0 in the source column is written through as a real 0, never treated as absence.
@@ -33,7 +36,7 @@ from __future__ import annotations
 import pathlib
 from typing import Any
 
-from .common import load_json_object
+from .common import codegraph_query_total, load_json_object
 from .history import read_history_csv
 
 __all__ = ["metrics_rows_for_project", "costs_rows_for_scope"]
@@ -218,6 +221,9 @@ def costs_rows_for_scope(
     both endpoints produce identically structured JSON objects:
         version, tasks, tokens_in, tokens_out, cache_read_pct, est_cost
 
+    A cost row also carries ``codegraph_queries`` when the RC's usage file
+    counts code-graph verb runs; a row for an RC without them omits the key.
+
     ``wall_seconds`` is always omitted for cost rows — that field comes from
     history.csv which the costs endpoint does not read.
 
@@ -291,6 +297,10 @@ def _row_from_rc_data(data: dict[str, Any]) -> dict[str, Any] | None:
         cost = 0.0
     if cost > 0:
         row["est_cost"] = round(cost, 6)
+
+    queries = codegraph_query_total(data)
+    if queries:
+        row["codegraph_queries"] = queries
 
     return row
 

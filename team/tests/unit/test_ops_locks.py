@@ -28,14 +28,22 @@ Coverage:
   5. The helpers directly: field parsing, liveness, the held line and held
      verdict, the stale-age threshold derivation, name resolution.
 
+  6. A record naming a live process while nothing holds the lock's flock is
+     a dead holder's leftover: listed as such, released with nobody
+     signalled. A held lock is signalled only once its pid is verified (the
+     record's pid_start, or a descriptor on the lock file).
+
 Every board is a throwaway directory under tmp_path; every CLI run gets an
-explicit, minimal environment (build_scrubbed_env). No test spawns a
-long-running helper process: a live holder is this test process itself.
+explicit, minimal environment (build_scrubbed_env). A live holder is this
+test process itself, which also holds the lock's flock (a record whose pid
+answers while nothing holds the flock is a leftover); the leftover cases
+start one ``sleep`` each, killed in teardown.
 """
 
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import os
 import pathlib
@@ -58,6 +66,7 @@ from pgai_agent_kanban.lib.error_contract import parse_error_contract  # noqa: E
 from pgai_agent_kanban.ops import locks as ops_locks  # noqa: E402
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.ops.errors import IoError  # noqa: E402
+from pgai_agent_kanban.overwatch import inbox  # noqa: E402
 from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command  # noqa: E402
 from tests.fixtures.golden_board import build_synthetic_board  # noqa: E402
 from tests.fixtures.route_cli_parity import assert_route_cli_parity, build_api_client  # noqa: E402
@@ -181,7 +190,34 @@ def _fill(text: str, tokens: dict) -> str:
     return text
 
 
+#: Descriptors through which this test process holds a lock's flock.
+_HELD_FDS: dict[pathlib.Path, int] = {}
+
+
+def _hold(path: pathlib.Path) -> int:
+    """Take an exclusive flock on the lock file at *path* in this process, as its holder would."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _HELD_FDS[path] = fd
+    return fd
+
+
+def _let_go(path: pathlib.Path) -> None:
+    """Drop the flock :func:`_hold` took on *path* (no-op when none)."""
+    fd = _HELD_FDS.pop(path, None)
+    if fd is not None:
+        os.close(fd)
+
+
+@pytest.fixture(autouse=True)
+def _drop_held_flocks():
+    yield
+    for path in list(_HELD_FDS):
+        _let_go(path)
+
+
 def _seed(root: pathlib.Path, files: dict, tokens: dict) -> None:
+    """Write *files* under *root*; a record naming this process (``{LIVE}``) is flocked by it too."""
     (root / "tmp").mkdir(parents=True)
     for rel, content in files.items():
         path = root / rel
@@ -190,6 +226,8 @@ def _seed(root: pathlib.Path, files: dict, tokens: dict) -> None:
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(_fill(content, tokens).encode("utf-8"))
+            if "{LIVE}" in content:
+                _hold(path)
 
 
 def _env(tmp_path: pathlib.Path, root: pathlib.Path, extra: dict | None = None) -> dict:
@@ -264,7 +302,11 @@ def _golden() -> dict:
 
 
 def _board(tmp_path: pathlib.Path, name: str, locks: dict) -> pathlib.Path:
-    """A synthetic board under tmp_path with the given lock files."""
+    """A synthetic board under tmp_path with the given lock files.
+
+    A lock whose record names this process or the fake holder is flocked by
+    this process, standing in for its holder (:func:`_let_go` drops it).
+    """
     board = tmp_path / name
     build_synthetic_board(board)
     (board / "tmp").mkdir(exist_ok=True)
@@ -272,6 +314,8 @@ def _board(tmp_path: pathlib.Path, name: str, locks: dict) -> pathlib.Path:
         path = board / "locks" / f"{lock_name}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(record, encoding="utf-8")
+        if f"pid={os.getpid()}\n" in record or f"pid={_FAKE_PID}\n" in record:
+            _hold(path)
     return board
 
 
@@ -445,7 +489,11 @@ def test_live_holder_refused_by_the_function(tmp_path):
 # ---------------------------------------------------------------------------
 
 _FAKE_PID = 4242
-_FAKE_RECORD = f"holder=wake-pm\npid={_FAKE_PID}\nop=wake\ntask=PM-1\nacquired_at=2099-01-01T00:00:00Z\n"
+#: The start time the fake holder's record carries and the fake /proc reports.
+_FAKE_START = "777"
+_FAKE_RECORD = (
+    f"holder=wake-pm\npid={_FAKE_PID}\nop=wake\ntask=PM-1\nacquired_at=2099-01-01T00:00:00Z\npid_start={_FAKE_START}\n"
+)
 
 
 class _FakeHolder:
@@ -463,6 +511,11 @@ class _FakeHolder:
         self.signals: list[int] = []
         self.sleeps = 0
 
+    def _exit(self) -> None:
+        """The holder is gone: its flock (held for it by this test process) goes with it."""
+        self.alive = False
+        _let_go(self.lock)
+
     def kill(self, pid: int, sig: int) -> None:
         assert pid == _FAKE_PID, f"only the fake holder may be signalled, got pid {pid}"
         self.signals.append(sig)
@@ -472,14 +525,14 @@ class _FakeHolder:
             return
         if self.term_error is not None:
             if self.term_error is ProcessLookupError:
-                self.alive = False
+                self._exit()
             raise self.term_error(pid)
         self.termed = True
         if self.on_term == "release":
             self.lock.unlink()
-            self.alive = False
+            self._exit()
         elif self.on_term == "exit":
-            self.alive = False
+            self._exit()
 
     def sleep(self, _seconds: float) -> None:
         self.sleeps += 1
@@ -487,7 +540,7 @@ class _FakeHolder:
             # A stopping wake: its provider group outlived the SIGTERM, was
             # stopped, and only then did the wake release its lock.
             self.lock.unlink()
-            self.alive = False
+            self._exit()
 
 
 @pytest.fixture()
@@ -499,6 +552,10 @@ def fake_board(tmp_path):
 def _install(monkeypatch, holder: _FakeHolder) -> None:
     monkeypatch.setattr(ops_locks, "_kill", holder.kill)
     monkeypatch.setattr(ops_locks, "_sleep", holder.sleep)
+    real_start = ops_locks.proc_start_time
+    monkeypatch.setattr(
+        ops_locks, "proc_start_time", lambda pid: _FAKE_START if pid == str(_FAKE_PID) else real_start(pid)
+    )
 
 
 def test_force_holder_lets_go(monkeypatch, fake_board):
@@ -620,6 +677,9 @@ def _swap_on_read(monkeypatch, lock: pathlib.Path, new_record: str, *, in_place:
                 staged = lock.with_name(lock.name + ".next")
                 staged.write_text(new_record, encoding="utf-8")
                 staged.replace(lock)
+                # The next holder holds the flock on its own new inode.
+                _let_go(lock)
+                _hold(lock)
         return record
 
     monkeypatch.setattr(ops_locks, "read_provenance", read_then_swap)
@@ -689,6 +749,165 @@ def test_uncaptured_ops_call_takes_no_capture_lock():
     caller.join(5)
     assert finished, "ops_call(capture=False) waited on the capture lock"
     assert outcomes[0].error is not None and outcomes[0].stderr.startswith("error:   release_locks.ambiguous")
+
+
+# ---------------------------------------------------------------------------
+# 6. The flock decides: a leftover record is never a live holder
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def bystander():
+    """An unrelated live process (a plain ``sleep``) that holds no lock; killed in teardown."""
+    proc = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+
+
+def _record_naming(pid: int, *, pid_start: str = "") -> str:
+    record = f"holder=wake-coder\npid={pid}\nop=wake\ntask=CODER-1\nacquired_at=2099-01-01T00:00:00Z\n"
+    return record + (f"pid_start={pid_start}\n" if pid_start else "")
+
+
+def test_a_record_naming_an_unrelated_live_process_with_no_flock_is_a_leftover(tmp_path, bystander):
+    board = _board(tmp_path, "board", {"repo-wake-demo": _record_naming(bystander.pid)})
+    lock = board / "locks" / "repo-wake-demo.lock"
+
+    listing = _run(tmp_path, board, [])
+    assert listing.returncode == 0, listing.stderr
+    assert "  verdict: stale\n" in listing.stdout, listing.stdout
+    assert "leftover of a dead holder" in listing.stdout, listing.stdout
+    assert ops_locks.lock_file_verdict(lock) == "stale"
+    assert ops_locks.pid_liveness_verdict(lock.read_text(encoding="utf-8")) == "held", "the pid itself answers"
+
+    release = _run(tmp_path, board, ["--release", "repo-wake-demo", "--force"])
+
+    assert release.returncode == 0, release.stdout + release.stderr
+    assert "SIGTERM" not in release.stdout, release.stdout
+    assert release.stdout.strip() == f"release-locks: released stale lock repo-wake-demo ({lock})"
+    assert lock.read_bytes() == b"", "the leftover record is removed"
+    assert bystander.poll() is None, "an unrelated process was signalled"
+
+
+def test_a_held_lock_whose_pid_is_not_its_verified_holder_signals_nobody(tmp_path, bystander):
+    board = _board(tmp_path, "board", {"repo-wake-demo": _record_naming(bystander.pid)})
+    lock = board / "locks" / "repo-wake-demo.lock"
+    _hold(lock)  # something other than the recorded pid holds the flock
+    before = lock.read_bytes()
+
+    with pytest.raises(ops_locks.LockRefusal) as caught:
+        ops_locks.release_lock(_ctx(board), "repo-wake-demo", force=True, say=lambda _l: None, grace_seconds=1)
+
+    assert caught.value.error == "release_locks.holder_unverified" and caught.value.exit_code == 5
+    assert f"pid {bystander.pid}" in str(caught.value)
+    assert bystander.poll() is None, "an unverified pid was signalled"
+    assert lock.read_bytes() == before
+
+
+def test_a_record_whose_start_time_differs_from_the_live_pid_is_stale(bystander):
+    real_start = ops_locks.proc_start_time(str(bystander.pid))
+    assert real_start, "fixture precondition: the bystander's start time is readable"
+
+    assert ops_locks.pid_liveness_verdict(_record_naming(bystander.pid, pid_start=real_start)) == "held"
+    assert ops_locks.pid_liveness_verdict(_record_naming(bystander.pid, pid_start=real_start + "1")) == "stale"
+
+
+def test_a_record_whose_pid_is_not_running_while_its_flock_is_held_lists_as_held_elsewhere(tmp_path):
+    board = _board(tmp_path, "board", {"repo-wake-demo": _REC_DEAD})
+    lock = board / "locks" / "repo-wake-demo.lock"
+    _hold(lock)  # a holder this host does not know by the recorded pid
+
+    listing = _run(tmp_path, board, [])
+
+    assert listing.returncode == 0, listing.stderr
+    out = listing.stdout.replace(str(board), "<B>")
+    assert "  verdict: held-elsewhere\n" in out, out
+    assert "  held verdict: live (held by a process this host cannot see)\n" in out, out
+    note = next(line for line in out.splitlines() if line.startswith("  note: "))
+    assert "held by a process this host cannot see (another pid namespace, such as the kanban container)" in note
+    assert "recorded holder wake-coder, task CODER-1" in note, note
+    assert "<B>/scripts/container-shell.sh" in note, note
+    assert "stale" not in out and "dead" not in out, out
+    assert ops_locks.lock_file_verdict(lock) == ops_locks.HELD_ELSEWHERE
+
+    with pytest.raises(ops_locks.LockRefusal) as caught:
+        ops_locks.release_lock(_ctx(board), "repo-wake-demo", say=lambda _l: None)
+    assert (caught.value.error, caught.value.exit_code) == ("release_locks.orphan_holder", 4)
+    assert lock.read_text(encoding="utf-8") == _REC_DEAD, "a refused release leaves the record in place"
+
+    _let_go(lock)
+
+    assert ops_locks.lock_file_verdict(lock) == "stale", "once nothing holds the flock the record is a dead holder's"
+    out = _run(tmp_path, board, []).stdout.replace(str(board), "<B>")
+    assert "  verdict: stale\n" in out and "held-elsewhere" not in out, out
+
+
+def test_a_reused_pid_whose_flock_another_process_holds_is_held_elsewhere(tmp_path, bystander):
+    real_start = ops_locks.proc_start_time(str(bystander.pid))
+    board = _board(tmp_path, "board", {"repo-wake-demo": _record_naming(bystander.pid, pid_start=real_start + "1")})
+    lock = board / "locks" / "repo-wake-demo.lock"
+    _hold(lock)
+
+    assert ops_locks.lock_file_verdict(lock) == ops_locks.HELD_ELSEWHERE
+
+
+_FLOCK_HOLDER = """\
+import fcntl, os, signal, sys, time
+path = sys.argv[1]
+with open(f"/proc/{os.getpid()}/stat", encoding="utf-8") as fh:
+    start = fh.read().rpartition(")")[2].split()[19]
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+record = f"holder=wake-coder\\npid={os.getpid()}\\nop=wake\\ntask=none\\n"
+record += f"acquired_at=2099-01-01T00:00:00Z\\npid_start={start}\\n"
+os.write(fd, record.encode())
+
+
+def _on_term(*_args):
+    os.unlink(path)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, _on_term)
+print("ready", flush=True)
+while True:
+    time.sleep(1)
+"""
+
+
+def test_force_still_releases_a_lock_its_verified_holder_holds(tmp_path):
+    board = _board(tmp_path, "board", {})
+    lock = board / "locks" / "repo-wake-demo.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _FLOCK_HOLDER, str(lock)], stdout=subprocess.PIPE, text=True, start_new_session=True
+    )
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        record = lock.read_text(encoding="utf-8")
+        assert ops_locks.lock_field(record, "pid_start") == ops_locks.proc_start_time(str(holder.pid))
+        lines: list[str] = []
+
+        outcome = ops_locks.release_lock(_ctx(board), "repo-wake-demo", force=True, say=lines.append, grace_seconds=10)
+
+        assert outcome.outcome == "holder_let_go", lines
+        assert lines[0].startswith(f"release-locks: sent SIGTERM to live holder pid {holder.pid}")
+        assert holder.wait(timeout=10) == 0
+    finally:
+        if holder.poll() is None:
+            os.killpg(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=10)
+
+
+def test_acquire_records_the_holders_start_time(tmp_path):
+    lock = tmp_path / "locks" / "demo.lock"
+    with ops_locks.acquire_lock(lock, holder="archive", pid=os.getpid(), op="apply", task="none"):
+        record = lock.read_text(encoding="utf-8")
+    assert ops_locks.lock_field(record, "pid_start") == ops_locks.proc_start_time(str(os.getpid()))
 
 
 # ---------------------------------------------------------------------------
@@ -797,6 +1016,13 @@ def test_held_verdict_rounds_the_overage_up_to_minutes():
     dead = f"pid={_DEAD}\nacquired_at=2026-01-01T00:00:00Z"
     assert ops_locks.held_verdict(dead, 360, base) == f"dead (pid {_DEAD} not running)"
     assert ops_locks.held_verdict(f"pid={os.getpid()}", 360, base) is None
+    elsewhere = ops_locks.HELD_ELSEWHERE
+    assert ops_locks.held_verdict(dead, 360, base + 360, liveness=elsewhere) == (
+        "live (held by a process this host cannot see)"
+    )
+    assert ops_locks.held_verdict(dead, 360, base + 421, liveness=elsewhere) == (
+        "long (2m past floor) (held by a process this host cannot see)"
+    )
 
 
 def test_stale_threshold_defaults_and_overrides(monkeypatch, tmp_path):
@@ -985,14 +1211,56 @@ def test_every_lock_family_of_a_hyphenated_project_stays_with_it(tmp_path):
         "repo-wake-{p}.lock",
         "overwatch-{p}.lock",
         "overwatch-runaway-{p}.lock",
-        "operator-inbox-{p}.lock",
         "wake-batch-coder-{p}.lock",
         "wake-batch-pm-{p}.lock",
     )
     locks = {n.format(p=p): "" for n in names for p in ("beta", "alpha-beta")}
     root = _hyphenated_board(tmp_path, locks)
-    assert _attributed(root, "alpha-beta") == sorted(n.format(p="alpha-beta") for n in names)
-    assert _attributed(root, "beta") == sorted(n.format(p="beta") for n in names)
+    # The operator inbox lock lives in the project's own lock folder and follows the root locks.
+    for p in ("beta", "alpha-beta"):
+        inbox_lock = inbox.inbox_lock_path(_ctx(root), p)
+        inbox_lock.parent.mkdir(parents=True)
+        inbox_lock.write_text("", encoding="utf-8")
+    assert _attributed(root, "alpha-beta") == [
+        *sorted(n.format(p="alpha-beta") for n in names),
+        "operator-inbox-alpha-beta.lock",
+    ]
+    assert _attributed(root, "beta") == [*sorted(n.format(p="beta") for n in names), "operator-inbox-beta.lock"]
+
+
+def test_the_inbox_lock_in_a_project_lock_folder_is_listed_and_released_by_name(tmp_path):
+    board = _board(tmp_path, "board", {"repo-wake-alpha": _REC_DEAD})
+    inbox_lock = inbox.inbox_lock_path(_ctx(board), "alpha")
+    assert inbox_lock.parent == board / "projects" / "alpha" / "locks"
+    inbox_lock.parent.mkdir(parents=True, exist_ok=True)
+    inbox_lock.write_text(_REC_DEAD, encoding="utf-8")
+
+    listing = ops_locks.list_locks(_ctx(board), now=0)
+    assert [(e.name, e.path) for e in listing.locks] == [
+        ("operator-inbox-alpha", inbox_lock),
+        ("repo-wake-alpha", board / "locks" / "repo-wake-alpha.lock"),
+    ]
+    listed = _run(tmp_path, board, [])
+    assert listed.returncode == 0 and f"lock: {inbox_lock}\n" in listed.stdout, listed.stdout + listed.stderr
+
+    said: list[str] = []
+    released = ops_locks.release_lock(_ctx(board), "operator-inbox", say=said.append)
+    assert (released.name, released.path, released.outcome) == ("operator-inbox-alpha", inbox_lock, "released_stale")
+    assert inbox_lock.read_text(encoding="utf-8") == ""
+    assert sorted(p.name for p in inbox_lock.parent.iterdir()) == [inbox_lock.name]
+    assert sorted(p.name for p in (board / "locks").iterdir()) == ["repo-wake-alpha.lock"]
+
+
+def test_a_live_inbox_writer_is_named_when_release_locks_is_refused(tmp_path):
+    board = _board(tmp_path, "board", {})
+    with ops_locks.acquire_lock(
+        inbox.inbox_lock_path(_ctx(board), "alpha"), holder="operator-inbox", pid=os.getpid(), op="write", task="none"
+    ):
+        refused = _run(tmp_path, board, ["--release", "operator-inbox-alpha"])
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    contract = parse_error_contract(refused.stderr)
+    assert contract["error"] == "release_locks.holder_alive", refused.stderr
+    assert f"holder=operator-inbox pid={os.getpid()} op=write task=none" in contract["message"], contract
 
 
 def test_a_wake_batch_record_names_the_project_where_the_file_name_cannot(tmp_path):

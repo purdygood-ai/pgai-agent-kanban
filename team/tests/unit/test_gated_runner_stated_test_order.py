@@ -136,11 +136,13 @@ def test_runner_builds_replay_line_through_shared_env_parity_helper(script: path
     than the one this runner actually applied, so a real failure can
     "reproduce" as a pass. This is a static guard: it fails against a
     runner whose replay line prints the bare argv, because that runner
-    carries no `gated_runner_replay_command` call at all.
+    carries no `gated_runner_replay_command` call at all. The unit runner
+    calls it through _ru_in_scratch_root, so the line carries the scratch
+    root each pytest launch is handed.
     """
     text = script.read_text(encoding="utf-8")
     assert re.search(
-        r'echo\s+"Replay this exact run:.*\$\(gated_runner_replay_command\s',
+        r'echo\s+"Replay this exact run:.*\$\((?:_ru_in_scratch_root\s+)?gated_runner_replay_command\s',
         text,
     ), (
         f"{script.name} must build its 'Replay this exact run:' line by "

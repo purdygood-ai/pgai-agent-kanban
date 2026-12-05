@@ -89,8 +89,8 @@ def test_cleanup_tests_removes_read_only_leftover_and_returns_0(
     remove, must not survive the sweep, and the sweep must return 0."""
     sandbox = tmp_path / "sandbox"
     tests_root = sandbox / "tests"
-    leftover_a = tests_root / "pytest-of-rocky" / "pytest-1" / "case_a" / "kanban_root"
-    leftover_b = tests_root / "pytest-of-rocky" / "pytest-1" / "case_b" / "kanban_root"
+    leftover_a = tests_root / "pytest-of-op" / "pytest-1" / "case_a" / "kanban_root"
+    leftover_b = tests_root / "pytest-of-op" / "pytest-1" / "case_b" / "kanban_root"
     leftover_a.mkdir(parents=True)
     leftover_b.mkdir(parents=True)
     (leftover_a / "projects.cfg").write_text("")

@@ -16,7 +16,9 @@ blocked-task dispatch guard calls):
                            pgai_agent_kanban.discovery.items task-state,
                            which reads through task_status)
   wake_task_id_gate.sh     check_prerequisites: ## Prerequisites, prerequisite ## State
-                           (read through read_md_field, lib/md_field.sh)
+                           (read through read_md_field and, for every
+                           prerequisite's ## State in one start,
+                           read_md_fields, lib/md_field.sh)
   wake_autonomous_scan.sh  get_release_state_field
                            (_disc_get_release_field and get_release_state_field
                            read through release_state_section in
@@ -24,8 +26,12 @@ blocked-task dispatch guard calls):
                            level only)
   wake_lifecycle.sh        close_intake_on_finalize_report: ## Inputs (path + census,
                            _intake_requirement_path / _intake_sibling_census)
-  wake_readme_meta.sh      get_role_from_readme, get_assigned_agent_from_readme
-                           (both libs read through read_md_field)
+  wake_readme_meta.sh      get_role_from_readme, get_assigned_agent_from_readme,
+                           get_cm_operation_from_readme (## Constraints),
+                           get_model_override_from_readme (## Force Model,
+                           ## Model Override), each from its own read and
+                           from read_dispatch_readme_fields' one read
+                           (both libs read through lib/md_field.sh)
   wake_driver_finalize.sh  narrate_model_mismatch: ## Model (behavior level
                            only -- the read is task_status read --raw; its
                            empty/populated variants are pinned in
@@ -58,6 +64,7 @@ import textwrap
 import pytest
 
 from pgai_agent_kanban.overwatch.block_storm import scan_human_gated_blocks
+from tests.fixtures.section_reader_starts import install_start_log, section_reader_starts
 from tests.unit.shell_harness import run_bash
 
 # Paths are relative to team/, run_bash's working directory.
@@ -126,7 +133,7 @@ def test_scoped_libs_carry_no_section_reader_of_the_old_shape() -> None:
 # --- wake_task_id_gate.sh: check_prerequisites --------------------------------
 
 
-def _run_prereqs(tmp_path: pathlib.Path, readme_text: str, prereq_status: dict[str, str]):
+def _run_prereqs(tmp_path: pathlib.Path, readme_text: str, prereq_status: dict[str, str], path_prefix: str = ""):
     tasks = tmp_path / "tasks"
     for task_id, status_text in prereq_status.items():
         (tasks / task_id).mkdir(parents=True, exist_ok=True)
@@ -139,7 +146,7 @@ def _run_prereqs(tmp_path: pathlib.Path, readme_text: str, prereq_status: dict[s
         f"""set -uo pipefail
 TASKS_ROOT='{tasks}'
 source '{_TASK_ID_GATE}'
-check_prerequisites '{readme}'
+{path_prefix}check_prerequisites '{readme}'
 echo "rc=$?"
 """,
     )
@@ -178,6 +185,34 @@ def test_prerequisites_populated_list_reads_every_entry(tmp_path: pathlib.Path) 
         tmp_path, readme, {_TASK_ID: "## State\nDONE\n", other: "## State\nBACKLOG\n\n## Summary\nx\n"}
     )
     assert result.stdout.splitlines() == [f"{other}:BACKLOG", "rc=1"], _explain(result)
+
+
+def test_every_prerequisite_state_is_read_in_one_section_reader_start(tmp_path: pathlib.Path) -> None:
+    # One README read, then one read for the ## State of all four
+    # prerequisites that have a status.md; each is judged as alone.
+    ids = [f"CODER-20260101-01{n}-demo" for n in range(6)]
+    readme = (
+        f"# Task\n\n## Prerequisites\n- {ids[0]}, {ids[1]}\n- {ids[2]}\n- {ids[3]}\n- {ids[4]}\n"
+        f"- {ids[5]}\n- not/an-id\n\n## Notes\nx\n"
+    )
+    status = {
+        ids[0]: "## State\nDONE\n",
+        ids[1]: "## State\nworking\n\n## Summary\nx\n",
+        ids[2]: "## Summary\nno state heading\n",
+        ids[4]: "## State\nWONT-DO\n",
+        ids[5]: "## State\n### Detail\nDONE\n",
+    }
+    bin_dir, starts = install_start_log(tmp_path)
+    result = _run_prereqs(tmp_path, readme, status, path_prefix=f'PATH="{bin_dir}:$PATH"\n')
+    assert result.stdout.splitlines() == [
+        "not/an-id:MALFORMED",
+        f"{ids[1]}:WORKING",
+        f"{ids[2]}:UNPARSEABLE",
+        f"{ids[3]}:MISSING",
+        f"{ids[5]}:",
+        "rc=1",
+    ], _explain(result)
+    assert section_reader_starts(starts) == 2, starts.read_text(encoding="utf-8")
 
 
 # --- discovery_guards.sh --------------------------------------------------------
@@ -315,21 +350,69 @@ printf '[%s]' "$({call} 2>/dev/null || echo none)"
         ("get_assigned_agent_from_readme", "## Assigned Agent\n\n## Workflow Type\nrelease\n", ""),
         ("get_assigned_agent_from_readme", "## Assigned Agent\nwriter\n\n## Goal\nx\n", "WRITER"),
         ("get_assigned_agent_from_readme", "## Assigned Agent\nnone\n\n## Goal\nx\n", ""),
+        ("get_cm_operation_from_readme", "## Constraints\n\n## Notes\n- cm_operation: release\n", ""),
+        ("get_cm_operation_from_readme", "## Constraints\n- terse\n- cm_operation: open-rc\n\n## Notes\nx\n", "open-rc"),
+        ("get_cm_operation_from_readme", "##  constraints \n*  `CM-Operation :  Open_Doc`  \n", "open-doc"),
+        ("get_cm_operation_from_readme", "## Goal\ncm_operation: release\n", ""),
+        ("get_model_override_from_readme", "## Force  Model\nhaiku\n\n## Model Override\nopus\n", "haiku"),
+        ("get_model_override_from_readme", "## Force Model\n\n## Model Override\nopus\n", ""),
+        ("get_model_override_from_readme", "## Model  Override\nopus\n### Why\nx\n", "opus"),
+        ("get_model_override_from_readme", "## Model Override\nNone\n", ""),
     ],
-    ids=["role-empty", "role-populated", "role-pipe", "agent-empty", "agent-populated", "agent-none"],
+    ids=[
+        "role-empty",
+        "role-populated",
+        "role-pipe",
+        "agent-empty",
+        "agent-populated",
+        "agent-none",
+        "cm-op-empty",
+        "cm-op-populated",
+        "cm-op-loose-spelling",
+        "cm-op-no-constraints",
+        "force-model-wins",
+        "force-model-empty-outranks-override",
+        "override-when-force-model-absent",
+        "override-none",
+    ],
 )
-def test_readme_meta_readers(tmp_path: pathlib.Path, fn: str, readme_text: str, expected: str) -> None:
+@pytest.mark.parametrize("fields", ["", " fields"], ids=["own-read", "dispatch-read"])
+def test_readme_meta_readers(tmp_path: pathlib.Path, fn: str, readme_text: str, expected: str, fields: str) -> None:
+    """Each reader reads the same from its own read and from read_dispatch_readme_fields' one read."""
     readme = tmp_path / "README.md"
     readme.write_text("# Task\n\n" + readme_text, encoding="utf-8")
+    bin_dir, start_log = install_start_log(tmp_path)
     result = run_bash(
         tmp_path,
         f"""set -euo pipefail
 source '{_README_META}'
-printf '[%s]' "$({fn} '{readme}')"
+declare -a fields=()
+[[ -z '{fields}' ]] || read_dispatch_readme_fields fields '{readme}'
+PATH='{bin_dir}':"$PATH"
+printf '[%s]' "$({fn} '{readme}'{fields})"
 """,
     )
     assert result.returncode == 0, _explain(result)
     assert result.stdout == f"[{expected}]", _explain(result)
+    # The dispatch read is taken before PATH logs starts, so a reader given it starts none.
+    assert (section_reader_starts(start_log) == 0) == bool(fields)
+
+
+def test_readme_meta_readers_read_an_unreadable_readme_alone(tmp_path: pathlib.Path) -> None:
+    """A README the one read could not read is read again by each reader, which fails and names it as before."""
+    readme = tmp_path / "missing" / "README.md"
+    result = run_bash(
+        tmp_path,
+        f"""set -uo pipefail
+source '{_README_META}'
+declare -a fields=()
+read_dispatch_readme_fields fields '{readme}'
+get_role_from_readme '{readme}' fields; echo "role=$?"
+get_cm_operation_from_readme '{readme}' fields; echo "cm=$?"
+""",
+    )
+    assert result.stdout == "role=1\ncm=1\n", _explain(result)
+    assert result.stderr.count(f"cannot read {readme}") == 2, _explain(result)
 
 
 # --- wake_driver_finalize.sh: narrate_model_mismatch ---------------------------

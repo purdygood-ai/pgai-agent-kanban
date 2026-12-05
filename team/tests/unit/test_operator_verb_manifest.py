@@ -103,6 +103,7 @@ _REQUIRED_VERBS = {
     "delete",
     "intake",
     "set-version-ceiling",
+    "set-integration-tests",
     "switch-provider",
     "create-project",
     "add-project",

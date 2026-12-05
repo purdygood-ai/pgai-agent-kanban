@@ -45,9 +45,12 @@ Fixtures exercised:
       counter and, below the cap, resets the task to BACKLOG rather than
       BLOCKED (unlike the old unconditional-escalate behavior).
   (E) The ceiling is read from kanban.cfg [wake] zero_progress_cap (default
-      3 when absent), and a fixture setting it to 2 flags on the second
-      cycle — demonstrated by actually driving two cycles, not asserted
-      from the default alone.
+      3 when absent) through the shared settings reader -- a trailing
+      comment or CRLF ending is ignored, and a caller that sourced only
+      overwatch_protocol.sh reads it too -- and a fixture setting it to 2
+      flags on the second cycle — demonstrated by actually driving two
+      cycles, not asserted from the default alone. At the cap, a status.md
+      without a ## Needs Human heading gets one reading yes.
   (F) reconcile_stale_active keeps an orphaned task's feature branch when
       it holds commits no other branch, tag or the dev tree's HEAD reaches:
       the log names the branch, its tip and the commit count, resume mode
@@ -60,6 +63,13 @@ Fixtures exercised:
       code and the branch tip, below the cap and at it. These cases source
       the real stage files into a throwaway git repository and sandbox
       kanban root.
+  (G) The at-cap escalation keeps a feature branch holding commits of its
+      own for every caller -- budget_stop_no_progress, clean_exit_no_progress
+      and usage_limit_requeue here, stale_active_orphan in (F): the Block
+      Record reads resume branch, and once the task is returned to BACKLOG
+      the next worktree stage attaches the branch at its tip. A branch with
+      no commit of its own, or no branch at all, escalates with resume
+      fresh.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -76,6 +86,7 @@ import pytest
 
 from pgai_agent_kanban.overwatch.block_record import load_block_record
 from tests.fixtures.log_stub import make_log_stub_fragment
+from tests.unit.test_wake_budget_stop_keeps_feature_branch import _budget_stop_then_prep, _dispatched
 from tests.unit.test_worktree_resume_branch import (
     _FEATURE_BRANCH,
     _LIB,
@@ -83,6 +94,7 @@ from tests.unit.test_worktree_resume_branch import (
     _TASK_ID,
     _TEAM_DIR,
     Sandbox,
+    _assert_branch_recreated_from_rc,
     _assert_no_branch_delete_or_create,
     _env,
     _git,
@@ -98,6 +110,7 @@ _WAKE_RECONCILE_SWEEPS_LIB = pathlib.Path("scripts/lib/wake_reconcile_sweeps.sh"
 _WAKE_TASK_TRANSITION_LIB = pathlib.Path("scripts/lib/wake_task_transition.sh")
 _WAKE_LIFECYCLE_LIB = pathlib.Path("scripts/lib/wake_lifecycle.sh")
 _OVERWATCH_PROTOCOL_LIB = pathlib.Path("scripts/lib/overwatch_protocol.sh")
+_WAKE_AGENT_BLOCK_SCAN_LIB = pathlib.Path("scripts/lib/wake_agent_block_scan.sh")
 
 # Real, checked-in team/scripts/ directory (holds error_contract.sh and
 # temp.sh — transition_task_state's own dependencies). This file lives at
@@ -130,7 +143,8 @@ def _extract_functions_snippet(func_names: list[str]) -> str:
                     }}
                 }}
             }}
-        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_RECONCILE_SWEEPS_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}')"
+        ' '{_WAKE_TASK_STATE_LIB}' '{_WAKE_RECONCILE_SWEEPS_LIB}' '{_WAKE_TASK_TRANSITION_LIB}' '{_WAKE_LIFECYCLE_LIB}' \\
+          '{_WAKE_AGENT_BLOCK_SCAN_LIB}')"
     """)
 
 
@@ -213,7 +227,7 @@ def _script_header(
     the faithful log() stub, and the real normalize_status_file /
     set_state / set_block / mark_backlog / transition_task_state /
     task_liveness_record_path / task_liveness_record / task_liveness_verdict /
-    task_liveness_is_alive / _sweep_correct_terminal_marker /
+    task_liveness_is_alive / _sweep_correct_marker /
     reconcile_stale_active / handle_working_after_exit (plus any
     extra_functions requested) extracted from their respective stage files.
 
@@ -243,7 +257,8 @@ def _script_header(
         "task_liveness_record",
         "task_liveness_verdict",
         "task_liveness_is_alive",
-        "_sweep_correct_terminal_marker",
+        "_sweep_queue_marker",
+        "_sweep_correct_marker",
     ]
     if extra_functions:
         funcs += [f for f in extra_functions if f not in funcs]
@@ -558,6 +573,48 @@ def test_clean_exit_with_unmoved_state_increments_counter_and_resets_below_cap(
     assert _zp_field(status_text, "reason_code") == "clean_exit_no_progress"
 
 
+def test_each_requeue_appends_its_note_below_the_agents_summary(tmp_path: pathlib.Path) -> None:
+    """The agent's resume notes survive every zero-progress requeue: each
+    firing adds one [wake] note below them. The closing text it returns
+    carries a test count ("429 passed"), which is the agent's prose, not a
+    provider error, so every firing is a zero-progress stop."""
+    task_id = "CODER-20260101-034-fixture-d2"
+    status_file = _build_status_file(tmp_path, task_id, state="WORKING")
+    backlog_file = _build_backlog_file(tmp_path, task_id, marker="A")
+    agent_log = _write_agent_log(
+        tmp_path, "agent.log", "The suite is green (429 passed). I ran out of turns before the merge.\n"
+    )
+    header = _script_header(
+        tmp_path / "wake.log",
+        extra_functions=["handle_working_after_exit", "agent_block_provider_lines"],
+        temp_dir=tmp_path / "kanban_temp",
+        backlog_file=backlog_file,
+    )
+    agent_sentence = "Steps 1-3 done; resume at step 4 (the merge)."
+    set_block = f'set_block "{status_file}" "Summary" "{agent_sentence}"\n'
+    fire = (
+        f'set_state "{status_file}" WORKING\n'
+        f'handle_working_after_exit "{task_id}" "{status_file}" "{agent_log}" 0\n'
+    )
+
+    summaries = []
+    for firing in range(3):
+        script = header + "export ZERO_PROGRESS_CAP=5\n" + (set_block if firing == 0 else "") + fire
+        result = _run(script)
+        assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+        assert result.stdout.strip().splitlines()[-1] == "BACKLOG", result.stdout
+        summaries.append(_field(_read(status_file), "Summary"))
+
+    note = "[wake] Reset to BACKLOG by wake reconciliation: "
+    assert summaries[0].startswith(f"{agent_sentence}\n\n{note}"), summaries[0]
+    assert summaries[0].count(note) == 1
+    final = summaries[-1].split("\n\n")
+    assert final[0] == agent_sentence, summaries[-1]
+    assert [line.startswith(note) for line in final[1:]] == [True, True, True], summaries[-1]
+    assert [line.endswith(f"(cycle {n}/5).") for n, line in enumerate(final[1:], start=1)] == [True] * 3
+    assert "TRANSIENT" not in _read(status_file)
+
+
 # ---------------------------------------------------------------------------
 # (E) The ceiling is read from kanban.cfg [wake] zero_progress_cap, defaults
 #     to 3 when absent, and a fixture setting it to 2 flags on the second
@@ -573,16 +630,14 @@ def test_ceiling_defaults_to_three_when_kanban_cfg_absent(tmp_path: pathlib.Path
     assert result.stdout.strip() == "3", f"default ceiling should be 3, got {result.stdout!r}"
 
 
-def test_ceiling_read_from_kanban_cfg_wake_section(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("line", ["zero_progress_cap = 2", "zero_progress_cap = 2 # note", "zero_progress_cap = 2\r"])
+def test_ceiling_read_from_kanban_cfg_wake_section(tmp_path: pathlib.Path, line: str) -> None:
+    """The cap is read as the shared settings reader reads it: a trailing
+    comment and a CRLF line ending leave the number alone."""
     kanban_root = tmp_path / "kanban_root"
     kanban_root.mkdir(parents=True, exist_ok=True)
     (kanban_root / "kanban.cfg").write_text(
-        textwrap.dedent("""\
-            [wake]
-            max_tasks_per_wake = 5
-            zero_progress_cap = 2
-            transient_retry_cap = 3
-        """),
+        f"[wake]\nmax_tasks_per_wake = 5\n{line}\ntransient_retry_cap = 3\n",
         encoding="utf-8",
     )
     header = _script_header(tmp_path / "wake.log", temp_dir=tmp_path / "kanban_temp", kanban_root=kanban_root)
@@ -590,6 +645,69 @@ def test_ceiling_read_from_kanban_cfg_wake_section(tmp_path: pathlib.Path) -> No
     result = _run(script)
     assert result.returncode == 0, f"stderr={result.stderr}"
     assert result.stdout.strip() == "2", f"cfg-resolved ceiling should be 2, got {result.stdout!r}"
+
+
+def test_ceiling_reads_kanban_cfg_when_only_overwatch_protocol_is_sourced(tmp_path: pathlib.Path) -> None:
+    """A caller that sourced nothing else still reads the cap from kanban.cfg:
+    the settings reader is loaded from overwatch_protocol.sh's own directory
+    on first use, not at source time."""
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir(parents=True, exist_ok=True)
+    (kanban_root / "kanban.cfg").write_text("[wake]\nzero_progress_cap = 4 # note\n", encoding="utf-8")
+    script = textwrap.dedent(f"""\
+        set -euo pipefail
+        unset ZERO_PROGRESS_CAP TRANSIENT_RETRY_CAP
+        export KANBAN_ROOT="{kanban_root}"
+        source "{_REAL_REPO_TEAM_SCRIPTS_DIR}/lib/overwatch_protocol.sh"
+        declare -F read_ini_into >/dev/null && echo "loaded at source time"
+        zero_progress_cap
+    """)
+    result = _run(script)
+    assert result.returncode == 0, f"stderr={result.stderr}"
+    assert result.stdout.strip() == "4", result.stdout
+
+
+@pytest.mark.parametrize(
+    "removed_heading",
+    [None, "Needs Human", "Blockers"],
+    ids=["both-present", "needs-human-absent", "blockers-absent"],
+)
+def test_escalation_writes_needs_human_and_blockers_whether_or_not_the_heading_exists(
+    tmp_path: pathlib.Path, removed_heading: str | None
+) -> None:
+    """At the cap, a status.md missing its ## Needs Human or ## Blockers
+    heading gets it appended -- Needs Human reading yes, Blockers holding the
+    zero-progress error key -- and one already present is replaced, never
+    duplicated, so the escalation always records its reason and that a
+    person is needed."""
+    task_id = "CODER-20260101-035-fixture-e"
+    tasks_root = tmp_path / "tasks"
+    status_file = _build_status_file(tmp_path, task_id, state="WORKING")
+    if removed_heading is not None:
+        status_file.write_text(
+            re.sub(rf"## {re.escape(removed_heading)}\s*\n[^\n]*\n+", "", _read(status_file)),
+            encoding="utf-8",
+        )
+        assert f"## {removed_heading}" not in _read(status_file)
+    backlog_file = _build_backlog_file(tmp_path, task_id, marker="A")
+    header = _script_header(
+        tmp_path / "wake.log",
+        extra_functions=["reconcile_stale_active"],
+        temp_dir=tmp_path / "kanban_temp",
+        backlog_file=backlog_file,
+        tasks_root=tasks_root,
+        kanban_root=tmp_path / "kanban_root",
+    ).replace("unset ZERO_PROGRESS_CAP TRANSIENT_RETRY_CAP", "export ZERO_PROGRESS_CAP=1")
+
+    result = _run(header + f'task_liveness_record "{task_id}" claude 99999999 dispatch\n' + "reconcile_stale_active")
+
+    assert result.returncode == 0, f"stderr={result.stderr}"
+    text = _read(status_file)
+    assert _field(text, "State") == "BLOCKED", text
+    assert _field(text, "Needs Human").lower() == "yes", text
+    assert text.count("## Needs Human") == 1, text
+    assert "wake.reconcile.zero-progress-cap" in _field(text, "Blockers"), text
+    assert text.count("## Blockers") == 1, text
 
 
 def test_fixture_cap_of_two_flags_on_second_cycle_demonstrated_not_asserted(
@@ -827,6 +945,97 @@ def test_orphaned_task_branch_kept_on_a_failed_commit_check_names_exit_and_tip_i
     assert "unmerged_branch_commits" in summary and "exit 5" in summary, summary
     assert f"{_FEATURE_BRANCH} at {short_tip}" in summary, summary
     if state == "BACKLOG":
-        assert summary.startswith("Reset to BACKLOG by wake reconciliation"), summary
+        assert summary.startswith("In progress.\n\n[wake] Reset to BACKLOG by wake reconciliation"), summary
         assert _field(text, "Resume Mode") == "branch", text
     _assert_no_branch_delete_or_create(sb)
+
+
+# ---------------------------------------------------------------------------
+# (G) The at-cap escalation keeps a committed feature branch for every caller.
+#     ZERO_PROGRESS_CAP=1 makes each caller's first counted cycle the cap.
+#     The task is then returned to BACKLOG, as block triage or the operator
+#     returns it, and the real worktree stage runs (the harness of
+#     test_wake_budget_stop_keeps_feature_branch.py).
+# ---------------------------------------------------------------------------
+
+#: Bash for each caller's escalation at the cap, printing the state it left.
+_AT_CAP_ESCALATIONS = {
+    # A second budget stop at the same feature branch tip is one cycle.
+    "budget_stop_no_progress": textwrap.dedent(f"""\
+        for _stop in 1 2; do
+          set_state "$task_status" WORKING
+          requeue_after_budget_stop "$task_id" "$task_status" "$LOG_FILE" 270 7200 CODER "" \\
+            '{_FEATURE_BRANCH}' "$_canonical_dev_tree_path"
+        done
+        echo "STATE=$(get_state "$task_status")"
+        """),
+    "clean_exit_no_progress": textwrap.dedent(f"""\
+        source '{_LIB}/overwatch_protocol.sh'
+        source '{_LIB}/wake_lifecycle.sh'
+        echo "turn ended, no state transition" > "$LOG_FILE.agent"
+        echo "STATE=$(handle_working_after_exit "$task_id" "$task_status" "$LOG_FILE.agent" 0)"
+        """),
+    # Three uncounted usage-limit requeues already spent: this one counts.
+    "usage_limit_requeue": textwrap.dedent(f"""\
+        source '{_LIB}/overwatch_protocol.sh'
+        source '{_LIB}/wake_provider_pause.sh'
+        ACTIVE_PROVIDER=claude; USAGE_LIMIT_PAUSE_SECONDS=60
+        printf '\\n## Usage Limit Requeue\\ncount: 3\\nlimit: 3\\nsignature: usage_limit\\nresumes_at: none\\n' \\
+          >> "$task_status"
+        echo "Claude usage limit reached." >> "$LOG_FILE"
+        wake_record_usage_limit_pause "$task_id" "$task_status" "$LOG_FILE" >/dev/null
+        echo "STATE=$(get_state "$task_status")"
+        """),
+}
+
+_RETURN_TO_BACKLOG = textwrap.dedent("""\
+    echo "RESUME=$(block_record_field "$task_status" resume none)"
+    teardown_task_worktree "$task_id" "$_canonical_dev_tree_path" >/dev/null 2>&1 || true
+    transition_task_state "$task_id" "$task_status" BACKLOG
+    """)
+
+
+def _escalate_at_cap_then_prep(sb: Sandbox, caller: str) -> subprocess.CompletedProcess:
+    between = "export ZERO_PROGRESS_CAP=1\n" + _AT_CAP_ESCALATIONS[caller] + _RETURN_TO_BACKLOG
+    return _budget_stop_then_prep(sb, budget_stop=False, between=between)
+
+
+@pytest.mark.parametrize("caller", sorted(_AT_CAP_ESCALATIONS))
+def test_at_cap_escalation_with_committed_branch_records_resume_branch_and_the_requeue_keeps_it(
+    tmp_path: pathlib.Path, caller: str
+) -> None:
+    sb = _make_sandbox(tmp_path, feature_commits=1)
+    _dispatched(sb)
+    tip = _git(sb.repo, "rev-parse", _FEATURE_BRANCH)
+
+    result = _escalate_at_cap_then_prep(sb, caller)
+
+    assert result.returncode == 0 and "STATE=BLOCKED" in result.stdout, _explain(result)
+    assert "RESUME=branch" in result.stdout, _explain(result)
+    assert _zp_field(_read(sb.status), "reason_code") == caller, _read(sb.status)
+    assert "FINAL=[]" in result.stdout and f"PATH_OUT=[{sb.worktree}]" in result.stdout, _explain(result)
+    assert _git(sb.worktree, "rev-parse", "HEAD") == tip, _explain(result)
+    assert _git(sb.repo, "rev-list", "--count", f"{_RC_BRANCH}..{_FEATURE_BRANCH}") == "1", "commits were lost"
+    _assert_no_branch_delete_or_create(sb)
+
+
+@pytest.mark.parametrize("branch", ["no-commit-of-its-own", "no-branch"])
+@pytest.mark.parametrize("caller", sorted(_AT_CAP_ESCALATIONS))
+def test_at_cap_escalation_without_committed_work_records_resume_fresh(
+    tmp_path: pathlib.Path, caller: str, branch: str
+) -> None:
+    sb = _make_sandbox(tmp_path, feature_commits=0)
+    if branch == "no-commit-of-its-own":
+        _git(sb.repo, "branch", _FEATURE_BRANCH, _RC_BRANCH)
+        _dispatched(sb)
+    else:
+        sb.status.write_text(_read(sb.status).replace("## State\nBACKLOG", "## State\nWORKING"), encoding="utf-8")
+        _sandbox_queue(sb).parent.mkdir(parents=True, exist_ok=True)
+        _sandbox_queue(sb).write_text(f"# coder backlog\n\n- [A] {_TASK_ID} — example task\n", encoding="utf-8")
+
+    result = _escalate_at_cap_then_prep(sb, caller)
+
+    assert result.returncode == 0 and "STATE=BLOCKED" in result.stdout, _explain(result)
+    assert "RESUME=fresh" in result.stdout, _explain(result)
+    assert "FINAL=[]" in result.stdout, _explain(result)
+    _assert_branch_recreated_from_rc(sb)

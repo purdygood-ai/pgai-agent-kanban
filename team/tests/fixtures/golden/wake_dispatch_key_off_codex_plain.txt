@@ -1,0 +1,49 @@
+=== argv
+argv[0]=exec
+argv[1]=-m
+argv[2]=gpt-5.3-codex
+argv[3]=--json
+argv[4]=--dangerously-bypass-approvals-and-sandbox
+argv[5]=Use the coder subagent to process the kanban task at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body.
+
+The task ID is CODER-20260101-001-prompt-body. The kanban root is <TMP>/kanban.
+
+Before starting, read the governance stack: <TMP>/kanban/DIRECTIVES.md, <TMP>/kanban/OVERVIEW.md, <TMP>/kanban/SOP-core.md, <TMP>/kanban/README.md, and your role file at <TMP>/kanban/roles/CODER.md, then your project README at <TMP>/kanban/projects/sample/README.md. The role file is your procedure.
+
+Read the task README at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/README.md for the assignment. Read the status at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md to see what earlier sessions left: its ## Summary keeps the last session's notes, with any [wake] requeue notes below them. The wake set it to WORKING before starting you, so the state alone does not mean resume: treat this as a resume only if <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log, <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts or the feature branch shows earlier work, otherwise as a fresh start, and replace any placeholder status fields before beginning. Do the work: source changes go in your working directory (the worktree named below, when there is one), and reports, notes and other task deliverables go in <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts. Update <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md with the final state when done.
+
+IMPORTANT: The working directory for this task is the isolated git worktree at <TMP>/worktree (not the path listed in the task README's ## Working Directory field, and whatever its ## Git Repo field says — 'none' there means no remote, not no git). All source-tree edits must happen inside <TMP>/worktree. The feature branch ai_feature/CODER-20260101-001-prompt-body is already checked out there; merge it --no-ff into the source branch and delete it with -d before you set DONE.
+Code graph: (fixed test paragraph)
+Scratch/diagnostic output goes under <TMP>/kanban/scratch/sample — never bare /tmp (SOP: Temporary File Convention).
+
+You are running autonomously. No human is reviewing your output in real time. Your terminal states are exactly: DONE (work shipped), BLOCKED (specific named obstacle), or WONT-DO (cancelled). There is no third state for "I want a human to look at this." If you find yourself reaching for one, either name a concrete obstacle and BLOCK, or finish the work and document any concerns in the status Summary while marking DONE.
+
+Role reminder: you are CODER.
+=== batch log
+read_order: no manifest for role "coder" (expected <TMP>/kanban/read-order/coder.txt) -- caller falls back
+[<TS>] wake(coder): read_order: no manifest resolved for role 'coder' -- governance stack fell back to the hardcoded list
+[<TS>] wake(coder): model: gpt-5.3-codex (from PGAI_CODER_MODEL env)
+[token_capture] codex_cmd array (7 elements):
+  [0]: codex
+  [1]: exec
+  [2]: -m
+  [3]: gpt-5.3-codex
+  [4]: --json
+  [5]: --dangerously-bypass-approvals-and-sandbox
+  [6]: Use the coder subagent to process the kanban task at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body.
+
+The task ID is CODER-20260101-001-prompt-body. The kanban root is <TMP>/kanban.
+
+Before starting, read the governance stack: <TMP>/kanban/DIRECTIVES.md, <TMP>/kanban/OVERVIEW.md, <TMP>/kanban/SOP-core.md, <TMP>/kanban/README.md, and your role file at <TMP>/kanban/roles/CODER.md, then your project README at <TMP>/kanban/projects/sample/README.md. The role file is your procedure.
+
+Read the task README at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/README.md for the assignment. Read the status at <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md to see what earlier sessions left: its ## Summary keeps the last session's notes, with any [wake] requeue notes below them. The wake set it to WORKING before starting you, so the state alone does not mean resume: treat this as a resume only if <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/logs/progress.log, <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts or the feature branch shows earlier work, otherwise as a fresh start, and replace any placeholder status fields before beginning. Do the work: source changes go in your working directory (the worktree named below, when there is one), and reports, notes and other task deliverables go in <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/artifacts. Update <TMP>/kanban/projects/sample/tasks/CODER-20260101-001-prompt-body/status.md with the final state when done.
+
+IMPORTANT: The working directory for this task is the isolated git worktree at <TMP>/worktree (not the path listed in the task README's ## Working Directory field, and whatever its ## Git Repo field says — 'none' there means no remote, not no git). All source-tree edits must happen inside <TMP>/worktree. The feature branch ai_feature/CODER-20260101-001-prompt-body is already checked out there; merge it --no-ff into the source branch and delete it with -d before you set DONE.
+Code graph: (fixed test paragraph)
+Scratch/diagnostic output goes under <TMP>/kanban/scratch/sample — never bare /tmp (SOP: Temporary File Convention).
+
+You are running autonomously. No human is reviewing your output in real time. Your terminal states are exactly: DONE (work shipped), BLOCKED (specific named obstacle), or WONT-DO (cancelled). There is no third state for "I want a human to look at this." If you find yourself reaching for one, either name a concrete obstacle and BLOCK, or finish the work and document any concerns in the status Summary while marking DONE.
+
+Role reminder: you are CODER.
+stub agent finished its turn
+token capture status: success — tokens.json written for CODER-20260101-001-prompt-body

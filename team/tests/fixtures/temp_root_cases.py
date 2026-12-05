@@ -37,6 +37,9 @@ _TABLE = json.loads(TABLE_PATH.read_text(encoding="utf-8"))
 #: The last-resort root the table expects, as written in the table.
 TABLE_FALLBACK: str = _TABLE["fallback"]
 
+#: The test run's scratch root variable a case's test_temp_parent sets.
+TEST_TEMP_PARENT_VAR = "PGAI_TEST_TEMP_PARENT"
+
 CfgSpec = None | str | dict
 
 
@@ -55,6 +58,7 @@ class TempRootCase:
     expected_ignoring_override: str | None = None
     note: str = ""
     cwd_cfg: CfgSpec = None
+    test_temp_parent: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,7 +71,11 @@ class CaseSetup:
                      case has one) -- the driver copies its resolver here.
         env:         The case's variables: PGAI_AGENT_KANBAN_TEMP_DIR and
                      PGAI_AGENT_KANBAN_ROOT_PATH, each present only when the
-                     case sets it. Every other kanban variable stays unset.
+                     case sets it, and PGAI_TEST_TEMP_PARENT, always present
+                     and blank (read as unset) when the case leaves it unset,
+                     so the scratch root a test run exports never reaches a
+                     resolver driven through this env. Every other kanban
+                     variable stays unset.
         kanban_root: The explicit kanban root argument, or None.
         expected:    The root with the override honoured.
         expected_ignoring_override: The root with the override ignored
@@ -129,6 +137,7 @@ def set_up_case(case: TempRootCase, sandbox: pathlib.Path) -> CaseSetup:
         env["PGAI_AGENT_KANBAN_TEMP_DIR"] = _substitute(case.override, sandbox)
     if case.root_path is not None:
         env["PGAI_AGENT_KANBAN_ROOT_PATH"] = _substitute(case.root_path, sandbox)
+    env[TEST_TEMP_PARENT_VAR] = "" if case.test_temp_parent is None else _substitute(case.test_temp_parent, sandbox)
 
     expected = _substitute(case.expected, sandbox)
     ignoring = case.expected_ignoring_override

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # attention.sh
-# Window 4 attention panel — shows BLOCKED tasks, quarantine alerts, and
+# Window 3 (attention) panel — shows BLOCKED tasks, quarantine alerts, and
 # active halt scopes.
 #
 # Designed to be run under `cadence-loop.sh --interval N -- attention.sh`.
@@ -75,7 +75,7 @@
 #   attention.sh [--kanban-root <path>] [-h|--help]
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   NO_COLOR                            — set to suppress ANSI colors
 
 set -euo pipefail
@@ -85,6 +85,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 # Source shared ANSI color primitive (single home for the color-name ->
@@ -129,7 +130,8 @@ C_GRAY_BG="$(ansi_code gray_bg)"
 
 # ---------------------------------------------------------------------------
 # Status bar: [PM:mode] [HALT:<state>]
-# HALT state values: off (normal), HALT (halted), HALT-AFTER <event> (draining)
+# HALT state values: off (normal), HALT (halted), HALT-AFTER <event> (draining),
+#   unknown (the halt probe failed)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TEAM_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -151,7 +153,7 @@ source "${SCRIPT_DIR}/../lib/semver.sh"
 # shellcheck source=lib/projects.sh
 source "${SCRIPT_DIR}/../lib/projects.sh"
 
-# Source shared Python-helper resolver (live-install anchor first — D3 fix).
+# Source shared Python-helper resolver (the install's own copy only).
 # halt_scope.sh also sources this; guard against double-sourcing via sentinel.
 # shellcheck source=lib/helper_resolver.sh
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
@@ -219,7 +221,9 @@ elif [[ -n "$_hs_scope" ]]; then
 fi
 
 HALT_LABEL="off"
-if [[ "$_hs_state" == "halted" && -n "$_hs_scope_word" ]]; then
+if [[ "$_hs_state" == "unknown" ]]; then
+    HALT_LABEL="unknown"
+elif [[ "$_hs_state" == "halted" && -n "$_hs_scope_word" ]]; then
     HALT_LABEL="HALT ${_hs_scope_word}"
 elif [[ "$_hs_state" == "draining" && -n "$_hs_scope_word" ]]; then
     if [[ -n "$_hs_event" ]]; then
@@ -292,8 +296,8 @@ _COLOR_ARG="--color"
 if [[ "$USE_COLOR" != "true" ]]; then
   _COLOR_ARG="--no-color"
 fi
-# Resolve scan_attention.py via shared helper resolver (live-install anchor first \u2014 D3 fix).
-_SCAN_ATTENTION_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "${PGAI_DEV_TREE_PATH:-}" "dashboard/scan_attention.py")"
+# Resolve scan_attention.py from the install through the shared helper resolver.
+_SCAN_ATTENTION_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/scan_attention.py")"
 # PYTHONPATH must point at the parent of pgai_agent_kanban/ so the scanner's
 # package imports (task_status) resolve; same idiom as human-review.sh.
 _ATTN_PYTHONPATH="$(dirname "$(dirname "$(dirname "$_SCAN_ATTENTION_PY")")")"

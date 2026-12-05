@@ -21,12 +21,16 @@
 #   see team/scripts/lib/container_tier.sh.
 #
 #   --image NAME      The image flavor(s) the container stage builds and
-#                      launches, from team/config/container-images.txt:
-#                      repeatable, or --image all. The documented build
-#                      command (docs/docker.md Step 3, written for debian)
-#                      is run with its docker/debian/ path and
-#                      pgai-agent-kanban-debian tag swapped for each
-#                      selected flavor. Default: kanban.cfg [release]
+#                      launches: a flavor team/config/container-images.txt
+#                      declares, or any other docker/<flavor>/Dockerfile
+#                      named explicitly; repeatable, or --image all (the
+#                      declared flavors only). The documented build
+#                      command (docs/docker.md Step 3, `docker/build.sh
+#                      debian`) is run with the selected flavor in place
+#                      of debian and --engine set to the engine that
+#                      answered, and the container stage launches the
+#                      pgai-kanban:<flavor> tag that build produces.
+#                      Default: kanban.cfg [release]
 #                      container_images. With neither, the available images
 #                      are listed and no stage runs (exit 0).
 #   --operator-approved
@@ -95,7 +99,7 @@
 #       documented)
 #   2   invocation error (unknown flag, missing --doc-root value)
 #   3   refused: an image name team/config/container-images.txt does not
-#       declare (no stage ran)
+#       declare and no docker/<flavor>/Dockerfile provides (no stage ran)
 #   A SKIPPED run (not authorized) and a run with no image selected exit 0
 #   with no stage run.
 #
@@ -132,8 +136,10 @@
 #     which requires a real terminal this fixture does not have
 #     ("cannot attach stdin to a TTY-enabled container because stdin is
 #     not a terminal" is docker's own refusal for this exact shape). The
-#     container stage instead runs the same engine, the same image tag,
-#     and the same two mounts container-shell.sh documents, through
+#     container stage instead runs the same engine and the same two
+#     mounts container-shell.sh documents against the pgai-kanban:<flavor>
+#     tag the flavor's build produced (Step 6 names pgai-kanban:latest,
+#     which only ever names the flavor built last), through
 #     `docker run --rm` with piped stdin instead of `-it` — every mount
 #     contract condition docker/entrypoint.sh checks still runs for real.
 #     It keeps container-shell.sh's `--init`, so the launched container
@@ -172,6 +178,8 @@ TEAM_DIR="${REPO_ROOT}/team"
 source "${SCRIPT_DIR}/../lib/script_common.sh"
 # shellcheck source=lib/throwaway-root.sh
 source "${SCRIPT_DIR}/lib/throwaway-root.sh"
+# shellcheck source=lib/docker-guide-steps.sh
+source "${SCRIPT_DIR}/lib/docker-guide-steps.sh"
 # shellcheck source=../lib/error_contract.sh
 source "${TEAM_DIR}/scripts/lib/error_contract.sh"
 
@@ -189,7 +197,7 @@ _SPC_ORIG_ARGS=("$@")
 container_tier_take_args "$@"
 set -- ${CONTAINER_TIER_REST_ARGS[@]+"${CONTAINER_TIER_REST_ARGS[@]}"}
 
-_USAGE_TEXT="$(grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed -n '2,157p')"
+_USAGE_TEXT="$(grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed -n '2,166p')"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -229,6 +237,7 @@ fi
 # or root; then the image selection, which lists-and-exits with nothing
 # selected and refuses an undeclared name, also before any stage ---
 container_tier_require_operator "${BASH_SOURCE[0]}" ${_SPC_ORIG_ARGS[@]+"${_SPC_ORIG_ARGS[@]}"}
+CONTAINER_TIER_DOCKER_DIR="${REPO_ROOT}/docker"
 container_tier_select_images "${BASH_SOURCE[0]}" ${_SPC_ORIG_ARGS[@]+"${_SPC_ORIG_ARGS[@]}"}
 _SPC_RERUN_COMMAND="$(container_tier_operator_command "${BASH_SOURCE[0]}" ${_SPC_ORIG_ARGS[@]+"${_SPC_ORIG_ARGS[@]}"})"
 unset _SPC_ORIG_ARGS
@@ -324,13 +333,12 @@ probe_container_engine() {
 #
 # Runs every command in ONE shell invocation (joined by newlines), the same
 # way a human pastes a multi-line fenced block into one terminal — a
-# multi-line documented block frequently depends on an earlier line's
-# `export`/`set -a` surviving into a later line (docs/docker.md's Build
-# section is exactly this shape: `set -a && . docker/cli-versions.env &&
-# set +a` on one line, then `docker build ... --build-arg
-# CLAUDE_CODE_VERSION="$CLAUDE_CODE_VERSION" ...` on the next). Running each
-# line as its own subprocess would silently lose that state and misreport
-# a documentation defect that is not really there.
+# multi-line documented block may depend on an earlier line's
+# `export`/`set -a` surviving into a later line, and a block that is one
+# line today (docs/docker.md's Step 3 runs `docker/build.sh FLAVOR`, which
+# loads docker/cli-versions.env itself) may gain such a line tomorrow.
+# Running each line as its own subprocess would silently lose that state
+# and misreport a documentation defect that is not really there.
 #
 # Sets RUN_DOC_BLOCK_EXIT and echoes nothing; caller reads the log file at
 # <logfile> for output. Returns the block's own exit status.
@@ -506,28 +514,35 @@ _container_stage_image() {
   fi
   local build_log="${RUN_ROOT}/build-${image}.log"
   # Run as ONE shell invocation, not one subprocess per line — see
-  # run_doc_block()'s header: this block's first line (`set -a && .
-  # docker/cli-versions.env && set +a`) exports the two build-arg values
-  # the second line's `docker build --build-arg ...` reads, and that
-  # export would not survive a fresh subprocess per line.
+  # run_doc_block()'s header: a multi-line block's later lines may read
+  # what an earlier line exported.
   local -a build_lines=()
   local build_cmd_line="${STEP_CMD_LINES[-1]:-${STEP_HEADING_LINE}}"
-  local i
+  local i flavor_cmd built=false
   for i in "${!STEP_CMD_TEXTS[@]}"; do
     local cmd="${STEP_CMD_TEXTS[$i]}"
-    cmd="${cmd//docker build/${engine} build}"
-    # The documented block builds debian; swap in the selected flavor.
-    cmd="${cmd//docker\/debian\//docker\/${image}\/}"
-    cmd="${cmd//pgai-agent-kanban-debian:/pgai-agent-kanban-${image}:}"
+    # The documented block builds debian; swap in the selected flavor and
+    # the engine that answered the probe.
+    if flavor_cmd="$(docker_guide_flavor_build_command "$cmd" "$image" "$engine")"; then
+      cmd="$flavor_cmd"
+      build_cmd_line="${STEP_CMD_LINES[$i]}"
+      built=true
+    fi
     build_lines+=("$cmd")
     log "container: docs/docker.md:${STEP_CMD_LINES[$i]} — ${cmd}"
   done
+  if [[ "$built" != "true" ]]; then
+    STAGE_VERDICT[container]="FAIL"
+    STAGE_DETAIL[container]="docs/docker.md:${build_cmd_line} — Step 3's block has no 'docker/build.sh FLAVOR' command, so the harness cannot build the '${image}' flavor or know the tag it would produce"
+    return
+  fi
   if ! run_doc_block "$REPO_ROOT" "$build_log" "${build_lines[@]}"; then
     STAGE_VERDICT[container]="FAIL"
     STAGE_DETAIL[container]="docs/docker.md:${build_cmd_line} — build block exited ${RUN_DOC_BLOCK_EXIT}. Log: ${build_log}"
     return
   fi
-  local image_tag="pgai-agent-kanban-${image}:latest"
+  local image_tag
+  image_tag="$(docker_guide_flavor_image_tag "$image")"
 
   # Step 6 documents `team/scripts/container-shell.sh`, which runs the
   # engine with `-it` — a real terminal this fixture does not have. See
@@ -668,7 +683,8 @@ EOF
   fi
 
   # Step 8 documents `tail -f`, which would block forever headless; this
-  # reads the same log file for the same two banner lines instead.
+  # reads the same log file for the same two banner lines instead, and
+  # fails only on the faults Step 8 names (a vars count of 0 is healthy).
   if ! extract_step "docs/docker.md" "Step 8 — Confirm the heartbeat"; then
     STAGE_VERDICT[board]="FAIL"
     STAGE_DETAIL[board]="could not extract Step 8 from docs/docker.md: ${STEP_EXTRACT_ERROR}"
@@ -678,20 +694,18 @@ EOF
   local pseudocron_log="${INSTALL_ROOT}/logs/pseudocron.log"
   local waited=0
   while [[ "$waited" -lt 10 ]]; do
-    if [[ -f "$pseudocron_log" ]] && grep -q "vars loaded" "$pseudocron_log" 2>/dev/null; then
+    if [[ -f "$pseudocron_log" ]] && grep -q "vars loaded\|ERROR pseudocron" "$pseudocron_log" 2>/dev/null; then
       break
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  if [[ ! -f "$pseudocron_log" ]] || ! grep -q "jobs loaded" "$pseudocron_log" || ! grep -q "vars loaded" "$pseudocron_log"; then
+  local heartbeat_fault
+  if heartbeat_fault="$(docker_guide_heartbeat_fault "$pseudocron_log")"; then
+    local fault_doc_line
+    fault_doc_line="$(docker_guide_doc_line "${DOC_ROOT}/docs/docker.md" "$heartbeat_line" "${heartbeat_fault%%$'\t'*}")"
     STAGE_VERDICT[board]="FAIL"
-    STAGE_DETAIL[board]="docs/docker.md:${heartbeat_line} — pseudocron.log never printed both documented startup banner lines ('jobs loaded', 'vars loaded') within 10s. Log: ${pseudocron_log}"
-    return
-  fi
-  if grep -q "vars loaded: 0\|vars loaded from.*: 0\| 0 vars loaded" "$pseudocron_log"; then
-    STAGE_VERDICT[board]="FAIL"
-    STAGE_DETAIL[board]="docs/docker.md:${heartbeat_line} — pseudocron reported 0 vars loaded; docs/docker.md names this as the fix-before-anything-else condition. Log: ${pseudocron_log}"
+    STAGE_DETAIL[board]="docs/docker.md:${fault_doc_line} — ${heartbeat_fault#*$'\t'} (read after waiting up to 10s). Log: ${pseudocron_log}"
     return
   fi
 

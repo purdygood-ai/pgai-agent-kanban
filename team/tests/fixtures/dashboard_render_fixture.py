@@ -190,17 +190,24 @@ class DashboardFixture:
     dev_tree_path: pathlib.Path | None
 
 
-def _git(repo: pathlib.Path, *args: str) -> None:
+def _git(repo: pathlib.Path, *args: str, env: dict[str, str] | None = None) -> None:
     subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
 
 
-def _make_valid_dev_tree(dev_tree: pathlib.Path) -> None:
-    """Create a real, minimal git repo with one commit and one tag.
+# A fixed, long-past date for the fixture's commit and tag, so a tag's
+# "N ago" age reads the same on every render within a test.
+_FIXED_GIT_DATE = "2026-01-01T00:00:00Z"
+
+
+def make_valid_dev_tree(dev_tree: pathlib.Path) -> None:
+    """Create a real, minimal git repo with one commit and one tag, both
+    dated _FIXED_GIT_DATE.
 
     Requires git: a "valid" dev tree, by definition, means a real git
     repository, so callers requesting this dev_tree_mode skip (via the
@@ -213,8 +220,9 @@ def _make_valid_dev_tree(dev_tree: pathlib.Path) -> None:
     _git(dev_tree, "config", "user.name", "Dashboard Fixture")
     (dev_tree / "README.md").write_text("dashboard fixture repo\n", encoding="utf-8")
     _git(dev_tree, "add", ".")
-    _git(dev_tree, "commit", "-m", "initial commit")
-    _git(dev_tree, "tag", "-a", "v0.1.0", "-m", "release v0.1.0")
+    dated = {**os.environ, "GIT_AUTHOR_DATE": _FIXED_GIT_DATE, "GIT_COMMITTER_DATE": _FIXED_GIT_DATE}
+    _git(dev_tree, "commit", "-m", "initial commit", env=dated)
+    _git(dev_tree, "tag", "-a", "v0.1.0", "-m", "release v0.1.0", env=dated)
 
 
 def _resolve_dev_tree_path(
@@ -224,7 +232,7 @@ def _resolve_dev_tree_path(
     """Build (or point at) a dev tree per dev_tree_mode; return its path or None."""
     if dev_tree_mode == "valid":
         dev_tree = fixture_root / "dev_tree"
-        _make_valid_dev_tree(dev_tree)
+        make_valid_dev_tree(dev_tree)
         return dev_tree
 
     if dev_tree_mode == "missing":
@@ -244,6 +252,28 @@ def _resolve_dev_tree_path(
         f"build_dashboard_project_root: unknown dev_tree_mode {dev_tree_mode!r}; "
         "expected one of: valid, missing, not_a_repo, unconfigured"
     )
+
+
+def install_package_anchor(root: pathlib.Path) -> None:
+    """Copy the real ``pgai_agent_kanban`` package into *root*, as install.sh does.
+
+    Several dashboard scripts (attention.sh's scan_attention.py, etc.)
+    resolve their Python helpers through dashboard/lib/helper_resolver.sh's
+    "live-install anchor" probe: ``$KANBAN_ROOT/pgai_agent_kanban/<rel_path>``.
+    Mirroring that copy lets them resolve their helpers without depending
+    on PGAI_DEV_TREE_PATH (a global framework dev-tree pointer unrelated to
+    a fixture's own per-project dev_tree_path). The package reads the
+    project-name rule from scripts/lib/projects_cfg.sh beside it
+    (ini.PROJECT_NAME_RULE_FILE), so that file is copied too.
+    """
+    if not _REAL_PGAI_AGENT_KANBAN_PKG.is_dir():
+        return
+    dest_pkg = root / "pgai_agent_kanban"
+    if dest_pkg.exists():
+        shutil.rmtree(dest_pkg)
+    shutil.copytree(_REAL_PGAI_AGENT_KANBAN_PKG, dest_pkg)
+    (root / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(_REAL_PROJECTS_CFG_SH, root / "scripts" / "lib" / "projects_cfg.sh")
 
 
 def build_dashboard_project_root(
@@ -311,23 +341,7 @@ def build_dashboard_project_root(
             shutil.copytree(src_plugin, dest_plugin)
 
     # --- pgai_agent_kanban/ Python helper package (live-install anchor) ---
-    # Several dashboard scripts (attention.sh's scan_attention.py, etc.)
-    # resolve their Python helpers via
-    # tests/fixtures/dashboard_render_fixture... -> dashboard/lib/helper_resolver.sh's
-    # "live-install anchor" probe: $KANBAN_ROOT/pgai_agent_kanban/<rel_path>.
-    # install.sh copies team/pgai_agent_kanban/ there on a real install; this
-    # fixture mirrors that so dashboard scripts resolve their helpers without
-    # depending on PGAI_DEV_TREE_PATH (a global framework dev-tree pointer
-    # unrelated to this fixture's own per-project dev_tree_path).
-    if _REAL_PGAI_AGENT_KANBAN_PKG.is_dir():
-        dest_pkg = root / "pgai_agent_kanban"
-        if dest_pkg.exists():
-            shutil.rmtree(dest_pkg)
-        shutil.copytree(_REAL_PGAI_AGENT_KANBAN_PKG, dest_pkg)
-        # The package reads the project-name rule from scripts/lib/projects_cfg.sh
-        # beside it (ini.PROJECT_NAME_RULE_FILE), as on a real install.
-        (root / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(_REAL_PROJECTS_CFG_SH, root / "scripts" / "lib" / "projects_cfg.sh")
+    install_package_anchor(root)
 
     # --- Project directory ---
     proj = root / "projects" / project_name

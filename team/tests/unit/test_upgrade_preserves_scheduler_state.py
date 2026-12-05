@@ -22,10 +22,13 @@ written.
 from __future__ import annotations
 
 import pathlib
+import shutil
+import sys
 
 from tests.fixtures.upgrade_sandbox import (
     INSTALL_PSEUDOCRON_SCRIPT,
     PSEUDOCRON_TEMPLATES_DIR,
+    TEAM_DIR,
     UpgradeSandbox,
     diagnostic,
 )
@@ -62,6 +65,30 @@ class TestPlainUpgradeLeavesCrontabAlone:
         ), "an upgrade without --wake-tier must not write the crontab\n" + diagnostic(result)
         assert "Detected installed tier: small" in result.stdout, diagnostic(result)
         assert "Crontab: left untouched" in result.stdout, diagnostic(result)
+
+    def test_quoted_job_lines_without_a_tier_header_are_detected_by_body(self, tmp_path: pathlib.Path) -> None:
+        sandbox = UpgradeSandbox(tmp_path)
+        installed_templates = sandbox.root / "templates" / "install"
+        installed_templates.mkdir(parents=True)
+        for template in (TEAM_DIR / "templates" / "install").glob("crontab-*.example"):
+            shutil.copy(template, installed_templates / template.name)
+        rendered = (installed_templates / "crontab-small.example").read_text(encoding="utf-8")
+        rendered = rendered.replace("__KANBAN_ROOT__", str(sandbox.root))
+        rendered = rendered.replace("__PYTHON_PATH__", str(pathlib.Path(sys.executable).parent))
+        rendered = rendered.replace("__CLAUDE_PATH__", "/usr/local/bin")
+        crontab = "".join(line for line in rendered.splitlines(keepends=True) if "Tier:" not in line)
+        assert f'"{sandbox.root}/scripts/wake-batch.sh"' in crontab
+        sandbox.write_crontab(crontab)
+        before = sandbox.crontab_bytes()
+
+        # --force: the deposit replaces the template copies made above without a prompt.
+        result = sandbox.run_upgrade_phase2("--force")
+
+        assert result.returncode == 0, diagnostic(result)
+        assert "Detected installed tier: small" in result.stdout, diagnostic(result)
+        output = result.stdout + result.stderr
+        assert "Crontab Python:" in output and "sets no PATH= line" not in output, diagnostic(result)
+        assert sandbox.crontab_bytes() == before, diagnostic(result)
 
     def test_tier_header_without_a_wake_job_is_detected_as_none(self, tmp_path: pathlib.Path) -> None:
         sandbox = UpgradeSandbox(tmp_path)

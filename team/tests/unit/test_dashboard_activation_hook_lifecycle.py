@@ -95,6 +95,7 @@ _TEAM_DIR = _THIS_FILE.parent.parent.parent  # team/tests/unit/ -> team/
 _CREATE_SH = _TEAM_DIR / "scripts" / "dashboard" / "create.sh"
 _ACTIVATION_HOOK_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "activation_hook.sh"
 _SENDER_SH = _TEAM_DIR / "scripts" / "dashboard" / "activation-hook-sender.sh"
+_PANE_READINESS_SH = _TEAM_DIR / "scripts" / "dashboard" / "lib" / "pane_readiness.sh"
 
 _TMUX_SKIP_LABEL = "activation-hook-lifecycle"
 
@@ -219,13 +220,11 @@ def _run_sender(private_tmux: PrivateTmux, env: dict[str, str], *args: str) -> s
         [
             "bash",
             str(_SENDER_SH),
-            # Sample data, not a filesystem target: the sender resolves its
-            # armed-marker directory via PGAI_AGENT_KANBAN_TEMP_DIR (set in
-            # every caller's env), which wins ahead of --kanban-root in
-            # temp.sh's resolution order, so this value is never read from
-            # disk.
+            # The kanban root whose dashboard state folder holds the armed
+            # markers and pane debug logs: every caller's env names a
+            # fixture root under its tmp_path.
             "--kanban-root",
-            "/tmp/kanban-root-unused",
+            env["PGAI_AGENT_KANBAN_ROOT_PATH"],
             *args,
         ],
         env=env,
@@ -431,6 +430,7 @@ def test_sender_skips_and_narrates_an_unarmed_pane_but_still_signals_the_armed_o
 
     env = dict(private_tmux.env)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban-root")
     # A signal distinct from the production default so this test's custom
     # trap on the "armed" pane is unambiguous proof of delivery.
     env["PGAI_DASHBOARD_PANE_SIGNAL"] = "USR2"
@@ -479,7 +479,7 @@ def test_sender_skips_and_narrates_an_unarmed_pane_but_still_signals_the_armed_o
     _wait_for_panes_ready(private_tmux, ready)
     panes = _pane_processes(private_tmux, f"{session}:main")
 
-    armed_dir = kanban_temp / "dashboard" / "armed" / session
+    armed_dir = tmp_path / "kanban-root" / "logs" / "dashboard" / "armed" / session
     armed_dir.mkdir(parents=True)
     (armed_dir / "main.0").touch()  # main.1 and main.2 deliberately left unarmed
 
@@ -512,7 +512,7 @@ def test_sender_skips_and_narrates_an_unarmed_pane_but_still_signals_the_armed_o
     # main.2 (an unarmed CADENCE-LOOP pane, not census-excluded) must have
     # its skip narrated to its own pane-scoped debug log. The sender writes
     # it before exiting, so it is complete by now.
-    debug_log_main2 = kanban_temp / "dashboard" / "logs" / "main.2.log"
+    debug_log_main2 = tmp_path / "kanban-root" / "logs" / "dashboard" / "logs" / "main.2.log"
     assert debug_log_main2.exists(), (
         f"expected a skip narration for the unarmed cadence-loop pane main.2 " f"at {debug_log_main2}"
     )
@@ -525,11 +525,94 @@ def test_sender_skips_and_narrates_an_unarmed_pane_but_still_signals_the_armed_o
     # like every rendering pane, so it is arm-checked like main.2: unarmed,
     # it is skipped, never signalled, and the skip is narrated to its own
     # debug log.
-    debug_log_main1 = kanban_temp / "dashboard" / "logs" / "main.1.log"
+    debug_log_main1 = tmp_path / "kanban-root" / "logs" / "dashboard" / "logs" / "main.1.log"
     assert (
         debug_log_main1.exists()
     ), f"expected a skip narration for the unarmed stream pane main.1 at {debug_log_main1}"
     assert "not armed" in debug_log_main1.read_text()
+
+
+def _send_wrapped(private_tmux: PrivateTmux, env: dict[str, str], armed_dir: pathlib.Path, pane: str, label: str,
+                  inner: str) -> None:
+    """Arm <pane> under <label> the way create.sh does: the first command
+    typed into it is lib/pane_readiness.sh's dashboard_pane_wrap_cmd line."""
+    built = run_until_exit(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(_PANE_READINESS_SH))}; "
+            f"dashboard_pane_wrap_cmd {shlex.quote(str(armed_dir))} {shlex.quote(label)} {shlex.quote(inner)}",
+        ],
+        env=env,
+        cmdline_marker=private_tmux.socket_name,
+    )
+    assert built.returncode == 0, built.stderr
+    assert private_tmux.run("send-keys", "-t", pane, built.stdout, "Enter").returncode == 0
+
+
+def test_a_hand_split_pane_is_never_signalled_and_the_armed_pane_it_displaced_is_still_woken(
+    private_tmux: PrivateTmux, tmp_path: pathlib.Path
+) -> None:
+    """
+    An operator splits a pane of an armed two-pane window by hand. The split
+    inserts a plain shell at index 1 and renumbers the armed second pane to
+    index 2, so the readiness markers named "w.0" and "w.1" no longer sit
+    over the panes that wrote them. The sender signals by the pane id each
+    marker records: the new shell (no trap of its own, so the signal would
+    kill it) is skipped and survives, and both armed panes -- the one that
+    kept index 0 and the one that moved to index 2 -- are signalled.
+    """
+    session = f"split-{uuid.uuid4().hex[:6]}"
+    kanban_temp = tmp_path / "kanban-temp"
+    kanban_temp.mkdir()
+    env = dict(private_tmux.env)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban-root")
+    env["PGAI_DASHBOARD_PANE_SIGNAL"] = "USR2"
+    armed_dir = tmp_path / "kanban-root" / "logs" / "dashboard" / "armed" / session
+    armed_dir.mkdir(parents=True)
+
+    assert private_tmux.run("new-session", "-d", "-s", session, "-n", "w", "-x", "80", "-y", "24").returncode == 0
+    assert private_tmux.run("split-window", "-t", f"{session}:w").returncode == 0
+
+    # Each armed pane's inner command replaces the wrap's ignore trap with a
+    # handler that records receipt, then idles in `read`.
+    signalled = {index: tmp_path / f"pane-{index}-signalled" for index in range(2)}
+    ready = {f"{session}:w.{index}": tmp_path / f"pane-{index}-ready" for index in range(2)}
+    for index in range(2):
+        inner = (
+            f"trap 'touch {signalled[index]}' USR2; touch {tmp_path / f'pane-{index}-ready'}; "
+            "while true; do read -r _ || exit; done"
+        )
+        _send_wrapped(private_tmux, env, armed_dir, f"{session}:w.{index}", f"w.{index}", inner)
+    _wait_for_panes_ready(private_tmux, ready)
+    armed_ids = private_tmux.run("list-panes", "-t", f"{session}:w", "-F", "#{pane_id}").stdout.split()
+    assert [(armed_dir / f"w.{index}").read_text() for index in range(2)] == armed_ids
+
+    split = private_tmux.run("split-window", "-t", f"{session}:w.0", "-P", "-F", "#{pane_id}")
+    assert split.returncode == 0, split.stderr
+    new_pane = split.stdout.strip()
+    new_ready = tmp_path / "new-pane-ready"
+    assert private_tmux.run("send-keys", "-t", new_pane, f"touch {new_ready}; read -r _", "Enter").returncode == 0
+    _wait_for_panes_ready(private_tmux, {new_pane: new_ready})
+    order = private_tmux.run("list-panes", "-t", f"{session}:w", "-F", "#{pane_id}").stdout.split()
+    assert order == [armed_ids[0], new_pane, armed_ids[1]], f"fixture: the split must renumber the panes; {order}"
+    panes = _pane_processes(private_tmux, f"{session}:w")
+
+    result = _run_sender(private_tmux, env, "--session", session, "--window", "w")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "", f"the sender never writes to its own stdout; got {result.stdout!r}"
+
+    for index in range(2):
+        _wait_for_file(
+            private_tmux,
+            signalled[index],
+            what=f"armed pane {armed_ids[index]} after the sender exited",
+            on_stall=f"expected the armed pane {armed_ids[index]} (armed as w.{index}) to be signalled",
+        )
+    _assert_pane_processes_alive(panes, "the sender run after a hand split")
+    narration = (tmp_path / "kanban-root" / "logs" / "dashboard" / "logs" / "w.1.log").read_text()
+    assert new_pane in narration and "not armed" in narration, narration
 
 
 def test_window_switch_storm_against_an_unarmed_pane_produces_zero_display_bytes(
@@ -554,6 +637,7 @@ def test_window_switch_storm_against_an_unarmed_pane_produces_zero_display_bytes
 
     env = dict(private_tmux.env)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban-root")
 
     assert private_tmux.run("new-session", "-d", "-s", session, "-n", "logs", "-x", "80", "-y", "24").returncode == 0
     # An idle shell with no trap of its own, so the pane signal is fatal to
@@ -583,7 +667,7 @@ def test_window_switch_storm_against_an_unarmed_pane_produces_zero_display_bytes
         f"{total_stdout_bytes} total bytes"
     )
 
-    debug_log = kanban_temp / "dashboard" / "logs" / "logs.0.log"
+    debug_log = tmp_path / "kanban-root" / "logs" / "dashboard" / "logs" / "logs.0.log"
     assert debug_log.exists(), f"expected the skips narrated to {debug_log}"
     assert debug_log.read_text().count("not armed") == 30
 
@@ -607,6 +691,7 @@ def test_sender_exits_cleanly_when_the_session_no_longer_exists(
     kanban_temp.mkdir()
     env = dict(private_tmux.env)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(tmp_path / "kanban-root")
 
     result = _run_sender(private_tmux, env, "--session", f"never-existed-{uuid.uuid4().hex[:6]}")
     assert result.returncode == 0, (

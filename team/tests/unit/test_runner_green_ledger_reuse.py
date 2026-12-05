@@ -14,7 +14,9 @@ WHAT THE LEDGER PROMISES
   after a green run, prints a line containing ``reused``, exits 0 and never
   starts pytest;
 - a different HEAD, a different findings hash, a recorded non-zero exit, a
-  different marker selection or a dirty tree each run pytest normally;
+  different marker selection or a dirty tree each run pytest normally, so
+  an integration ``--full`` result and a default result never reuse each
+  other's record;
 - a ``--files`` run leaves the ledger byte-identical;
 - a missing or corrupt ledger falls back to a normal run after exactly one
   ``[green-ledger]`` narration line.
@@ -69,6 +71,7 @@ _GATE_PY_SCRIPTS = [
     "lint_engine_size_dupe.py",
     "lint_env_bootstrap.py",
     "lint_help_presence.py",
+    "lint_temp_names.py",
     "lint_hygiene.py",
     "lint_python_import_completeness.py",
     "lint_dashboard_network_git_gate.py",
@@ -311,7 +314,7 @@ def test_certification_run_appends_a_ledger_record(sandbox: _Sandbox) -> None:
     assert record["suite"] == sandbox.suite
     assert record["exit"] == 0
     assert len(record["findings_sha"]) == 64
-    assert record["selection"] == "not quarantine"
+    assert record["selection"] == "not quarantine and not slow"
     assert record["tree_clean"] is True
 
 
@@ -373,6 +376,25 @@ def test_different_marker_selection_runs_pytest(sandbox: _Sandbox) -> None:
 
     assert result.returncode == 0, _describe(result)
     assert len(sandbox.pytest_calls()) == 1, "a --quarantined run is not the recorded run\n" + _describe(result)
+
+
+def test_integration_full_and_default_results_never_reuse_each_other(tmp_path: pathlib.Path) -> None:
+    sandbox = _Sandbox(tmp_path, "run-integration-tests.sh")
+    full = sandbox.run("--full")
+    assert full.returncode == 0, _describe(full)
+    assert sandbox.records()[-1]["selection"] == "not quarantine", sandbox.records()
+    sandbox.clear_pytest_calls()
+
+    default = sandbox.run("--reuse-if-green")
+    assert default.returncode == 0, _describe(default)
+    assert len(sandbox.pytest_calls()) == 1, "a default run must not reuse a --full result\n" + _describe(default)
+    assert sandbox.records()[-1]["selection"] == "not quarantine and not slow", sandbox.records()
+    sandbox.clear_pytest_calls()
+
+    sandbox.ledger().write_text(json.dumps(sandbox.records()[-1]) + "\n", encoding="utf-8")
+    full_again = sandbox.run("--full", "--reuse-if-green")
+    assert full_again.returncode == 0, _describe(full_again)
+    assert len(sandbox.pytest_calls()) == 1, "a --full run must not reuse a default result\n" + _describe(full_again)
 
 
 def test_dirty_tree_runs_pytest(sandbox: _Sandbox) -> None:

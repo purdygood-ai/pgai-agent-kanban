@@ -50,6 +50,38 @@
 #   agent's invocation RCs carry it. An agent with no invocation in the span
 #   has no row.
 #
+# Then one CODE GRAPH block covering every project above. A project with a
+# graph prints its name, then stacked, labelled rows (example values):
+#   === CODE GRAPH (<span>) ===
+#   <project>
+#     graph     state       nodes    edges     files         refreshed
+#               available   61,924   306,578   1,862/1,862   1h ago
+#     coverage  python 100% · bash 100%
+#     health    healthy, checked 38m ago
+#     docs      files   mentions   unresolved
+#               316     16,079     369
+#     queries   total   pm   coder   writer   tester
+#               147     50   93      2        2
+#
+#   graph is the state ("available" or "partial"), nodes, edges, files
+#   indexed over files seen and the age of the last build or refresh;
+#   coverage is per language; health the last health check of the dev-tree
+#   graph, read from projects/<name>/codegraph/health.json alone: "healthy,
+#   checked 14m ago", "repaired, checked 14m ago", "degraded (<reason>)",
+#   "n/a" (not applicable) or "not checked" (no record); docs the docs the
+#   graph indexed ("off" under doc_links = false, or "not indexed"); queries
+#   the span's code-graph query total, then its totals by role.
+#
+#   A project with no graph prints one line, its name and its state:
+#   "<project>  unavailable (<reason>)" or "<project>  not built" (no cache
+#   yet), followed by its health when that is neither "not checked" nor
+#   "n/a". The rows are those GET /agent-metrics returns as code_graph, each
+#   carrying its health text as "health", its docs figures as "docs" and its
+#   per-role totals as "queries_by_role", read from each project's dev-tree
+#   code-graph cache and health record. No line is wider than the agent
+#   table's header, and no value is cut at that width: a long coverage
+#   list, health or reason wraps onto continuation lines.
+#
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  Kanban root override
 #   NO_COLOR                     Set non-empty to disable colors
@@ -61,7 +93,8 @@
 #   1  Usage error: unknown argument, more than one span flag, --window or
 #      --last not a positive integer, or --since not of the form vX.Y.Z
 #
-# Read-only: never writes kanban state. The arithmetic and rounding live in
+# Read-only: never writes kanban state, never builds or refreshes a code
+# graph, and never runs git. The arithmetic and rounding live in
 # pgai_agent_kanban.lib.agent_metrics, the rendering in
 # pgai_agent_kanban.lib.metrics.agents (reached through pp_run_ops, the
 # same compute_agent_averages GET /agent-metrics calls); this script
@@ -74,7 +107,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
@@ -86,6 +119,7 @@ source "${SCRIPT_DIR}/../lib/projects.sh"
 # ---------------------------------------------------------------------------
 # Parse arguments (before set -euo pipefail — arg parsing tolerates unset vars)
 # ---------------------------------------------------------------------------
+# The root env_bootstrap.sh resolved: it consumed any --kanban-root DIR.
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 PROJECT_NAME=""
 WINDOW=""
@@ -125,11 +159,6 @@ while [[ $_i -lt ${#_args[@]} ]]; do
       _next=$(( _i + 1 ))
       SINCE="${_args[$_next]:-}"
       SPAN_FLAGS_GIVEN+=("--since")
-      _i=$(( _i + 1 ))
-      ;;
-    --kanban-root)
-      _next=$(( _i + 1 ))
-      KANBAN_ROOT="${_args[$_next]:-$KANBAN_ROOT}"
       _i=$(( _i + 1 ))
       ;;
     --no-color)
@@ -246,8 +275,13 @@ _build_descriptors_json() {
 
 PROJECTS_JSON="$(_build_descriptors_json)"
 
+# --kanban-root names the root the CODE GRAPH block reads its rows from.
+ROOT_ARGS=()
+[[ -n "$KANBAN_ROOT" ]] && ROOT_ARGS=(--kanban-root "$KANBAN_ROOT")
+
 pp_run_ops pgai_agent_kanban.lib.metrics compute_agent_averages \
   --projects-json "$PROJECTS_JSON" \
+  "${ROOT_ARGS[@]}" \
   "${SPAN_ARGS[@]}" \
   --color "$USE_COLOR" \
   --color-reset "$RESET" --color-bold "$BOLD" --color-dim "$DIM" --color-cyan "$CYAN"

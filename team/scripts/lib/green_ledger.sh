@@ -7,8 +7,8 @@
 #
 # WHAT IT IS FOR
 # --------------
-# Every certification run of either gated runner (any run without --files)
-# appends one record to a ledger: which commit it ran at, which suite, its
+# Every certification run of either gated runner (any run without --files
+# or --pre-merge) appends one record to a ledger: which commit it ran at, which suite, its
 # exit code, and a hash of the quality-class lint findings it recorded
 # before pytest. A later run of the same runner given --reuse-if-green
 # consults the ledger after its own quality-class lints have run and,
@@ -37,9 +37,11 @@
 #              field is absent, blank or "none", the scope is "no-active-rc".
 #
 # The ledger lives under the framework temp root, never bare /tmp. The
-# temp-root purge (team/scripts/lib/temp_purge.sh) does not sweep the
-# projects/ subtree, so a ledger survives cleanup.sh for the life of its RC;
-# a new RC starts a new, empty ledger directory.
+# temp purge (team/scripts/lib/temp_purge.sh) removes green-ledger/, a
+# purge-class name on the temp name list, once nothing under it has
+# changed for its age rule (one day), so a ledger survives cleanup.sh while
+# its RC keeps recording runs; a removed ledger costs the next run its
+# reuse, and a new RC starts a new, empty ledger directory.
 #
 # RECORD FIELDS
 # -------------
@@ -50,9 +52,11 @@
 #                 before pytest started.
 #   suite         "unit" or "integration".
 #   selection     The pytest -m marker expression the run used
-#                 ("not quarantine" by default, "quarantine" for
-#                 --quarantined) -- a --quarantined run is never mistaken for
-#                 a run of the whole suite.
+#                 ("not quarantine and not slow" by default, "not
+#                 quarantine" for run-integration-tests.sh --full,
+#                 "quarantine" for --quarantined) -- a --quarantined run is
+#                 never mistaken for a run of the whole suite, and a --full
+#                 result and a default result never reuse each other's record.
 #   exit          The runner's own exit code (0 = green).
 #   findings_sha  sha256 of the quality-class lint findings the run recorded
 #                 before pytest (one JSON object per line, in record order).

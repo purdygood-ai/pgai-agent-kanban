@@ -22,18 +22,33 @@ version-ceiling line on stderr and exits 2. VERSION_SEMANTICS is ``semver``
 
 Candidates are the ``*.md`` files directly in DIR, other than README.md,
 whose name matches the intake requirements pattern or a BUG-/PRIORITY- item
-name. A candidate whose ``## Status`` is ``done`` or ``wont-do`` is never
-eligible (``wont-do`` prints a stderr skip line).
+name. A candidate whose ``## Status`` is a closed state -- ``done``,
+``wont-do`` or ``duplicate`` (lib.terminal_states; the retired
+``superseded`` reads as ``wont-do``) -- is never eligible, and every closed
+state but ``done`` prints a stderr skip line.
 
 semver:
     A requirements name without a dotted vX.Y.Z prefix is skipped with a
-    stderr line. A file whose ``## Target Version`` is ``auto``,
-    ``next-patch``, absent or not a dotted version prints as
-    ``<path>:auto``. A file whose version is at or below LAST_RELEASED is
-    not printed. Of the rest, those within every ceiling print first in
+    stderr line. A file's version is read from its name and its
+    ``## Target Version`` together (lib.filename_contract's
+    ``requirements_target``): a section of ``auto`` or ``next-patch`` prints
+    as ``<path>:auto``; a section that is absent, empty or not a dotted
+    version (the template's ``vX.Y.Z`` placeholder) takes the version in
+    the file name and prints as ``<path>:from-name:<version>``, for
+    discovery to write into the section; a dotted section written in the
+    ``vX.Y.Z`` form prints the bare path, and one written any other way
+    (``0.2.0``, ``V0.2.0``) prints as ``<path>:normalize:<version>``, for
+    discovery to write back in the ``v`` form. A file not yet handed to PM (``## Status`` other than
+    ``running``) whose dotted section differs from its name's version
+    prints as ``<path>:version-mismatch:<section version>:<name version>``
+    and is never queued. A file whose version is at or below LAST_RELEASED
+    is not printed; one not yet handed to PM also prints a stderr line
+    naming the file, its version and LAST_RELEASED, since no pass will ever
+    queue it (:func:`stale_skip_line`). Of the rest, those within every ceiling print first in
     ascending version order, then those above a ceiling as
     ``<path>:ceiling-blocked:<version>:<component>:<value>:<ceiling>:<limit>``
-    (also ascending), then the ``:auto`` files.
+    (also ascending), then the ``:version-mismatch`` files, then the
+    ``:auto`` files.
 label / none:
     Every candidate prints in file-name order, except that one whose Target
     Version is ``auto``, ``next-patch`` or absent prints afterwards as
@@ -75,17 +90,21 @@ from pgai_agent_kanban.lib.filename_contract import (  # noqa: E402
     INTAKE_REQUIREMENTS_RE as _INTAKE_RE,
     SEMVER_REQUIREMENTS_RE as _SEMVER_RE,
     SKIP_REASON_SEMVER_SHAPE_REQUIRED as _SKIP_SEMVER_SHAPE,
+    TARGET_FROM_NAME,
+    TARGET_MISMATCH,
+    TARGET_NEXT_PATCH,
+    requirements_target,
     skip_log_line as _skip_log_line,
 )
 
-__all__ = ["list_eligible_requirements"]
+__all__ = ["list_eligible_requirements", "stale_skip_line"]
 
-# Target Version values that mean "compute the version at runtime".
+# Target Version values a label project cannot honour: each asks for a
+# computed semver patch slot (absent or empty included).
 AUTO_SENTINELS = {"auto", "next-patch", ""}
 
 # Non-requirements intake items (BUG- and PRIORITY- prefixes).
 _NON_REQ_BUNDLE_RE = re.compile(r"^(PRIORITY-[0-9]{4,}-.+|BUG-[0-9]{4,}-.+)\.md$", re.IGNORECASE)
-_EXPLICIT_VER_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 
 
 def _version_triple(value: str) -> tuple | None:
@@ -100,9 +119,9 @@ def _version_triple(value: str) -> tuple | None:
 
 
 def _is_terminal(text: str, name: str, err: TextIO) -> bool:
-    """True for an item in a closed state (lib.terminal_states: done, or
-    wont-do -- the retired "superseded" reads as wont-do); a closed item that
-    is not done is narrated on *err*."""
+    """True for an item in a closed state (lib.terminal_states: done,
+    wont-do or duplicate -- the retired "superseded" reads as wont-do); a
+    closed item that is not done is narrated on *err*."""
     tokens = section_value(text, "Status").split()
     if tokens:
         item_status = tokens[0].lower()
@@ -129,10 +148,29 @@ def _candidates(req_dir: pathlib.Path) -> Iterator[tuple]:
         yield entry, entry.read_text(encoding="utf-8", errors="replace")
 
 
+def _handed_to_pm(text: str) -> bool:
+    """True when the file's ``## Status`` is ``running``: discovery queued PM for it."""
+    tokens = section_value(text, "Status").split()
+    return bool(tokens) and tokens[0].strip("*").lower() == "running"
+
+
+def stale_skip_line(name: str, version: str, last_released: str) -> str:
+    """The stderr line for requirements file *name*, held because *version* is at or below *last_released*."""
+    return (
+        f"discovery: skipping {name}: its version {version} is at or below the last release {last_released}, "
+        "so no pass will queue it; file it again under a higher version"
+    )
+
+
+def _target_token(text: str) -> str:
+    """The first token of the ``## Target Version`` value as written, or ``""``."""
+    tokens = section_value(text, "Target Version").split()
+    return tokens[0] if tokens else ""
+
+
 def _target_value(text: str) -> str:
     """The first token of the ``## Target Version`` value, lowercased, or ``""``."""
-    tokens = section_value(text, "Target Version").split()
-    return tokens[0].lower() if tokens else ""
+    return _target_token(text).lower()
 
 
 def list_eligible_requirements(
@@ -155,6 +193,7 @@ def list_eligible_requirements(
         last_tuple = _version_triple(last_released.lstrip("v") or "0.0.0") or (0, 0, 0)
         eligible = []
         blocked = []
+        mismatched = []
         auto = []
         for entry, text in _candidates(req_dir):
             if _INTAKE_RE.match(entry.name) and not _SEMVER_RE.match(entry.name):
@@ -162,18 +201,28 @@ def list_eligible_requirements(
                 continue
             if _is_terminal(text, entry.name, err):
                 continue
-            raw_val = _target_value(text)
-            if raw_val in AUTO_SENTINELS or not _EXPLICIT_VER_RE.match(raw_val):
+            target = requirements_target(entry.name, _target_value(text))
+            if target.kind == TARGET_NEXT_PATCH:
                 auto.append(entry.resolve())
                 continue
-            tv = _version_triple(raw_val)
-            if tv is None:
-                print(
-                    f"discovery: skipping {entry.name}: non-semver Target Version '{raw_val}' on semver project",
-                    file=err,
-                )
+            # A file PM already has keeps the version discovery wrote into it
+            # (an auto file's resolved patch may differ from its name).
+            if target.kind == TARGET_MISMATCH and not _handed_to_pm(text):
+                mismatched.append(f"{entry.resolve()}:version-mismatch:{target.version}:{target.name_version}")
                 continue
+            if target.kind == TARGET_FROM_NAME:
+                write_back = f":from-name:{target.version}"
+            elif _target_token(text) != target.version:
+                # A dotted section not in the vX.Y.Z form every later reader
+                # (pm-agent.sh, open-rc) expects: discovery writes it back.
+                write_back = f":normalize:{target.version}"
+            else:
+                write_back = ""
+            tv = _version_triple(target.version) or (0, 0, 0)
             if tv <= last_tuple:
+                if not _handed_to_pm(text):
+                    released = "v" + ".".join(str(part) for part in last_tuple)
+                    print(stale_skip_line(entry.name, target.version, released), file=err)
                 continue
             major, minor, patch = tv
             violation = None
@@ -185,14 +234,14 @@ def list_eligible_requirements(
                 violation = ("patch", patch, "max_patch", max_patch)
             if violation is not None:
                 comp, val, cname, cval = violation
-                ver_str = raw_val if raw_val.startswith("v") else "v" + raw_val
-                blocked.append((tv, entry.resolve(), f":ceiling-blocked:{ver_str}:{comp}:{val}:{cname}:{cval}"))
+                blocked.append((tv, entry.resolve(), f":ceiling-blocked:{target.version}:{comp}:{val}:{cname}:{cval}"))
             else:
-                eligible.append((tv, entry.resolve()))
+                eligible.append((tv, entry.resolve(), write_back))
         eligible.sort()
         blocked.sort()
-        lines.extend(str(path) for _tv, path in eligible)
+        lines.extend(str(path) + suffix for _tv, path, suffix in eligible)
         lines.extend(str(path) + suffix for _tv, path, suffix in blocked)
+        lines.extend(mismatched)
         lines.extend(str(path) + ":auto" for path in auto)
         return lines
 

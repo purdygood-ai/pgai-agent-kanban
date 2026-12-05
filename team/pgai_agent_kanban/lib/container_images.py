@@ -2,13 +2,20 @@ r"""
 container_images.py — the declared container-image manifest and the image
 selection vocabulary the container tier accepts.
 
-Python counterpart of ``container_tier_manifest_images`` and of the name
-check inside ``container_tier_select_images`` in
-``team/scripts/lib/container_tier.sh``: the same manifest file, the same
-parse rule and the same request vocabulary, so a surface that checks an
-image selection before handing it to a container-tier harness (the REST
-deep-verify and cold-build-now routes) accepts and refuses exactly the
-names the harness itself would.
+Python counterpart of ``container_tier_manifest_images``,
+``container_tier_buildable_images`` and the name check inside
+``container_tier_select_images`` in ``team/scripts/lib/container_tier.sh``:
+the same manifest file, the same parse rule and the same request
+vocabulary, so a surface that checks an image selection before handing it
+to a container-tier harness (the REST deep-verify and cold-build-now
+routes) accepts and refuses exactly the names the harness itself would.
+
+Two kinds of flavor are accepted. *Declared* flavors are the ones the
+manifest lists; ``all`` means these and only these. *Buildable* flavors are
+the other ``docker/<flavor>/`` directories of the tree being built that
+hold a ``Dockerfile`` (``pgai_agent_kanban.container.image_build.
+dockerfile_flavors`` is the one reader of that rule); one is accepted only
+when a request names it. Any other name is refused.
 
 "Exactly" includes the split of one ``--image`` entry into names, which
 follows bash's ``IFS=$', \t' read -r -a`` field splitting rather than a
@@ -20,7 +27,8 @@ only the entry's first line is read. An entry that is the empty string is
 one empty name, refused, as the harness's own ``-z`` check keeps it.
 
     declared = declared_container_images(manifest_path(root))
-    unknown = undeclared_image_names(["debian", "all"], declared)
+    buildable = buildable_container_images(repo_root, declared)
+    unknown = unknown_image_names(["debian", "all"], declared, buildable)
 
 The manifest lives at ``config/container-images.txt`` relative to the
 directory that also holds ``scripts/`` -- ``team/`` in a dev tree, the
@@ -35,14 +43,19 @@ import pathlib
 import re
 from collections.abc import Iterable, Sequence
 
+from pgai_agent_kanban.container.image_build import dockerfile_flavors
+
 __all__ = [
     "MANIFEST_RELATIVE_PATH",
     "SELECT_ALL",
+    "buildable_container_images",
     "declared_container_images",
     "manifest_path",
+    "selected_image_names",
     "split_image_entry",
     "split_image_request",
     "undeclared_image_names",
+    "unknown_image_names",
 ]
 
 #: The manifest's path relative to the directory holding ``scripts/``.
@@ -142,3 +155,40 @@ def undeclared_image_names(entries: Iterable[str], declared: Sequence[str]) -> l
     name is acceptable.
     """
     return [name for name in split_image_request(entries) if name != SELECT_ALL and name not in declared]
+
+
+def buildable_container_images(repo_root: pathlib.Path | str | None, declared: Sequence[str]) -> list[str]:
+    """Return the flavors under *repo_root*'s ``docker/`` the manifest does not declare, by name.
+
+    A flavor is a ``docker/<flavor>/`` directory holding a ``Dockerfile``
+    (:func:`pgai_agent_kanban.container.image_build.dockerfile_flavors`).
+    *repo_root* ``None``, or a tree with no ``docker/``, yields ``[]`` -- no
+    undeclared flavor is then accepted, as in the harness.
+    """
+    if repo_root is None:
+        return []
+    return [name for name in dockerfile_flavors(repo_root) if name not in declared]
+
+
+def unknown_image_names(entries: Iterable[str], declared: Sequence[str], buildable: Sequence[str]) -> list[str]:
+    """Return the requested names that are neither ``all``, declared nor buildable.
+
+    The names a harness refuses with ``container_tier.unknown_image``; an
+    empty list means it accepts the request. Request order is kept.
+    """
+    return [name for name in undeclared_image_names(entries, declared) if name not in buildable]
+
+
+def selected_image_names(entries: Iterable[str], declared: Sequence[str], buildable: Sequence[str]) -> list[str]:
+    """Return the images an accepted request selects, in the harness's order.
+
+    Declared flavors come first in manifest order, then buildable ones in
+    *buildable* order; ``all`` adds every declared flavor and no buildable
+    one. Names neither kind holds are left out -- check
+    :func:`unknown_image_names` first.
+    """
+    names = split_image_request(entries)
+    wanted = set(names)
+    if SELECT_ALL in wanted:
+        wanted.update(declared)
+    return [name for name in [*declared, *buildable] if name in wanted]

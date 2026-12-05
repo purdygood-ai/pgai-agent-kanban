@@ -21,7 +21,7 @@
 #   auto-resolutions.sh [--kanban-root <path>] [-h|--help]
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   NO_COLOR                     — set to suppress ANSI colors
 #   TERM=dumb                    — also suppresses ANSI colors
 
@@ -32,6 +32,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 # Source shared ANSI color primitive (single home for the color-name ->
@@ -80,7 +81,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/project_paths.sh
 source "${SCRIPT_DIR}/../lib/project_paths.sh"
 
-# Source shared Python-helper resolver (live-install anchor first).
+# Source shared Python-helper resolver (the install's own copy only).
 # shellcheck source=lib/helper_resolver.sh
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
 
@@ -104,16 +105,15 @@ printf '%s\n' "$DIVIDER"
 
 # ---------------------------------------------------------------------------
 # Resolve scan_auto_resolutions.py via the shared helper resolver, then
-# invoke it with the kanban root.  The resolver checks the live-install
-# anchor first (the same D3-fix pattern used by attention.sh and
-# human-review.sh).
+# invoke it with the kanban root.  The resolver finds the install's own
+# copy only (as attention.sh and human-review.sh do).
 # ---------------------------------------------------------------------------
 _COLOR_ARG="--color"
 if [[ "$USE_COLOR" != "true" ]]; then
   _COLOR_ARG="--no-color"
 fi
 
-_SCAN_AUTO_RESOLUTIONS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "${PGAI_DEV_TREE_PATH:-}" "dashboard/scan_auto_resolutions.py")"
+_SCAN_AUTO_RESOLUTIONS_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/scan_auto_resolutions.py")"
 
 if [[ -n "$_SCAN_AUTO_RESOLUTIONS_PY" ]]; then
   # PYTHONPATH must point at the parent of pgai_agent_kanban/ so imports resolve.

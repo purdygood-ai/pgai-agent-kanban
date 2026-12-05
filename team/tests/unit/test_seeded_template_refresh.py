@@ -401,6 +401,8 @@ def test_the_cli_reads_templates_from_the_tree_it_is_installed_in(tmp_path):
     )
     (installed / "scripts" / "lib").mkdir(parents=True)
     shutil.copyfile(_SCRIPTS / "lib" / "pp_run_ops.sh", installed / "scripts" / "lib" / "pp_run_ops.sh")
+    # The path helpers pp_run_ops.sh sources from its own directory.
+    shutil.copyfile(_SCRIPTS / "lib" / "path_builtins.sh", installed / "scripts" / "lib" / "path_builtins.sh")
     # The project-name rule the registry readers take from the installed tree.
     shutil.copyfile(_SCRIPTS / "lib" / "projects_cfg.sh", installed / "scripts" / "lib" / "projects_cfg.sh")
     shutil.copytree(_TEMPLATES, installed / "templates" / "project")

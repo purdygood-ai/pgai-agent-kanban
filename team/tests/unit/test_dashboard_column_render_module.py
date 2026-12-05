@@ -10,13 +10,16 @@ Coverage:
      palette colour), the carried and needs-operator status markers,
      ANSI-aware truncation, compact IDs, and the two row-window selections.
   2. single — the input column (mtime order, requirements active window,
-     max_rows cut, deferral glyph, needs-operator / duplicate / carried
-     rows) and the queue column (status.md wins over the queue marker,
-     middle-position window, max_rows cut).
+     max_rows and height cuts, deferral glyph, needs-operator / duplicate /
+     carried rows) and the queue column (status.md wins over the queue
+     marker, middle-position window, max_rows and height cuts).
   3. multi — row allocation, the environment contract, project tags,
-     needs-operator / duplicate / carried rows, and requirements classified
-     by target version alone, as GET /board does.
-  4. The command line — each mode prints the pane; --help exits 0.
+     needs-operator / duplicate / carried rows, requirements classified
+     by target version alone, as GET /board does, and the "... and N more"
+     row closing every bugs, priorities and queue block that hides items.
+  4. The command line — each mode prints the pane; --help exits 0, and
+     column-render.sh --help prints its usage and exits 0 with no kanban
+     root variable set.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import subprocess
 import sys
 
 import pytest
@@ -214,20 +218,28 @@ def test_input_column_lists_newest_first_and_colours_by_status(tmp_path) -> None
     assert lines == [f"{GREEN}BUG-0002{RESET}", f"{YELLOW}BUG-0003{RESET}", f"{WHITE}BUG-0001{RESET}"]
 
 
-def test_input_column_cuts_to_max_rows_with_a_more_row(tmp_path) -> None:
-    for i in range(5):
+@pytest.mark.parametrize(
+    "n_files, rows, max_rows, expected",
+    [
+        (5, 10, 3, ["BUG-0004", "BUG-0003", "... and 3 more"]),  # cut by max_rows
+        (5, 3, 20, ["BUG-0004", "BUG-0003", "... and 3 more"]),  # cut by the pane's height
+        (3, 3, 3, ["BUG-0002", "BUG-0001", "BUG-0000"]),  # every file fits: no marker row
+    ],
+)
+def test_input_column_cuts_to_max_rows_with_a_more_row(tmp_path, n_files, rows, max_rows, expected) -> None:
+    for i in range(n_files):
         _write(tmp_path / "bugs" / f"BUG-000{i}.md", "", i)
     lines = render_input_column(
         tmp_path / "bugs",
-        rows=10,
+        rows=rows,
         width=38,
         is_requirements=False,
         active_rc="",
         last_released="",
-        max_rows=3,
+        max_rows=max_rows,
         palette=PLAIN,
     )
-    assert lines == ["BUG-0004", "BUG-0003", "... and 3 more"]
+    assert lines == expected
 
 
 def test_requirements_window_follows_the_active_rc_and_ignores_file_status(tmp_path) -> None:
@@ -385,10 +397,19 @@ def test_queue_column_reads_state_from_status_md_before_the_marker(tmp_path) -> 
     ]
 
 
-def test_queue_column_cuts_to_max_rows_with_a_more_row(tmp_path) -> None:
-    backlog, tasks = _queue(tmp_path, [(" ", f"CODER-20260101-{i:03d}-t", None) for i in range(1, 6)])
-    lines = render_queue_column(backlog, rows=10, width=22, tasks_dir=tasks, max_rows=3, palette=PLAIN)
-    assert lines == ["20260101-005", "20260101-004", "... and 3 more"]
+@pytest.mark.parametrize(
+    "n_tasks, rows, max_rows, expected",
+    [
+        (5, 10, 3, ["20260101-005", "20260101-004", "... and 3 more"]),  # cut by max_rows
+        (5, 3, 20, ["20260101-005", "20260101-004", "... and 3 more"]),  # cut by the pane's height
+        (16, 20, 20, [f"20260101-{n:03d}" for n in range(16, 4, -1)] + ["... and 4 more"]),  # the 13-row ceiling
+        (3, 3, 3, ["20260101-003", "20260101-002", "20260101-001"]),  # every task fits: no marker row
+    ],
+)
+def test_queue_column_cuts_to_max_rows_with_a_more_row(tmp_path, n_tasks, rows, max_rows, expected) -> None:
+    backlog, tasks = _queue(tmp_path, [(" ", f"CODER-20260101-{i:03d}-t", None) for i in range(1, n_tasks + 1)])
+    lines = render_queue_column(backlog, rows=rows, width=22, tasks_dir=tasks, max_rows=max_rows, palette=PLAIN)
+    assert lines == expected
 
 
 def test_missing_backlog_renders_empty(tmp_path) -> None:
@@ -473,6 +494,30 @@ def test_multi_requirements_classify_by_target_version_alone(tmp_path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "active_rc, expected",
+    [
+        ("", ["v1.7.0", "v1.6.0", "v1.5.0", "v1.4.0", "... (4 more below)"]),
+        ("v1.3.0", ["... (3 more above)", "v1.4.0", "v1.3.0 [active]", "v1.2.0", "... (2 more below)"]),
+    ],
+)
+def test_multi_requirements_block_stays_within_its_rows(tmp_path, active_rc, expected) -> None:
+    reqs = tmp_path / "requirements"
+    for minor in range(8):
+        _write(reqs / f"v1.{minor}.0-req.md", f"## Target Version\nv1.{minor}.0\n\n## Status\nopen\n", minor)
+    source = ProjectSource("alpha", "#378ADD", input_dir=str(reqs), active_rc=active_rc)
+    lines = render_multi_project_column(
+        [source],
+        subcommand="input",
+        column_type="requirements",
+        width=38,
+        palette=PLAIN,
+        layout=Layout(max_rows_per_project=5),
+    )
+    # One project gets a 5-row block; the marker rows count within it.
+    assert [line.removeprefix("[alph] ") for line in lines] == expected
+
+
 def test_multi_column_draws_needs_operator_duplicate_and_carried(tmp_path) -> None:
     source = ProjectSource("alpha", "#378ADD", input_dir=str(_intake_states(tmp_path)))
     coloured = render_multi_project_column([source], subcommand="input", column_type="bugs", width=29, palette=COLOR)
@@ -491,6 +536,76 @@ def test_multi_column_marker_survives_truncation_of_a_narrow_pane(tmp_path) -> N
     lines = render_multi_project_column([source], subcommand="input", column_type="bugs", width=20, palette=PLAIN)
     assert lines[1] == "[alph] BU… [carried]"
     assert all(visible_len(line) <= 20 for line in lines)
+
+
+#: A block tall enough for 24 rows: one project gets the whole 24-row column.
+_TALL_LAYOUT = Layout(min_rows_per_column=13, max_rows_per_column=34, min_rows_per_project=3, max_rows_per_project=24)
+
+
+def _intake_items(directory: pathlib.Path, prefix: str, n_running: int, n_open: int) -> pathlib.Path:
+    """Write *n_running* running items (the oldest IDs) then *n_open* open ones; return *directory*."""
+    for number in range(1, n_running + n_open + 1):
+        status = "running" if number <= n_running else "open"
+        _write(directory / f"{prefix}-{number:04d}-item.md", f"## Status\n{status}\n", number)
+    return directory
+
+
+@pytest.mark.parametrize("column_type, dirname, prefix", [("bugs", "bugs", "BUG"), ("priorities", "priority", "PRIORITY")])
+def test_multi_intake_column_cut_by_max_rows_ends_in_a_more_row(tmp_path, column_type, dirname, prefix) -> None:
+    items = _intake_items(tmp_path / dirname, prefix, n_running=14, n_open=52)
+    source = ProjectSource("alpha", "#378ADD", max_rows=24, input_dir=str(items))
+    lines = render_multi_project_column(
+        [source], subcommand="input", column_type=column_type, width=29, palette=PLAIN, layout=_TALL_LAYOUT
+    )
+    assert len(lines) == 24
+    assert lines[-1] == "... and 43 more"
+    ids = [line.split(" ", 1)[1] for line in lines[:-1]]
+    # Every running item is kept though all are older than the open ones; rows stay newest first.
+    assert ids[-14:] == [f"{prefix}-{n:04d}" for n in range(14, 0, -1)]
+    assert ids[:9] == [f"{prefix}-{n:04d}" for n in range(66, 57, -1)]
+
+
+@pytest.mark.parametrize("column_type, dirname, prefix", [("bugs", "bugs", "BUG"), ("priorities", "priority", "PRIORITY")])
+def test_multi_intake_column_at_max_rows_shows_no_more_row(tmp_path, column_type, dirname, prefix) -> None:
+    items = _intake_items(tmp_path / dirname, prefix, n_running=4, n_open=20)
+    source = ProjectSource("alpha", "#378ADD", max_rows=24, input_dir=str(items))
+    lines = render_multi_project_column(
+        [source], subcommand="input", column_type=column_type, width=29, palette=PLAIN, layout=_TALL_LAYOUT
+    )
+    assert len(lines) == 24
+    assert not any("more" in line for line in lines)
+
+
+def test_multi_intake_column_cut_by_block_height_keeps_running_items(tmp_path) -> None:
+    items = _intake_items(tmp_path / "bugs", "BUG", n_running=2, n_open=10)
+    source = ProjectSource("alpha", "#378ADD", max_rows=20, input_dir=str(items))
+    lines = render_multi_project_column([source], subcommand="input", column_type="bugs", width=29, palette=PLAIN)
+    # The default layout gives one project an 8-row block.
+    assert lines == [f"[alph] BUG-{n:04d}" for n in (12, 11, 10, 9, 8, 2, 1)] + ["... and 5 more"]
+
+
+@pytest.mark.parametrize(
+    "n_tasks, max_rows, layout, expected_shown",
+    [
+        (30, 24, _TALL_LAYOUT, 23),  # cut by max_rows in a block tall enough for it
+        (12, 20, Layout(), 7),  # cut by the default 8-row block
+        (24, 24, _TALL_LAYOUT, 24),  # every task fits: no marker row
+    ],
+)
+def test_multi_queue_column_ends_in_a_more_row_whenever_tasks_are_hidden(
+    tmp_path, n_tasks, max_rows, layout, expected_shown
+) -> None:
+    backlog, tasks = _queue(tmp_path, [(" ", f"CODER-20260101-{i:03d}-t", None) for i in range(1, n_tasks + 1)])
+    source = ProjectSource("alpha", "#378ADD", max_rows=max_rows, backlog_file=str(backlog), tasks_dir=str(tasks))
+    lines = render_multi_project_column(
+        [source], subcommand="queue", column_type="coder", width=22, palette=PLAIN, layout=layout
+    )
+    rows = [line for line in lines if not line.startswith("...")]
+    assert len(rows) == expected_shown
+    if expected_shown < n_tasks:
+        assert lines[-1] == f"... and {n_tasks - expected_shown} more"
+    else:
+        assert len(lines) == n_tasks
 
 
 def test_multi_column_with_no_rows_renders_empty() -> None:
@@ -567,3 +682,19 @@ def test_cli_help_exits_zero(capsys) -> None:
         cli.main(["--help"])
     assert exc.value.code == 0
     assert "input" in capsys.readouterr().out
+
+
+def test_column_render_script_help_needs_no_kanban_root(tmp_path) -> None:
+    """column-render.sh --help prints its usage and exits 0 with neither root variable set."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PGAI_")}
+    for key in ("KANBAN_ROOT", "TMUX", "TMUX_PANE"):
+        env.pop(key, None)
+    env["HOME"] = str(tmp_path)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "tmp")
+    script = _TEAM_DIR / "scripts" / "dashboard" / "column-render.sh"
+    result = subprocess.run(
+        ["bash", str(script), "--help"], env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "column-render.sh" in result.stdout, result.stdout
+    assert "unbound variable" not in result.stderr, result.stderr

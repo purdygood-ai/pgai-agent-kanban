@@ -15,10 +15,13 @@ The rule, for a provider and a *kind* (``agents`` or ``skills``):
     claude  $CLAUDE_CONFIG_DIR/<kind> when CLAUDE_CONFIG_DIR is set and
             non-empty (the directory Claude Code reads its config from),
             otherwise $HOME/.claude/<kind>
-    other   $HOME/.<provider>/<kind>, e.g. $HOME/.codex/skills
+    codex   $CODEX_HOME/<kind> when CODEX_HOME is set and non-empty (the
+            directory the Codex CLI reads its config from), otherwise
+            $HOME/.codex/<kind>
+    other   $HOME/.<provider>/<kind>
 
-A relative CLAUDE_CONFIG_DIR stays relative; callers that report a path
-make it absolute themselves. When HOME is unset or empty, the account's home
+A relative CLAUDE_CONFIG_DIR or CODEX_HOME stays relative; callers that
+report a path make it absolute themselves. When HOME is unset or empty, the account's home
 directory is used.
 
 The module imports only the standard library, so install.sh can resolve the
@@ -35,7 +38,7 @@ Prints the directory on stdout with no trailing newline, so a bash caller's
 
 Example:
     python3 -m pgai_agent_kanban.lib.provider_home codex skills
-    # -> /home/USER/.codex/skills
+    # -> /home/USER/.codex/skills ($CODEX_HOME/skills when CODEX_HOME is set)
 
 Public API:
     provider_home_dir(provider, kind, env=None) -> pathlib.Path
@@ -50,16 +53,22 @@ import pathlib
 import sys
 from collections.abc import Mapping, Sequence
 
-__all__ = ["main", "provider_home_dir"]
+__all__ = ["CONFIG_DIR_VARIABLES", "main", "provider_home_dir"]
+
+#: The variable that moves a provider's whole config directory, per provider.
+#: A provider not named here always reads ``$HOME/.<provider>``.
+CONFIG_DIR_VARIABLES: dict[str, str] = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 
 
 def provider_home_dir(provider: str, kind: str, env: Mapping[str, str] | None = None) -> pathlib.Path:
     """Return the directory *provider*'s CLI reads *kind* from.
 
     claude reads ``$CLAUDE_CONFIG_DIR/<kind>`` when ``CLAUDE_CONFIG_DIR`` is
-    set and non-empty, otherwise ``$HOME/.claude/<kind>``; every other
-    provider reads ``$HOME/.<provider>/<kind>``. A relative
-    ``CLAUDE_CONFIG_DIR`` gives a relative path.
+    set and non-empty, otherwise ``$HOME/.claude/<kind>``; codex reads
+    ``$CODEX_HOME/<kind>`` when ``CODEX_HOME`` is set and non-empty,
+    otherwise ``$HOME/.codex/<kind>``; every other provider reads
+    ``$HOME/.<provider>/<kind>``. A relative variable value gives a
+    relative path.
 
     Args:
         provider: provider name as listed in kanban.cfg ``[providers]
@@ -72,10 +81,8 @@ def provider_home_dir(provider: str, kind: str, env: Mapping[str, str] | None = 
     """
     env = os.environ if env is None else env
     home = env.get("HOME") or str(pathlib.Path.home())
-    if provider == "claude":
-        base = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
-    else:
-        base = os.path.join(home, f".{provider}")
+    variable = CONFIG_DIR_VARIABLES.get(provider)
+    base = (env.get(variable) if variable else None) or os.path.join(home, f".{provider}")
     return pathlib.Path(base) / kind
 
 
@@ -85,9 +92,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="python3 -m pgai_agent_kanban.lib.provider_home",
         description=(
             "Print the directory a provider CLI reads KIND from: claude "
-            "$CLAUDE_CONFIG_DIR/KIND (default $HOME/.claude/KIND), any other "
-            "provider $HOME/.PROVIDER/KIND. No trailing newline. Exit 0, or 2 "
-            "on a usage error."
+            "$CLAUDE_CONFIG_DIR/KIND (default $HOME/.claude/KIND), codex "
+            "$CODEX_HOME/KIND (default $HOME/.codex/KIND), any other provider "
+            "$HOME/.PROVIDER/KIND. No trailing newline. Exit 0, or 2 on a "
+            "usage error."
         ),
         epilog="Example: python3 -m pgai_agent_kanban.lib.provider_home codex skills",
     )

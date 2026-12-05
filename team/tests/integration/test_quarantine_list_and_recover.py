@@ -23,6 +23,9 @@ real operator scripts against the same root:
   - a ``--rename`` that is not a plain base name (contains ``/``, or is ``.``
     or ``..``) is refused dual-channel before anything moves, and a plain
     base name still restores under the new name.
+  - a second file of a name already quarantined is quarantined beside it
+    under a numeric suffix, never over it, each with its own sidecar, and the
+    recovery hint names a file the ledger gate accepts, not the rejected name.
 
 Every root is a ``two_project_root`` under ``tmp_path``; every subprocess
 gets the full sandbox environment (both roots and the temp dir pointed into
@@ -130,6 +133,43 @@ def test_file_quarantined_to_project_rejected_dir_is_listed_and_recovered(two_pr
 
     relisted = _run([str(_LIST_REJECTED), "--project", _PROJECT], root)
     assert (relisted.returncode, relisted.stdout) == (0, "(no quarantined files found across all projects)\n")
+
+
+@pytest.mark.parametrize(
+    ("intake", "filename", "suggested"),
+    [
+        ("bugs", "BUG-37-under-padded.md", "BUG-0041-under-padded.md"),
+        ("priority", "PRIORITY-20260803-001-Date_First.md", "PRIORITY-0041-date-first.md"),
+    ],
+)
+def test_a_second_file_of_a_quarantined_name_is_kept_beside_the_first(
+    two_project_root, intake: str, filename: str, suggested: str
+) -> None:
+    from pgai_agent_kanban.lib.ledger_filename_contract import ledger_filename_re
+
+    root = two_project_root
+    project = _project_dir(root)
+    prefix = filename.split("-")[0]
+    (project / intake / f"{prefix}-0040-live.md").write_text("live\n", encoding="utf-8")
+    stem = filename[: -len(".md")]
+
+    for content in ("first\n", "second\n", "third\n"):
+        (project / intake / filename).write_text(content, encoding="utf-8")
+        quarantined = _quarantine(root, project / intake, filename, _PROJECT)
+        assert quarantined.returncode == 0, _diagnostic(quarantined)
+        assert not (project / intake / filename).exists(), _diagnostic(quarantined)
+
+    rejected = project / "rejected"
+    assert (rejected / filename).read_text(encoding="utf-8") == "first\n"
+    assert (rejected / f"{stem}-2.md").read_text(encoding="utf-8") == "second\n"
+    assert (rejected / f"{stem}-3.md").read_text(encoding="utf-8") == "third\n"
+    for name in (filename, f"{stem}-2.md", f"{stem}-3.md"):
+        assert f"original_dir={project / intake}" in (rejected / f"{name}.reason").read_text(encoding="utf-8")
+    assert f"Quarantine path: {rejected / f'{stem}-3.md'}" in quarantined.stderr, _diagnostic(quarantined)
+
+    assert f"'{suggested}', then move back to {intake}/" in quarantined.stderr, _diagnostic(quarantined)
+    assert ledger_filename_re(prefix, ignore_case=False).match(suggested)
+    assert f"'{filename}'" not in quarantined.stderr, _diagnostic(quarantined)
 
 
 def test_file_quarantined_to_legacy_intake_rejected_dir_is_listed_and_recovered(two_project_root) -> None:

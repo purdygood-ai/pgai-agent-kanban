@@ -167,6 +167,24 @@ def test_load_workflow_capabilities_uses_explicit_kanban_root(
     assert caps.get("finalize") == "report"
 
 
+def test_load_workflow_capabilities_without_a_root_never_reads_home(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """With no kanban_root and PGAI_AGENT_KANBAN_ROOT_PATH unset, the reader
+    narrates one line and returns {} rather than reading a decoy manifest
+    planted under a scratch HOME."""
+    home = tmp_path / "home"
+    wf_dir = home / "pgai_agent_kanban" / "workflows" / "release"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "workflow.cfg").write_text("[capabilities]\ngit_mode = decoy\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+
+    assert pm.load_workflow_capabilities("release") == {}
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH not set" in capsys.readouterr().err
+
+
 def test_load_workflow_capabilities_missing_section_returns_empty_dict(
     tmp_path: pathlib.Path,
 ) -> None:

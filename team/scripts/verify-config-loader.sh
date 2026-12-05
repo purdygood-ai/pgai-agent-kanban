@@ -578,9 +578,9 @@ if grep -q "max_runtime_seconds.*'300s'" <<< "$(grep '^message:' <<< "$_AC8_RESU
 else
     fail "AC8: message does not name both key and value (got: $(echo "$_AC8_RESULT" | grep '^message:' | head -1))"
 fi
-if grep -q "max_runtime_seconds = 300" <<< "$(grep '^remedy:' <<< "$_AC8_RESULT")" \
+if grep -q "max_runtime_seconds = 14400/" <<< "$(grep '^remedy:' <<< "$_AC8_RESULT")" \
     && grep -qF "$_AC8_CFG" <<< "$(grep '^remedy:' <<< "$_AC8_RESULT")"; then
-    pass "AC8: remedy is a runnable edit naming the config path and the digits the value started with"
+    pass "AC8: remedy is a runnable edit naming the config path and the key's default, not the digits the value started with"
 else
     fail "AC8: remedy is not a runnable edit of the config (got: $(echo "$_AC8_RESULT" | grep '^remedy:' | head -1))"
 fi

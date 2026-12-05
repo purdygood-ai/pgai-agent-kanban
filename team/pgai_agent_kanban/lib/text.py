@@ -44,7 +44,13 @@ _BREAK_RUN_RE = re.compile(r"\s*[\r\n]+\s*")
 
 def one_line(value: object) -> str:
     """*value* as one line: every run of whitespace becomes one space and
-    the ends are stripped. Any value is read through ``str()``."""
+    the ends are stripped, whatever the value holds. Whitespace is every
+    character ``str.split()`` splits on, non-ASCII spaces such as U+00A0
+    included. Any value is read through ``str()``.
+
+    The bash flattener ``overwatch_flatten_field``
+    (``scripts/lib/overwatch_protocol.sh``) applies this rule and returns
+    the same bytes for the same UTF-8 text, under any locale."""
     return " ".join(str(value).split())
 
 

@@ -8,9 +8,10 @@ fires next.
 
 WHY THIS EXISTS
 ---------------
-The band must distill each agent's own cron log into exactly one of four
-short verdicts -- a completed-task count, an idle/no-BACKLOG exit, a HALT
-skip, or a lock-contention deferral -- never the raw log line itself, and
+The band must distill each agent's own cron log into one short verdict --
+a completed-task count, an idle/no-BACKLOG exit, a HALT skip, a
+lock-contention deferral, or the label of another stop reason -- never
+the raw log line itself, and
 must never drop a roster agent just because it has no log yet. The
 roster (agent identity and NEXT text) has to come from the same schedule
 source the roster band renderer (next-cron-firings.sh) uses, so the two
@@ -32,6 +33,24 @@ COVERAGE
     reproducing the full seven-agent live-install shape.
   - The raw log line a verdict was distilled from never leaks into the
     rendered row.
+  - A "done: completed=0" line reads idle only for the no-more-BACKLOG
+    reason and the firing line's nothing-changed reason: a known stop
+    reason (provider paused, held lock, provider refusal, blocked tasks,
+    stop file, HALT) renders its short label and an unknown reason renders
+    its own text trimmed to the column.
+  - The firing line wake-batch.sh writes when it starts no batch (built by
+    the real producer in lib/wake_batch_precheck.sh) reads "idle
+    (unchanged)" for its nothing-changed reason and "HALT skip" for its
+    "HALT present at" reason, never "no result yet", and LAST FIRED is the
+    firing line's own time.
+  - A batch that entered no project ("done: iterated 0 project(s)") reads
+    its own reason -- "stop file", "project disabled" or "no project run"
+    -- never the previous batch's result; a "stop file present at" line
+    after a batch that ran reads "stop file".
+  - On a pseudocron host (a pseudocron.cfg and an empty crontab) the band
+    lists the scheduled lanes with their last results and the next-wake
+    pane lists their firings; with neither, both print the manual-mode
+    line.
   - NEXT-column parity: under an identical fixture crontab and a frozen
     clock, this band's NEXT text for a given agent is byte-identical to
     next-cron-firings.sh's own countdown/label for that same agent --
@@ -40,9 +59,17 @@ COVERAGE
   - The roster is read from the schedule source, not a hardcoded tuple:
     an agent name that is not one of the five schedule-window columns
     still renders its own row.
+  - One pass over five 8000-line logs costs under a second of CPU (own
+    plus children) and prints exactly what the band printed when its scan
+    was a bash loop, with and without a result line in the window.
   - Repeated renders under a PID 1 that never reaps leave no zombie and
     no extra process behind: every process the renderer starts is
     collected before it exits.
+  - A cleanup run's closing "cleanup: result:" / "cleanup_logs: result:"
+    line reads as its text, trimmed to the column; a run with no such line
+    yet reads "no result yet". The CLEANUP row reads cron-cleanup.log and
+    cron-cleanup-logs.log and shows the one that fired last; a pipeline
+    role's row is read from its own log alone.
 """
 
 from __future__ import annotations
@@ -50,6 +77,8 @@ from __future__ import annotations
 import contextlib
 import os
 import pathlib
+import re
+import resource
 import select
 import shutil
 import signal
@@ -297,6 +326,269 @@ def test_contended_verdict_shows_contended_label(tmp_path: pathlib.Path) -> None
     assert "pid=123" not in row, row
 
 
+@pytest.mark.parametrize(
+    ("reason", "label"),
+    [
+        ("provider claude paused at its usage limit until 2026-11-14T17:00:00Z -- not dispatching", "provider paused"),
+        (
+            "repo lock held by another chain after the idle re-checks; "
+            "the dispatchable coder task waits for the next firing",
+            "contended",
+        ),
+        (
+            "provider CLI refused the dispatch before any work began (infrastructure condition; "
+            "see the refusal narrated above) -- not dispatching further tasks this wake",
+            "provider refused",
+        ),
+        ("blocked tasks need human attention (not dispatching)", "blocked (human)"),
+        ("stop file present at /fixture/STOP (left in place; remove it to resume dispatch)", "stop file"),
+        ("HALT flag detected at /fixture/HALT", "HALT skip"),
+        ("stop file present at /srv/kanban/HALT-switch/stop (left in place; remove it to resume dispatch)", "stop file"),
+        ("HALT_OVERWATCH flag detected at /fixture/HALT_OVERWATCH", "HALT skip"),
+        ("per-project HALT flag detected at /fixture/projects/demo/HALT", "HALT skip"),
+        ("a reason the band does not know", "a reason the ba..."),
+        ("a reason naming HALT in passing", "a reason naming..."),
+    ],
+)
+def test_zero_completed_reason_other_than_no_backlog_never_reads_idle(
+    tmp_path: pathlib.Path, reason: str, label: str
+) -> None:
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _install_crontab("* * * * * $KANBAN_ROOT/scripts/wake-batch.sh --agent=coder --sleep=0\n")
+    _write_log(
+        logs_dir / "cron-coder.log",
+        [
+            f"[{today_local_iso(2, 1, 11)}] wake(coder): project demo: "
+            f'done: completed=0 project_elapsed=7s batch_elapsed=8s reason="{reason}"',
+        ],
+    )
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+
+    row = next(ln for ln in result.stdout.splitlines() if ln.startswith("CODER"))
+    assert "idle" not in row, row
+    assert f" {label} " in row, row
+
+
+# ---------------------------------------------------------------------------
+# The firing line of a wake-batch.sh firing that started no batch
+# ---------------------------------------------------------------------------
+
+_PRECHECK_LIB = _TEAM_DIR / "scripts" / "lib" / "wake_batch_precheck.sh"
+
+
+def _firing_done_line(agent: str, reason: str) -> str:
+    """The firing line wake-batch.sh writes when it starts no batch, built by
+    the real producer (wake_batch_precheck_done_line) so the fixture is the
+    shape the wake writes, not a copy of it."""
+    script = 'source "$1" && wake_batch_precheck_done_line "$2" "$3"'
+    result = subprocess.run(
+        ["bash", "-c", script, "_", str(_PRECHECK_LIB), agent, reason],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.rstrip("\n")
+
+
+@pytest.mark.parametrize(
+    ("reason", "label"),
+    [
+        (
+            "nothing changed since the last idle pass: project demo "
+            "(idle stamp /fixture/locks/wake-idle-coder-demo.stamp)",
+            "idle (unchanged)",
+        ),
+        (
+            "nothing changed since the last idle pass: project demo "
+            "(idle stamp /fixture/locks/wake-idle-coder-demo.stamp); "
+            "project other skipped: HALT present at /fixture/projects/other/HALT",
+            "idle (unchanged)",
+        ),
+        ("HALT present at /fixture/HALT", "HALT skip"),
+        ("HALT present at /fixture/projects/demo/HALT, /fixture/projects/other/HALT", "HALT skip"),
+    ],
+)
+def test_firing_line_of_a_firing_that_started_no_batch_shows_its_label(
+    tmp_path: pathlib.Path, reason: str, label: str
+) -> None:
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _install_crontab("* * * * * $KANBAN_ROOT/scripts/wake-batch.sh --agent=coder --sleep=0\n")
+    firing_line = _firing_done_line("coder", reason)
+    # An earlier minute's batch ran and wrote its own done: line; the minute
+    # after it started no batch and wrote only the firing line.
+    _write_log(
+        logs_dir / "cron-coder.log",
+        [
+            "[2000-01-01T02:01:11+00:00] wake(coder): project demo: "
+            "done: completed=2 project_elapsed=7s batch_elapsed=8s "
+            'reason="reached MAX_TASKS_PER_WAKE (2)"',
+            firing_line,
+        ],
+    )
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+
+    row = next(ln for ln in result.stdout.splitlines() if ln.startswith("CODER"))
+    assert f" {label} " in row, row
+    assert "no result yet" not in row, row
+    assert "reason=" not in row and "/fixture/" not in row, row
+    fired = re.match(r"^\[(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)", firing_line)
+    assert fired, firing_line
+    assert f" {fired.group(1)} {fired.group(2)} " in row, (row, firing_line)
+
+
+# ---------------------------------------------------------------------------
+# A batch that entered no project reads its own reason
+# ---------------------------------------------------------------------------
+
+_IDLE_RESULT_LINE = (
+    "wake(coder): project demo: done: completed=0 project_elapsed=7s batch_elapsed=8s "
+    'reason="no more BACKLOG tasks in coder queue"'
+)
+_COMPLETED_RESULT_LINE = (
+    "wake(coder): project demo: done: completed=2 project_elapsed=7s batch_elapsed=8s "
+    'reason="reached MAX_TASKS_PER_WAKE (2)"'
+)
+
+
+@pytest.mark.parametrize(
+    ("earlier", "batch", "label"),
+    [
+        (
+            _IDLE_RESULT_LINE,
+            [
+                "wake(coder): stop file present at /fixture/STOP -- stopping the batch before project demo "
+                "(every agent's batch stops at its next task boundary while the file exists; "
+                "remove it to resume dispatch)"
+            ],
+            "stop file",
+        ),
+        (
+            _COMPLETED_RESULT_LINE,
+            ["wake(coder): project demo: disabled in projects.cfg (enabled=false) — skipped"],
+            "project disabled",
+        ),
+        (
+            _IDLE_RESULT_LINE,
+            [
+                "wake(coder): project demo: disabled in projects.cfg (enabled=false) — skipped",
+                "wake(coder): stop file present at /fixture/STOP -- stopping the batch before project other "
+                "(every agent's batch stops at its next task boundary while the file exists; "
+                "remove it to resume dispatch)",
+            ],
+            "stop file",
+        ),
+        (
+            _COMPLETED_RESULT_LINE,
+            [
+                "wake(coder): batch scope: project gone is not registered in /fixture/projects.cfg "
+                "-- iterating no project"
+            ],
+            "no project run",
+        ),
+    ],
+)
+def test_batch_that_entered_no_project_is_labelled_with_its_own_reason(
+    tmp_path: pathlib.Path, earlier: str, batch: list[str], label: str
+) -> None:
+    kanban_root = tmp_path / "kanroot"
+    _install_crontab("* * * * * $KANBAN_ROOT/scripts/wake-batch.sh --agent=coder --sleep=0\n")
+    _write_log(
+        kanban_root / "logs" / "cron-coder.log",
+        [
+            f"[{today_local_iso(2, 0, 11)}] {earlier}",
+            f"[{today_local_iso(2, 0, 12)}] wake(coder): done: iterated 1 project(s), total elapsed=9s",
+            f"[{today_local_iso(2, 1, 0)}] wake(coder): starting multi-project iteration (agent=coder)",
+            *(f"[{today_local_iso(2, 1, 0)}] {line}" for line in batch),
+            f"[{today_local_iso(2, 1, 1)}] wake(coder): done: iterated 0 project(s), total elapsed=1s",
+        ],
+    )
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+
+    row = next(ln for ln in result.stdout.splitlines() if ln.startswith("CODER"))
+    assert f" {label} " in row, row
+    assert "idle" not in row and "completed 2" not in row, row
+    assert "iterated" not in row and "projects.cfg" not in row, row
+
+
+def test_stop_file_line_after_a_batch_that_ran_reads_stop_file(tmp_path: pathlib.Path) -> None:
+    kanban_root = tmp_path / "kanroot"
+    _install_crontab("* * * * * $KANBAN_ROOT/scripts/wake-batch.sh --agent=coder --sleep=0\n")
+    _write_log(
+        kanban_root / "logs" / "cron-coder.log",
+        [
+            f"[{today_local_iso(2, 0, 11)}] {_IDLE_RESULT_LINE}",
+            f"[{today_local_iso(2, 0, 12)}] wake(coder): retry pass: stop file present at /fixture/STOP "
+            "-- performing no retry for 1 contended project(s): other",
+            f"[{today_local_iso(2, 0, 13)}] wake(coder): done: iterated 1 project(s), total elapsed=9s",
+        ],
+    )
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+
+    row = next(ln for ln in result.stdout.splitlines() if ln.startswith("CODER"))
+    assert " stop file " in row, row
+
+
+# ---------------------------------------------------------------------------
+# A pseudocron host: the schedule is pseudocron.cfg
+# ---------------------------------------------------------------------------
+
+_PSEUDOCRON_CFG = """\
+# Tier: small
+0  scripts/wake-batch.sh --agent=pm     --sleep=0 >> logs/cron-pm.log 2>&1
+30 scripts/wake-batch.sh --agent=pm     --sleep=0 >> logs/cron-pm.log 2>&1
+1  scripts/wake-batch.sh --agent=coder  --sleep=0 >> logs/cron-coder.log 2>&1
+31 scripts/wake-batch.sh --agent=coder  --sleep=0 >> logs/cron-coder.log 2>&1
+"""
+
+
+def test_pseudocron_host_with_an_empty_crontab_lists_its_lanes_and_next_firings(tmp_path: pathlib.Path) -> None:
+    kanban_root = tmp_path / "kanroot"
+    kanban_root.mkdir()
+    (kanban_root / "pseudocron.cfg").write_text(_PSEUDOCRON_CFG, encoding="utf-8")
+    _install_crontab("")
+    _write_log(
+        kanban_root / "logs" / "cron-pm.log",
+        [
+            f"[{today_local_iso(2, 1, 11)}] wake(pm): project demo: "
+            'done: completed=0 project_elapsed=7s batch_elapsed=8s reason="no more BACKLOG tasks in pm queue"',
+        ],
+    )
+
+    band = _run(kanban_root)
+    firings = _run_next_cron_firings(kanban_root)
+
+    assert band.returncode == 0, band.stderr
+    assert "manual mode" not in band.stdout, band.stdout
+    rows = {ln.split()[0]: ln for ln in band.stdout.splitlines()[1:] if ln.strip()}
+    assert set(rows) == {"PM", "CODER"}, band.stdout
+    assert "idle (no BACKLOG)" in rows["PM"], rows["PM"]
+    assert "no log yet" in rows["CODER"], rows["CODER"]
+    assert firings.returncode == 0, firings.stderr
+    assert "manual mode" not in firings.stdout, firings.stdout
+    assert re.search(r"\bPM :(00|30) \(in \d+:\d\d\)", firings.stdout), firings.stdout
+    assert re.search(r"\bCODER :(01|31) \(in \d+:\d\d\)", firings.stdout), firings.stdout
+
+
+def test_without_crontab_or_pseudocron_cfg_both_panes_print_manual_mode(tmp_path: pathlib.Path) -> None:
+    kanban_root = tmp_path / "kanroot"
+    (kanban_root / "logs").mkdir(parents=True)
+    _install_crontab("")
+
+    assert "no roster agents found" in _run(kanban_root).stdout
+    assert "no cron entries found" in _run_next_cron_firings(kanban_root).stdout
+
+
 # ---------------------------------------------------------------------------
 # Missing-log placeholder row
 # ---------------------------------------------------------------------------
@@ -409,6 +701,110 @@ def test_agent_after_non_distillable_agent_still_renders(
         f"proving the render loop was not truncated: {result.stdout!r}"
     )
     assert "completed 2" in overwatch_row, overwatch_row
+
+
+_CLEANUP_CRONTAB = (
+    "0 4 * * 0 $KANBAN_ROOT/scripts/cleanup/cleanup.sh >> $KANBAN_ROOT/logs/cron-cleanup.log 2>&1\n"
+    "30 4 * * * $KANBAN_ROOT/scripts/cleanup/cleanup_logs.sh >> $KANBAN_ROOT/logs/cron-cleanup-logs.log 2>&1\n"
+)
+
+
+def _cleanup_row(kanban_root: pathlib.Path) -> str:
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+    row = next((line for line in result.stdout.splitlines() if line.startswith("CLEANUP")), None)
+    assert row is not None, f"CLEANUP row missing: {result.stdout!r}"
+    return row
+
+
+@pytest.mark.parametrize(
+    "last_line, shown",
+    [
+        ("cleanup: result: nothing to do", "nothing to do"),
+        ("cleanup: result: cleaned 12", "cleaned 12"),
+        ("cleanup: result: 1 of 2 failed", "1 of 2 failed"),
+        ("cleanup: result: would clean 123456789", "would clean 123..."),
+    ],
+    ids=["nothing-to-do", "cleaned", "failed", "trimmed"],
+)
+def test_cleanup_row_shows_the_completed_runs_result_line(tmp_path: pathlib.Path, last_line: str, shown: str) -> None:
+    kanban_root = tmp_path / "kanroot"
+    _install_crontab(_CLEANUP_CRONTAB)
+    _write_log(
+        kanban_root / "logs" / "cron-cleanup.log",
+        [
+            f"[{today_local_iso(4, 0, 1)}] cleanup: starting cleanup run (dry_run=false)",
+            f"[{today_local_iso(4, 0, 9)}] cleanup: cleanup complete",
+            f"[{today_local_iso(4, 0, 9)}] cleanup: per-project runs complete: 2 ok, 0 failed",
+            f"[{today_local_iso(4, 0, 9)}] {last_line}",
+        ],
+    )
+
+    row = _cleanup_row(kanban_root)
+
+    assert f" {shown} " in f"{row} ", row
+    assert "no result yet" not in row and "result:" not in row, row
+    assert today_local_iso(4, 0, 9)[:10] in row, row
+
+
+def test_cleanup_row_reads_no_result_yet_while_its_first_run_is_in_progress(tmp_path: pathlib.Path) -> None:
+    kanban_root = tmp_path / "kanroot"
+    _install_crontab(_CLEANUP_CRONTAB)
+    _write_log(
+        kanban_root / "logs" / "cron-cleanup.log",
+        [f"[{today_local_iso(4, 0, 1)}] cleanup: starting cleanup run (dry_run=false)"],
+    )
+
+    assert "no result yet" in _cleanup_row(kanban_root)
+
+
+@pytest.mark.parametrize(
+    "cleanup_at, cleanup_logs_at, shown",
+    [
+        ((4, 0, 9), (4, 30, 5), "cleaned 3"),
+        ((4, 40, 9), (4, 30, 5), "nothing to do"),
+        (None, (4, 30, 5), "cleaned 3"),
+    ],
+    ids=["cleanup-logs-fired-last", "cleanup-fired-last", "only-cleanup-logs-has-run"],
+)
+def test_cleanup_row_shows_whichever_cleanup_job_fired_last(
+    tmp_path: pathlib.Path, cleanup_at: tuple[int, int, int] | None, cleanup_logs_at: tuple[int, int, int], shown: str
+) -> None:
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _install_crontab(_CLEANUP_CRONTAB)
+    if cleanup_at is not None:
+        _write_log(logs_dir / "cron-cleanup.log", [f"[{today_local_iso(*cleanup_at)}] cleanup: result: nothing to do"])
+    _write_log(
+        logs_dir / "cron-cleanup-logs.log",
+        [
+            "cleanup_logs: pruned 1 small log files (<1024 bytes, 2+ whole days old) from /x",
+            "cleanup_logs: temp purge complete",
+            f"[{today_local_iso(*cleanup_logs_at)}] cleanup_logs: result: cleaned 3",
+        ],
+    )
+
+    row = _cleanup_row(kanban_root)
+
+    assert f" {shown} " in row, row
+    newest = cleanup_logs_at if cleanup_at is None or cleanup_logs_at > cleanup_at else cleanup_at
+    assert today_local_iso(*newest)[11:19] in row, row
+
+
+def test_a_pipeline_row_ignores_a_cleanup_result_line_in_another_log(tmp_path: pathlib.Path) -> None:
+    kanban_root = tmp_path / "kanroot"
+    logs_dir = kanban_root / "logs"
+    _install_crontab("* * * * * $KANBAN_ROOT/scripts/wake-batch.sh --agent=pm --sleep=0\n" + _CLEANUP_CRONTAB)
+    _write_log(
+        logs_dir / "cron-pm.log",
+        [f'[{today_local_iso(2, 1, 11)}] wake(pm): project demo: done: completed=0 reason="no more BACKLOG tasks in pm queue"'],
+    )
+    _write_log(logs_dir / "cron-cleanup-logs.log", [f"[{today_local_iso(4, 30, 5)}] cleanup_logs: result: cleaned 3"])
+
+    result = _run(kanban_root)
+    assert result.returncode == 0, result.stderr
+    pm_row = next(line for line in result.stdout.splitlines() if line.startswith("PM "))
+    assert "idle (no BACKLOG)" in pm_row and "cleaned" not in pm_row, pm_row
 
 
 def test_five_agent_fixture_plus_cleanup_and_overwatch_renders_full_roster(
@@ -571,6 +967,90 @@ def test_empty_crontab_prints_manual_mode_notice_not_a_crash(
 
 
 # ---------------------------------------------------------------------------
+# Pass cost: the backward scan does no per-line work in bash
+#
+# Five cron logs of 8000 lines each, none of them a result line, make the
+# scan read every line of every 5000-line window. One pass must still cost
+# well under the pane's five-second refresh, and print exactly what the
+# band printed for the same logs when the scan was a bash loop.
+# ---------------------------------------------------------------------------
+
+_PASS_COST_AGENTS = ("pm", "coder", "writer", "tester", "cm")
+_PASS_COST_LOG_LINES = 8000
+
+# The CPU one pass may use, the renderer's own plus every child's.
+_PASS_CPU_BUDGET_SECONDS = 1.0
+
+# Monday 2026-11-30 12:00:00 UTC: in every timezone the weekly entries'
+# next firing is days away, so NEXT reads the same day+time hint anywhere.
+_PASS_COST_EPOCH = 1796040000
+
+_PASS_COST_HEADER = "AGENT      LAST FIRED          LAST RESULT        NEXT\n"
+
+
+def _write_pass_cost_logs(logs_dir: pathlib.Path, last_line: str | None) -> None:
+    """Five 8000-line cron logs of stagger lines, timestamped from
+    2026-12-04T05:00:00 one second apart, each ending in *last_line*
+    (formatted with the agent's name) when one is given."""
+    for agent in _PASS_COST_AGENTS:
+        lines = [
+            f"[2026-12-04T05:{(i // 60) % 60:02d}:{i % 60:02d}+00:00] wake({agent}): "
+            f"checking project pgai-agent-kanban queue entry {i}"
+            for i in range(_PASS_COST_LOG_LINES)
+        ]
+        if last_line is not None:
+            lines.append(last_line.format(agent=agent))
+        _write_log(logs_dir / f"cron-{agent}.log", lines)
+
+
+@pytest.mark.parametrize(
+    "last_line, expected_rows",
+    [
+        (
+            None,
+            "".join(
+                f"{agent.upper():<10} 2026-12-04 05:13:19 no result yet      Thu 3am\n" for agent in _PASS_COST_AGENTS
+            ),
+        ),
+        (
+            '[2026-12-04T06:59:00+00:00] wake({agent}): done: completed=0 reason="no more BACKLOG tasks in {agent} queue"',
+            "".join(
+                f"{agent.upper():<10} 2026-12-04 06:59:00 idle (no BACKLOG)  Thu 3am\n" for agent in _PASS_COST_AGENTS
+            ),
+        ),
+    ],
+    ids=["no-result-line", "done-line-appended"],
+)
+def test_one_pass_over_five_large_logs_costs_under_a_second_of_cpu_and_renders_unchanged(
+    tmp_path: pathlib.Path, monkeypatch, last_line: str | None, expected_rows: str
+) -> None:
+    """One pass over five 8000-line logs uses less than a second of CPU --
+    the renderer's own and every child's, read from getrusage, not the wall
+    clock -- whether or not their last 5000 lines hold a result line, and
+    prints byte for byte what the band printed for the same logs when its
+    scan was a bash loop."""
+    kanban_root = tmp_path / "kanroot"
+    _install_crontab(
+        "".join(f"0 3 * * 4 $KANBAN_ROOT/scripts/wake-batch.sh --agent={agent}\n" for agent in _PASS_COST_AGENTS)
+    )
+    _write_pass_cost_logs(kanban_root / "logs", last_line)
+    _install_date_stub(tmp_path, monkeypatch, _PASS_COST_EPOCH)
+
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    result = _run(kanban_root)
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu_seconds = (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == _PASS_COST_HEADER + expected_rows, result.stdout
+    print(f"status-band pass over five large logs: {cpu_seconds:.2f}s of CPU (budget {_PASS_CPU_BUDGET_SECONDS:g}s)")
+    assert cpu_seconds < _PASS_CPU_BUDGET_SECONDS, (
+        f"one pass used {cpu_seconds:.2f}s of CPU (own plus children); the budget is "
+        f"{_PASS_CPU_BUDGET_SECONDS:g}s"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Process hygiene: nothing the renderer starts outlives it
 #
 # A pane re-runs the renderer every refresh. A child it starts and does not
@@ -647,8 +1127,8 @@ def test_repeated_renders_leave_no_zombie_under_a_non_reaping_pid_1(tmp_path: pa
     renders of a populated band leave no Z-state process behind, and the
     namespace's process count is the same after every render: the log
     reader each agent row starts is waited for before the renderer exits.
-    The logs are larger than a pipe buffer, so the reader is still writing
-    when the distill loop stops early.
+    The logs are larger than a pipe buffer, so the reader still has lines to
+    write once the scan has found both of a row's values.
     """
     unshare = require_binary("unshare", _UNSHARE_SKIP_LABEL).path
     require_binary("sleep", _UNSHARE_SKIP_LABEL)

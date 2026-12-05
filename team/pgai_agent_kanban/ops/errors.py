@@ -20,6 +20,10 @@ to distinguish individual subtypes.
         └── SameDefectRefused (also a Refused) — deposit_intake refused a
                       bug draft reporting the same defect as a live bug
 
+OpsError and IoError are defined in pgai_agent_kanban.lib.ops_errors and
+re-exported here, so a module outside the ops package can raise them
+without importing it.
+
 cli_exit_code(exc) maps any of them to the exit code the ops CLI uses, so
 every surface that reports an ops failure as an exit code agrees with it.
 """
@@ -28,13 +32,10 @@ from __future__ import annotations
 
 from pgai_agent_kanban.lib.error_contract import format_error_contract
 
-
-class OpsError(Exception):
-    """Base class for all pgai_agent_kanban.ops errors.
-
-    Raise a subclass rather than this class directly so callers can
-    distinguish the failure mode.
-    """
+# OpsError and IoError are defined in lib/ops_errors, which a light reader
+# (lib/queue_scan) imports without loading this package; they are the same
+# classes here, so every subclass below and every ``except`` of them agree.
+from pgai_agent_kanban.lib.ops_errors import NO_CLOBBER_MARKER, IoError, OpsError  # noqa: F401
 
 
 class NotFound(OpsError):
@@ -77,16 +78,6 @@ class Refused(OpsError):
     Examples: the kanban HALT file is present, a project is halted, a
     read is attempted on a resource that requires a precondition the
     caller has not satisfied.
-    """
-
-
-class IoError(OpsError):
-    """Raised when an underlying I/O operation fails.
-
-    Wraps OSError and related exceptions that arise while reading kanban
-    files so callers can catch ops I/O failures separately from general
-    Python I/O errors.  The original exception is available as
-    ``__cause__`` (use ``raise IoError(...) from original_exc``).
     """
 
 
@@ -153,14 +144,15 @@ class ContractError(OpsError):
 
 class SameDefectRefused(ContractError, Refused):
     """deposit_intake refused a bug draft that reports the same defect as a
-    live bug (status open, running or needs-operator); nothing was written.
+    live bug (status open, running or needs-operator), or that is a copy of
+    a closed bug's file; nothing was written.
 
     The one Refused with an exit code of its own (``SAME_DEFECT_EXIT_CODE``),
     so intake.sh and the operator API tell a same-defect refusal apart from a
     routing or name refusal.
 
     Attributes (beyond ContractError's):
-        existing_id: The live bug's ID, ``BUG-NNNN``.
+        existing_id: The matched bug's ID, ``BUG-NNNN``.
     """
 
     def __init__(self, error: str, message: str, remedy: str, existing_id: str) -> None:
@@ -170,11 +162,6 @@ class SameDefectRefused(ContractError, Refused):
 
 # Exit code for SameDefectRefused: intake.sh exits with it.
 SAME_DEFECT_EXIT_CODE = 5
-
-
-# Text an OpsError carries when deposit_intake refuses to overwrite an
-# existing target; the one OpsError message that selects its own exit code.
-NO_CLOBBER_MARKER = "already exists (no clobber)"
 
 
 def cli_exit_code(exc: OpsError) -> int:

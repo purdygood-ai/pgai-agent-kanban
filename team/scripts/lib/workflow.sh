@@ -18,8 +18,12 @@
 #   - manifest missing required fields
 #   - plugin workflow.sh missing or not sourced cleanly
 #
-# NEVER silently defaults to release behavior. Every unknown or broken
-# workflow_type is a hard failure that the caller must surface as BLOCKED.
+# wf_load_plugin itself never defaults to release behavior: every unknown or
+# broken workflow_type fails it. What a failure means is the caller's choice,
+# and today's callers fall back to release behavior rather than block:
+# discovery_step_requirements.sh logs a WARNING and uses semver eligibility,
+# pm-agent.sh uses semver, and pm_materialize.py emits the CM bookends when
+# it finds no manifest.
 #
 # Workflows root resolution order
 # --------------------------------
@@ -87,15 +91,21 @@
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_WORKFLOW_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _WORKFLOW_LIB_DIR=""
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet.
+_WORKFLOW_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WORKFLOW_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WORKFLOW_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WORKFLOW_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WORKFLOW_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _WORKFLOW_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # Bootstrap: ensure read_ini is available.
 # ---------------------------------------------------------------------------
 if ! command -v read_ini >/dev/null 2>&1; then
     # shellcheck source=ini_parser.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/ini_parser.sh"
+    source "${_WORKFLOW_LIB_DIR}/ini_parser.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -256,6 +266,10 @@ _wf_parse_manifest() {
         return 1
     fi
 
+    # The seven reads below answer from one load scope on the manifest: one
+    # awk for the file instead of one per key.
+    ini_scope_open "$manifest_path"
+
     # Read [workflow] section.
     WF_MANIFEST_NAME="$(read_ini "$manifest_path" workflow name "")"
     WF_MANIFEST_DESCRIPTION="$(read_ini "$manifest_path" workflow description "")"
@@ -266,6 +280,7 @@ _wf_parse_manifest() {
     WF_MANIFEST_GIT_MODE="$(read_ini "$manifest_path" capabilities git_mode "")"
     WF_MANIFEST_FINALIZE="$(read_ini "$manifest_path" capabilities finalize "")"
     WF_MANIFEST_AGENTS="$(read_ini "$manifest_path" capabilities agents "")"
+    ini_scope_close "$manifest_path"
 
     # Validate: status must be present and not empty.
     if [[ -z "$WF_MANIFEST_STATUS" ]]; then

@@ -285,10 +285,11 @@ def test_runner_fault_names_the_runner_and_never_runs_the_hook(tmp_path: pathlib
 
 
 # Only the bounded runner fails to start; the inbox writer, which shares
-# pp_run_ops' PYTHONPATH, still works.
+# pp_run_ops' PYTHONPATH, still works. The module is matched wherever it sits
+# among python3's arguments, so interpreter flags ahead of -m do not hide it.
 _BOUNDED_RUN_START_FAULT = (
-    'python3() { if [[ "${2:-}" == pgai_agent_kanban.lib.bounded_run ]]; then '
-    "echo 'bounded_run: simulated start failure' >&2; return 1; fi; command python3 \"$@\"; }"
+    'python3() { local _arg; for _arg in "$@"; do if [[ "$_arg" == pgai_agent_kanban.lib.bounded_run ]]; then '
+    "echo 'bounded_run: simulated start failure' >&2; return 1; fi; done; command python3 \"$@\"; }"
 )
 
 

@@ -1,7 +1,7 @@
 """
 test_human_review_window.py
 ============================
-Behavioral unit tests for dashboard window 14 (human-review):
+Behavioral unit tests for dashboard window 13 (human-review):
   team/pgai_agent_kanban/dashboard/scan_human_approvals.py
 
 Covers all acceptance criteria from the task README:
@@ -19,6 +19,10 @@ Covers all acceptance criteria from the task README:
   5. Tasks whose IDs do NOT start with HUMAN-APPROVE are excluded.
 
   6. BACKLOG state is treated as pending (same as WAITING).
+
+  7. A pending gate that does not count under release.sh's per-cut rule is
+     not listed: one a cancel retired, or one of an earlier cut of the
+     project's open version; the open cut's own pending gate still is.
 
 All filesystem operations use tmp_path (pytest-managed).
 No live kanban root, no subprocesses.
@@ -40,6 +44,8 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 from pgai_agent_kanban.dashboard.scan_human_approvals import (
+    approve_command,
+    reject_command,
     scan_pending_approvals,
     _collect_pending_approvals,
     _format_age,
@@ -251,7 +257,7 @@ def test_single_pending_gate_renders_reject_command(
     tmp_path: pathlib.Path,
     capsys,
 ) -> None:
-    """One pending gate: verbatim reject command appears in the output."""
+    """One pending gate: verbatim reject command, with its reason slot, appears in the output."""
     _build_single_project_fixture(
         tmp_path,
         "proj-alpha",
@@ -259,7 +265,20 @@ def test_single_pending_gate_renders_reject_command(
     )
     scan_pending_approvals(str(tmp_path), use_color=False)
     captured = capsys.readouterr()
-    assert "scripts/wontdo.sh --project proj-alpha --key HUMAN-APPROVE-v1.10.0-099" in captured.out
+    assert "scripts/wontdo.sh --project proj-alpha --key HUMAN-APPROVE-v1.10.0-099 --note '<reason>'" in captured.out
+
+
+
+def test_the_approve_and_reject_commands_name_the_installed_scripts_when_given_a_root() -> None:
+    """The window's form runs from the kanban root; the rooted form runs from any directory."""
+    gate = "HUMAN-APPROVE-v1.10.0-099"
+    assert approve_command("proj-alpha", gate) == f"scripts/close.sh --project proj-alpha --key {gate}"
+    assert approve_command("proj-alpha", gate, kanban_root="/srv/kanban root") == (
+        f"'/srv/kanban root/scripts/close.sh' --project proj-alpha --key {gate}"
+    )
+    assert reject_command("proj-alpha", gate, kanban_root="/srv/kanban") == (
+        f"/srv/kanban/scripts/wontdo.sh --project proj-alpha --key {gate} --note '<reason>'"
+    )
 
 
 def test_backlog_state_treated_as_pending(
@@ -536,3 +555,54 @@ def test_collect_fallback_release_ver_to_task_id_when_readme_absent(
     results = _collect_pending_approvals(tmp_path)
     assert len(results) == 1
     assert results[0]["release_ver"] == "HUMAN-APPROVE-v1.0.0-001"
+
+
+# ---------------------------------------------------------------------------
+# Only a gate that counts for its version's cut is pending
+# ---------------------------------------------------------------------------
+
+
+def _with_cut(tasks_dir: pathlib.Path, task_id: str, open_task: str) -> None:
+    """Name the cut's open task in the gate's README."""
+    readme = tasks_dir / task_id / "README.md"
+    readme.write_text(
+        readme.read_text(encoding="utf-8") + f"\n## RC Open Task\n{open_task}\n", encoding="utf-8"
+    )
+
+
+def _open_rc(tasks_dir: pathlib.Path, version: str, open_task: str) -> None:
+    (tasks_dir.parent / "release-state.md").write_text(
+        f"# Release State\n\n## Active RC\n{version}\n\n## RC Opened At\n2026-11-25T00:00:00+00:00\n\n"
+        f"## RC Opened By Task\n{open_task}\n",
+        encoding="utf-8",
+    )
+
+
+def test_a_pending_gate_a_cancel_retired_is_not_listed(tmp_path: pathlib.Path) -> None:
+    from pgai_agent_kanban.cm.approval_gate import retire_gates
+
+    tasks_dir = _build_single_project_fixture(
+        tmp_path,
+        "proj-alpha",
+        [
+            ("HUMAN-APPROVE-v1.10.0-003", "WAITING", "v1.10.0", "Review v1.10.0."),
+            ("HUMAN-APPROVE-v1.11.0-003", "WAITING", "v1.11.0", "Review v1.11.0."),
+        ],
+    )
+    retire_gates(str(tasks_dir), "v1.10.0", "rc/v1.10.0")
+    assert [r["task_id"] for r in _collect_pending_approvals(tmp_path)] == ["HUMAN-APPROVE-v1.11.0-003"]
+
+
+def test_only_the_open_cuts_pending_gate_is_listed(tmp_path: pathlib.Path) -> None:
+    tasks_dir = _build_single_project_fixture(
+        tmp_path,
+        "proj-alpha",
+        [
+            ("HUMAN-APPROVE-v1.10.0-003", "WAITING", "v1.10.0", "Earlier cut."),
+            ("HUMAN-APPROVE-v1.10.0-004", "BACKLOG", "v1.10.0", "Open cut."),
+        ],
+    )
+    _with_cut(tasks_dir, "HUMAN-APPROVE-v1.10.0-003", "CM-20261120-001-open-rc-1-10-0")
+    _with_cut(tasks_dir, "HUMAN-APPROVE-v1.10.0-004", "CM-20261125-001-open-rc-1-10-0")
+    _open_rc(tasks_dir, "v1.10.0", "CM-20261125-001-open-rc-1-10-0")
+    assert [r["task_id"] for r in _collect_pending_approvals(tmp_path)] == ["HUMAN-APPROVE-v1.10.0-004"]

@@ -180,7 +180,7 @@ def _scan_field_raw(text: str, heading: str):
     return _first_value(body)
 
 
-def read_state_field(filepath: str, heading: str) -> str:
+def read_state_field(filepath: str, heading: str, *, errors: str = "strict") -> str:
     """Read a named field from a markdown state file.
 
     Finds the line "## <heading>" in the file at *filepath*, then returns the
@@ -203,6 +203,9 @@ def read_state_field(filepath: str, heading: str) -> str:
     Args:
         filepath: Path to the markdown file (string or path-like).
         heading:  The heading name to search for (without the leading "## ").
+        errors:   How undecodable UTF-8 bytes are handled (``open()``'s
+                  *errors*); ``"replace"`` reads them as U+FFFD instead of
+                  raising ``UnicodeDecodeError``.
 
     Returns:
         The field value as a stripped string, or ``"none"``.
@@ -210,7 +213,7 @@ def read_state_field(filepath: str, heading: str) -> str:
     p = pathlib.Path(filepath)
     if not p.exists():
         return "none"
-    text = p.read_text(encoding="utf-8")
+    text = p.read_text(encoding="utf-8", errors=errors)
     result = _scan_field_raw(text, heading)
     if result is _ABSENT or result is _EMPTY:
         return "none"

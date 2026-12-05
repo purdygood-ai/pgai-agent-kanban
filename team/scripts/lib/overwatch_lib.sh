@@ -62,8 +62,14 @@
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_OVERWATCH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _OVERWATCH_LIB_DIR=""
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet.
+_OVERWATCH_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_OVERWATCH_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _OVERWATCH_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_OVERWATCH_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _OVERWATCH_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _OVERWATCH_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # overwatch_halt_flag_path
@@ -115,8 +121,9 @@ overwatch_state_dir() {
 # ---------------------------------------------------------------------------
 # overwatch_acquire_firing_lock <project_name>
 # Attempt to acquire an exclusive advisory flock for the current OVERWATCH
-# firing. Uses a kanban-root-scoped lock file so only one OVERWATCH process
-# at a time operates on the same installation, regardless of project.
+# firing. The lock file is per project (under the kanban root's locks/), so
+# only one OVERWATCH process at a time operates on a given project, while
+# firings for different projects do not contend.
 #
 # The lock is held via an open file descriptor stored in OVERWATCH_FIRING_LOCK_FD.
 # Call overwatch_release_firing_lock when done. Acquisition goes through the
@@ -248,6 +255,8 @@ overwatch_run_with_firing_lock() {
     overwatch_acquire_firing_lock "$project_name" || acquire_rc=$?
     if (( acquire_rc == 1 )); then
         local message="${entry} for project ${project_name} skipped: another OVERWATCH firing holds the project's firing lock ${lock_file}; nothing was done, and the next tick tries again."
+        local remedy
+        remedy="cat $(printf '%q' "${lock_file}")"
         if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
             local _owrl_lib_dir
             _owrl_lib_dir="${_OVERWATCH_LIB_DIR}"
@@ -259,9 +268,9 @@ overwatch_run_with_firing_lock() {
         # project at a time; a contended entry point does nothing and exits 0.
         # CENSUS-ANCHOR: overwatch-lib-firing-lock-held-01
         if declare -F pgai_emit_error_contract >/dev/null 2>&1; then
-            pgai_emit_error_contract "overwatch.firing_lock_held" "$message" "cat ${lock_file}" || true
+            pgai_emit_error_contract "overwatch.firing_lock_held" "$message" "$remedy" || true
         else
-            printf 'error:   %s\nmessage: %s\nremedy:  %s\n' "overwatch.firing_lock_held" "$message" "cat ${lock_file}" >&2
+            printf 'error:   %s\nmessage: %s\nremedy:  %s\n' "overwatch.firing_lock_held" "$message" "$remedy" >&2
         fi
         if declare -F overwatch_log_action >/dev/null 2>&1 \
             && [[ -d "${KANBAN_ROOT}/projects/${project_name}/overwatch" ]]; then

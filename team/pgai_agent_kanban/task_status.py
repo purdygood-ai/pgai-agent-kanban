@@ -111,8 +111,9 @@ Subcommands (additive to the flag interface above):
     python3 -m pgai_agent_kanban.task_status render STATUS_FILE \\
         [--section HEADING --body TEXT]... [--skip-missing] \\
         [--insert-after HEADING]... [--append] [--append-missing HEADING]... \\
-        [--collapse-blank-lines]
+        [--wake-note TEXT] [--collapse-blank-lines]
     python3 -m pgai_agent_kanban.task_status clip --chars N [TEXT]
+    python3 -m pgai_agent_kanban.task_status close-block STATUS_FILE [--reason-code CODE]
 
     ``read`` prints the ``## State`` value (the same value ``--read-state``
     prints) or, with ``--section``, another section's body; an absent
@@ -135,12 +136,17 @@ Subcommands (additive to the flag interface above):
     ``--exact-heading``, ``--free-spacing``, ``--comments``,
     ``--end-at-subheading`` and ``--end-at-rule``, the :func:`read_section`
     keywords of the same names; they apply to ``--raw`` and ``--value``
-    only. Bash callers reach these two modes through ``read_md_field``
+    only. ``--drop-comments`` (``--raw`` only) removes the body's HTML
+    comments before printing it (:func:`read_section_uncommented`). Bash callers reach these two modes through ``read_md_field``
     (``team/scripts/lib/md_field.sh``). ``read --field`` prints one value of a
     ``key: value`` record section (the OVERWATCH retry and zero-progress
     records in ``team/scripts/lib/overwatch_protocol.sh``), or ``--default``.
     ``render --append-missing HEADING`` writes that section's body verbatim
-    and appends the section when the file lacks it. ``render`` prints the file with section bodies
+    and appends the section when the file lacks it. ``render --wake-note
+    TEXT`` appends TEXT to ``## Summary`` as a ``[wake]`` note
+    (:func:`append_wake_note`), after any section rewrites: every wake
+    requeue writes its note this way, so the agent's own Summary is kept.
+    ``render`` prints the file with section bodies
     replaced (or appended to with ``--append``, or a section upserted, or
     blank-line runs collapsed) and
     writes nothing; the wake commits the output through
@@ -154,6 +160,13 @@ Subcommands (additive to the flag interface above):
     such as the transient-error signature. A missing or non-numeric
     ``--chars`` is one plain stderr line and exit 1.
 
+    ``close-block`` is the one blocked-ledger close the wake's bash write
+    paths share (``block_ledger_close`` in ``team/scripts/lib/block_record.sh``):
+    after a status write made outside the status-writer tool it closes the
+    task's open ``task:<key>`` block, class any, with ``--reason-code``
+    naming the move, unless status.md still holds the block open
+    (:func:`close_ledger_block_for_status_file`). Always exits 0.
+
     Every write path emits valid UTF-8: ``render``'s output, ``clip``'s
     output and every status.md the writers here commit. Text that arrives
     holding bytes that are not valid UTF-8 (a command-line argument cut
@@ -161,11 +174,14 @@ Subcommands (additive to the flag interface above):
     replaced with U+FFFD rather than written through.
 
 Library API — the one status.md implementation; Python callers import these
-rather than carrying their own ``## Section`` regex:
+rather than carrying their own ``## Section`` regex. The pure readers
+(read_section through read_state, and record_field) are defined in
+``pgai_agent_kanban.lib.md_sections`` and re-exported here unchanged:
     read_section(text, heading) -> str | None   section body, None if absent
     section_span(text, heading) -> SectionSpan  where a section sits, None if absent
     section_regex(heading, ...) -> re.Pattern   read_section's compiled section pattern
     section_value(text, heading, fences=False)  first value line of a section
+    read_section_uncommented(text, heading)     section body without HTML comments
     section_lines(text, heading, max_lines)     non-blank body lines, stripped
     first_value_line(body) -> str               release-state value of a body
     is_horizontal_rule(line) -> bool            a line of three or more dashes
@@ -174,6 +190,7 @@ rather than carrying their own ``## Section`` regex:
     replace_sections(text, {heading: body})     several, in order
     upsert_section(text, heading, body, after)  replace, or insert/append
     append_to_section(text, heading, addition)  body kept, addition after it
+    append_wake_note(text, note)                ## Summary kept, a [wake] note after it
     collapse_blank_lines(text) -> str           blank-line runs cut to one
     valid_utf8_text(text) -> str                invalid UTF-8 bytes -> U+FFFD
     clip_chars(text, limit) -> str              each line cut to limit characters
@@ -228,6 +245,37 @@ if not __package__:
 from pgai_agent_kanban.lib.atomic_write import atomic_write as _atomic_write  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 
+# The section readers live in lib/md_sections, which a command-line read
+# loads without this module's writer imports; every name is re-exported
+# here, so ``from pgai_agent_kanban.task_status import read_section`` and
+# the other reader imports keep working.
+from pgai_agent_kanban.lib.md_sections import (  # noqa: E402,F401
+    _BOLD_VALUE_RE,
+    _HORIZONTAL_RULE_RE,
+    _HTML_COMMENT_RE,
+    _INERT_MARK,
+    _SECTION_FLAGS,
+    EXIT_SECTION_ABSENT,
+    _mask_inert_lines,
+    _section_pattern,
+    _split_heading_line,
+    CANONICAL_STATES,
+    first_value_line,
+    is_horizontal_rule,
+    print_section_body,
+    print_value_lines,
+    read_section,
+    read_section_uncommented,
+    read_state,
+    read_task_state,
+    read_text_plain,
+    reading_keywords,
+    record_field,
+    section_lines,
+    section_regex,
+    section_value,
+)
+
 # The release-state reader, the blocked-interval ledger and OpsContext are
 # imported inside the functions that use them. The section readers here are
 # imported by light command-line readers (md_fields, read_state_field) that
@@ -237,22 +285,10 @@ if TYPE_CHECKING:
     from pgai_agent_kanban.ops.context import OpsContext
 
 # ---------------------------------------------------------------------------
-# Canonical state vocabulary.
-#
-# Fixed order (not alphabetical) mirrors the order documented across the
-# project's governance stack (team/SOP-core.md "Standard Task States") and
-# the sibling bash validator team/scripts/lib/validate_state.sh.  Both lists
-# must carry exactly these six values.
+# Canonical state vocabulary: CANONICAL_STATES, the six task states, is
+# defined in lib/md_sections (imported above) so a light reader can name
+# them without this module's writer imports.
 # ---------------------------------------------------------------------------
-CANONICAL_STATES: tuple[str, ...] = (
-    "BACKLOG",
-    "WAITING",
-    "WORKING",
-    "BLOCKED",
-    "DONE",
-    "WONT-DO",
-)
-
 CANONICAL_NEEDS_HUMAN: tuple[str, ...] = ("yes", "no")
 
 
@@ -411,144 +447,10 @@ def validate_needs_human(value: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Section primitives: the one status.md section reader and writer
-# (same section boundary as wake_task_state.sh set_block/set_state)
+# Section writers (same section boundary as wake_task_state.sh
+# set_block/set_state). The readers they share a pattern with are
+# lib/md_sections', imported above.
 # ---------------------------------------------------------------------------
-
-
-def _section_pattern(
-    heading: str,
-    *,
-    end_at_subheading: bool = False,
-    exact_heading: bool = False,
-    free_spacing: bool = False,
-    end_at_rule: bool = False,
-    heading_prefix: bool = False,
-) -> str:
-    """Return the regex matching one ``## <heading>`` section.
-
-    Groups: (1) the heading line without its newline, including an inline
-    ``: value`` and trailing spaces, tabs or a carriage return; (2) the
-    body, as newline-led lines none of which starts a level-2 heading
-    (``##`` not followed by a third ``#``) — so an empty body matches empty
-    and can never run into the following section, while a ``###``
-    subheading inside a body stays part of that body; (3) the separator:
-    the ``\\n+##`` run up to the next level-2 heading, or the trailing
-    newlines at end of file.  Use with ``re.M | re.I`` (``re.M`` alone
-    with *exact_heading*).
-
-    The heading is matched liberally — any run of spaces or tabs after
-    ``##``, any letter case, an optional inline ``: value`` — but whole:
-    ``## State`` never matches ``## State Notes`` or ``## Status``.
-
-    The defaults are the writers' pattern.  The keyword variants serve
-    :func:`read_section` and :func:`section_regex` alone:
-
-    - *end_at_subheading*: any line starting ``##`` ends the body, a
-      ``###`` subheading included.
-    - *exact_heading*: the heading line must read exactly ``## <heading>``
-      apart from surrounding whitespace (one space, no inline value; letter
-      case is enforced by leaving out ``re.I``), and any line whose text
-      starts ``##`` after its leading whitespace ends the body.
-    - *free_spacing*: ``##`` and each word of the heading may be separated
-      by any run of blanks, none included (``##Output  Formats`` and
-      ``## OutputFormats`` both match ``Output Formats``); no inline value.
-      Combine with ``re.M | re.I``.
-    - *end_at_rule*: a horizontal rule (three or more dashes starting the
-      line, trailing blanks allowed) ends the body too.
-    - *heading_prefix*: the heading line need only start with
-      ``## <heading>`` (any run of spaces or tabs after ``##``); the rest
-      of the line is part of the heading, so ``## States`` matches
-      ``State`` and no inline value is read.  Combine with ``re.M | re.I``.
-    """
-    if sum((exact_heading, free_spacing, heading_prefix)) > 1:
-        raise ValueError("exact_heading, free_spacing and heading_prefix are different heading readings; pass one")
-    if exact_heading:
-        head = rf"(^[^\S\n]*## {re.escape(heading)}[^\S\n]*)"
-        ends = r"[^\S\n]*##"
-    else:
-        if free_spacing:
-            words = r"[^\S\n]*".join(re.escape(word) for word in heading.split())
-            head = rf"(^##[^\S\n]*{words}[^\S\n]*)"
-        elif heading_prefix:
-            head = rf"(^##[ \t]+{re.escape(heading)}[^\n]*)"
-        else:
-            head = rf"(^##[ \t]+{re.escape(heading)}(?:[ \t]*:[^\n]*)?[ \t\r]*)"
-        ends = "##" if end_at_subheading else "##(?!#)"
-    if end_at_rule:
-        ends = rf"(?:{ends}|-{{3,}}[^\S\n]*$)"
-    return head + rf"((?:\n(?!{ends})[^\n]*)*?)(\n+{ends}|\n*\Z)"
-
-
-_SECTION_FLAGS = re.M | re.I
-
-# Stands in for ``#`` on a line the reader must not treat as a heading.
-_INERT_MARK = "\x00"
-
-
-def _mask_inert_lines(text: str, *, fences: bool, comments: bool) -> str:
-    """Return *text* with every ``#`` on a fenced or commented line masked.
-
-    A line inside a fenced code block (opener and closer included, paired
-    by ``lib/markdown_fence``; an unclosed block runs to the end of the
-    text) is inert when *fences* is set.  A line inside an HTML comment
-    block is inert when *comments* is set: the block opens on a line whose
-    text starts ``<!--`` once complete one-line ``<!-- ... -->`` comments
-    are removed, and closes on the first later line containing ``-->``,
-    both lines included; an unclosed block runs to the end of the text.
-
-    Masking replaces characters one for one and leaves every newline in
-    place, so a match found in the masked text has the same offsets in
-    *text*.
-    """
-    if not fences and not comments:
-        return text
-    if fences:
-        from pgai_agent_kanban.lib.markdown_fence import is_fence_closer, match_fence_opener
-
-    lines = text.split("\n")
-    fence_token: str | None = None
-    in_comment = False
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        inert = False
-        if fence_token is not None:
-            inert = True
-            if is_fence_closer(stripped, fence_token):
-                fence_token = None
-        elif in_comment:
-            inert = True
-            if "-->" in stripped:
-                in_comment = False
-                rest = stripped.split("-->", 1)[1]
-                if _HTML_COMMENT_RE.sub("", rest).strip().startswith("<!--"):
-                    in_comment = True
-        else:
-            opener = match_fence_opener(stripped) if fences else None
-            if opener is not None:
-                fence_token, inert = opener[0], True
-            elif comments and _HTML_COMMENT_RE.sub("", stripped).strip().startswith("<!--"):
-                in_comment, inert = True, True
-        if inert:
-            lines[idx] = line.replace("#", _INERT_MARK)
-    return "\n".join(lines)
-
-
-def _split_heading_line(heading_line: str, heading: str) -> tuple[str, str]:
-    """Split a matched heading line into ``(heading part, inline value)``.
-
-    ``"## State: DONE"`` splits into ``("## State", "DONE")``; a heading
-    line without a colon returns ``(heading_line, "")`` unchanged, trailing
-    whitespace included, so a writer can re-emit it byte-for-byte.
-    """
-    name = re.match(r"##[ \t]+" + re.escape(heading), heading_line, re.I)
-    if name is None:  # unreachable for a line _section_pattern matched
-        return heading_line, ""
-    rest = heading_line[name.end() :]
-    inline = re.match(r"[ \t]*:(.*)$", rest, re.S)
-    if inline is None:
-        return heading_line, ""
-    return heading_line[: name.end()], inline.group(1).strip()
 
 
 def _missing_section_error(heading: str) -> TaskStatusError:
@@ -678,317 +580,6 @@ def section_span(text: str, heading: str) -> SectionSpan | None:
     return SectionSpan(start=match.start(), body_end=match.end(2), next_heading=next_heading)
 
 
-def section_regex(
-    heading: str,
-    *,
-    end_at_subheading: bool = False,
-    exact_heading: bool = False,
-    free_spacing: bool = False,
-    end_at_rule: bool = False,
-    heading_prefix: bool = False,
-) -> re.Pattern[str]:
-    """Return the compiled pattern :func:`read_section` matches a section with.
-
-    For a caller that needs the section boundary itself -- to compare it
-    with another reader's, or to search text directly -- rather than a
-    body. The keyword readings are :func:`read_section`'s and mean the
-    same; the flags are the ones it uses (``re.M | re.I``, or ``re.M``
-    alone with *exact_heading*).
-
-    Groups: (1) the heading line, (2) the body (unstripped; an inline
-    ``: value`` on the heading line is not part of it), (3) the separator
-    up to the next heading that ends the body, or the trailing newlines
-    at the end of the text. The pattern is applied to text as given:
-    CRLF normalising and fence or comment masking are
-    :func:`read_section`'s.
-
-    Raises:
-        ValueError: when more than one of *exact_heading*, *free_spacing*
-            and *heading_prefix* is set.
-    """
-    return re.compile(
-        _section_pattern(
-            heading,
-            end_at_subheading=end_at_subheading,
-            exact_heading=exact_heading,
-            free_spacing=free_spacing,
-            end_at_rule=end_at_rule,
-            heading_prefix=heading_prefix,
-        ),
-        re.M if exact_heading else _SECTION_FLAGS,
-    )
-
-
-def read_section(
-    text: str,
-    heading: str,
-    *,
-    end_at_subheading: bool = False,
-    exact_heading: bool = False,
-    free_spacing: bool = False,
-    end_at_rule: bool = False,
-    fences: bool = False,
-    comments: bool = False,
-    last: bool = False,
-    heading_prefix: bool = False,
-) -> str | None:
-    """Return the body of the ``## <heading>`` section in *text*, or ``None``.
-
-    The one Python reader of a ``## Heading`` section, for status.md,
-    release-state.md, task READMEs and intake files alike.  With its
-    defaults it shares :func:`replace_section`'s regex, so the reader and
-    the writer never disagree about where a body starts and ends.  The
-    keyword parameters select the readings other callers need; every one
-    defaults to the status.md reading.
-
-    Rules:
-
-    - **Heading match.**  Any letter case and any run of spaces or tabs
-      after ``##``; trailing spaces, tabs or a carriage return are allowed.
-      The name is matched whole: ``## State`` never matches
-      ``## State Notes`` (unless *heading_prefix* is set).  The heading
-      must start its line.
-    - **Inline value.**  ``## Heading: value`` reads ``value`` as the
-      body's first line, ahead of any lines below the heading.
-    - **Blank lines.**  Any number of blank lines may sit between the
-      heading and the value; they, and blank lines at the end of the body,
-      are dropped with the surrounding whitespace.
-    - **End of section.**  A body ends at the next level-2 heading (a line
-      starting ``##`` that is not ``###``) or at the end of the text.  A
-      ``###`` subheading stays inside the body.  A ``---`` horizontal rule
-      does not end a section unless *end_at_rule* is set; the release-state
-      readers stop at one over the returned body instead
-      (:func:`first_value_line`).
-    - **Missing versus empty.**  An absent heading returns ``None``; a
-      heading with no body returns ``""``, never the next section's text.
-    - **Last line.**  A heading on the last line of the text, with or
-      without a trailing newline, returns ``""``.
-    - **CRLF.**  ``\\r\\n`` line endings are normalised to ``\\n`` before
-      reading, so the body comes back with ``\\n`` endings.
-    - **Fenced code.**  Off by default, matching :func:`replace_section`.
-      With *fences*, a ``## `` line inside a fenced code block (``` or
-      ``~~~``, paired through ``lib/markdown_fence``) neither starts nor
-      ends a section.
-    - **First occurrence.**  A repeated heading reads its first section
-      unless *last* is set.
-
-    The body is returned as written otherwise — bold markers, HTML comments
-    and trailing text are kept; :func:`section_value` is the reader that
-    turns a body into a value.
-
-    Args:
-        text:    Full file contents.
-        heading: Section heading name, without the ``## `` prefix.
-        end_at_subheading: A ``###`` (or deeper) heading ends the section
-                 too, the intake-file reading ``lib/md_fields`` uses.
-        exact_heading: The heading line must read exactly ``## <heading>``
-                 once its surrounding whitespace is stripped: letter case
-                 counts, one space after ``##``, no inline value.  Lines
-                 are matched after their leading whitespace, so an indented
-                 heading is found and any line whose stripped text starts
-                 ``##`` (``###`` included) ends the section.  The
-                 release-state reading ``cm/read_state_field`` uses.
-        free_spacing: ``##`` and each word of *heading* may be separated by
-                 any run of blanks, none included (``##Artifact Name`` and
-                 ``## ArtifactName`` both match ``Artifact Name``), letter
-                 case is ignored, and no inline value is read.  Cannot be
-                 combined with *exact_heading*.  The requirement-file reading
-                 ``cm/finalize.sh`` uses.
-        end_at_rule: A horizontal rule -- three or more dashes starting a
-                 line, trailing blanks allowed -- ends the section too, so a
-                 ``---`` rule is never part of the body.
-        fences:  Fenced code blocks are skipped, as described above.
-        comments: A ``## `` line inside an HTML comment block (opened by a
-                 line starting ``<!--``, closed by the first later line
-                 containing ``-->``) neither starts nor ends a section.
-        last:    Read the last ``## <heading>`` section rather than the
-                 first — for files that append one block per event under
-                 a repeated heading (release-state.md's
-                 ``## OVERWATCH Decision``).
-        heading_prefix: The heading line need only start with
-                 ``## <heading>``: ``## States`` and ``## State Notes`` both
-                 match ``State``, any letter case, and the rest of the line
-                 is part of the heading, so no inline value is read.  Cannot
-                 be combined with *exact_heading* or *free_spacing*.  The
-                 task-state reading ``ops/verdict`` uses.
-
-    Returns:
-        The section body with surrounding whitespace removed (``""`` for an
-        empty section), or ``None`` when the heading is absent.
-    """
-    normalised = text.replace("\r\n", "\n")
-    searched = _mask_inert_lines(normalised, fences=fences, comments=comments)
-    pattern = section_regex(
-        heading,
-        end_at_subheading=end_at_subheading,
-        exact_heading=exact_heading,
-        free_spacing=free_spacing,
-        end_at_rule=end_at_rule,
-        heading_prefix=heading_prefix,
-    )
-    m = pattern.search(searched)
-    if m is None:
-        return None
-    if last:
-        later = pattern.search(searched, m.end(2))
-        while later is not None:
-            m = later
-            later = pattern.search(searched, m.end(2))
-    # Masking keeps offsets, so the spans index the unmasked text.
-    body = normalised[m.start(2) : m.end(2)].strip()
-    if exact_heading or free_spacing or heading_prefix:
-        return body
-    _heading_line, inline = _split_heading_line(normalised[m.start(1) : m.end(1)], heading)
-    if inline:
-        return f"{inline}\n{body}".strip()
-    return body
-
-
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_BOLD_VALUE_RE = re.compile(r"^(\*\*|__)(.+?)\1$")
-
-
-def section_value(text: str, heading: str, *, fences: bool = False) -> str:
-    """Return the value of the ``## <heading>`` section in *text*, or ``""``.
-
-    The value is the first non-blank line of the body once HTML comments
-    (the template's ``<!-- One of: ... -->`` guidance) are removed, with a
-    whole-line bold wrapper (``**DONE**``, ``__DONE__``) unwrapped and
-    surrounding whitespace dropped.  Trailing text on that line is part of
-    the value (``DONE (merged)`` reads as written); a caller that wants a
-    single token splits it.
-
-    Args:
-        text:    Full status.md contents.
-        heading: Section heading name, without the ``## `` prefix.
-        fences:  A ``## `` line inside a fenced code block neither starts
-                 nor ends the section (:func:`read_section`'s *fences*).
-
-    Returns:
-        The value, or ``""`` when the heading is absent or carries no value.
-    """
-    body = read_section(text, heading, fences=fences)
-    if not body:
-        return ""
-    for line in _HTML_COMMENT_RE.sub("", body).splitlines():
-        stripped = line.strip()
-        if stripped:
-            bold = _BOLD_VALUE_RE.match(stripped)
-            return bold.group(2).strip() if bold else stripped
-    return ""
-
-
-def section_lines(text: str, heading: str, max_lines: int | None = None) -> list[str]:
-    """Return the non-blank lines of the ``## <heading>`` section in *text*.
-
-    Each line is stripped of surrounding whitespace; blank lines are
-    dropped.  Display callers (the dashboard panes) use this to show the
-    first few lines of a Summary or Blockers body.
-
-    Args:
-        text:      Full status.md contents.
-        heading:   Section heading name, without the ``## `` prefix.
-        max_lines: Keep at most this many lines; ``None`` keeps all.
-
-    Returns:
-        The lines, or ``[]`` when the heading is absent or the body is empty.
-    """
-    body = read_section(text, heading) or ""
-    lines = [line.strip() for line in body.splitlines() if line.strip()]
-    return lines if max_lines is None else lines[:max_lines]
-
-
-_HORIZONTAL_RULE_RE = re.compile(r"-{3,}")
-
-
-def is_horizontal_rule(line: str) -> bool:
-    """Return True when *line* is a markdown horizontal rule: three or more dashes.
-
-    The whole of *line* must be dashes; the caller strips it first.
-    """
-    return bool(_HORIZONTAL_RULE_RE.fullmatch(line))
-
-
-def first_value_line(body: str) -> str:
-    """Return the first value line of a section *body*, or ``""``.
-
-    The value step the release-state readers (``cm/read_state_field``)
-    apply over a body :func:`read_section` returned.  Lines are taken in
-    order, each stripped:
-
-    - blank lines and single-``#`` comment lines are skipped;
-    - an HTML comment block (``<!--`` through the first ``-->``, on one
-      line or several) is skipped whole, and a complete inline
-      ``<!-- ... -->`` is dropped from a line before the rest of the line
-      is considered;
-    - a horizontal rule (a line of three or more dashes) ends the walk
-      with no value, so a ``---`` rule is never returned as the value.
-
-    Unlike :func:`section_value`, a ``**bold**`` wrapper is kept and a
-    ``#`` line is never a value.
-
-    Args:
-        body: A section body, as :func:`read_section` returns it.
-
-    Returns:
-        The first qualifying line, stripped, or ``""`` when there is none.
-    """
-    in_html_comment = False
-    for line in body.split("\n"):
-        value = line.strip()
-        if in_html_comment:
-            if "-->" not in value:
-                continue
-            in_html_comment = False
-            value = value.split("-->", 1)[1].strip()
-        value = _HTML_COMMENT_RE.sub("", value).strip()
-        if value.startswith("<!--"):
-            in_html_comment = True
-            continue
-        if value and is_horizontal_rule(value):
-            break
-        if value and not value.startswith("#"):
-            return value
-    return ""
-
-
-def read_state(status_file: Path | str, *, upper: bool = True) -> str:
-    """Return a task's ``## State`` value, uppercased, or ``""``.
-
-    The canonical State reader: :func:`section_value` over the same section
-    regex the writer splices with, so a value :func:`write_task_status`
-    produced always reads back exactly.  Callers that need to tell terminal
-    tasks (``DONE``/``WONT-DO``) from live ones read through here rather
-    than parsing status.md themselves.
-
-    The result is uppercased so a hand-edited ``done`` compares equal to
-    ``DONE``.  It is not validated against :data:`CANONICAL_STATES` — a
-    reader reports what the file says and leaves the judgment to its caller.
-
-    Args:
-        status_file: Path to a task's status.md.
-        upper: ``False`` returns the value with its letter case as written,
-            for a caller that reports the state verbatim (the resolve shim
-            prints it for bash) rather than comparing it.
-
-    Returns:
-        The state (uppercased unless *upper* is ``False``), or ``""`` when
-        the file cannot be read, has no ``## State`` heading, or the
-        section carries no value.
-    """
-    try:
-        text = Path(status_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ""
-    value = section_value(text, "State")
-    return value.upper() if upper else value
-
-
-# The State reader's earlier name; the bash --read-state path and existing
-# library callers use it.
-read_task_state = read_state
-
-
 # ---------------------------------------------------------------------------
 # Text-level rewrites (no file I/O)
 #
@@ -1055,6 +646,79 @@ def append_to_section(text: str, heading: str, addition: str) -> str:
         raise _missing_section_error(heading)
     addition = addition.strip()
     return replace_section(text, heading, f"{existing}\n\n{addition}" if existing else addition)
+
+
+#: Marks a ``## Summary`` line as a note the wake appended when it requeued
+#: the task; every other line there is the agent's own text.
+WAKE_NOTE_PREFIX = "[wake] "
+
+#: Past this many characters a ``## Summary`` sheds its oldest wake notes.
+SUMMARY_NOTE_LIMIT = 4000
+
+
+def summary_with_wake_note(body: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT) -> str:
+    """Return the ``## Summary`` *body* with the wake's *note* appended.
+
+    The note becomes one line, ``[wake] <note>`` (its whitespace runs cut
+    to single spaces), after one blank line below what the body holds; a
+    body that is empty or reads ``none`` becomes the note alone. The agent's
+    text is never changed. When the result would pass *limit* characters,
+    the oldest earlier wake notes are dropped, one at a time, until it fits
+    or none is left; the agent's text and the new note always stay, so a
+    long agent text may leave the result over *limit*.
+
+    Args:
+        body:  The current ``## Summary`` body.
+        note:  The wake's note, without the prefix.
+        limit: The size, in characters, past which old notes are dropped.
+
+    Returns:
+        The new body, stripped.
+    """
+    note_line = WAKE_NOTE_PREFIX + " ".join(note.split())
+    kept = body.strip()
+    if kept.lower() == "none":
+        kept = ""
+    while kept and len(kept) + 2 + len(note_line) > limit:
+        trimmed = _drop_oldest_wake_note(kept)
+        if trimmed is None:
+            break
+        kept = trimmed.strip()
+    return f"{kept}\n\n{note_line}" if kept else note_line
+
+
+def _drop_oldest_wake_note(body: str) -> str | None:
+    """*body* without its first ``[wake] `` line and the blank lines that
+    separate it, or None when it holds no wake note."""
+    lines = body.split("\n")
+    for index, line in enumerate(lines):
+        if not line.startswith(WAKE_NOTE_PREFIX):
+            continue
+        end = index + 1
+        while end < len(lines) and not lines[end].strip():
+            end += 1
+        if end == len(lines):
+            while index > 0 and not lines[index - 1].strip():
+                index -= 1
+        return "\n".join(lines[:index] + lines[end:])
+    return None
+
+
+def append_wake_note(text: str, note: str, *, limit: int = SUMMARY_NOTE_LIMIT) -> str:
+    """Return status.md *text* with the wake's *note* appended to ``## Summary``.
+
+    The one rule every wake requeue follows (:func:`summary_with_wake_note`):
+    the agent's text stays, the note goes below it, and the oldest wake
+    notes leave first once the section passes *limit* characters.
+
+    Raises:
+        TaskStatusError: ``task-status.missing-section`` when the file has
+            no ``## Summary``.
+    """
+    existing = read_section(text, "Summary")
+    if existing is None:
+        raise _missing_section_error("Summary")
+    return replace_section(text, "Summary", summary_with_wake_note(existing, note, limit=limit))
 
 
 def collapse_blank_lines(text: str) -> str:
@@ -1197,33 +861,6 @@ def remove_section(text: str, heading: str) -> str:
         return text[: m.start()] + "##" + text[m.end() :]
     head = text[: m.start()].rstrip("\n")
     return head + "\n" if head else ""
-
-
-def record_field(text: str, heading: str, field: str, default: str = "") -> str:
-    """Return one ``field: value`` line's value from the ``## <heading>`` record.
-
-    A record is a section whose body is ``key: value`` lines (the durable
-    ``## Transient Retry`` and ``## Zero Progress`` records). The value is
-    the rest of the first line starting ``<field>:``, surrounding whitespace
-    removed. Matching is exactly the record readers' long-standing rule:
-    the whitespace after the colon may run onto the next line, so a field
-    with an empty value reads the line after it.
-
-    Args:
-        text:    Full status.md contents.
-        heading: Record section heading, without the ``## `` prefix.
-        field:   Key to read (``retry_count``, ``count``, ...).
-        default: Returned when the section is absent, its body is empty or
-                 the literal ``none`` (any case), or the field is not present.
-
-    Returns:
-        The field value, or *default*.
-    """
-    body = read_section(text, heading)
-    if not body or body.lower() == "none":
-        return default
-    m = re.search(rf"^{re.escape(field)}:\s*(.*)$", body, flags=re.M)
-    return m.group(1).strip() if m else default
 
 
 # ---------------------------------------------------------------------------
@@ -1476,9 +1113,9 @@ def _warn_ledger_stamp(kind: str, project: str, source: str, exc: BaseException)
 
 def _open_ledger_blocks(ledger_path: str, source: str) -> list[dict]:
     """The still-open blocks of *source*, under whatever version each was opened."""
-    from pgai_agent_kanban.metrics.blocked_ledger import block_intervals
+    from pgai_agent_kanban.metrics.blocked_ledger import open_blocks_for_source
 
-    return [b for b in block_intervals(ledger_path) if b["source"] == source and b["end"] is None]
+    return open_blocks_for_source(ledger_path, source)
 
 
 def stamp_ledger_block_start(
@@ -1597,6 +1234,43 @@ def stamp_ledger_block_end(
     except Exception as exc:  # noqa: BLE001 - best-effort stamp, never a gate
         _warn_ledger_stamp("block-end", project, source, exc)
     return closed
+
+
+def close_ledger_block_for_status_file(status_file: Path | str, *, reason_code: str) -> int:
+    """Close the task's open ledger block once status.md no longer holds it open.
+
+    The shared close for a status write made outside :func:`write_task_status`
+    (the wake's own BACKLOG requeues and transitions, which commit a
+    ``render``). Reads *status_file* as it stands after that write: while
+    ``## State`` reads BLOCKED, or ``## Needs Human`` reads yes on a
+    non-terminal state, the block is still held open and nothing is written
+    -- the same rule :func:`_stamp_blocked_ledger_boundary` applies.
+    Otherwise every open ``task:<key>`` block is closed, class any, with
+    *reason_code* naming the move.
+
+    The kanban root, project and key come from the path
+    (:func:`ledger_context_for_status_file`); any other path, or an
+    unreadable file, stamps nothing. Never raises: CENSUS CLASS CONVERT
+    (docs/blocking-site-census.md) -- the status write has already landed.
+
+    Returns:
+        The number of block-ends appended.
+    """
+    context = ledger_context_for_status_file(status_file)
+    if context is None:
+        return 0
+    try:
+        text = Path(status_file).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    state = first_value_line(read_section(text, "State") or "").strip().upper()
+    needs_human = first_value_line(read_section(text, "Needs Human") or "").strip().lower()
+    if state == "BLOCKED" or (needs_human == "yes" and state not in TERMINAL_STATES):
+        return 0
+    kanban_root, project, key = context
+    return stamp_ledger_block_end(
+        kanban_root, project, task_ledger_source(key), block_class="any", reason_code=reason_code
+    )
 
 
 def _stamp_blocked_ledger_boundary(
@@ -2079,7 +1753,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "nothing; 'set-section STATUS_FILE|--project P --key K --section "
             "HEADING --body TEXT' replaces one section's body atomically; "
             "'render STATUS_FILE --section HEADING --body TEXT ...' prints "
-            "the file with sections rewritten and writes nothing."
+            "the file with sections rewritten and writes nothing; its "
+            "'--wake-note TEXT' appends TEXT to ## Summary as a [wake] note, "
+            "keeping the text already there (the wake's requeue note)."
         ),
     )
     # --project/--key/--state are NOT argparse `required=True`: a missing
@@ -2171,7 +1847,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand CLI: read | set-section | render | clip
+# Subcommand CLI: read | set-section | render | clip | close-block
 #
 # The flag interface above (--project/--key/--state, --read-state) is the
 # status-writer tool and stays exactly as it is; these subcommands are an
@@ -2180,11 +1856,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # writer manages.
 # ---------------------------------------------------------------------------
 
-SUBCOMMANDS: tuple[str, ...] = ("read", "set-section", "render", "clip")
+SUBCOMMANDS: tuple[str, ...] = ("read", "set-section", "render", "clip", "close-block")
 
-#: ``read --raw`` exit code when the file carries no such heading (an empty
-#: section is still exit 0), so a shell caller can tell the two apart.
-EXIT_SECTION_ABSENT = 3
+# ``read --raw`` / ``--value`` exit with EXIT_SECTION_ABSENT (lib/md_sections)
+# when the file carries no such heading (an empty section is still exit 0), so
+# a shell caller can tell the two apart.
 
 _EXAMPLE_TARGET = "--project pgai-agent-kanban --key CODER-20260101-001-example-task"
 
@@ -2212,7 +1888,7 @@ def _subcommand_parser() -> argparse.ArgumentParser:
             "file either as a path or with --project and --key."
         ),
     )
-    sub = parser.add_subparsers(dest="command", metavar="{read,set-section,render,clip}")
+    sub = parser.add_subparsers(dest="command", metavar="{read,set-section,render,clip,close-block}")
 
     def _target_args(p: argparse.ArgumentParser) -> None:
         # Every argument is optional at the argparse level: a missing one
@@ -2259,6 +1935,15 @@ def _subcommand_parser() -> argparse.ArgumentParser:
             "when the heading is absent. An unreadable file prints one plain "
             "line to stderr and exits 1; a byte that is not valid UTF-8 reads "
             "as U+FFFD."
+        ),
+    )
+    read_p.add_argument(
+        "--drop-comments",
+        action="store_true",
+        help=(
+            "With --raw: remove every complete HTML comment from the body "
+            "before printing it (the template's '<!-- One of: ... -->' line "
+            "above the ## State value); the rest is printed as written."
         ),
     )
     read_p.add_argument(
@@ -2403,6 +2088,20 @@ def _subcommand_parser() -> argparse.ArgumentParser:
         ),
     )
     render_p.add_argument(
+        "--wake-note",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "After the --section rewrites, append TEXT to ## Summary as one "
+            "'" + WAKE_NOTE_PREFIX + "<TEXT>' line below what it holds (an "
+            "empty or 'none' body becomes the note alone). The text already "
+            "there is kept; once the section passes "
+            + str(SUMMARY_NOTE_LIMIT)
+            + " characters its oldest [wake] notes are dropped first. A file "
+            "with no ## Summary fails unless --skip-missing is given."
+        ),
+    )
+    render_p.add_argument(
         "--collapse-blank-lines", action="store_true", help="Finally, cut every run of two or more blank lines to one."
     )
 
@@ -2423,6 +2122,26 @@ def _subcommand_parser() -> argparse.ArgumentParser:
     )
     clip_p.add_argument(
         "--chars", default=None, metavar="N", help="Most characters kept per line (a whole number). Required."
+    )
+
+    close_p = sub.add_parser(
+        "close-block",
+        help="Close the task's open blocked-ledger block once status.md no longer holds it open.",
+        description=(
+            "Read STATUS_FILE as it stands after a status write and close every open "
+            "task:<key> block on the project's blocked ledger, class any, with "
+            "--reason-code naming the move. Writes nothing while ## State reads BLOCKED "
+            "or ## Needs Human reads yes on a non-terminal state, for a path outside "
+            "<kanban_root>/projects/<project>/tasks/<key>/status.md, or for an unreadable "
+            "file. Best-effort: always exits 0; a ledger failure prints one warning."
+        ),
+    )
+    close_p.add_argument("status_file", metavar="STATUS_FILE", help="Path to the task's status.md.")
+    close_p.add_argument(
+        "--reason-code",
+        default="left_blocked",
+        metavar="CODE",
+        help="The block-end's reason_code, naming the move (default: left_blocked).",
     )
     return parser
 
@@ -2460,40 +2179,10 @@ def _resolve_subcommand_target(args: argparse.Namespace, *, require_file: bool =
     return status_file
 
 
-def _read_text_plain(path: Path, errors: str = "strict") -> str | None:
-    """Return *path*'s text, or print one plain stderr line and return None.
-
-    The wake-facing primitives (``read --raw``, ``render``) report an
-    unreadable file this way rather than through the error-contract emitter:
-    they are building blocks whose callers own the refusal (the same stance
-    as ``team/scripts/lib/atomic_write.sh``), and the emitter would also
-    append to the refusal ledger.
-
-    *errors* is the UTF-8 decoding policy. The default ``"strict"`` refuses
-    a file holding a byte that is not valid UTF-8, so a path that writes
-    the text back (``render``) never silently replaces one. The read-only
-    ``read --raw`` / ``--value`` pass ``"replace"``: such a byte reads as
-    U+FFFD and every section of the file stays readable.
-    """
-    try:
-        return path.read_text(encoding="utf-8", errors=errors)
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"cannot read {path}: {exc}", file=sys.stderr)
-        return None
-
-
-_READING_FLAGS: tuple[str, ...] = (
-    "exact_heading",
-    "free_spacing",
-    "comments",
-    "end_at_subheading",
-    "end_at_rule",
-)
-
-
-def _reading(args: argparse.Namespace) -> dict[str, bool]:
-    """The read_section keywords the section-reading flags select."""
-    return {name: True for name in _READING_FLAGS if getattr(args, name)}
+# The wake-facing primitives' plain file reader and reading-flag keywords
+# are lib/md_sections' (imported above); these are their names here.
+_read_text_plain = read_text_plain
+_reading = reading_keywords
 
 
 def _one_section(args: argparse.Namespace) -> str | None:
@@ -2509,6 +2198,8 @@ def _read_mode_conflict(args: argparse.Namespace) -> str | None:
         return "read: several --section headings need --value"
     if _reading(args) and not (args.raw or args.value):
         return "read: the section-reading flags apply to --raw and --value only"
+    if args.drop_comments and not args.raw:
+        return "read: --drop-comments applies to --raw only"
     if args.exact_heading and args.free_spacing:
         return "read: --exact-heading and --free-spacing cannot be combined"
     if args.value and not args.section:
@@ -2520,11 +2211,7 @@ def _run_read_raw(args: argparse.Namespace) -> int:
     text = _read_text_plain(_resolve_subcommand_target(args, require_file=False), errors="replace")
     if text is None:
         return 1
-    body = read_section(text, _one_section(args) or "State", **_reading(args))
-    if body is None:
-        return EXIT_SECTION_ABSENT
-    print(body)
-    return 0
+    return print_section_body(text, _one_section(args) or "State", _reading(args), drop_comments=args.drop_comments)
 
 
 def _run_read_value(args: argparse.Namespace) -> int:
@@ -2532,13 +2219,7 @@ def _run_read_value(args: argparse.Namespace) -> int:
     text = _read_text_plain(_resolve_subcommand_target(args, require_file=False), errors="replace")
     if text is None:
         return 1
-    reading = _reading(args)
-    absent = False
-    for heading in args.section:
-        body = read_section(text, heading.strip(), **reading)
-        absent = absent or body is None
-        print(first_value_line(body or ""))
-    return EXIT_SECTION_ABSENT if absent else 0
+    return print_value_lines(text, args.section, _reading(args))
 
 
 def _run_render(args: argparse.Namespace) -> int:
@@ -2587,6 +2268,12 @@ def _run_render(args: argparse.Namespace) -> int:
         missing = next(h for h in args.section if read_section(text, h) is None)
         print(f"Could not update ## {missing} block", file=sys.stderr)
         return 1
+    if args.wake_note is not None and not (args.skip_missing and read_section(text, "Summary") is None):
+        try:
+            text = append_wake_note(text, args.wake_note)
+        except TaskStatusError:
+            print("Could not update ## Summary block", file=sys.stderr)
+            return 1
     if args.collapse_blank_lines:
         text = collapse_blank_lines(text)
     _write_stdout_utf8(valid_utf8_text(text))
@@ -2710,14 +2397,21 @@ def _run_set_section(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_close_block(args: argparse.Namespace) -> int:
+    """Close the task's open ledger block (``close-block``); always exit 0."""
+    close_ledger_block_for_status_file(args.status_file, reason_code=args.reason_code)
+    return 0
+
+
 def _subcommand_main(argv: list[str]) -> int:
-    """Run the ``read`` / ``set-section`` / ``render`` / ``clip`` subcommands; return the exit code."""
+    """Run the ``read`` / ``set-section`` / ``render`` / ``clip`` / ``close-block`` subcommands."""
     args = _subcommand_parser().parse_args(argv)
     runners = {
         "read": _run_read,
         "set-section": _run_set_section,
         "render": _run_render,
         "clip": _run_clip,
+        "close-block": _run_close_block,
     }
     try:
         return runners[args.command](args)

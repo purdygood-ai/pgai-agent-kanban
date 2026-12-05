@@ -44,7 +44,6 @@
 #   d. Task folder state: mark matching task folders WONT-DO
 #   e. Queue caches: flip matching entries to [x]
 #   f. Requirements file: rename to *.SUPERSEDED-on-cancel-<ts>.md
-#   g. PM plan markers: remove matching .materialized.* files
 #   h. Priority backlog: flip bundled PRIORITY entries back to [ ]
 #   i. Bug backlog: flip bundled BUG entries back to [ ]
 #   j. release-state.md: reset Active RC to none
@@ -73,8 +72,8 @@
 #   2   partial completion (backup created but a step failed; inspect and recover)
 #
 # Configuration:
-#   KANBAN_ROOT  — path to the kanban live install root
-#                  (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH — path to the kanban live install root; when
+#                  unset, read from this install's shell-env (no fallback path)
 #   REPO_ROOT    — the repository to unwind in, instead of the project's
 #                  configured dev tree
 #   PGAI_DEV_TREE_PATH — path to the dev tree git clone, used for the local
@@ -87,6 +86,17 @@
 # Done before strict mode so error messages print cleanly on bad flags.
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# ---------------------------------------------------------------------------
+# Bootstrap: self-locate → source shell-env → fail loud
+# ---------------------------------------------------------------------------
+# Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
+# script runs from a fresh shell without manual pre-sourcing.  Explicit
+# operator exports win via env_bootstrap.sh's idempotency guard.  Sourced
+# ahead of argument parsing: it consumes --kanban-root, so the parser below
+# never sees it.
+# shellcheck source=lib/env_bootstrap.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 # Source operator_args.sh (canonical flag parsing and --help rendering).
 # shellcheck source=lib/operator_args.sh
@@ -144,15 +154,6 @@ if [[ -z "$PROJECT_ARG" || -z "$VERSION_ARG" ]]; then
     echo "Usage: unwind-rc.sh --project <name> --key <vX.Y.Z> [--dry-run] [--confirm] [--force]" >&2
     exit 1
 fi
-
-# ---------------------------------------------------------------------------
-# Bootstrap: self-locate → source shell-env → fail loud
-# ---------------------------------------------------------------------------
-# Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
-# script runs from a fresh shell without manual pre-sourcing.  Explicit
-# operator exports win via env_bootstrap.sh's idempotency guard.
-# shellcheck source=lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 

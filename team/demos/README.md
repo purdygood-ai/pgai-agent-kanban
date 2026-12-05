@@ -5,12 +5,12 @@ work end-to-end. You run them yourself, entirely on your own machine — nothing
 here auto-runs, nothing pushes to any remote, nothing is seeded for you. You
 create the project, you deposit the work, you watch the chain build it.
 
-The demos span from a 10-minute proof-of-life to full workflow tours:
+The demos span from a one-goal proof-of-life to full workflow tours:
 
 - **`helloworld-demo/`** — **start here if you're in a hurry.** The fastest
   possible proof the pipeline works: drop in a one-goal requirements doc
-  ([team/demos/helloworld-demo/README.md](helloworld-demo/README.md)), come back
-  in ~10–15 minutes, find a tagged `v0.1.0` and a `hello.py` that prints exactly
+  ([team/demos/helloworld-demo/README.md](helloworld-demo/README.md)), let the
+  chain run, then find a tagged `v0.1.0` and a `hello.py` that prints exactly
   `Hello, World!` in your local repo. Same `release` workflow as Chomp-Man, but
   reduced to the smallest imaginable Python program.
 - **`chomp-man-demo/`** — the **release** workflow. Builds a small arcade game
@@ -24,9 +24,14 @@ The demos span from a 10-minute proof-of-life to full workflow tours:
   latest tag, producing a report instead of a release. Requires a completed
   `chomp-man-demo/` first (it needs a shipped tag to point at).
 
+The hello-world, Chomp-Man and testing-only demos run their tests with pytest
+(`python3 -m pip install 'pytest>=7'`); each of those READMEs gives the full
+install step. Every demo has a step that fills in its project README, so the
+run leaves no placeholder for OVERWATCH to report.
+
 ## Which to run first
 
-Start with **`helloworld-demo/`**. It's the 10-minute proof-of-life: one goal,
+Start with **`helloworld-demo/`**. It's the smallest proof-of-life: one goal,
 one unit test, one tagged release — the whole `release` workflow reduced to its
 smallest correct example, so you see the chain wake, decompose, build, verify,
 and tag without any surrounding complexity. Then do **`three-bears-demo/`** for

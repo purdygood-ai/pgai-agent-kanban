@@ -10,21 +10,28 @@ make retakes the lock for just that write (wake_driver_idle.sh):
   1. An idle CODER pass with a fake census that sleeps holds the repo lock
      under 2 s, and under half the smallest stagger the large wake tier
      installs (read from templates/install/crontab-large.example). The
-     census runs twice, both times without the lock, and the re-check and
-     census lines are the ones a locked pass logs. The measured hold is
+     re-checks and the census run once, without the lock, and are not
+     repeated after the task loop; their lines are the ones a locked pass
+     logs. The measured hold is
      printed and recorded as the test property ``idle_lock_hold_seconds``.
   2. A dispatchable task still runs under the lock: the census before its
-     dispatch runs locked, and the task is dispatched and finishes.
+     dispatch runs locked, the task is dispatched and finishes, and the
+     chain's end runs the census once more.
   3. A re-check that makes a task dispatchable sends the pass back for the
-     lock, and the promoted task is dispatched under it.
+     lock, the promoted task is dispatched under it, and the chain's end
+     runs the census once more, locked.
   4. Each idle-pass write -- a WAITING promotion, a BLOCKED promotion, an
      intake-item closure -- is made while this chain holds the repo lock,
      whose provenance names the promoted task (none for the closure), and
      each such hold stays under the same 2 s limit (the longest recorded as
      ``idle_write_lock_hold_seconds``).
   5. A write that finds the lock held by another process is not made: the
-     task stays WAITING with its [W] marker, the pass ends cleanly, and the
-     next firing makes the write.
+     task stays WAITING with its [W] marker, the pass ends cleanly without
+     a second attempt, and the next firing makes the write.
+  6. The provider model preflight runs once before a dispatch, whether the
+     chain starts with a dispatchable task or a re-check in the idle pass
+     makes one dispatchable; a preflight that fails there dispatches
+     nothing, leaves the promoted task queued and releases the lock.
 
 Each test runs one real wake firing (`bash scripts/wake/claude.sh
 --agent=coder`) against a throwaway kanban root under tmp_path: a copy of
@@ -50,8 +57,9 @@ import signal
 import subprocess
 import sys
 
+import pytest
 
-from tests.fixtures.claude_provider_stub import install_claude_provider_stub
+from tests.fixtures.claude_provider_stub import call_count, install_claude_provider_stub
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -224,16 +232,25 @@ class _Sandbox:
         return text.split("## State", 1)[1].strip().splitlines()[0].strip()
 
     def add_running_report_requirement(self) -> pathlib.Path:
-        """A running testing-only intake item with no task citing it: the census closes it."""
+        """A running testing-only intake item whose one citing task is DONE: the census closes it."""
         path = self.project / "requirements" / f"{_REQUIREMENT}.md"
         path.write_text(
             f"# Requirements: {_REQUIREMENT}\n\n## Status\nrunning\n\n## Workflow Type\ntesting-only\n",
             encoding="utf-8",
         )
+        task_dir = self.tasks / "TESTER-20260101-009-verify-report"
+        task_dir.mkdir(parents=True)
+        (task_dir / "README.md").write_text(f"# Task\n\n## Inputs\n- {path}\n", encoding="utf-8")
+        (task_dir / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
         return path
 
     def wake(
-        self, agent: str = "coder", *, hold_lock: bool = False, census_sleep: float = _CENSUS_SLEEP_S
+        self,
+        agent: str = "coder",
+        *,
+        hold_lock: bool = False,
+        census_sleep: float = _CENSUS_SLEEP_S,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         (self.tmp_path / "home").mkdir(exist_ok=True)
         extra_env = {
@@ -244,6 +261,7 @@ class _Sandbox:
             "T_CENSUS_REC": str(self.census_rec),
             "T_CENSUS_SLEEP": str(census_sleep),
             "T_WRITE_REC": str(self.write_rec),
+            **(env or {}),
         }
         if hold_lock:
             holder = self.tmp_path / "holder.sh"
@@ -255,7 +273,7 @@ class _Sandbox:
                     "T_HOLD_READY": str(self.hold_ready),
                 }
             )
-        env = build_scrubbed_env(
+        wake_env = build_scrubbed_env(
             home_dir=self.tmp_path / "home",
             extra_path_dirs=[self.bin_dir, pathlib.Path(sys.executable).parent],
             extra_env=extra_env,
@@ -265,7 +283,7 @@ class _Sandbox:
         return subprocess.run(
             ["bash", str(self.root / "scripts" / "wake" / "claude.sh"), f"--agent={agent}"],
             cwd=cwd,
-            env=env,
+            env=wake_env,
             capture_output=True,
             text=True,
             timeout=_WAKE_TIMEOUT_S,
@@ -314,11 +332,11 @@ def test_an_idle_pass_releases_the_lock_before_the_census_and_rechecks(tmp_path,
     assert hold < _IDLE_HOLD_LIMIT_S, f"idle pass held the repo lock {hold:.2f}s"
     assert hold < stagger / 2, f"idle hold {hold:.2f}s is not under half the {stagger}s large-tier stagger"
 
-    assert box.census_states() == ["FREE", "FREE"], "the census ran under the repo lock"
-    assert out.count("re-checking WAITING tasks for satisfied prerequisites...") == 2, out
-    assert out.count("re-checking BLOCKED tasks for cleared blockers...") == 2, out
-    assert out.count(f"sweep-census: project {_PROJECT}:") == 2, out
-    assert "no pending Claude task found in coder queue" in out
+    assert box.census_states() == ["FREE"], "the census ran under the repo lock, or ran again after the idle pass"
+    assert out.count("re-checking WAITING tasks for satisfied prerequisites...") == 1, out
+    assert out.count("re-checking BLOCKED tasks for cleared blockers...") == 1, out
+    assert out.count(f"sweep-census: project {_PROJECT}:") == 1, out
+    assert "no pending task found in coder queue" in out
     assert re.search(
         rf"project {re.escape(_PROJECT)}: done: completed=0 .*reason=\"no more BACKLOG tasks in coder queue\"", out
     ), out
@@ -337,6 +355,8 @@ def test_a_dispatchable_task_still_runs_under_the_lock(tmp_path) -> None:
     assert box.state(task) == "DONE", out
     states = box.census_states()
     assert states and states[0] == "HELD", f"the census before the dispatch ran without the lock: {states}"
+    # One census per loop iteration (dispatch, then the empty queue) and one at the chain's end.
+    assert states == ["HELD", "HELD", "HELD"], states
     assert "idle pass" not in out
 
 
@@ -354,7 +374,8 @@ def test_a_task_a_recheck_makes_dispatchable_runs_under_the_retaken_lock(tmp_pat
     assert "a re-check made a coder task dispatchable; retaking the repo lock" in out, out
     assert box.state(waiting) == "DONE", out
     states = box.census_states()
-    assert states[0] == "FREE" and "HELD" in states[1:], states
+    # The idle pass's census, one per loop iteration, and one at the chain's end.
+    assert states == ["FREE", "HELD", "HELD", "HELD"], states
 
 
 def test_each_idle_pass_queue_write_holds_the_repo_lock(tmp_path, record_property) -> None:
@@ -417,7 +438,8 @@ def test_an_idle_pass_write_that_cannot_take_the_lock_is_left_for_the_next_firin
     assert box.hold_ready.exists(), f"the contending holder never took the lock:\n{out}"
     assert f"idle pass: WAITING promotion of {waiting} not written -- repo lock held by" in out, out
     assert "operator-hold" in out, out
-    assert f"idle pass: WAITING promotion of {waiting} not written -- an earlier write this pass" in out, out
+    assert "an earlier write this pass" not in out, f"the WAITING re-check ran again after the idle pass:\n{out}"
+    assert out.count("re-checking WAITING tasks for satisfied prerequisites...") == 1, out
     assert box.writes() == [], f"a write ran without the repo lock: {box.writes()}"
     assert box.state(waiting) == "WAITING", out
     assert f"- [W] {waiting}" in queue.read_text(encoding="utf-8")
@@ -430,3 +452,59 @@ def test_an_idle_pass_write_that_cannot_take_the_lock_is_left_for_the_next_firin
     assert retry.returncode == 0, retry_out
     assert box.writes() == [["waiting", waiting, f"HELD:{waiting}"]], box.writes()
     assert box.state(waiting) == "DONE", retry_out
+
+
+_PREFLIGHT_LINE = "model-preflight: claude provider — installed CLI"
+_PROMOTED_LINE = "a re-check made a coder task dispatchable; retaking the repo lock"
+
+
+@pytest.mark.parametrize("start", ["dispatchable", "promoted_by_the_idle_pass"])
+def test_the_model_preflight_runs_once_before_the_dispatch(tmp_path, start) -> None:
+    box = _Sandbox(tmp_path)
+    task = "CODER-20260101-010-preflighted-work"
+    if start == "dispatchable":
+        box.add_task(task, state="BACKLOG")
+    else:
+        prereq = "CODER-20260101-009-finished-prerequisite"
+        box.add_task(prereq, state="DONE")
+        box.add_task(task, state="WAITING", prerequisites=prereq)
+
+    result = box.wake("coder", census_sleep=0)
+    out = _output(result)
+
+    assert result.returncode == 0, out
+    assert box.state(task) == "DONE", out
+    assert out.count(_PREFLIGHT_LINE) == 1, f"the preflight did not run exactly once:\n{out}"
+    if start == "dispatchable":
+        assert "model-preflight skipped" not in out, out
+        assert _PROMOTED_LINE not in out, out
+    else:
+        assert "no dispatchable task in the coder queue; model-preflight skipped" in out, out
+        # The batch log keeps both lines in the order they were written.
+        (batch_log,) = (box.root / "logs" / "agents").glob("coder-batch-*.log")
+        log_text = batch_log.read_text(encoding="utf-8")
+        assert log_text.index(_PROMOTED_LINE) < log_text.index(_PREFLIGHT_LINE), log_text
+
+
+def test_a_failed_preflight_after_the_idle_pass_promotes_a_task_dispatches_nothing(tmp_path) -> None:
+    box = _Sandbox(tmp_path)
+    prereq = "CODER-20260101-011-finished-prerequisite"
+    task = "CODER-20260101-012-refused-by-preflight"
+    box.add_task(prereq, state="DONE")
+    box.add_task(task, state="WAITING", prerequisites=prereq)
+    # An earlier dispatch's record that this model needs a newer CLI than the stub reports.
+    memo = tmp_path / "scratch" / "provider_claude" / "required_cli_version"
+    memo.parent.mkdir(parents=True)
+    memo.write_text("fixture-model\t99.0.0\n", encoding="utf-8")
+
+    result = box.wake("coder", census_sleep=0, env={"PGAI_CODER_MODEL": "fixture-model"})
+    out = _output(result)
+
+    assert result.returncode == 0, out
+    assert _PROMOTED_LINE in out, out
+    assert "model-preflight: FAIL" in out, out
+    assert f"project {_PROJECT}: model-preflight FAILED — skipping task processing for this wake" in out, out
+    assert call_count(box.control_dir) == 0, f"a task was dispatched after a failed preflight:\n{out}"
+    assert box.state(task) == "BACKLOG", out
+    assert re.search(rf"project {re.escape(_PROJECT)}: done: completed=0 .*reason=\"model-preflight failed", out), out
+    assert not (box.root / "locks" / f"repo-wake-{_PROJECT}.lock").exists(), "the failed preflight kept the lock"

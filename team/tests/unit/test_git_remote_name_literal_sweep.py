@@ -44,6 +44,7 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _FILES = (
     "scripts/lib/project_paths.sh",
     "scripts/lib/cm/release_finalize.sh",
+    "scripts/lib/cm/release_close.sh",
     "scripts/lib/cm/release_squash.sh",
     "scripts/cm/open-rc.sh",
     "scripts/cm/push-watchdog.sh",

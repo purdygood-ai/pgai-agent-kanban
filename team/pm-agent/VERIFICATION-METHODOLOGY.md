@@ -1,6 +1,6 @@
 # Unified Verification Methodology
 
-**Purpose:** define the canonical "how Claude verifies an RC against its requirements doc" workflow. This is the human-proxy pattern a TESTER subagent follows. It is the source of truth for what a TESTER subagent should do — comparing this document against the TESTER role file reveals any gaps.
+**Purpose:** describe the "how Claude verifies an RC against its requirements doc" workflow — the human-proxy pattern behind TESTER's verification. It is background, not TESTER's procedure: that is the TESTER role file (`roles/TESTER.md`), which wins wherever the two differ.
 
 **What this document is NOT:** an enforcement policy or pass/fail rubric. It's a *workflow*. The agent applies judgment within the workflow. Some of the most valuable findings come from the tester *reading* the written material carefully — bugs in PO, CODER, and WRITER subagent paths that don't fit any structural or executable check. Judgment is part of the methodology, not an escape from it.
 
@@ -23,7 +23,7 @@ Cost gradient applied to the deliverables list. New files are a single coherent 
 Structural checks ("does the file exist?") miss runtime bugs. When a fix is supposed to *prevent* something, *exercise the prevention* — set up the failure scenario, run the protected operation, verify the protection fired correctly without false positives. This principle catches false-positive guards — for example a PID lock that refuses on every first invocation — which would ship if structural checks alone were used.
 
 **5. Recommendation is unambiguous.**
-SHIP, WAIT, or BLOCK. If "ship with follow-up," enumerate the follow-up tickets explicitly. The tester's job is to make a clean call; the human's job is to act on it.
+Exactly one of `PASS`, `SHIP-WITH-CONCERNS` or `SHIP-WITH-SERIOUS-CONCERNS`; there is no `BLOCK` recommendation. Every follow-up is filed as a bug. The tester's job is to make a clean call; CM applies ship policy to it.
 
 ---
 
@@ -54,7 +54,7 @@ The checklist is your scope. Everything you check should trace back to one of th
 
 Independent of the requirements doc. Cheap drift check.
 
-The schema for `release-state.md` holds exactly four fields: `## Active RC`, `## RC Opened At`, `## RC Opened By Task`, `## Last Released`. The first three are ephemeral RC-tracking state; `## Last Released` is written by `cm/release.sh` after every successful tag and read by the halt-after drain. Its presence is by design — do not report it as drift. The canonical Last Released answer comes from `pp_last_released_version`, never from parsing this file: a matching release tag always wins, and the helper reads `## Last Released` only when no tag matches or the project has no git dev tree (`docs/cm-release-reference.md`, "Historical release state in full"). A stale field therefore never overrides a tag, so "release-state vs. git tag drift" cannot change the answer.
+The schema for `release-state.md` holds exactly four fields: `## Active RC`, `## RC Opened At`, `## RC Opened By Task`, `## Last Released`, plus event blocks appended after them (`## HALT Event`, `## Auto-Ship Event` and others). The first three are ephemeral RC-tracking state; `## Last Released` is written by `cm/release.sh` after every successful tag and read by the halt-after drain. Its presence is by design — do not report it as drift. The canonical Last Released answer comes from `pp_last_released_version`, never from parsing this file: a matching release tag always wins, and the helper reads `## Last Released` only when no tag matches or the project has no git dev tree (`docs/cm-release-reference.md`, "Historical release state in full"). A stale field therefore never overrides a tag, so "release-state vs. git tag drift" cannot change the answer.
 
 What's still worth checking:
 
@@ -109,10 +109,9 @@ Common patterns:
 For Python files: `python3 -m py_compile <file>`.
 For Bash files: `bash -n <file>`.
 
-When tests are present (`team/scripts/run-unit-tests.sh`, `team/scripts/run-integration-tests.sh` if they exist):
-- Install pytest if missing (`pip install pytest --break-system-packages`)
-- Run unit tests, capture exit code
-- Run integration tests, capture exit code
+When tests are present:
+- Run `team/scripts/run-gated-suites.sh` with `--start`, then `--wait` until it has ended; it reads the integration level itself (unit alone at `off`) and writes `unit.exit` and `integration.exit` for the suites it ran (`roles/TESTER.md`, Step 5a)
+- pytest missing is an infrastructure failure, not a cue to install it: set `BLOCKED` with "pytest not installed — cannot complete verification." and stop
 - Note in report: count passed, count failed
 
 **Output:** pass/fail per executable criterion, with output captured for failures.
@@ -195,11 +194,14 @@ A "scope-creep" finding is one that doesn't trace to deliverables/criteria/const
 
 Sort all findings into:
 
-- **Pass** — requirement fully met
-- **Pass with caveat** — met, but worth noting (implementation detail differs from spec, etc.)
-- **Gap** — requirement not fully met, can ship with follow-up
-- **Bug** — something that wasn't asked for got introduced (or pre-existing bug surfaced)
-- **Block** — broken in a way that prevents the next RC from proceeding
+- **`pass`** — requirement fully met
+- **`pass-with-caveat`** — met, but worth noting (implementation detail differs from spec, etc.)
+- **`gap`** — requirement not fully met, can ship with follow-up
+- **`bug`** — a defect causing incorrect behavior
+- **`pre-existing-bug`** — a reproducible defect that predates this RC
+- **`stale-assertion`** — a test failed on a literal this RC legitimately changed
+
+There is no block category (`roles/TESTER.md`, Step 7).
 
 Each finding should reference the specific deliverable, acceptance criterion, or constraint it relates to (back-link to the requirements doc). Findings without back-links are scope creep UNLESS they came from Step 10's listed categories.
 
@@ -213,17 +215,14 @@ Use REPORT-TEMPLATE.md if present. Required sections:
 - Constraint Verification (table form, pass/fail per constraint)
 - Bugs (with file path + line numbers + suggested fix)
 - Spot Checks Beyond the Spec (the Step 10 findings)
-- **Recommendation: SHIP | WAIT | BLOCK** (the parseable decision line)
+- **Recommendation** — a `## Recommendation` section holding exactly one of `PASS`, `SHIP-WITH-CONCERNS` or `SHIP-WITH-SERIOUS-CONCERNS` (the value CM's parser reads)
 
-The recommendation is unambiguous:
-- **SHIP** — pass, or pass-with-known-bugs that go in release notes' "Bugs Skipped" section
-- **WAIT** — bugs serious enough that shipping creates worse problems than waiting
-- **BLOCK** — build is broken in a way that prevents release (catastrophic only)
+The recommendation is unambiguous. There is no `BLOCK` recommendation; which findings lead to which value is `roles/TESTER.md`, Step 8.
 
 If gaps were found:
 - Write `gaps.md` artifact with unmet requirements + diff references
-- Write a priority requirements doc to `${PGAI_AGENT_KANBAN_ROOT_PATH}/projects/<project_name>/requirements/priority/v<X.Y.Z+1>-bugfix-<short>.md` (the runtime location discovery's Step 2 scans)
-- Recommendation may still be SHIP — bugs in release notes, picked up next cycle
+- File each follow-up as a bug through `scripts/intake.sh` (`roles/TESTER.md`, Step 10); TESTER never writes a priority or requirements document
+- Gaps do not stop the release: the recommendation is at least `SHIP-WITH-CONCERNS`, and the filed bugs enter the next iteration's bundle whatever CM decides
 
 Mark task DONE.
 
@@ -278,7 +277,7 @@ These are mistakes that ship bad RCs:
 
 4. **Letting "scope creep" exclude valuable judgment-based findings.** Spot-checks outside the spec consistently surface real issues (state drift, untested mechanisms, regressions). The principle is "trace back to requirements OR Step-10 categories" — not "trace back to requirements only."
 
-5. **Ambiguous recommendations.** "Mostly passes, mostly ships" is not a decision. SHIP / WAIT / BLOCK. Bugs go in release notes or in priority requirements docs for next cycle.
+5. **Ambiguous recommendations.** "Mostly passes, mostly ships" is not a decision. Pick exactly one of `PASS`, `SHIP-WITH-CONCERNS`, `SHIP-WITH-SERIOUS-CONCERNS`. Follow-ups are filed as bugs for the next cycle; CM copies their summaries into the release notes.
 
 6. **Verifying only the new normal case after a bug fix.** Always synthesize the original failure mode AND the new normal case, then verify both.
 
@@ -298,7 +297,7 @@ If any of these become real concerns later, the methodology grows to include the
 
 ## Keeping the TESTER Role File Aligned
 
-This document is the source of truth for the verification workflow. The TESTER role file (`roles/TESTER.md`) and the TESTER subagent prompt must encode the same workflow. When the two drift, this document wins. Points that are easy to under-weight in the role file and must stay explicit there:
+The TESTER role file (`roles/TESTER.md`) is TESTER's procedure, and where it and this document differ, the role file wins. Points this methodology weights heavily, which are easy to under-weight in the role file and should stay explicit there:
 
 - **Steps 6 (failure-mode triggers) and 7 (synthetic input)** are high-value and must not be reduced to a structural presence check.
 - **Step 10 (spot-check outside spec)** gives the autonomous tester explicit license to apply judgment on state drift, untested mechanisms, and convention violations.

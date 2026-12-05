@@ -19,6 +19,11 @@ Covers three classes of acceptance criteria:
    the same glyph for corresponding states across both siblings, confirming
    that glyph literals are delegated to the shared lib.
 
+4. status-bottom.sh --tmux-format — the line tmux expands with #{T:...}:
+   expanded on a private tmux socket it equals the plain line (clock
+   masked), keeps and drops the same segments at the width budget, and
+   text holding %, #, #[, #{ and #( draws literally and starts no job.
+
 Fixture structure built by each test (under pytest tmp_path):
   <tmp_path>/
     VERSION                           — framework version file
@@ -43,7 +48,16 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
+import shlex
 import subprocess
+import time
+import uuid
+from collections.abc import Callable, Iterator
+
+import pytest
+
+from tests.fixtures.binary_guard import require_binary, teardown_private_tmux
 
 
 # ---------------------------------------------------------------------------
@@ -127,8 +141,12 @@ def _run_bottom(
     *,
     rich: bool = False,
     extra_env: dict[str, str] | None = None,
+    args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
-    """Invoke status-bottom.sh.  rich=True uses xterm-256color; False uses TERM=dumb."""
+    """Invoke status-bottom.sh.  rich=True uses xterm-256color; False uses TERM=dumb.
+
+    *args* follow KANBAN_ROOT on the command line (a project name, --tmux-format).
+    """
     env = dict(os.environ)
     env.pop("NO_COLOR", None)
     env.pop("PGAI_TASKS_DIR", None)
@@ -142,7 +160,7 @@ def _run_bottom(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(_STATUS_BOTTOM), str(root)],
+        ["bash", str(_STATUS_BOTTOM), str(root), *args],
         capture_output=True,
         text=True,
         env=env,
@@ -578,3 +596,201 @@ class TestSiblingGlyphEquality:
         bottom = _run_bottom(root, rich=False)
         assert not _contains_any_glyph(right.stdout), f"status-right: glyph in dumb output; stdout: {right.stdout!r}"
         assert not _contains_any_glyph(bottom.stdout), f"status-bottom: glyph in dumb output; stdout: {bottom.stdout!r}"
+
+
+# ===========================================================================
+# 4. status-bottom.sh --tmux-format
+#    Every tmux server here is private (tmux -L <unique name>); none touches
+#    the default socket.
+# ===========================================================================
+
+_CLOCK_FORMAT = "%a %Y-%m-%dT%H:%M:%S"
+_CLOCK_RE = re.compile(r"[A-Z][a-z]{2} \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+# C.UTF-8: an English %a for both date and tmux, and UTF-8 so tmux draws the glyphs.
+_LOCALE_ENV = {"LC_ALL": "C.UTF-8"}
+
+
+def _mask_clock(line: str) -> str:
+    """Replace the bar clock's date and time with a fixed marker."""
+    return _CLOCK_RE.sub("<clock>", line)
+
+
+class _PrivateTmux:
+    """Run one private tmux server's commands: tmux -L <socket> -f /dev/null."""
+
+    def __init__(self, path: str, socket: str, env: dict[str, str]) -> None:
+        self.path = path
+        self.socket = socket
+        self.env = env
+
+    def __call__(self, *args: str) -> str:
+        result = subprocess.run(
+            [self.path, "-L", self.socket, "-f", "/dev/null", *args],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=15,
+        )
+        assert result.returncode == 0, f"tmux {args!r} failed: {result.stderr}"
+        return result.stdout
+
+
+@pytest.fixture
+def private_tmux(tmp_path: pathlib.Path) -> Iterator[Callable[[], _PrivateTmux]]:
+    """Factory for private tmux servers, each on its own -L socket, all
+    stopped and their socket files removed at teardown."""
+    guard = require_binary("tmux", label="status-bottom-tmux-format")
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    env.update(_LOCALE_ENV)
+    sockets: list[str] = []
+
+    def _new() -> _PrivateTmux:
+        socket = f"pgai-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        sockets.append(socket)
+        return _PrivateTmux(guard.path, socket, env)
+
+    try:
+        yield _new
+    finally:
+        for socket in sockets:
+            teardown_private_tmux(guard, socket, env=env)
+
+
+def _expand(tmux: _PrivateTmux, value: str) -> str:
+    """What tmux makes of *value* held in an option and read as #{T:...}."""
+    tmux("set-option", "-t", "s", "@pgai_status_bottom", value)
+    return tmux("display-message", "-p", "-t", "s", "#{T:@pgai_status_bottom}").rstrip("\n")
+
+
+def _render_pair(root: pathlib.Path, *, rich: bool, args: tuple[str, ...] = (), **env: str) -> tuple[str, str]:
+    """The plain line and the --tmux-format line for the same state."""
+    extra = {**_LOCALE_ENV, **env}
+    plain = _run_bottom(root, rich=rich, extra_env=extra, args=args)
+    flagged = _run_bottom(root, rich=rich, extra_env=extra, args=("--tmux-format", *args))
+    assert plain.returncode == 0, plain.stderr
+    assert flagged.returncode == 0, flagged.stderr
+    return plain.stdout, flagged.stdout
+
+
+def _fresh_dir(path: pathlib.Path) -> pathlib.Path:
+    """Create *path* and return it."""
+    path.mkdir(parents=True)
+    return path
+
+
+def _wait_for(predicate: Callable[[], bool], what: str, timeout: float = 10.0) -> None:
+    """Poll *predicate* until it holds; fail naming *what* after *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"timed out after {timeout:.0f}s waiting for {what}")
+
+
+class TestBottomTmuxFormat:
+    """--tmux-format writes the line for tmux to expand; the plain line is unchanged."""
+
+    def test_help_names_the_flag(self, tmp_path: pathlib.Path) -> None:
+        """The usage header documents --tmux-format and the clock form it writes."""
+        result = _run_bottom(_make_root(tmp_path), args=("--help",))
+        assert result.returncode == 0, result.stderr
+        assert "--tmux-format" in result.stdout
+        assert _CLOCK_FORMAT in result.stdout
+
+    @pytest.mark.parametrize("rich", [True, False], ids=["rich", "dumb"])
+    def test_clock_is_the_strftime_form_only_under_the_flag(self, tmp_path: pathlib.Path, rich: bool) -> None:
+        """The flag writes the clock as its strftime form; without it the clock is a real date."""
+        plain, flagged = _render_pair(_make_root(tmp_path), rich=rich)
+        assert flagged.endswith(_CLOCK_FORMAT), flagged
+        assert _CLOCK_RE.search(plain) and "%" not in plain, plain
+
+    @pytest.mark.parametrize("rich", [True, False], ids=["rich", "dumb"])
+    @pytest.mark.parametrize("state", ["normal", "flags", "drill"])
+    def test_expanded_line_equals_the_plain_line(
+        self, tmp_path: pathlib.Path, private_tmux: Callable[[], _PrivateTmux], rich: bool, state: str
+    ) -> None:
+        """#{T:...} of the flagged line equals the plain line with the clock masked."""
+        root = _make_root(_fresh_dir(tmp_path / "root"))
+        args: tuple[str, ...] = ()
+        if state == "flags":
+            (root / "HALT").touch()
+            _write_human_approve_task(root, "proj", "HUMAN-APPROVE-v1-001", state="WAITING")
+        elif state == "drill":
+            (root / "projects" / "proj").mkdir()
+            (root / "projects" / "proj" / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+            _write_human_approve_task(root, "proj", "HUMAN-APPROVE-v1-001", state="BACKLOG")
+            args = ("proj",)
+        plain, flagged = _render_pair(root, rich=rich, args=args)
+        tmux = private_tmux()
+        tmux("new-session", "-d", "-s", "s")
+        assert _mask_clock(_expand(tmux, flagged)) == _mask_clock(plain)
+
+    def test_width_budget_keeps_and_drops_what_the_plain_line_does(
+        self, tmp_path: pathlib.Path, private_tmux: Callable[[], _PrivateTmux]
+    ) -> None:
+        """At the budget boundary both forms keep, then both drop, the same segment,
+        measured on the expanded text rather than the escaped line."""
+        root = _make_root(_fresh_dir(tmp_path / "root"))
+        (root / "projects" / "w%d#x").mkdir()
+        args = ("w%d#x",)
+        full, _ = _render_pair(root, rich=True, args=args)
+        tmux = private_tmux()
+        tmux("new-session", "-d", "-s", "s")
+        for budget in (len(full), len(full) - 1):
+            plain, flagged = _render_pair(root, rich=True, args=args, PGAI_DASHBOARD_STATUS_MAX_WIDTH=str(budget))
+            assert _mask_clock(_expand(tmux, flagged)) == _mask_clock(plain), f"budget {budget}"
+            assert (_CLOCK_RE.search(plain) is not None) == (budget == len(full)), f"budget {budget}: {plain!r}"
+
+    @pytest.mark.parametrize("rich", [True, False], ids=["rich", "dumb"])
+    def test_text_with_tmux_syntax_draws_literally_and_starts_no_job(
+        self, tmp_path: pathlib.Path, private_tmux: Callable[[], _PrivateTmux], rich: bool
+    ) -> None:
+        """A project name and a workflow type holding %, #, #[, #{ and #( draw
+        exactly as written in a real tmux client, only the renderer's own
+        markup styles the bar, and no #() job from text runs."""
+        root = _make_root(_fresh_dir(tmp_path / "root"))
+        jobs = tmp_path / "jobs"
+        jobs.mkdir()
+        workflow = "w#(touch job-ran)%H#[bold]"
+        inner = private_tmux()
+        outer = private_tmux()
+        # Jobs run in the session's directory, so a relative touch lands in jobs/.
+        inner("new-session", "-d", "-s", "s", "-c", str(jobs))
+        inner("set-option", "-t", "s", "status-style", "default")
+        # The harness's own job beside the bar, so the canary's absence means something.
+        inner("set-option", "-t", "s", "status-format[0]", "#{T:@pgai_status_bottom}#(touch control-ran)")
+        attach = f"env -u TMUX TERM=screen {shlex.quote(inner.path)} -L {shlex.quote(inner.socket)} attach -t s"
+        outer("new-session", "-d", "-s", "o", "-x", "250", "-y", "6", attach)
+        outer("set-option", "-g", "window-size", "manual")
+        outer("resize-window", "-t", "o", "-x", "250", "-y", "6")
+
+        def drawn_bar(*flags: str) -> str:
+            lines = [ln for ln in outer("capture-pane", "-p", *flags, "-t", "o").splitlines() if ln.strip()]
+            return lines[-1].rstrip() if lines else ""
+
+        for name in ("p%#[fg=red]x##", "q#{host}#(id)#S", "r%a%%#,#}###"):
+            proj = root / "projects" / name
+            proj.mkdir()
+            (proj / "HALT").touch()
+            (proj / "project.cfg").write_text(f"[project]\nworkflow_type = {workflow}\n", encoding="utf-8")
+            plain, flagged = _render_pair(root, rich=rich, args=(name,))
+            if rich:
+                want = (
+                    f"{GLYPH_VERSION} v1.12.0 | {GLYPH_VERSION} {name}:v0.0.0 | workflow:{workflow} | "
+                    f"{GLYPH_PM_AUTO} PM:auto | {GLYPH_HALT} HALT {name} | {GLYPH_TIMESTAMP} <clock>"
+                )
+            else:
+                # The plain dumb line carries no renderer markup: it draws as written.
+                want = _mask_clock(plain)
+            inner("set-option", "-t", "s", "@pgai_status_bottom", flagged)
+            inner("refresh-client", "-S")
+            _wait_for(lambda: _mask_clock(drawn_bar()) == want, f"the bar to draw {want!r}, not {drawn_bar()!r}")
+            styled = drawn_bar("-e")
+            if rich:
+                # The first style change is the renderer's own, on the HALT segment.
+                assert "\x1b[" in styled and styled.index("\x1b[") > styled.index("PM:auto"), repr(styled)
+            else:
+                assert "\x1b[" not in styled, repr(styled)
+        _wait_for((jobs / "control-ran").exists, "the harness's own job to run")
+        assert not (jobs / "job-ran").exists(), "a #() job from text ran"

@@ -1,0 +1,7 @@
+[1mAGENT      LAST FIRED          LAST RESULT        NEXT[0m
+PM         no log yet          no log yet         :<MM> (in <TIME>)
+CODER      no log yet          no log yet         :<MM> (in <TIME>)
+WRITER     no log yet          no log yet         :<MM> (in <TIME>)
+TESTER     no log yet          no log yet         :<MM> (in <TIME>)
+CM         no log yet          no log yet         :<MM> (in <TIME>)
+CLEANUP    no log yet          no log yet         Sun 4am

@@ -9,6 +9,7 @@
 #
 # Usage:
 #   docker/build.sh FLAVOR [--tag TAG] [--no-cache] [--engine docker|podman] [--dry-run]
+#                   [--uid N] [--gid N] [--operator-approved]
 #   docker/build.sh --help
 #
 # FLAVOR is the name of a docker/<flavor>/ directory holding a Dockerfile
@@ -16,19 +17,24 @@
 # versions in docker/cli-versions.env are passed as --build-arg
 # CLAUDE_CODE_VERSION / CODEX_VERSION, and the image is tagged
 # pgai-kanban:<flavor> and pgai-kanban:latest (--tag replaces latest).
+# --uid / --gid build the image's user with that id (--build-arg
+# KANBAN_UID / KANBAN_GID); without them the user keeps the Dockerfile's
+# default id, 1000. Under docker the image's user id must equal the host
+# user's (id -u), or the mounted kanban root is closed to it.
 #
 # The build, the flavor list and the argv come from
 # pgai_agent_kanban.container.image_build (called through pp_run_ops); the
 # engine command runs through pgai_docker (team/scripts/lib/docker_use.sh),
 # so the docker-use log records it. A real build is container-tier work and
-# operator-only (team/scripts/lib/container_tier.sh): inside an agent wake,
-# or without PGAI_CONTAINER_TIER=1, it prints one SKIPPED line and exits 0.
-# --help, flavor checks and --dry-run run before that gate and touch no
-# engine.
+# operator-only (team/scripts/lib/container_tier.sh): typing the command is
+# the authorization, and inside an agent wake it prints one SKIPPED line and
+# exits 0. PGAI_CONTAINER_TIER=1 and --operator-approved are accepted and
+# change nothing. --help, flavor checks and --dry-run run before that check
+# and touch no engine.
 #
 # Exit codes:
 #   0  built; --dry-run or --help printed; or the build was SKIPPED
-#      (not authorized)
+#      (inside an agent wake)
 #   1  docker/cli-versions.env cannot supply the pinned versions, or the
 #      engine binary is not on PATH
 #   2  usage error, or FLAVOR has no docker/<flavor>/Dockerfile
@@ -54,7 +60,12 @@ source "${_LIB_DIR}/pp_run_ops.sh"
 source "${_LIB_DIR}/ini_parser.sh"
 
 _MODULE="pgai_agent_kanban.container.image_build"
-_KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+# The kanban root is only ever the exported PGAI_AGENT_KANBAN_ROOT_PATH.
+# This script lives in a checkout, not an install, so there is no install
+# shell-env beside it to consult, and no path under HOME is ever assumed:
+# with the variable unset no kanban.cfg is read and the engine defaults to
+# docker.
+_KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 _USAGE_TEXT="$(cat <<EOF
 Usage: ${_SCRIPT_NAME} FLAVOR [OPTIONS]
@@ -73,18 +84,23 @@ Options:
                           pgai-kanban:latest (pgai-kanban:FLAVOR is always
                           added).
   --no-cache              Build without the engine's layer cache.
-  --engine docker|podman  Container engine to build with. Default:
-                          [docker] docker_exe in the kanban's kanban.cfg
-                          (\$PGAI_AGENT_KANBAN_ROOT_PATH/kanban.cfg, else
-                          \$HOME/pgai_agent_kanban/kanban.cfg) when set,
-                          else docker.
+  --engine docker|podman  Container engine to build with. Default: when
+                          PGAI_AGENT_KANBAN_ROOT_PATH is exported, [docker]
+                          docker_exe in that root's kanban.cfg when set;
+                          otherwise docker. With the variable unset no
+                          kanban.cfg is read.
+  --uid N                 Build the image's user with id N instead of
+                          1000 (--build-arg KANBAN_UID=N). Under docker it
+                          must equal your host user's id: --uid "\$(id -u)".
+  --gid N                 Build the image's group with id N instead of
+                          1000 (--build-arg KANBAN_GID=N).
   --dry-run               Print the build command and run nothing.
+  --operator-approved     Accepted and ignored: running the command from
+                          your own shell is the authorization.
   -h, --help              Print this usage and exit 0.
 
-A real build is operator-only: run it from your own shell with
-PGAI_CONTAINER_TIER=1 set. Inside an agent wake, or without that
-variable, the build prints one SKIPPED line and exits 0. --dry-run and
---help never need it.
+A real build is operator-only: run it from your own shell. Inside an
+agent wake the build prints one SKIPPED line and exits 0.
 
 Exit codes: 0 built / printed / skipped; 1 pinned versions unreadable or
 engine not on PATH; 2 usage error or unknown flavor; otherwise the
@@ -115,6 +131,8 @@ TAG="latest"
 NO_CACHE=0
 ENGINE=""
 DRY_RUN=0
+USER_ID=""
+GROUP_ID=""
 _REST_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -137,11 +155,30 @@ while [[ $# -gt 0 ]]; do
         --engine=*)
             ENGINE="${1#--engine=}"; _REST_ARGS+=("$1"); shift
             ;;
+        --uid)
+            [[ $# -ge 2 ]] || _refuse_usage "--uid requires a value (e.g. --uid 1001)"
+            USER_ID="$2"; _REST_ARGS+=("$1" "$2"); shift 2
+            ;;
+        --uid=*)
+            USER_ID="${1#--uid=}"; _REST_ARGS+=("$1"); shift
+            ;;
+        --gid)
+            [[ $# -ge 2 ]] || _refuse_usage "--gid requires a value (e.g. --gid 1001)"
+            GROUP_ID="$2"; _REST_ARGS+=("$1" "$2"); shift 2
+            ;;
+        --gid=*)
+            GROUP_ID="${1#--gid=}"; _REST_ARGS+=("$1"); shift
+            ;;
         --no-cache)
             NO_CACHE=1; _REST_ARGS+=("$1"); shift
             ;;
         --dry-run)
             DRY_RUN=1; _REST_ARGS+=("$1"); shift
+            ;;
+        --operator-approved)
+            # Accepted so existing command lines keep working; typing the
+            # command already authorizes the build.
+            shift
             ;;
         -*)
             _refuse_usage "unknown option '$1'"
@@ -169,9 +206,17 @@ done
 if [[ "${_known}" -ne 1 ]]; then
     # The remedy previews a valid flavor with the same options; --dry-run is
     # added so pasting it prints the command instead of starting a build.
+    # The flavor suggested is the first one team/config/container-images.txt
+    # declares that is buildable here, else the first buildable one.
+    _suggest="${_FLAVORS[0]:-debian}"
+    while IFS= read -r _declared; do
+        for _f in ${_FLAVORS[@]+"${_FLAVORS[@]}"}; do
+            [[ "${_f}" == "${_declared}" ]] && { _suggest="${_f}"; break 2; }
+        done
+    done < <(container_tier_manifest_images || true)
     _remedy_args=(${_REST_ARGS[@]+"${_REST_ARGS[@]}"})
     [[ "${DRY_RUN}" -eq 1 ]] || _remedy_args+=(--dry-run)
-    _remedy="$(printf '%q ' "${_SCRIPT_PATH}" "${_FLAVORS[0]:-debian}" "${_remedy_args[@]}")"
+    _remedy="$(printf '%q ' "${_SCRIPT_PATH}" "${_suggest}" "${_remedy_args[@]}")"
     _message="${_SCRIPT_NAME} refused: '${FLAVOR}' is not a buildable flavor. Valid flavors (docker/<flavor>/Dockerfile): ${_FLAVORS[*]:-(none found)}. Nothing was built."
     # BLOCK-WORTHY: invariant by design -- only a docker/<flavor>/ directory
     # holding a Dockerfile is buildable; any other name is refused, listed.
@@ -181,25 +226,28 @@ if [[ "${_known}" -ne 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Resolve the engine: --engine, else kanban.cfg [docker] docker_exe, else docker
+# Resolve the engine: --engine, else [docker] docker_exe in the exported
+# root's kanban.cfg, else docker (no root exported: no kanban.cfg is read)
 # ---------------------------------------------------------------------------
-if [[ -z "${ENGINE}" ]]; then
+if [[ -z "${ENGINE}" && -n "${_KANBAN_ROOT}" ]]; then
     ENGINE="$(read_ini "${_KANBAN_ROOT}/kanban.cfg" docker docker_exe "docker" 2>/dev/null || true)"
-    ENGINE="${ENGINE:-docker}"
 fi
+ENGINE="${ENGINE:-docker}"
 
 # ---------------------------------------------------------------------------
 # Assemble the build argv (Dockerfile, pinned build args, tags, context)
 # ---------------------------------------------------------------------------
 _build_args_cmd=("${_MODULE}" build-args "${FLAVOR}" --repo-root "${REPO_ROOT}" --tag "${TAG}")
 [[ "${NO_CACHE}" -eq 1 ]] && _build_args_cmd+=(--no-cache)
+[[ -n "${USER_ID}" ]] && _build_args_cmd+=(--uid "${USER_ID}")
+[[ -n "${GROUP_ID}" ]] && _build_args_cmd+=(--gid "${GROUP_ID}")
 # The module prints the argv on stdout; on failure it prints nothing there
-# and names the reason (bad --tag, missing pin file or key) on stderr, which
-# reaches the operator directly, above this script's refusal.
+# and names the reason (bad --tag, --uid or --gid, missing pin file or key)
+# on stderr, which reaches the operator directly, above this script's refusal.
 _args_rc=0
 _args_out="$(pp_run_ops "${_build_args_cmd[@]}")" || _args_rc=$?
 if [[ "${_args_rc}" -eq 2 ]]; then
-    _refuse_usage "--tag '${TAG}' is not a valid image tag (reason above)"
+    _refuse_usage "an option value is not valid (reason above): --tag '${TAG}'${USER_ID:+ --uid '${USER_ID}'}${GROUP_ID:+ --gid '${GROUP_ID}'}"
 fi
 if [[ "${_args_rc}" -ne 0 ]]; then
     # A build without both pinned CLI versions would not reproduce, so it is
@@ -223,14 +271,19 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Real build: operator-only (prints SKIPPED and exits 0 when not authorized)
+# Real build: operator-only (prints SKIPPED and exits 0 inside an agent wake)
 # ---------------------------------------------------------------------------
-container_tier_require_operator "${_SCRIPT_PATH}" ${_ORIGINAL_ARGS[@]+"${_ORIGINAL_ARGS[@]}"}
+container_tier_require_outside_wake "${_SCRIPT_PATH}" ${_ORIGINAL_ARGS[@]+"${_ORIGINAL_ARGS[@]}"}
 
 if ! command -v "${ENGINE}" >/dev/null 2>&1; then
     if [[ "$(basename "${ENGINE}")" == "podman" ]]; then _other="docker"; else _other="podman"; fi
-    _message="${_SCRIPT_NAME} refused: container engine '${ENGINE}' is not on PATH (from --engine, or kanban.cfg [docker] docker_exe in ${_KANBAN_ROOT}/kanban.cfg). Nothing was built."
-    _remedy="$(printf 'PGAI_CONTAINER_TIER=1 %q %q --engine %q' "${_SCRIPT_PATH}" "${FLAVOR}" "${_other}")"
+    if [[ -n "${_KANBAN_ROOT}" ]]; then
+        _engine_source="from --engine, or kanban.cfg [docker] docker_exe in ${_KANBAN_ROOT}/kanban.cfg, else the docker default"
+    else
+        _engine_source="from --engine, else the docker default; PGAI_AGENT_KANBAN_ROOT_PATH is unset, so no kanban.cfg was read"
+    fi
+    _message="${_SCRIPT_NAME} refused: container engine '${ENGINE}' is not on PATH (${_engine_source}). Nothing was built."
+    _remedy="$(printf '%q %q --engine %q' "${_SCRIPT_PATH}" "${FLAVOR}" "${_other}")"
     # BLOCK-WORTHY: the requested build cannot run at all; nothing is attempted.
     pgai_emit_error_contract "docker_build.engine_not_found" "${_message}" "${_remedy}"
     # CENSUS-ANCHOR: docker-build-engine-not-found-01

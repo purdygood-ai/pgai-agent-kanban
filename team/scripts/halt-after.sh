@@ -13,7 +13,9 @@
 # Thin adapter: parses --project, --key, and --until via operator_args.sh,
 # resolves the project root via project_paths.sh, and delegates the on-disk
 # change to the Python halt_after function in pgai_agent_kanban.ops.write.
-# No mutation logic lives in this file.
+# No mutation logic lives in this file. The arm removes an rc-gate latch
+# (HALT-AFTER.rc-gate) left with no HALT-AFTER beside it before writing, so
+# a drain latched against a removed sentinel never promotes this arm.
 #
 # Provenance: a write that changes the sentinel also appends one record --
 # time, op, path, entry, pid, parent (this script's command line), user --
@@ -30,11 +32,16 @@
 #
 #   Supported tokens:
 #     rc      — drain after current RC ships (default)
-#     pm      — drain after current PM task completes
-#     coder   — drain after current CODER task completes
-#     writer  — drain after current WRITER task completes
-#     tester  — drain after current TESTER task completes
-#     cm      — drain after current CM task completes
+#     rc:vX.Y.Z — drain once a release at or past vX.Y.Z ships
+#     pm, coder, writer, tester, cm
+#             — drain only when no task of that role is WORKING, BACKLOG or
+#               WAITING, and no PM task is WORKING, BACKLOG or WAITING (PM may
+#               still be decomposing work into that role's queue)
+#
+#   Tokens are matched in any case. Any other token is refused by
+#   ops.write.halt_after before the sentinel is touched (dual-channel
+#   halt-after.token_invalid, exit 2): an existing HALT-AFTER keeps its
+#   bytes and none is created.
 #
 #   --until vX.Y.Z writes the SAME versioned token drain.py's own in-flight
 #   RC capture produces (rc:vX.Y.Z) -- it is not a second drain mode, just
@@ -76,13 +83,19 @@ OPERATOR_VALID_FLAGS=(project key until help)
 operator_args_parse --extra-value-flags "until" "$@"
 
 # --- Handle --help ---
+# --key here takes a drain event token, not the shared built-in's arbitrary
+# key, so this script supplies its own --key help line.
+declare -A OPERATOR_FLAG_HELP=(
+    [key]="  --key TOKEN        Drain event token: rc (default), rc:vX.Y.Z, pm, coder, writer, tester or cm; any other token is refused (exit 2)"
+)
 if argparse_has help; then
     operator_args_render_help_for_flags "halt-after.sh" \
         "Arm the HALT-AFTER soft-drain signal for a project." \
         OPERATOR_VALID_FLAGS \
         "" \
         "The --key flag sets the drain event token (default: rc)." \
-        "Supported tokens: rc  pm  coder  writer  tester  cm" \
+        "Supported tokens: rc  rc:vX.Y.Z  pm  coder  writer  tester  cm (any case)" \
+        "Any other token is refused (exit 2) and nothing is written." \
         "--until vX.Y.Z arms the versioned rc:vX.Y.Z token directly (rc scope only)."
     exit 0
 fi
@@ -189,8 +202,12 @@ _halt_after_describe_token() {
     pp_run_ops pgai_agent_kanban.halt_after.describe describe "${token}" 2>/dev/null || printf '%s' "${token}"
 }
 
-# --- Execute the operation via Python library ---
-if pp_run_ops pgai_agent_kanban.ops halt_after "${_project_root}" "${_token}"; then
+# --- Execute the operation via Python library. Exit 2 is the unsupported-
+#     token refusal, already printed dual-channel by ops.write.halt_after
+#     and passed through unchanged; any other failure exits 1. ---
+_arm_rc=0
+pp_run_ops pgai_agent_kanban.ops halt_after "${_project_root}" "${_token}" || _arm_rc=$?
+if [[ "${_arm_rc}" -eq 0 ]]; then
     _described="$(_halt_after_describe_token "${_token}")"
     if [[ "${_described}" != "${_token}" ]]; then
         printf 'halt-after: HALT-AFTER signal armed for project %s (token: %s, %s, path: %s/HALT-AFTER)\n' \
@@ -200,6 +217,8 @@ if pp_run_ops pgai_agent_kanban.ops halt_after "${_project_root}" "${_token}"; t
             "${_project}" "${_token}" "${_project_root}"
     fi
     exit 0
+elif [[ "${_arm_rc}" -eq 2 ]]; then
+    exit 2
 else
     printf 'halt-after: failed to arm HALT-AFTER signal for project %s\n' "${_project}" >&2
     exit 1

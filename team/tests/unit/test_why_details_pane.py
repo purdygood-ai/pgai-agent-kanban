@@ -5,7 +5,7 @@ Behavioral tests for team/scripts/why.sh --details' full diagnostic pane
 (team/scripts/lib/why_details.sh): locks, queue tails with raw markers, the
 embedded show-queues --details pane, the whole posture (HALT/HALT-AFTER,
 deferral tiers, Active RC, pending bundles), and the project's most recent
-discovery/gate refusal.
+discovery/gate refusal, the last docker use, and the providers.
 
 Acceptance criteria exercised:
 
@@ -28,6 +28,11 @@ Acceptance criteria exercised:
   (6) The verdict line still appears, unchanged, above the detail
       sections; running --details twice leaves every file under the
       fixture kanban root byte-identical.
+  (7) The last docker use is the last line of the install's docker-use
+      log, with an explicit empty state.
+  (8) The providers section prints one line per available provider from
+      provider_status, with stub tools (PGAI_PROVIDER_TOOL_PATH); with no
+      tool found, each provider reads as not installed.
 
 Tests invoke why.sh via subprocess, exercising the real production shell
 code rather than a reimplementation of it, matching the pattern in
@@ -44,6 +49,8 @@ import os
 import pathlib
 import re
 import subprocess
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # Paths (relative to this file: team/tests/unit/ -> team/ -> repo root)
@@ -462,7 +469,7 @@ def test_details_skips_a_test_context_refusal_and_reports_no_refusal_at_all(
     # PGAI_AGENT_KANBAN_TEMP_DIR) rather than a hand-spelled literal so this
     # fixture data never doubles as an anti-pattern the hygiene lint has to
     # flag on every run.
-    _lock_path = pgai_tests_temp_dir / "pytest-of-rocky" / "pytest-0" / "test_x0" / "repo-wake-demo-project.lock"
+    _lock_path = pgai_tests_temp_dir / "pytest-of-op" / "pytest-0" / "test_x0" / "repo-wake-demo-project.lock"
     _write_refusal_ledger(
         project_dir,
         timestamp="2026-09-19T19:23:10+00:00",
@@ -492,7 +499,7 @@ def test_details_skips_a_refusal_whose_subject_path_lies_outside_kanban_root_eve
     # root (pgai_tests_temp_dir) rather than a hand-spelled literal; the
     # only property this test actually depends on is that the path lies
     # outside the fixture's own kanban_root (tmp_path).
-    _lock_path = pgai_tests_temp_dir / "pytest-of-rocky" / "pytest-0" / "test_x0" / "repo-wake-demo-project.lock"
+    _lock_path = pgai_tests_temp_dir / "pytest-of-op" / "pytest-0" / "test_x0" / "repo-wake-demo-project.lock"
     _write_refusal_ledger(
         project_dir,
         timestamp="2026-09-19T19:23:10+00:00",
@@ -723,3 +730,71 @@ def test_details_docker_use_section_renders_explicit_empty_state_with_no_log(tmp
     docker_use = _section(result.stdout, "docker use")
     assert "no docker use recorded" in docker_use, docker_use
     assert not (tmp_path / "logs" / "docker-use.log").exists(), "--details must never create the log"
+
+
+# ---------------------------------------------------------------------------
+# (8) Providers: one line per available provider, from provider_status
+# ---------------------------------------------------------------------------
+
+_STUB_CLAUDE = """#!/bin/bash
+case "$1 $2" in
+  "--version "*) echo "4.5.6 (Claude Code)" ;;
+  "auth status") echo '{"loggedIn": true, "authMethod": "claude.ai", "email": "op@example.com"}' ;;
+  *) exit 64 ;;
+esac
+"""
+_STUB_CODEX = """#!/bin/bash
+case "$1 $2" in
+  "--version "*) echo "codex-cli 0.9.1" ;;
+  "login status") echo "Not logged in" >&2; exit 1 ;;
+  *) exit 64 ;;
+esac
+"""
+
+
+def test_details_prints_one_providers_line_per_available_provider_from_stub_tools(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    _write_projects_cfg(root, [("demo", 1, True)])
+    _make_project_dir(root, "demo")
+    (root / "kanban.cfg").write_text(
+        "[providers]\nactive = claude\navailable = claude codex\n\n[models.claude]\ndefault = stub-model\n",
+        encoding="utf-8",
+    )
+    tools = tmp_path / "provider-tools"
+    tools.mkdir()
+    for name, text in (("claude", _STUB_CLAUDE), ("codex", _STUB_CODEX)):
+        (tools / name).write_text(text, encoding="utf-8")
+        (tools / name).chmod(0o755)
+    monkeypatch.setenv("PGAI_PROVIDER_TOOL_PATH", str(tools))
+    # A stand-in crontab whose kanban job runs with the stub folder on PATH.
+    tab = tmp_path / "crontab.txt"
+    job = f"*/5 * * * * {root.resolve()}/scripts/wake-batch.sh\n"
+    tab.write_text(f"PATH={tools}:/usr/bin:/bin\n{job}", encoding="utf-8")
+    stand_in = tmp_path / "crontab-stand-in"
+    stand_in.write_text(f"#!/bin/bash\n[[ $1 == -l ]] && cat '{tab}'\n", encoding="utf-8")
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("PGAI_CRONTAB_CMD", str(stand_in))
+
+    result = _run(["--project", "demo", "--details"], root)
+
+    assert result.returncode in (0, 2, 3, 4, 5), f"why.sh refused: {result.stderr!r}"
+    assert result.stdout.rstrip("\n").endswith(_section(result.stdout, "providers").rstrip("\n"))
+    assert _section(result.stdout, "providers").splitlines() == [
+        "* claude (active): 4.5.6, logged in (claude.ai), model stub-model, effort provider default, "
+        "0 sessions running",
+        "  codex: 0.9.1, not logged in, model provider CLI default, effort provider default, 0 sessions running",
+    ]
+    assert "op@example.com" not in result.stdout
+
+
+def test_details_providers_section_reads_not_installed_when_no_tool_is_found(tmp_path: pathlib.Path) -> None:
+    _write_projects_cfg(tmp_path, [("demo", 1, True)])
+    _make_project_dir(tmp_path, "demo")
+
+    result = _run(["--project", "demo", "--details"], tmp_path)
+
+    providers = _section(result.stdout, "providers").splitlines()
+    assert providers[:2] == ["* claude (active): not installed", "  codex: not installed"], providers

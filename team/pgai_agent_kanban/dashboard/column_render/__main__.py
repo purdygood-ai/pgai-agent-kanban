@@ -16,8 +16,11 @@ mode prints the pane's lines to stdout and exits 0; a usage error exits 2.
 
 ``board-render`` and ``board-build`` serve the mixed-project column from
 the shared board snapshot (``board_snapshot``).  ``board-render`` prints the
-column from a fresh snapshot and exits 0, or prints nothing and exits 3
-when the snapshot is missing or unusable and 4 when it is stale.
+column from a current snapshot and exits 0, or prints nothing and exits 3
+when the snapshot is missing or unusable and 4 when it is not current
+(older than ``--ttl``, built before the previous gather of the refresh loop
+that exported ``PGAI_DASHBOARD_GATHER_STAMP``, or built before a change to
+its inputs; see ``board_snapshot``, "Currentness").
 ``board-build`` gathers every board column, writes the snapshot, counts the
 gather, writes the pre-rendered columns, and prints the requested column
 (exit 0); a snapshot, stats or pre-render file it cannot write is narrated
@@ -28,7 +31,12 @@ from ``--kanban-root`` (``board_gather``), and a tree that gather does not
 cover -- or any error while gathering -- prints nothing, narrates on stderr
 and exits 5 so the caller gathers through bash instead.  ``--prerender``
 takes column-render.sh's ``--board-widths`` value; the requested column is
-always pre-rendered at its own width as well.
+always pre-rendered at its own width as well.  The snapshot's input
+manifest lists the board's input set under ``--kanban-root``
+(``pgai_agent_kanban.dashboard.pane_inputs``); ``--started`` names the file
+the caller wrote as the build started, whose time the manifest and the
+snapshot take.  Without ``--kanban-root`` the input set cannot be listed and
+no snapshot is written (narrated); the column is still printed.
 
 The colour options take the ANSI escapes the caller resolved (empty when
 colour is off), so the caller's NO_COLOR / TERM=dumb decision is the only
@@ -207,11 +215,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_board_render = modes.add_parser(
         "board-render",
-        help="the mixed-project column from a fresh shared board snapshot (exit 3 missing, 4 stale)",
+        help="the mixed-project column from a current shared board snapshot (exit 3 missing, 4 not current)",
     )
     p_board_render.add_argument("--snapshot", required=True, help="the board snapshot file")
     p_board_render.add_argument(
-        "--ttl", type=float, required=True, help="seconds a snapshot stays fresh; one this old or older is stale"
+        "--ttl",
+        type=float,
+        required=True,
+        help="seconds a snapshot stays current; one this old or older, built before the refresh loop's "
+        f"previous gather (${board_snapshot.GATHER_STAMP_ENV}), or built before a change to its inputs is not",
     )
     _add_multi_args(p_board_render)
 
@@ -228,9 +240,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="where the per-project lists come from: the environment the bash "
         "gather exported (env, default) or this process (tree)",
     )
-    p_board_build.add_argument("--kanban-root", default="", help="the kanban root (required with --gather=tree)")
+    p_board_build.add_argument(
+        "--kanban-root",
+        default="",
+        help="the kanban root (required with --gather=tree, and to list the snapshot's input set)",
+    )
     p_board_build.add_argument(
         "--dashboard-max-rows", default="", help="the caller's DASHBOARD_MAX_ROWS (--gather=tree; empty reads as 20)"
+    )
+    p_board_build.add_argument(
+        "--started",
+        default="",
+        metavar="FILE",
+        help="a file written as the build started; the snapshot and its input manifest take its time, "
+        "and it is removed (default: the build starts when the manifest is written)",
     )
     p_board_build.add_argument(
         "--prerender",
@@ -317,6 +340,7 @@ def _board_render(args: argparse.Namespace, palette: Palette) -> tuple[int, list
         pathlib.Path(args.snapshot),
         ttl_seconds=args.ttl,
         use_color=palette.use_color,
+        gather_stamp=os.environ.get(board_snapshot.GATHER_STAMP_ENV),
     )
     if snapshot is None:
         return (EXIT_SNAPSHOT_STALE if reason == board_snapshot.MISS_STALE else EXIT_SNAPSHOT_MISSING), []
@@ -379,6 +403,28 @@ def _write_prerenders(path: pathlib.Path, snapshot: dict, args: argparse.Namespa
             )
 
 
+def _board_members(args: argparse.Namespace) -> list | None:
+    """The board's input-set members under --kanban-root, or None (narrated) when they cannot be listed."""
+    from pgai_agent_kanban.dashboard import pane_inputs
+
+    if not args.kanban_root:
+        print(
+            "[dashboard-snapshot] board-build has no --kanban-root, so the snapshot's input set cannot be listed; "
+            "no snapshot is written and the other columns will gather for themselves",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        return pane_inputs.input_members(args.kanban_root, pane_inputs.BOARD_KINDS)
+    except Exception as exc:  # noqa: BLE001 -- a snapshot without its input set is never written
+        print(
+            f"[dashboard-snapshot] the board's input set under {args.kanban_root} could not be listed "
+            f"({type(exc).__name__}: {exc}); no snapshot is written and the other columns will gather for themselves",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _board_build(args: argparse.Namespace, palette: Palette) -> list | None:
     path = pathlib.Path(args.snapshot)
     if args.gather == "tree":
@@ -387,17 +433,24 @@ def _board_build(args: argparse.Namespace, palette: Palette) -> list | None:
             return None
     else:
         snapshot = board_snapshot.build_snapshot_from_env(os.environ, use_color=palette.use_color)
-    try:
-        board_snapshot.write_snapshot(path, snapshot)
-        board_snapshot.record_gather(path)
-    except OSError as exc:
-        print(
-            f"[dashboard-snapshot] board snapshot {path} could not be written ({exc}); "
-            "the other columns will gather for themselves",
-            file=sys.stderr,
-        )
-    else:
-        _write_prerenders(path, snapshot, args, palette)
+    members = _board_members(args)
+    if members is not None:
+        try:
+            board_snapshot.write_snapshot(
+                path,
+                snapshot,
+                members=members,
+                started=pathlib.Path(args.started) if args.started else None,
+            )
+            board_snapshot.record_gather(path)
+        except OSError as exc:
+            print(
+                f"[dashboard-snapshot] board snapshot {path} could not be written ({exc}); "
+                "the other columns will gather for themselves",
+                file=sys.stderr,
+            )
+        else:
+            _write_prerenders(path, snapshot, args, palette)
     lines = _render_from_snapshot(snapshot, args, palette)
     if lines is None:
         lines = _render_direct(args, palette, board_snapshot.column_env_suffix(args.column_type))

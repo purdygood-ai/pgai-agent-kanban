@@ -11,10 +11,13 @@
 # suite is meaningless.  Handled by team/scripts/check_breakage_class.py,
 # invoked directly by each runner (not through this library) so a breakage
 # failure aborts the runner immediately, before any quality-class lint runs.
+# The runners' other fatal pre-flight gates (BLOCK-WORTHY) are invoked the
+# same way: the Dockerfile static lint and the API-parity census walk in
+# run-unit-tests.sh, and the container-engine-free lint in both.
 #
 # Quality class (never fatal): every other pre-flight lint -- provenance,
-# anti-pattern, orphan-test, help-presence, doc/ICD freshness,
-# API-parity, and the rest.  Findings print in full, are recorded into a
+# anti-pattern, orphan-test, help-presence, doc/ICD freshness, and the
+# rest.  Findings print in full, are recorded into a
 # machine-readable findings file, and the runner continues to pytest
 # regardless of the underlying lint's exit code.  This library provides the
 # quality-class half of the split.
@@ -31,7 +34,17 @@
 #       from <command...> is recorded as one finding in the in-memory
 #       GATED_RUNNER_FINDINGS accumulator (one JSON object per line).  Never
 #       aborts the caller: the whole point of quality-class is "warn, file,
-#       continue."
+#       continue."  A <lint-name> in GATED_RUNNER_SKIPPED_LINTS is not run:
+#       one "[gated-runner] <lint-name>: skipped" line prints instead and
+#       nothing is recorded.
+#
+#   gated_runner_take_preflight_skip_list
+#       Fills GATED_RUNNER_SKIPPED_LINTS from PGAI_GATED_PREFLIGHT_SKIP (lint
+#       names separated by commas or whitespace) and unsets that variable, so
+#       no lint or test the runner starts inherits it.  run-gated-suites.sh
+#       sets it for the integration runner to the lints the unit runner of
+#       the same run also runs (team/scripts/lib/gated_suites.py); unset, the
+#       list stays empty and every lint runs.
 #
 #   gated_runner_merge_findings_file <path>
 #       Reads a JSON array of already-structured findings (the shape
@@ -143,6 +156,12 @@
 #       temp.sh's root-guarded pgai_temp_cleanup, on the runner's own exit
 #       path. Never fails the caller. See the function's comment block.
 #
+#   gated_runner_presuite_snapshot_cleanup <path>...
+#       Removes the runner's three pre-suite snapshot files from its exit
+#       hook, after the post-suite checks have read them, through the same
+#       root-guarded pgai_temp_cleanup. A failed removal is narrated on
+#       stderr and never fails the caller. See the function's comment block.
+#
 #   gated_runner_argv_requests_targeted_run <arg...>
 #   gated_runner_targeted_resolve_path <team-dir> <path> <test-root>...
 #   gated_runner_write_targeted_exit_file <path> <exit-code>
@@ -163,11 +182,16 @@
 #       "Pre-merge runs" at the bottom of this file.
 #
 #   gated_runner_argv_requests_help <arg...>
-#       The argv pre-scan both runners call, before the findings-file claim,
-#       to decide whether this invocation only prints --help/-h usage. A help
-#       invocation is not a run: it claims nothing, registers no exit hook,
-#       and leaves the findings file, its .runid claim and the green ledger
-#       byte-identical. See "Help invocations" at the bottom of this file.
+#       The argv pre-scan a script calls ahead of its own argument parsing
+#       to decide whether this invocation may only print --help/-h usage, so
+#       it can skip start-up work usage does not need: the dev-tree check
+#       and repository-root resolution in every caller, plus the
+#       findings-file claim and exit hook in a runner that claims one,
+#       leaving the findings file, its .runid claim and the green ledger
+#       byte-identical. A match is not proof of a help invocation: a caller
+#       whose flags can take `--help` or `-h` as a value re-runs what it
+#       skipped after its parse loop. See "Help invocations" at the bottom
+#       of this file.
 #
 #   gated_runner_reject_unknown_arg <script-path> <arg> <example-command>
 #       Prints the four runners' unrecognized-argument refusal on stderr,
@@ -182,13 +206,14 @@
 #       `pip install pytest` and <rerun-command> as the fix. The caller
 #       records its own finding, carries the census anchor and exits 2.
 #
-#   gated_runner_quarantine_marker_expression <quarantined:true|false>
+#   gated_runner_quarantine_marker_expression <quarantined:true|false> [<full:true|false>]
 #   gated_runner_quote_argv <arg...>
-#       The `quarantine` marker selection both runners share: the pytest -m
-#       expression a run passes (every run passes one), and the shell-quoted
-#       rendering of the pytest argv the "Replay this exact run:" line
-#       prints, so a multi-word -m expression replays as one argument. See
-#       "Quarantine marker selection" at the bottom of this file.
+#       The `quarantine` and `slow` marker selection both runners share: the
+#       pytest -m expression a run passes (every run passes one), and the
+#       shell-quoted rendering of the pytest argv the "Replay this exact
+#       run:" line prints, so a multi-word -m expression replays as one
+#       argument. See "Quarantine marker selection" at the bottom of this
+#       file.
 #
 # FINDINGS FILE SCHEMA
 # ---------------------
@@ -248,6 +273,29 @@ _gated_runner_findings() {
 # ---------------------------------------------------------------------------
 GATED_RUNNER_FINDINGS=()
 
+# The quality-class lints this runner skips because another runner of the
+# same gated run runs them; filled by gated_runner_take_preflight_skip_list.
+# An array, so no exported variable of the same name can pre-fill it.
+GATED_RUNNER_SKIPPED_LINTS=()
+
+# ---------------------------------------------------------------------------
+# gated_runner_take_preflight_skip_list
+# ---------------------------------------------------------------------------
+gated_runner_take_preflight_skip_list() {
+  local raw="${PGAI_GATED_PREFLIGHT_SKIP:-}" name
+  local -a names=()
+  unset PGAI_GATED_PREFLIGHT_SKIP
+  GATED_RUNNER_SKIPPED_LINTS=()
+  IFS=$', \t\n' read -r -a names <<< "$raw" || true
+  for name in "${names[@]}"; do
+    [[ -n "$name" ]] && GATED_RUNNER_SKIPPED_LINTS+=("$name")
+  done
+  if [[ ${#GATED_RUNNER_SKIPPED_LINTS[@]} -gt 0 ]]; then
+    echo "[gated-runner] skipping ${#GATED_RUNNER_SKIPPED_LINTS[@]} quality-class pre-flight lint(s) another runner of this gated run runs (PGAI_GATED_PREFLIGHT_SKIP): ${GATED_RUNNER_SKIPPED_LINTS[*]}"
+  fi
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # gated_runner_run_quality_lint <lint-name> -- <command...>
 # ---------------------------------------------------------------------------
@@ -257,6 +305,14 @@ gated_runner_run_quality_lint() {
   if [[ "${1:-}" == "--" ]]; then
     shift
   fi
+
+  local skipped
+  for skipped in "${GATED_RUNNER_SKIPPED_LINTS[@]}"; do
+    if [[ "$skipped" == "$lint_name" ]]; then
+      echo "[gated-runner] ${lint_name}: skipped -- another runner of this gated run runs it"
+      return 0
+    fi
+  done
 
   local output
   local exit_code
@@ -408,7 +464,8 @@ gated_runner_run_instance_check() {
 # ---------------------------------------------------------------------------
 # Post-suite hygiene checks
 # ---------------------------------------------------------------------------
-# Both runners bracket pytest with four report-only checks, each run through
+# Both runners bracket pytest with four report-only checks, and the unit
+# runner with a fifth (live_temp), each run through
 # gated_runner_run_instance_check so every thing it found is its own
 # finding. Each check fills a global array (documented at the check itself)
 # and has a formatter here that turns one element into one finding:
@@ -419,6 +476,7 @@ gated_runner_run_instance_check() {
 #   sentinel_leak         pgai_sentinel_leak_check             PGAI_SENTINEL_LEAKS_FOUND    gated_runner_sentinel_finding
 #                         (sentinel_leak_check.sh)
 #   scratch_sweep         pgai_temp_cleanup_tests (temp.sh)    PGAI_TEMP_CLEANUP_LEFTOVERS  gated_runner_scratch_sweep_finding
+#   live_temp             gated_runner_live_temp_check (here)  PGAI_LIVE_TEMP_NEW_FOUND     gated_runner_live_temp_finding
 #
 # Each finding names one path or process and a command that inspects it;
 # none repairs anything (a leaked live-root sentinel in particular is only
@@ -486,6 +544,19 @@ gated_runner_scratch_sweep_finding() {
     "the post-suite scratch sweep could not remove ${path}, even after restoring owner-write on it" \
     "chmod -R u+w -- ${quoted} && rm -rf -- ${quoted}" \
     "kind=scratch-leftover" "path=${path}"
+}
+
+# gated_runner_live_temp_finding <lint-name> <path>
+#   <path> is one entry the suite added to the live temp root that no wake,
+#   dashboard or cron makes, as gated_runner_live_temp_check names it. The
+#   remedy lists it and searches the test tree for its name.
+gated_runner_live_temp_finding() {
+  local lint_name="$1" path="$2"
+  local tests_dir="${REPO_ROOT:-.}/team/tests"
+  gated_runner_record_instance_finding "$lint_name" \
+    "${path} appeared in the live temp root during the suite run and is not a name a wake, the dashboard or cron makes; a test wrote the live temp root by literal path instead of the run's scratch root" \
+    "ls -ld -- $(printf '%q' "$path") && grep -rnF -- $(printf '%q' "${path##*/}") $(printf '%q' "$tests_dir")" \
+    "kind=live-temp-entry" "path=${path}"
 }
 
 # ---------------------------------------------------------------------------
@@ -705,10 +776,12 @@ gated_runner_replay_command() {
 # gated_runner_pytest_basetemp, and release it on their own exit path
 # through gated_runner_pytest_basetemp_cleanup.
 #
-# gated_runner_pytest_basetemp <suite>
+# gated_runner_pytest_basetemp <suite> [temp-root]
 #   Creates, and prints on stdout, a fresh directory of the shape
-#       ${PGAI_AGENT_KANBAN_TEMP_DIR}/pytest/<suite>-<scope>.XXXXXX
-#   where <scope> is PGAI_TASK_ID when the wake layer exported one (so a
+#       <temp-root>/pytest/<suite>-<scope>.XXXXXX
+#   where <temp-root> defaults to the framework temp root
+#   (${PGAI_AGENT_KANBAN_TEMP_DIR}, as pgai_temp_dir resolves it) -- the unit
+#   runner passes its per-run scratch root -- and <scope> is PGAI_TASK_ID when the wake layer exported one (so a
 #   directory seen on disk names the task that made it) and pid<pid> of the
 #   calling runner otherwise. The random suffix is mktemp's, so two
 #   invocations under the SAME scope -- a nested runner spawned by an
@@ -745,7 +818,11 @@ gated_runner_pytest_basetemp() {
     return 1
   fi
   local parent scope
-  parent="$(pgai_temp_dir)/pytest"
+  if [[ -n "${2:-}" ]]; then
+    parent="${2%/}/pytest"
+  else
+    parent="$(pgai_temp_dir)/pytest"
+  fi
   mkdir -p "$parent"
   scope="${PGAI_TASK_ID:-pid$$}"
   # Keep the on-disk label filesystem-plain whatever the environment holds.
@@ -762,6 +839,192 @@ gated_runner_pytest_basetemp_cleanup() {
   fi
   chmod -R u+w "$path" 2>/dev/null || true
   pgai_temp_cleanup "$path" || true
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Per-run scratch root (the unit runner)
+# ---------------------------------------------------------------------------
+# run-unit-tests.sh starts every pytest session with PGAI_AGENT_KANBAN_TEMP_DIR,
+# TMPDIR and PGAI_TEST_TEMP_PARENT naming a folder of its own, outside the
+# live temp root, so what the tests write never lands in the root wakes and
+# the dashboard use. The runner's own outputs stay at the live root.
+#
+# gated_runner_scratch_root_create <live-temp-root>
+#   Creates, and prints on stdout, a fresh folder <parent>/pgai-test-run.XXXXXX.
+#   <parent> is PGAI_TEST_TEMP_PARENT when it names an existing directory
+#   outside <live-temp-root> -- a run started from inside another run's test
+#   session nests in that session's scratch root, which goes with it -- and
+#   the system temp folder (temp.sh's _PGAI_TEMP_DEFAULT_PARENT, /tmp)
+#   otherwise. The name matches neither bare-/tmp residue shape (pgai_*,
+#   tmp.*), so pgai_tmp_cleanliness_check never reports it. When even the
+#   system temp folder sits inside <live-temp-root> (an override naming /tmp
+#   itself) the folder is still made there, with one narration line on
+#   stderr. Returns 1, printing the reason on stderr, when the folder cannot
+#   be made.
+#
+# gated_runner_scratch_root_release <path> <exit-code>
+#   Removes <path> when <exit-code> is 0 and keeps it otherwise, printing one
+#   "[gated-runner] scratch root ..." line either way that names the path
+#   (and, when it is kept, the command that removes it). Only a folder named
+#   pgai-test-run.* is ever removed. An empty or absent <path> is a silent
+#   no-op, and the helper always returns 0: releasing scratch never changes
+#   a runner's exit code.
+# ---------------------------------------------------------------------------
+
+# _gated_runner_path_within <path> <root>: true when <path> is <root> or below
+# it, compared lexically after readlink -m (nothing has to exist).
+_gated_runner_path_within() {
+  local path root
+  [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
+  path="$(readlink -m -- "$1")"
+  root="$(readlink -m -- "$2")"
+  [[ "$path" == "$root" || "$path" == "${root%/}/"* ]]
+}
+
+gated_runner_scratch_root_create() {
+  local live_root="${1:-}"
+  local parent="${PGAI_TEST_TEMP_PARENT:-}"
+  local system_parent="${_PGAI_TEMP_DEFAULT_PARENT:-}"
+  if [[ -z "$system_parent" ]]; then
+    echo "gated_runner_lint.sh: gated_runner_scratch_root_create needs _PGAI_TEMP_DEFAULT_PARENT; source team/scripts/lib/temp.sh before calling it" >&2
+    return 1
+  fi
+  while [[ "$parent" == */ && "$parent" != "/" ]]; do parent="${parent%/}"; done
+  if [[ -z "$parent" || "$parent" == "/" || ! -d "$parent" ]] || _gated_runner_path_within "$parent" "$live_root"; then
+    parent="$system_parent"
+  fi
+  if _gated_runner_path_within "$parent" "$live_root"; then
+    echo "[gated-runner] scratch root: the system temp folder ${parent} is inside the live temp root ${live_root}; the scratch root is made there anyway" >&2
+  fi
+  local made=""
+  if ! made="$(mktemp -d "${parent%/}/pgai-test-run.XXXXXX" 2>&1)"; then
+    echo "gated_runner_lint.sh: could not make a scratch root under ${parent}: ${made}" >&2
+    return 1
+  fi
+  printf '%s\n' "$made"
+}
+
+gated_runner_scratch_root_release() {
+  local path="${1:-}" rc="${2:-0}"
+  [[ -n "$path" && -d "$path" ]] || return 0
+  local quoted
+  quoted="$(printf '%q' "$path")"
+  if [[ "${path##*/}" != pgai-test-run.* ]]; then
+    echo "[gated-runner] scratch root: left ${path} in place: only a pgai-test-run.* folder is ever removed" >&2
+    return 0
+  fi
+  if [[ "$rc" != "0" ]]; then
+    echo "[gated-runner] scratch root kept for inspection (exit ${rc}): ${path}; remove it with: rm -rf -- ${quoted}" >&2
+    return 0
+  fi
+  chmod -R u+w -- "$path" 2>/dev/null || true
+  if rm -rf -- "$path" 2>/dev/null && [[ ! -e "$path" ]]; then
+    echo "[gated-runner] scratch root removed: ${path}"
+  else
+    echo "[gated-runner] scratch root: could not remove ${path}; remove it with: chmod -R u+w -- ${quoted} && rm -rf -- ${quoted}" >&2
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Live temp check (the unit runner)
+# ---------------------------------------------------------------------------
+# A test that writes the live temp root by literal path bypasses the run's
+# scratch root. The runner lists the live root's top level and projects/
+# before pytest starts and compares after it ends; an entry that appeared
+# and is not one a wake, the dashboard or cron makes is reported by path.
+# What counts as accepted is pgai_agent_kanban.testing.live_temp's rule (its
+# header): a listed temp name, a provider session folder, an agent scratch
+# folder a concurrent wake made (sandbox-XXXXXX, tester055-bugs-XXXX) or a
+# registered project's runner scratch root (pgai_<name>_tmp, as pgai_myapp_tmp)
+# at the top level, a project registered in the kanban root's projects.cfg
+# under projects/.
+#
+# gated_runner_live_temp_list <live-temp-root>
+#   Prints the listing on stdout. Returns non-zero, printing nothing on
+#   stdout, when the lister cannot run (pp_run_ops.sh or the package is not
+#   beside this file); the caller then skips the check.
+#
+# gated_runner_live_temp_check <live-temp-root> <kanban-root> <listing>
+#   Lists <live-temp-root> again and fills the global array
+#   PGAI_LIVE_TEMP_NEW_FOUND with the full path of each new entry that is
+#   not accepted, printing one "[pgai-live-temp]" line per entry on stderr.
+#   Returns 1 when it found any, 0 when it found none or the comparison
+#   could not run (one WARNING line says so; nothing is recorded).
+# ---------------------------------------------------------------------------
+PGAI_LIVE_TEMP_NEW_FOUND=()
+
+# _gated_runner_pp_run_ops_loaded: true once pp_run_ops is defined, sourcing
+# pp_run_ops.sh from beside this file when it is not yet.
+_gated_runner_pp_run_ops_loaded() {
+  declare -F pp_run_ops >/dev/null 2>&1 && return 0
+  # shellcheck source=pp_run_ops.sh
+  source "${_GATED_RUNNER_LINT_LIB_DIR}/pp_run_ops.sh" 2>/dev/null || return 1
+  declare -F pp_run_ops >/dev/null 2>&1
+}
+
+gated_runner_live_temp_list() {
+  _gated_runner_pp_run_ops_loaded || return 1
+  pp_run_ops pgai_agent_kanban.testing.live_temp list "${1:-}" 2>/dev/null
+}
+
+gated_runner_live_temp_check() {
+  local root="${1:-}" kanban_root="${2:-}" before="${3:-}"
+  PGAI_LIVE_TEMP_NEW_FOUND=()
+  local out="" rc=0
+  if _gated_runner_pp_run_ops_loaded; then
+    out="$(printf '%s\n' "$before" \
+      | pp_run_ops pgai_agent_kanban.testing.live_temp compare "$root" --before - --kanban-root "$kanban_root")" \
+      || rc=$?
+  else
+    rc=127
+  fi
+  if [[ $rc -ne 0 ]]; then
+    echo "[pgai-live-temp] WARNING: the live temp root comparison could not run (exit ${rc}); nothing was checked." >&2
+    return 0
+  fi
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && PGAI_LIVE_TEMP_NEW_FOUND+=("$line")
+  done <<< "$out"
+  [[ ${#PGAI_LIVE_TEMP_NEW_FOUND[@]} -eq 0 ]] && return 0
+  echo "[pgai-live-temp] new entries in the live temp root ${root} that no wake, dashboard or cron makes (${#PGAI_LIVE_TEMP_NEW_FOUND[@]}):" >&2
+  for line in "${PGAI_LIVE_TEMP_NEW_FOUND[@]}"; do
+    echo "[pgai-live-temp]   ${line}" >&2
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# gated_runner_presuite_snapshot_cleanup <path>...
+#
+#   Removes each pre-suite snapshot file a gated runner wrote before pytest
+#   (tmp_cleanliness_snapshot.*, listener_presuite_snapshot.*,
+#   sentinel_presuite_snapshot.* under the framework temp root), through
+#   pgai_temp_cleanup so nothing outside that root is ever removed. Wired
+#   into each runner's exit hook, which fires after the post-suite checks
+#   have read the snapshots, on a green and a red run alike, so no run
+#   leaves its snapshots behind. An empty or absent <path> (the runner
+#   exited before it took that snapshot) is a silent no-op. A removal that
+#   fails prints one "[gated-runner] presuite_snapshot_cleanup: ..." line on
+#   stderr naming the path, the reason and the command that removes it, and
+#   the helper still returns 0: removing scratch must never change a
+#   runner's own exit code.
+# ---------------------------------------------------------------------------
+gated_runner_presuite_snapshot_cleanup() {
+  local path err
+  for path in "$@"; do
+    [[ -n "$path" && ( -e "$path" || -L "$path" ) ]] || continue
+    if ! declare -F pgai_temp_cleanup >/dev/null 2>&1; then
+      echo "[gated-runner] presuite_snapshot_cleanup: left ${path} in place: pgai_temp_cleanup is not sourced (team/scripts/lib/temp.sh), and nothing is removed without its temp-root guard" >&2
+      continue
+    fi
+    err=""
+    if ! err="$(pgai_temp_cleanup "$path" 2>&1)" || [[ -e "$path" || -L "$path" ]]; then
+      echo "[gated-runner] presuite_snapshot_cleanup: could not remove ${path}${err:+ (${err})}; remove it with: rm -f -- '${path}'" >&2
+    fi
+  done
   return 0
 }
 
@@ -888,23 +1151,40 @@ gated_runner_argv_requests_targeted_run() {
 # ---------------------------------------------------------------------------
 # gated_runner_argv_requests_help <arg...>
 #   Returns 0 when any argument is exactly `--help` or `-h`, 1 otherwise.
-#   Each runner calls this on its own "$@" BEFORE claiming the findings file,
-#   for the same reason as gated_runner_argv_requests_targeted_run: the claim
-#   happens ahead of argument parsing. When it returns 0 the runner skips the
-#   claim and registers no exit hook, so printing usage never replaces an
-#   existing lint/findings-<suite>.json with an empty one, never rewrites its
-#   .runid claim, never appends to the green ledger, and never writes a
-#   targeted-<suite>.exit file.
+#   A caller runs this on its own "$@" ahead of its argument parsing, so it
+#   can skip the start-up work that runs before the parse loop and that
+#   printing usage does not need. Every caller skips its dev-tree check
+#   (require_dev_tree) and its repository-root resolution on a match. A
+#   runner that claims a findings file (run-unit-tests.sh,
+#   run-integration-tests.sh) also skips the claim and registers no exit
+#   hook, for the same reason as gated_runner_argv_requests_targeted_run:
+#   the claim happens ahead of argument parsing. Printing usage then never
+#   replaces an existing lint/findings-<suite>.json with an empty one, never
+#   rewrites its .runid claim, never appends to the green ledger, and never
+#   writes a targeted-<suite>.exit file.
 #
-#   This is safe because an argv holding `--help`/`-h` always ends inside the
-#   parse loop: either at the help arm (usage, exit 0) or, when an
-#   unrecognized argument precedes it, at the unknown-argument refusal
-#   (exit 1). Neither reaches a gate, a lint or pytest, so no run that should
-#   have been recorded goes unrecorded. No runner flag takes a value that
-#   could legitimately be `--help` or `-h` (--files stops consuming paths at
-#   the first argument starting with "-", --workers accepts decimal digits
-#   only, and --base refuses a value starting with "-", each refusing inside
-#   the parse loop), so the match is unambiguous.
+#   A match is not proof of a help invocation: the scan sees argv words, not
+#   the flags they belong to, so it also matches `-h` given as a flag's
+#   value. Skipping work on a match is safe only when every matching argv
+#   either ends inside the caller's parse loop -- at its help arm (usage,
+#   exit 0) or at a refusal such as the unknown-argument one (exit 1),
+#   neither of which reaches a gate, a lint or pytest -- or has the skipped
+#   work run before anything that needs it. A caller meets that in one of
+#   two ways:
+#
+#   - No flag it takes can consume `--help` or `-h` as a value. The two
+#     findings-file runners qualify through lib/gated_runner_args.sh
+#     (--files stops consuming paths at the first argument starting with
+#     "-", --workers accepts decimal digits only, and --base refuses a value
+#     starting with "-", each refusing inside the parse loop), and
+#     run-gated-tests.sh takes no value-bearing flag at all.
+#   - A caller whose flags can take a help-shaped value must re-run whatever
+#     it skipped on a match right after its parse loop, before its gate:
+#     reaching that point means the loop consumed the token as a value
+#     rather than answering help. The container-tier harnesses do this --
+#     run-cold-build-tests.sh (--image) re-runs its dev-tree check and
+#     repository-root resolution, and run-three-host-matrix.sh (--image,
+#     --host, --engine) re-runs its dev-tree check and sets REPO_ROOT.
 gated_runner_argv_requests_help() {
   local arg
   for arg in "$@"; do
@@ -1094,30 +1374,44 @@ gated_runner_targeted_file_lints() {
 # Quarantine marker selection
 # ---------------------------------------------------------------------------
 # Tests whose verdict depends on test order or wall-clock timing rather than
-# on the code under test carry `@pytest.mark.quarantine(reason="...")`, with
-# the marker registered in team/pyproject.toml. Every run of either gated
-# runner passes a -m expression built here:
+# on the code under test carry `@pytest.mark.quarantine(reason="...")`, and
+# tests too costly for every release candidate's gated run carry
+# `@pytest.mark.slow` (the slow tier); both markers are registered in
+# team/pyproject.toml. Every run of either gated runner passes a -m
+# expression built here:
 #
-#   default            -m "not quarantine"  -- quarantined tests are
-#                                              deselected, so a flaky
-#                                              verdict never reaches a
-#                                              certification run
-#   --quarantined      -m "quarantine"      -- exactly the quarantined tests
-#                                              run, and nothing else
+#   default        -m "not quarantine and not slow"  -- quarantined tests
+#                                                       and the slow tier
+#                                                       are deselected
+#   --full         -m "not quarantine"               -- the slow tier runs
+#                                                       too; quarantined
+#                                                       tests stay out
+#                                                       (run-integration-
+#                                                       tests.sh only)
+#   --quarantined  -m "quarantine"                   -- exactly the
+#                                                       quarantined tests
+#                                                       run, and nothing
+#                                                       else
 #
 # The expression composes with --files: a targeted run honours the default
-# exclusion, and `--files <path> --quarantined` runs only the quarantined
-# tests inside the named files. A run whose marker selection leaves nothing
-# to run (pytest exit code 5 -- every test in the named files is quarantined, or
-# --quarantined found none) is a clean, narrated exit 0 rather than a
-# failure; each runner handles that at its own pytest verdict.
+# exclusion, `--files <path> --full` also runs the slow tests inside the
+# named files, and `--files <path> --quarantined` runs only the quarantined
+# tests inside them. A run whose marker selection leaves nothing to run
+# (pytest exit code 5 -- every test in the named files is quarantined or
+# slow, or --quarantined found none) is a clean, narrated exit 0 rather than
+# a failure; each runner handles that at its own pytest verdict.
 #
 # A --quarantined run is not a certification run of the suite: it exercises
 # only the quarantined subset, so its result says nothing about the rest.
+# The green ledger records the expression as the run's selection, so a
+# --full result and a default result never reuse each other's record.
 #
-# gated_runner_quarantine_marker_expression <quarantined:true|false>
-#   Prints the -m expression for the run: "quarantine" when the argument is
-#   exactly "true", "not quarantine" otherwise. Never fails.
+# gated_runner_quarantine_marker_expression <quarantined:true|false> [<full:true|false>]
+#   Prints the -m expression for the run: "quarantine" when the first
+#   argument is exactly "true" (whatever the second says; the runner refuses
+#   --full beside --quarantined before it asks), else "not quarantine" when
+#   the second is exactly "true", else "not quarantine and not slow". Never
+#   fails.
 #
 # gated_runner_quote_argv <arg...>
 #   Prints every argument shell-quoted with printf %q, space-separated, with
@@ -1127,8 +1421,10 @@ gated_runner_targeted_file_lints() {
 gated_runner_quarantine_marker_expression() {
   if [[ "${1:-false}" == "true" ]]; then
     printf '%s' "quarantine"
-  else
+  elif [[ "${2:-false}" == "true" ]]; then
     printf '%s' "not quarantine"
+  else
+    printf '%s' "not quarantine and not slow"
   fi
 }
 

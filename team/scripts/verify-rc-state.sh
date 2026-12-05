@@ -31,7 +31,9 @@
 #        configured with [project] branch_prefix looks for <prefix>rc/vX.Y.Z
 #        instead of rc/vX.Y.Z; unprefixed projects are unaffected
 #   f. Bundle invariants:
-#      - Every PRIORITY/BUG file referenced in a requirements bundle exists
+#      - Every PRIORITY/BUG file referenced in a requirements bundle exists,
+#        live or archived (archive/<project>/bugs or .../priority, looked
+#        in only when the live folder has no match)
 #      - Every PRIORITY/BUG marked [x] in its backlog corresponds to a bundled
 #        requirements file
 #
@@ -47,8 +49,8 @@
 #   2   pre-flight failure (bad arguments, project not found, etc.)
 #
 # Configuration:
-#   KANBAN_ROOT           — path to the kanban live install root
-#                           (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH — path to the kanban live install root; when
+#                           unset, read from this install's shell-env (no fallback path)
 #   PGAI_DEV_TREE_PATH    — path to the dev tree git clone, used when the
 #                           project config names none (kanban.cfg [paths]
 #                           dev_tree_path after that)
@@ -58,6 +60,17 @@
 # `pp_run_ops pgai_agent_kanban.ops verify_rc_state`; GET /verify-rc-state
 # calls the same function in process. The project resolution, the
 # pre-flight refusals and every check live there.
+
+# ---------------------------------------------------------------------------
+# Bootstrap: self-locate → source shell-env → fail loud
+# ---------------------------------------------------------------------------
+# Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
+# script runs from a fresh shell without manual pre-sourcing.  Explicit
+# operator exports win via env_bootstrap.sh's idempotency guard.  Sourced
+# ahead of argument parsing: it consumes --kanban-root, so the parser below
+# never sees it.
+# shellcheck source=lib/env_bootstrap.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 # ---------------------------------------------------------------------------
 # Argument parsing (before strict mode for cleaner error output)
@@ -74,7 +87,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/script_common.sh"
 # operator_args_render_help_for_flags.
 # shellcheck source=lib/operator_args.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/operator_args.sh"
-# Sourced early (before strict mode, before env_bootstrap) so the
+# Sourced early (before strict mode) so the
 # argument-shape refusals below -- which fire during argument parsing,
 # ahead of project_paths.sh's own later, guarded source of this same file
 # -- can already speak the dual-channel contract.
@@ -82,9 +95,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/operator_args.sh"
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/error_contract.sh"
 
 # This script as installed under the kanban root, shell-quoted, so the
-# argument-shape remedies below run as printed from any directory. Those
-# refusals fire before env_bootstrap.sh resolves the root, so the script
-# names itself by its own location (<root>/scripts/verify-rc-state.sh).
+# argument-shape remedies below run as printed from any directory. The
+# script names itself by its own location (<root>/scripts/verify-rc-state.sh).
 _vrs_cmd="$(printf '%q' "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/verify-rc-state.sh")"
 
 # ---------------------------------------------------------------------------
@@ -99,6 +111,15 @@ OPERATOR_VALID_FLAGS=(help verbose)
 declare -A OPERATOR_FLAG_HELP=(
     [verbose]="  --verbose          Print every check (OK, WARN, ERROR); by default only WARN/ERROR and the summary line print"
 )
+
+# The kanban-root help entry is a heredoc body: it names the root variable as
+# documentation, ahead of the env_bootstrap.sh source below.
+_VRS_ROOT_HELP="$(cat <<'ROOTHELP'
+  PGAI_AGENT_KANBAN_ROOT_PATH
+                        Path to the kanban live install root; when unset,
+                        read from this install's shell-env (no fallback path).
+ROOTHELP
+)"
 
 # Usage text as data (per lib/script_common.sh's print_usage_and_exit
 # contract), built from the caller's declared flag array so --help and
@@ -120,7 +141,7 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "  c. status.md state <-> queue marker consistency." \
     "  d. Cross-task Prerequisites references resolve to existing task folders." \
     "  e. release-state.md <-> git branch consistency." \
-    "  f. Bundle invariants (PRIORITY/BUG files referenced in requirements bundles exist)." \
+    "  f. Bundle invariants (PRIORITY/BUG files referenced in requirements bundles exist, live or archived)." \
     "" \
     "Output format:" \
     "  [OK]    <message>" \
@@ -134,8 +155,7 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "  2   Pre-flight failure (bad arguments, project not found, etc.)." \
     "" \
     "Configuration:" \
-    "  KANBAN_ROOT           Path to the kanban live install root" \
-    "                        (default: \$HOME/pgai_agent_kanban)." \
+    "${_VRS_ROOT_HELP}" \
     "  PGAI_DEV_TREE_PATH    Path to the dev tree git clone" \
     "                        (derived from project config when not set).")"
 
@@ -199,15 +219,6 @@ case "${#ARGPARSE_POSITIONAL[@]}" in
         print_usage_and_exit 2 "$_USAGE_TEXT"
         ;;
 esac
-
-# ---------------------------------------------------------------------------
-# Bootstrap: self-locate → source shell-env → fail loud
-# ---------------------------------------------------------------------------
-# Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
-# script runs from a fresh shell without manual pre-sourcing.  Explicit
-# operator exports win via env_bootstrap.sh's idempotency guard.
-# shellcheck source=lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 # ---------------------------------------------------------------------------
 # Resolve script / library paths (BEFORE strict mode)

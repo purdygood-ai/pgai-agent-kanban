@@ -2,7 +2,7 @@
 
 This directory is the shared collaboration root for the kanban system. Set the environment variable `PGAI_AGENT_KANBAN_ROOT_PATH` to point at this directory.
 
-The default location is `$HOME/pgai_agent_kanban`.
+`install.sh` installs it at `$HOME/pgai_agent_kanban` by default. At run time there is no default root: when the variable is unset, a script reads it from the `shell-env` of the root it is installed in.
 
 ## Participants
 
@@ -29,13 +29,13 @@ The goal is to let any participant receive a task, read a deterministic stack of
 Each participant should normally do this:
 
 1. Receive tasking
-2. Read the required documents in the expected read order
+2. Read the required documents in the expected read order; skip any the wake prompt says is already in your system prompt
 3. Determine identity, role, scope, constraints, and output location
 4. Read the task's `status.md` — every session starts in `WORKING`; `SOP-core.md` ("Session start") says how to tell a fresh start from a resume
 5. Execute the task
 6. Write status into the assigned task folder `status.md`
 
-This system runs autonomously. Read `OVERVIEW.md` first for the autonomy principle and the binary terminal-state contract (DONE / BLOCKED / WONT-DO). Read `SOP-core.md` for the shared law. The reading order is defined in `SOP-core.md` under "Required Read Order For Assigned Work."
+This system runs autonomously. `OVERVIEW.md` holds the autonomy principle and the binary terminal-state contract (DONE / BLOCKED / WONT-DO); `SOP-core.md` is the shared law. The reading order is defined in `SOP-core.md` under "Required Read Order For Assigned Work."
 
 ## Read-Order Manifests
 
@@ -128,7 +128,7 @@ If a task is not completed for any reason, the participant records that in `stat
 
 ## Wake Scripts, Scheduling and Configuration
 
-Operator material — how wakes are scheduled, which configuration file holds which setting, and how to install or upgrade — is in `docs/OPERATIONS.md` and `HOW_TO.md`, not here. Agents do not need it to do assigned work: the wake prompt that invoked you names everything a dispatch needs.
+Operator material — how wakes are scheduled, which configuration file holds which setting, and how to install or upgrade — is in `docs/OPERATIONS.md`, not here; the install walkthrough, `HOW_TO.md`, is in the repository checkout and is not installed. Agents do not need it to do assigned work: the wake prompt that invoked you names everything a dispatch needs.
 
 ## Helpful Information
 

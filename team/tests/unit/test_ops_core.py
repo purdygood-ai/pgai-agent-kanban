@@ -13,20 +13,35 @@ Covers:
                      close_item task/intake paths, wontdo_item refusal on
                      non-task, delete_item terminal-state guard,
                      reset_item WORKING-state refusal
+  - ops/__init__.py — every facade and submodule name resolves on first use,
+                     star-import yields __all__, any other name is an
+                     AttributeError, and importing the package loads no
+                     submodule
+  - ops/__main__.py — the verb table equals every module's CLI_VERBS, and a
+                     verb imports only the module the table names for it
 
 All tests use tmp_path.  No live filesystem paths, no process-env leakage.
 """
 
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
+import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+import pgai_agent_kanban.ops as ops
+from pgai_agent_kanban.lib import queue_scan
+from pgai_agent_kanban.ops import __main__ as ops_main
+from pgai_agent_kanban.ops import locks, project_readme, projects, rc_state, read, seeded_templates, verdict
+from pgai_agent_kanban.ops import write as ops_write
 from pgai_agent_kanban.ops.errors import (
     Ambiguous,
     IoError,
@@ -35,6 +50,7 @@ from pgai_agent_kanban.ops.errors import (
     Refused,
     cli_exit_code,
 )
+from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.resolve import (
     ResolveResult,
@@ -57,6 +73,9 @@ from pgai_agent_kanban.ops.write import (
     reset_item,
     _cli_main as _write_cli_main,
 )
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+
+_TEAM_DIR = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Helpers / mini fixture builders
@@ -202,10 +221,20 @@ def test_ops_context_normalizes_kanban_root(tmp_path: Path) -> None:
 
 
 def test_ops_context_from_env_reads_kanban_root_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """OpsContext.from_env reads KANBAN_ROOT env var when present."""
+    """OpsContext.from_env reads KANBAN_ROOT when PGAI_AGENT_KANBAN_ROOT_PATH is absent."""
+    monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
     monkeypatch.setenv("KANBAN_ROOT", str(tmp_path))
     ctx = OpsContext.from_env()
     assert ctx.kanban_root == tmp_path.resolve()
+
+
+def test_ops_context_from_env_prefers_pgai_root_path_to_kanban_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order env_bootstrap.sh states: PGAI_AGENT_KANBAN_ROOT_PATH, then KANBAN_ROOT."""
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(tmp_path / "canonical"))
+    monkeypatch.setenv("KANBAN_ROOT", str(tmp_path / "legacy"))
+    assert OpsContext.from_env().kanban_root == (tmp_path / "canonical").resolve()
 
 
 def test_ops_context_from_env_falls_back_to_pgai_root_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,6 +294,25 @@ def test_collect_prefix_matches_finds_exact_file_match(tmp_path: Path) -> None:
     f.write_text("# Bug", encoding="utf-8")
     result = _collect_prefix_matches(tmp_path, "BUG-0001", suffix=".md", is_dir=False)
     assert result == [f]
+
+
+@pytest.mark.parametrize("is_dir", [False, True], ids=["file", "directory"])
+def test_collect_prefix_matches_an_exact_match_is_the_only_match(tmp_path: Path, is_dir: bool) -> None:
+    """An exact name is the whole answer: the longer names it prefixes are not pooled with it."""
+    suffix = "" if is_dir else ".md"
+    for name in ("v2.0.0-api", "v2.0.0-api-docs"):
+        path = tmp_path / f"{name}{suffix}"
+        if is_dir:
+            path.mkdir()
+        else:
+            path.write_text("# Requirement", encoding="utf-8")
+    assert _collect_prefix_matches(tmp_path, "v2.0.0-api", suffix=suffix, is_dir=is_dir) == [
+        tmp_path / f"v2.0.0-api{suffix}"
+    ]
+    assert set(_collect_prefix_matches(tmp_path, "v2.0.0", suffix=suffix, is_dir=is_dir)) == {
+        tmp_path / f"v2.0.0-api-docs{suffix}",
+        tmp_path / f"v2.0.0-api{suffix}",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +458,18 @@ def test_resolve_item_resolves_requirement_intake_file(tmp_path: Path) -> None:
     assert result.state == "running"
 
 
+def test_resolve_item_resolves_an_exact_requirement_name_that_prefixes_another(tmp_path: Path) -> None:
+    """A key naming one requirement whole resolves it; a shorter shared prefix stays ambiguous."""
+    project_root, ctx = _make_project_tree(tmp_path)
+    shorter = _write_intake_file(project_root / "requirements", "v2.0.0-api")
+    _write_intake_file(project_root / "requirements", "v2.0.0-api-docs")
+    result = resolve_item(ctx, "my-project", "v2.0.0-api")
+    assert (result.item_type, result.path) == ("requirement", shorter)
+    with pytest.raises(Ambiguous) as exc_info:
+        resolve_item(ctx, "my-project", "v2.0.0")
+    assert len(exc_info.value.candidates) == 2
+
+
 def test_resolve_item_searches_tasks_before_bugs(tmp_path: Path) -> None:
     """resolve_item resolves as task when the key matches both a task and a bug."""
     project_root, ctx = _make_project_tree(tmp_path)
@@ -499,6 +559,44 @@ def test_halt_after_overwrites_existing_sentinel(tmp_path: Path) -> None:
     halt_after(ctx, "my-project", token="coder")
     content = (project_root / "HALT-AFTER").read_text(encoding="utf-8")
     assert content.strip() == "coder"
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["rc", "pm", "coder", "writer", "tester", "cm", "rc:v1.2.3"]
+    + ["RC", "PM", "CODER", "WRITER", "TESTER", "CM", "RC:v1.2.3"],
+)
+def test_halt_after_arms_every_supported_token_in_either_case_as_given(tmp_path: Path, token: str) -> None:
+    """Every token the wake's reader accepts, in upper or lower case, is written as given."""
+    project_root, ctx = _make_project_tree(tmp_path)
+    halt_after(ctx, "my-project", token=token)
+    assert (project_root / "HALT-AFTER").read_text(encoding="utf-8") == f"{token}\n"
+
+
+@pytest.mark.parametrize("existing", [None, b"coder\n"], ids=["no-sentinel", "armed-sentinel"])
+def test_halt_after_refuses_an_unsupported_token_and_writes_nothing(tmp_path: Path, existing: bytes | None) -> None:
+    """An unsupported token is refused dual-channel (exit 2) naming it and the supported
+    set; an existing sentinel keeps its bytes and none is created."""
+    project_root, ctx = _make_project_tree(tmp_path)
+    sentinel = project_root / "HALT-AFTER"
+    if existing is not None:
+        sentinel.write_bytes(existing)
+    with pytest.raises(Refused) as exc_info:
+        halt_after(ctx, "my-project", token="rcc")
+    contract = parse_error_contract(str(exc_info.value))
+    assert contract is not None and contract["error"] == "halt-after.token_invalid"
+    assert "'rcc'" in contract["message"]
+    for supported in ("rc", "pm", "coder", "writer", "tester", "cm", "rc:vX.Y.Z"):
+        assert supported in contract["message"]
+    assert "--project my-project --key rc" in contract["remedy"]
+    assert cli_exit_code(exc_info.value) == 2
+    if existing is None:
+        assert not sentinel.exists()
+    else:
+        assert sentinel.read_bytes() == existing
+    assert sorted(p.name for p in project_root.iterdir() if p.name.startswith((".halt", "HALT"))) == (
+        [] if existing is None else ["HALT-AFTER"]
+    )
 
 
 def test_halt_after_raises_ops_error_when_project_root_absent(tmp_path: Path) -> None:
@@ -866,6 +964,106 @@ def test_closed_states_and_the_retired_alias() -> None:
     assert canonical_state("open") == "open"
 
 
+@pytest.mark.parametrize(
+    ("state", "written"),
+    [("wont-do", "WONT-DO"), ("done", "DONE"), ("duplicate", "DONE")],
+)
+def test_close_item_on_a_task_writes_the_state_it_names_and_the_note(
+    tmp_path: Path, state: str, written: str
+) -> None:
+    """--state wont-do retires a task as wontdo_item does; any other closed state writes DONE.
+    The note is stored either way, and the returned state is the one written."""
+    task_id = "CODER-20260101-004-retire"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "BACKLOG")
+    assert close_item(ctx, "my-project", task_id, state=state, note="why") == written
+    text = (project_root / "tasks" / task_id / "status.md").read_text(encoding="utf-8")
+    assert f"## State\n{written}\n" in text
+    assert "## Close Note\nwhy\n" in text
+    queue = (project_root / "tasks" / "queues" / "coder_backlog.md").read_text(encoding="utf-8")
+    assert queue == f"- [x] {task_id}\n"
+
+
+def test_close_item_wont_do_on_a_task_is_the_wontdo_write(tmp_path: Path) -> None:
+    """close --state wont-do on a task leaves the bytes wontdo_item leaves."""
+    task_id = "CODER-20260101-004-retire"
+    closed_root, closed_ctx = _setup_task_with_queue(tmp_path / "closed", task_id, "BACKLOG")
+    retired_root, retired_ctx = _setup_task_with_queue(tmp_path / "retired", task_id, "BACKLOG")
+    close_item(closed_ctx, "my-project", task_id, state="wont-do", note="not planned")
+    wontdo_item(retired_ctx, "my-project", task_id, note="not planned")
+    for rel in (f"tasks/{task_id}/status.md", "tasks/queues/coder_backlog.md"):
+        assert (closed_root / rel).read_bytes() == (retired_root / rel).read_bytes(), rel
+
+
+def test_close_item_dry_run_on_a_task_names_the_state_and_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task_id = "CODER-20260101-004-retire"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "BACKLOG")
+    status = project_root / "tasks" / task_id / "status.md"
+    before = status.read_bytes()
+    assert close_item(ctx, "my-project", task_id, state="wont-do", note="why", dry_run=True) == "WONT-DO"
+    assert "BACKLOG -> WONT-DO" in capsys.readouterr().out
+    assert status.read_bytes() == before
+
+
+def _write_statusless_requirement(project_root: Path, text: str) -> Path:
+    path = project_root / "requirements" / "v0.3.0-new-thing.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "# Requirements: v0.3.0 — new thing\n\n## Target Version\nv0.3.0\n",
+            "# Requirements: v0.3.0 — new thing\n\n## Status\nwont-do\n\n## Close Note\nnot now\n"
+            "\n## Target Version\nv0.3.0\n",
+        ),
+        (
+            "# Req\n\n## Title\nNew thing\n\n## Target Version\nv0.3.0\n",
+            "# Req\n\n## Title\nNew thing\n\n## Status\nwont-do\n\n## Close Note\nnot now\n"
+            "\n## Target Version\nv0.3.0\n",
+        ),
+    ],
+    ids=["after-the-first-heading", "after-title"],
+)
+def test_close_item_creates_a_missing_status_section(tmp_path: Path, before: str, after: str) -> None:
+    """A requirement filed without ## Status is closed: the section is created
+    (after ## Title, else after the first heading) and the state and note written."""
+    project_root, ctx = _make_project_tree(tmp_path)
+    req = _write_statusless_requirement(project_root, before)
+    assert close_item(ctx, "my-project", "v0.3.0", state="wont-do", note="not now") == "wont-do"
+    assert req.read_text(encoding="utf-8") == after
+
+
+def test_a_closed_statusless_requirement_is_no_longer_eligible(tmp_path: Path) -> None:
+    """Discovery reads an absent ## Status as open; once closed the file is not queued."""
+    import io
+
+    from pgai_agent_kanban.discovery.eligibility import list_eligible_requirements
+
+    project_root, ctx = _make_project_tree(tmp_path)
+    template = _TEAM_DIR / "templates" / "project" / "release" / "REQUIREMENTS-TEMPLATE.md"
+    text = template.read_text(encoding="utf-8").replace("## Status\nopen\n\n", "")
+    _write_statusless_requirement(project_root, text.replace("vX.Y.Z", "v0.3.0"))
+
+    def eligible() -> list:
+        return list(list_eligible_requirements(project_root / "requirements", "v0.2.0", err=io.StringIO()))
+
+    assert eligible(), "a requirement with no ## Status is read as open"
+    close_item(ctx, "my-project", "v0.3.0", state="wont-do", note="not now")
+    assert eligible() == []
+
+
+@pytest.mark.parametrize("flavour", ["release", "document"])
+def test_requirements_templates_carry_status_open(flavour: str) -> None:
+    from pgai_agent_kanban.lib.md_fields import field_value
+
+    template = _TEAM_DIR / "templates" / "project" / flavour / "REQUIREMENTS-TEMPLATE.md"
+    assert field_value(template.read_text(encoding="utf-8"), "Status") == "open"
+
+
 def test_close_item_dry_run_does_not_modify_status_md(tmp_path: Path) -> None:
     """close_item with dry_run=True prints the intended change without writing."""
     task_id = "CODER-20260101-001-myfunc"
@@ -890,12 +1088,59 @@ def test_wontdo_item_sets_task_state_to_wont_do(tmp_path: Path) -> None:
     assert "## State\nWONT-DO" in text
 
 
-def test_wontdo_item_raises_ops_error_for_bug_intake_item(tmp_path: Path) -> None:
-    """wontdo_item raises OpsError when the resolved item is not a task."""
+def test_wontdo_item_without_note_writes_the_state_change_alone(tmp_path: Path) -> None:
+    """With no note, status.md is the old file with only the state changed."""
+    task_id = "CODER-20260101-002-wont"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "BACKLOG")
+    status_path = project_root / "tasks" / task_id / "status.md"
+    expected = status_path.read_text(encoding="utf-8").replace("## State\nBACKLOG\n", "## State\nWONT-DO\n")
+    wontdo_item(ctx, "my-project", task_id)
+    assert status_path.read_text(encoding="utf-8") == expected
+
+
+def test_wontdo_item_records_the_note_in_close_note_after_state(tmp_path: Path) -> None:
+    """A note is written to ## Close Note, created directly after ## State."""
+    task_id = "CODER-20260101-002-wont"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "BACKLOG")
+    status_path = project_root / "tasks" / task_id / "status.md"
+    wontdo_item(ctx, "my-project", task_id, note="superseded by the next ticket")
+    text = status_path.read_text(encoding="utf-8")
+    assert "## State\nWONT-DO\n\n## Close Note\nsuperseded by the next ticket\n\n## Blockers\nnone" in text
+    assert text.count("## Close Note") == 1
+
+
+def test_wontdo_item_replaces_an_existing_close_note(tmp_path: Path) -> None:
+    """A second retirement with a note replaces the earlier reason in place."""
+    task_id = "CODER-20260101-002-wont"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "BACKLOG")
+    status_path = project_root / "tasks" / task_id / "status.md"
+    wontdo_item(ctx, "my-project", task_id, note="first reason")
+    wontdo_item(ctx, "my-project", task_id, note="second reason")
+    text = status_path.read_text(encoding="utf-8")
+    assert "## Close Note\nsecond reason\n" in text
+    assert "first reason" not in text
+    assert text.count("## Close Note") == 1
+
+
+@pytest.mark.parametrize(
+    ("note", "remedy_note"), [("dup of BUG-0002", "'dup of BUG-0002'"), ("", "'not planned'")], ids=["note", "no-note"]
+)
+def test_wontdo_item_refuses_a_bug_naming_the_close_command(tmp_path: Path, note: str, remedy_note: str) -> None:
+    """A bug key is refused dual-channel (wontdo.not_a_task), the remedy the
+    installed close.sh --state wont-do command for that bug; nothing is written."""
     project_root, ctx = _make_project_tree(tmp_path)
-    _write_intake_file(project_root / "bugs", "BUG-0001", status="open")
-    with pytest.raises(OpsError, match="task-only"):
-        wontdo_item(ctx, "my-project", "BUG-0001")
+    bug = _write_intake_file(project_root / "bugs", "BUG-0001-crash", status="open")
+    before = bug.read_text(encoding="utf-8")
+    with pytest.raises(OpsError) as caught:
+        wontdo_item(ctx, "my-project", "BUG-0001", note=note)
+    text = str(caught.value)
+    assert text.startswith("error:   wontdo.not_a_task\n"), text
+    assert "message: wontdo.sh: BUG-0001-crash is a bug, not a task" in text
+    assert text.endswith(
+        f"remedy:  {ctx.kanban_root}/scripts/close.sh --project my-project --key BUG-0001-crash "
+        f"--state wont-do --note {remedy_note}"
+    ), text
+    assert bug.read_text(encoding="utf-8") == before
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +1172,113 @@ def test_delete_item_force_bypasses_terminal_state_guard(tmp_path: Path) -> None
     task_dir = project_root / "tasks" / task_id
     delete_item(ctx, "my-project", task_id, force=True)
     assert not task_dir.exists()
+
+
+def test_delete_item_dry_run_refuses_a_non_terminal_task_as_the_real_run_does(tmp_path: Path) -> None:
+    """dry_run applies the guard: the same Refused text, and nothing is removed."""
+    task_id = "CODER-20260101-006-active"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, "WORKING")
+    with pytest.raises(Refused) as dry:
+        delete_item(ctx, "my-project", task_id, dry_run=True)
+    with pytest.raises(Refused) as real:
+        delete_item(ctx, "my-project", task_id)
+    assert str(dry.value) == str(real.value)
+    assert (project_root / "tasks" / task_id / "status.md").is_file()
+
+
+@pytest.mark.parametrize(
+    "state, force", [("DONE", False), ("WORKING", True)], ids=["terminal-state", "forced-non-terminal"]
+)
+def test_delete_item_dry_run_returns_what_would_be_deleted_and_removes_nothing(
+    tmp_path: Path, state: str, force: bool
+) -> None:
+    """dry_run returns the item a real run would delete and leaves it and its queue line in place."""
+    task_id = "CODER-20260101-007-preview"
+    project_root, ctx = _setup_task_with_queue(tmp_path, task_id, state)
+    queue_file = project_root / "tasks" / "queues" / "coder_backlog.md"
+    queue_before = queue_file.read_bytes()
+    found = delete_item(ctx, "my-project", task_id, force=force, dry_run=True)
+    assert (found.item_type, found.path, found.state) == ("task", project_root / "tasks" / task_id, state)
+    assert (project_root / "tasks" / task_id).is_dir()
+    assert queue_file.read_bytes() == queue_before
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+@pytest.mark.parametrize("kind", ["task", "requirement"])
+def test_delete_item_dry_run_refuses_an_ambiguous_key(tmp_path: Path, kind: str, dry_run: bool) -> None:
+    """An ambiguous prefix is refused (exit 2), real run and dry run alike, deleting nothing.
+
+    The refusal says nothing was deleted because the key is ambiguous and
+    lists every candidate; no line claims the key resolved to a first match.
+    """
+    project_root, ctx = _make_project_tree(tmp_path)
+    if kind == "task":
+        key = "CODER-20260101-008"
+        candidates = [project_root / "tasks" / f"{key}-alpha", project_root / "tasks" / f"{key}-beta"]
+        for task_dir in candidates:
+            _write_status_md(task_dir, "DONE")
+    else:
+        key = "v2.0.0"
+        candidates = [
+            _write_intake_file(project_root / "requirements", name, status="done")
+            for name in ("v2.0.0-api-docs", "v2.0.0-api")
+        ]
+    with pytest.raises(Ambiguous) as exc_info:
+        delete_item(ctx, "my-project", key, force=True, dry_run=dry_run)
+    message = str(exc_info.value)
+    assert cli_exit_code(exc_info.value) == 2
+    assert message.splitlines()[0].startswith(
+        f"delete_item: refused to delete {key!r} — the key is ambiguous, so nothing was deleted"
+    )
+    for candidate in candidates:
+        assert f"delete_item:   {candidate}" in message.splitlines()
+        assert candidate.exists()
+    assert "resolving to first match" not in message
+    assert "resolved" not in message
+    assert sorted(exc_info.value.candidates) == sorted(candidates)
+
+
+@pytest.mark.parametrize(
+    ("op", "verb"), [("close_item", "close"), ("reset_item", "reset"), ("wontdo_item", "retire")]
+)
+@pytest.mark.parametrize("kind", ["task", "requirement"])
+def test_close_reset_and_wontdo_refuse_an_ambiguous_key_changing_nothing(
+    tmp_path: Path, kind: str, op: str, verb: str
+) -> None:
+    """An ambiguous prefix given to close_item, reset_item or wontdo_item is refused (exit 2), changing nothing.
+
+    The refusal stays an Ambiguous, says nothing was changed because the key
+    is ambiguous and lists every candidate; no line claims the key resolved
+    to a first match.
+    """
+    project_root, ctx = _make_project_tree(tmp_path)
+    if kind == "task":
+        key = "CODER-20260101-009"
+        candidates = [project_root / "tasks" / f"{key}-alpha", project_root / "tasks" / f"{key}-beta"]
+        for task_dir in candidates:
+            _write_status_md(task_dir, "DONE")
+        documents = [task_dir / "status.md" for task_dir in candidates]
+    else:
+        key = "v2.0.0"
+        candidates = [
+            _write_intake_file(project_root / "requirements", name, status="open")
+            for name in ("v2.0.0-api-docs", "v2.0.0-api")
+        ]
+        documents = list(candidates)
+    before = [document.read_bytes() for document in documents]
+    with pytest.raises(Ambiguous) as exc_info:
+        {"close_item": close_item, "reset_item": reset_item, "wontdo_item": wontdo_item}[op](ctx, "my-project", key)
+    message = str(exc_info.value)
+    assert cli_exit_code(exc_info.value) == 2
+    assert message.splitlines()[0].startswith(
+        f"{op}: refused to {verb} {key!r} — the key is ambiguous, so nothing was changed"
+    )
+    for candidate in candidates:
+        assert f"{op}:   {candidate}" in message.splitlines()
+    assert "resolving to first match" not in message
+    assert "resolved" not in message
+    assert sorted(exc_info.value.candidates) == sorted(candidates)
+    assert [document.read_bytes() for document in documents] == before
 
 
 def test_delete_item_raises_not_found_for_missing_key(tmp_path: Path) -> None:
@@ -998,6 +1350,17 @@ def test_reset_item_requirement_sets_status_to_open(tmp_path: Path) -> None:
     reset_item(ctx, "my-project", "v0.5.0-my-feature")
     text = req_path.read_text(encoding="utf-8")
     assert "## Status\nopen" in text
+
+
+@pytest.mark.parametrize("kind", ["requirements", "bugs"])
+def test_reset_item_creates_a_missing_status_section_holding_open(tmp_path: Path, kind: str) -> None:
+    """reset on an intake file with no ## Status creates the section after the title, holding open."""
+    project_root, ctx = _make_project_tree(tmp_path)
+    stem = "v0.3.0-new-thing" if kind == "requirements" else "BUG-0007-no-status"
+    path = project_root / kind / f"{stem}.md"
+    path.write_text(f"# {stem}\n\n## Category\nmisc\n", encoding="utf-8")
+    reset_item(ctx, "my-project", stem)
+    assert path.read_text(encoding="utf-8") == f"# {stem}\n\n## Status\nopen\n\n## Category\nmisc\n"
 
 
 def test_reset_item_requirement_clears_pm_task_to_none(tmp_path: Path) -> None:
@@ -1122,3 +1485,158 @@ def test_delete_item_refusal_message_uses_lowercase_canonical_form(
     # The remedy text must mention the canonical lowercase names.
     assert "done" in message
     assert "wont-do" in message
+    assert "duplicate" in message
+
+
+# ---------------------------------------------------------------------------
+# ops/__init__.py — names resolve lazily
+# ---------------------------------------------------------------------------
+
+_SUBMODULE_NAMES = (
+    "write",
+    "read",
+    "locks",
+    "projects",
+    "verdict",
+    "rc_state",
+    "seeded_templates",
+    "resolve",
+    "errors",
+    "context",
+)
+
+
+def _python(tmp_path: Path, *argv: str) -> subprocess.CompletedProcess:
+    """Run the suite's interpreter on this tree's package, from a scratch directory."""
+    env = build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PYTHONPATH": str(_TEAM_DIR)})
+    return subprocess.run(
+        [sys.executable, *argv], capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60, check=False
+    )
+
+
+def _imported_package_modules(stderr: str) -> list[str]:
+    """The package modules a ``-X importtime`` run's stderr reports, in import order."""
+    names = [line.rsplit("|", 1)[-1].strip() for line in stderr.splitlines() if line.startswith("import time:")]
+    return [name for name in names if name.split(".")[0] == "pgai_agent_kanban"]
+
+
+@pytest.mark.parametrize("name", [*ops.__all__, *_SUBMODULE_NAMES])
+def test_every_facade_and_submodule_name_imports_from_the_package(name: str) -> None:
+    namespace: dict[str, object] = {}
+    exec(f"from pgai_agent_kanban.ops import {name}", namespace)
+    assert namespace[name] is getattr(ops, name)
+    if name in _SUBMODULE_NAMES:
+        assert namespace[name] is sys.modules[f"pgai_agent_kanban.ops.{name}"]
+    else:
+        assert getattr(sys.modules[ops._FACADE[name]], name) is namespace[name]
+
+
+def test_the_facade_table_names_exactly_all() -> None:
+    assert sorted(ops._FACADE) == sorted(ops.__all__)
+    assert len(ops.__all__) == len(set(ops.__all__))
+
+
+def test_star_import_yields_all() -> None:
+    namespace: dict[str, object] = {}
+    exec("from pgai_agent_kanban.ops import *", namespace)
+    assert sorted(name for name in namespace if name != "__builtins__") == sorted(ops.__all__)
+
+
+def test_an_unknown_name_raises_attribute_error() -> None:
+    with pytest.raises(AttributeError, match="'pgai_agent_kanban.ops' has no attribute 'no_such_name'"):
+        ops.no_such_name  # noqa: B018 -- the attribute read is the behaviour under test
+    with pytest.raises(ImportError):
+        exec("from pgai_agent_kanban.ops import no_such_name", {})
+
+
+def test_importing_the_package_loads_no_submodule(tmp_path: Path) -> None:
+    code = "import sys, pgai_agent_kanban.ops; print(sorted(m for m in sys.modules if m.startswith('pgai_agent_kanban')))"
+    result = _python(tmp_path, "-c", code)
+    assert (result.returncode, result.stdout) == (0, "['pgai_agent_kanban', 'pgai_agent_kanban.ops']\n"), result.stderr
+
+
+# ---------------------------------------------------------------------------
+# ops/__main__.py — the verb table
+# ---------------------------------------------------------------------------
+
+_CLI_MODULES = (read, projects, seeded_templates, project_readme, locks, verdict, rc_state, ops_write)
+
+
+def test_the_verb_table_equals_every_module_cli_verbs() -> None:
+    served = [verb for module in _CLI_MODULES for verb in module.CLI_VERBS]
+    assert len(served) == len(set(served)), "a verb is in two modules' CLI_VERBS"
+    assert sorted(ops_main.VERB_MODULES) == sorted(served)
+    for verb, module_name in ops_main.VERB_MODULES.items():
+        if verb == "scan_queue":
+            # lib/queue_scan owns the scan; ops.write still serves the verb too.
+            assert module_name == queue_scan.__name__
+            assert verb in ops_write.CLI_VERBS
+        else:
+            assert verb in sys.modules[module_name].CLI_VERBS, (verb, module_name)
+
+
+def test_write_cli_verbs_are_the_verbs_its_cli_main_dispatches() -> None:
+    source = inspect.getsource(ops_write._cli_main)
+    dispatched = set(re.findall(r'verb\s*==\s*"(\w+)"', source))
+    for group in re.findall(r"verb\s+in\s+\(([^)]*)\)", source):
+        dispatched.update(re.findall(r'"(\w+)"', group))
+    assert dispatched == set(ops_write.CLI_VERBS)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["scan_queue", "{queue}", "{tasks}", "", "0", "W=*"],
+        ["scan_queue", "{queue}", "{tasks}", "", "0", "Q-not-a-rule"],
+        ["scan_queue", "{tasks}/absent.md", "{tasks}", "", "0", "W=*"],
+        ["scan_queue", "{queue}", "{tasks}", "", "x", "W=*"],
+        ["scan_queue"],
+    ],
+    ids=["selects", "bad-rule", "absent-queue", "bad-limit", "no-arguments"],
+)
+def test_scan_queue_through_queue_scan_matches_ops_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    queue, tasks = tmp_path / "coder_backlog.md", tmp_path / "tasks"
+    tasks.mkdir()
+    queue.write_text("- [W] CODER-20260101-001-a\n- [ ] CODER-20260101-002-b\n", encoding="utf-8")
+    args = [arg.format(queue=queue, tasks=tasks) for arg in argv]
+    via_write = (_write_cli_main(args), capsys.readouterr())
+    via_queue_scan = (queue_scan.ops_cli_main(args), capsys.readouterr())
+    assert via_queue_scan == via_write
+
+
+@pytest.mark.parametrize(
+    "verb", sorted({module: verb for verb, module in ops_main.VERB_MODULES.items()}.values())
+)
+def test_a_verb_imports_only_what_its_table_module_imports(tmp_path: Path, verb: str) -> None:
+    module_name = ops_main.VERB_MODULES[verb]
+    entry = ops_main._ENTRY_POINTS.get(module_name, "_cli_main")
+    # Both run the verb with no arguments (its usage refusal) and list the ops
+    # submodules loaded: directly through the module's own CLI function, and
+    # through the package entry point.
+    report = "\nprint(sorted(n for n in sys.modules if n.startswith('pgai_agent_kanban.ops.')))"
+    run = "\ntry:\n    {call}\nexcept SystemExit:\n    pass"
+    head = f"import sys; sys.argv = ['ops', {verb!r}]; import pgai_agent_kanban.ops"
+    direct = head + run.format(call=f"import {module_name} as m; m.{entry}()") + report
+    via_main = head + run.format(call="import runpy; runpy.run_module('pgai_agent_kanban.ops', run_name='__main__')")
+    via_main += report
+    expected, dispatched = _python(tmp_path, "-c", direct), _python(tmp_path, "-c", via_main)
+    loaded = dispatched.stdout.splitlines()[-1]
+    assert loaded == expected.stdout.splitlines()[-1], (dispatched.stderr, expected.stderr)
+    if module_name.startswith("pgai_agent_kanban.ops."):
+        assert repr(module_name) in loaded
+
+
+def test_scan_queue_verb_imports_at_most_eight_package_modules(tmp_path: Path) -> None:
+    queue, tasks = tmp_path / "coder_backlog.md", tmp_path / "tasks"
+    tasks.mkdir()
+    queue.write_text("- [W] CODER-20260101-001-a\n", encoding="utf-8")
+    pattern = "^[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$"
+    argv = ["-X", "importtime", "-m", "pgai_agent_kanban.ops", "scan_queue", str(queue), str(tasks), pattern, "0", "W=*"]
+    result = _python(tmp_path, *argv)
+    assert (result.returncode, result.stdout) == (0, "CODER-20260101-001-a\n"), result.stderr
+    modules = _imported_package_modules(result.stderr)
+    assert "pgai_agent_kanban.lib.queue_scan" in modules
+    assert not [name for name in modules if name.startswith("pgai_agent_kanban.ops.")], modules
+    assert len(modules) <= 8, modules

@@ -24,14 +24,13 @@
 # Required environment variables (when sourced):
 #   KANBAN_ROOT       — absolute path to the kanban root
 #   OVERWATCH_PROJECT — project name (e.g. "pgai-agent-kanban")
-# Invoked directly, KANBAN_ROOT defaults to
-# ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}; OVERWATCH_PROJECT
-# must be set.
+# Invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH (an
+# error naming both when neither is set); OVERWATCH_PROJECT must be set.
 #
 # Exit codes:
 #   0 — completed (whatever was found)
-#   1 — internal error (KANBAN_ROOT, OVERWATCH_PROJECT or the project root
-#       missing, or the shared module runner unavailable)
+#   1 — internal error (no kanban root set, OVERWATCH_PROJECT or the project
+#       root missing, or the shared module runner unavailable)
 
 # The lib directory above this file, as an absolute path
 # resolved once at load: no function depends on the caller's current
@@ -42,8 +41,17 @@ _CBT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)" 
 # overwatch_check_blocked_tasks [--dry-run]
 # ---------------------------------------------------------------------------
 overwatch_check_blocked_tasks() {
+    local lib_dir
+    lib_dir="${_CBT_LIB_DIR}"
     if [[ -z "${KANBAN_ROOT:-}" ]]; then
-        KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+        if ! declare -F projects_kanban_root_into >/dev/null 2>&1; then
+            # shellcheck source=../projects.sh
+            source "${lib_dir}/projects.sh" 2>/dev/null || {
+                echo "check-blocked-tasks: cannot load projects.sh from ${lib_dir:-the lib directory}" >&2
+                return 1
+            }
+        fi
+        projects_kanban_root_into KANBAN_ROOT check-blocked-tasks || return 1
     fi
     if [[ -z "${OVERWATCH_PROJECT:-}" ]]; then
         echo "check-blocked-tasks: OVERWATCH_PROJECT is not set; set it to the project to report on" >&2
@@ -55,8 +63,6 @@ overwatch_check_blocked_tasks() {
         echo "check-blocked-tasks: project root does not exist: ${project_root}" >&2
         return 1
     fi
-    local lib_dir
-    lib_dir="${_CBT_LIB_DIR}"
     if ! declare -F pp_run_ops >/dev/null 2>&1; then
         # shellcheck source=../pp_run_ops.sh
         source "${lib_dir}/pp_run_ops.sh" 2>/dev/null || {

@@ -19,12 +19,17 @@ Flags:
     --all-time     Include all wake log lines regardless of age.
 
 Log discovery:
-    Reads log files under $PGAI_AGENT_KANBAN_ROOT_PATH/logs/agents/ (defaults to
-    ~/pgai_agent_kanban when the env var is not set).  All files matching
-    *-batch-*.log are scanned.
+    Reads log files under $PGAI_AGENT_KANBAN_ROOT_PATH/logs/agents/.  The
+    variable is required and has no default: unset or empty, the command fails
+    loud naming it and exits 1.  All files matching
+    *-batch-*.log are scanned.  A firing of wake-batch.sh that starts no batch
+    (a HALT or nothing-changed skip) writes only its firing line to the role's
+    cron log and no batch log file, so such minutes add no wake: averages are
+    taken from the batch log files present, and none at all reads as no data.
 
 Exit codes:
-    0 — always (errors in parsing produce a "no data" message)
+    0 — success; errors in parsing produce a "no data" message
+    1 — PGAI_AGENT_KANBAN_ROOT_PATH is unset or empty
 """
 
 from __future__ import annotations

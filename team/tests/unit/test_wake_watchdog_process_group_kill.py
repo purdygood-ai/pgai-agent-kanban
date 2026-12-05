@@ -22,9 +22,14 @@ background (a grandchild the wrapper's own wait never sees) and then blocks
 in the foreground. Two stubs: one that ignores SIGTERM (the SIGKILL path)
 and one that dies on it (the cooperative path).
 
-The deadline is a real 60-second MAX_TASK_SECONDS on a real clock: the
-measurement these tests report (seconds from deadline to an empty group) is
-only comparable with KILL_GRACE_SECONDS if both are real time. So the two
+The deadline is a real MAX_TASK_SECONDS of a few seconds on the real
+clock: the measurement these tests report (seconds from deadline to an
+empty group) is only comparable with KILL_GRACE_SECONDS if both are real
+time. The watchdog's clock (_wd_epoch_now, the one function
+wake_task_budget.sh lets a test redefine) holds at the launch second until
+the stub has armed -- installed its SIGTERM disposition and forked its
+sleeper -- and reads the wall clock from then on, so the deadline never
+lands on a half-started stub however slowly the host starts it. The two
 scenarios run concurrently under one module-scoped fixture and the module
 costs one deadline, not two.
 
@@ -55,16 +60,17 @@ _LIB_DIR = _TEAM_DIR / "scripts" / "lib"
 _DRIVER_INVOKE = _LIB_DIR / "wake_driver_invoke.sh"
 _DRIVER_FINALIZE = _LIB_DIR / "wake_driver_finalize.sh"
 _TEMP_SH = _LIB_DIR / "temp.sh"
-# Defines _wd_epoch_now, the wall clock the deadline watchdog reads; these
-# scenarios run on the real clock, so the shipped definition is sourced as-is.
+# Defines _wd_epoch_now, the wall clock the deadline watchdog reads; the
+# harness sources it and then redefines _wd_epoch_now to hold still until the
+# stub has armed (see the module docstring).
 _TASK_BUDGET_SH = _LIB_DIR / "wake_task_budget.sh"
 
 _WATCHDOG_BEGIN = "# WATCHDOG-INVOKE-BEGIN"
 _WATCHDOG_END = "# WATCHDOG-INVOKE-END"
 
-# Real wall-clock budget: the deadline the acceptance names, and a grace
-# window short enough to keep the module's cost near one deadline.
-_MAX_TASK_SECONDS = 60
+# Real wall-clock budget: a deadline a few seconds after the stub has armed,
+# and a grace window short enough to keep the module's cost near one deadline.
+_MAX_TASK_SECONDS = 2
 _KILL_GRACE_SECONDS = 5
 # Ceiling on a scenario's own run: deadline + the watchdog's grace + the
 # drain's grace + generous slack. A harness that outlives this has hung.
@@ -85,19 +91,21 @@ def _extract_function_body(name: str, source: pathlib.Path) -> str:
     return match.group(1)
 
 
-def _stub_provider_script(marker: str, *, ignore_sigterm: bool) -> str:
+def _stub_provider_script(marker: str, *, ignore_sigterm: bool, armed_file: pathlib.Path) -> str:
     """A stand-in for a provider CLI that never reaches a real provider.
 
     Double-forks a long sleep (so the sleeper is a grandchild, reparented
-    away from this script and invisible to any wait on it) and then blocks
-    in the foreground until a signal ends it. Both processes carry *marker*
-    in their argv so pgrep -f can find any survivor.
+    away from this script and invisible to any wait on it), touches
+    *armed_file*, and then blocks in the foreground until a signal ends it.
+    Both processes carry *marker* in their argv so pgrep -f can find any
+    survivor.
     """
     trap_line = "trap '' TERM   # ignored dispositions survive exec: sleep ignores it too" if ignore_sigterm else ""
     return f"""#!/usr/bin/env bash
 # Test-only provider stand-in: forks a grandchild sleeper, then blocks.
 {trap_line}
 ( ( exec -a {marker}-grandchild sleep 600 ) & )
+: > {str(armed_file)!r}
 exec -a {marker}-foreground sleep 600
 """
 
@@ -132,7 +140,11 @@ def _build_harness(scenario_dir: pathlib.Path, *, ignore_sigterm: bool, marker: 
     temp_root = scenario_dir / "kanban_tmp"
     temp_root.mkdir()
     stub = scenario_dir / "stub-provider.sh"
-    stub.write_text(_stub_provider_script(marker, ignore_sigterm=ignore_sigterm), encoding="utf-8")
+    armed_file = scenario_dir / "stub_armed"
+    launch_epoch_file = scenario_dir / "launch_epoch"
+    stub.write_text(
+        _stub_provider_script(marker, ignore_sigterm=ignore_sigterm, armed_file=armed_file), encoding="utf-8"
+    )
     pgid_file = scenario_dir / "pgid"
     finished_file = scenario_dir / "wrapper_finished"
 
@@ -143,6 +155,16 @@ source {str(_TEMP_SH)!r}
 source {str(_TASK_BUDGET_SH)!r}
 source {str(_DRIVER_FINALIZE)!r}
 log() {{ echo "[$(date -Iseconds)] wake(${{AGENT}}): $*" | tee -a "$LOG_FILE"; }}
+
+# The watchdog's clock: the first reading (the launch) is the wall clock,
+# and every reading repeats it until the stub has armed; from then on it is
+# the wall clock again. The deadline therefore falls MAX_TASK_SECONDS of real
+# time after the stub is in place, never on a stub still starting up.
+_wd_epoch_now() {{
+  if [[ -e {str(armed_file)!r} ]]; then date +%s; return; fi
+  [[ -s {str(launch_epoch_file)!r} ]] || date +%s > {str(launch_epoch_file)!r}
+  cat {str(launch_epoch_file)!r}
+}}
 
 LOG_FILE={str(log_file)!r}
 AGENT="coder"
@@ -277,7 +299,7 @@ def _deadline_to_empty_seconds(result: ScenarioResult) -> int:
 def test_sigterm_ignoring_provider_tree_is_sigkilled_and_gone_before_finalize(
     scenarios: dict[str, ScenarioResult],
 ) -> None:
-    """With a 60s max_task_seconds and a stub that ignores SIGTERM and has
+    """With a short max_task_seconds and a stub that ignores SIGTERM and has
     double-forked a sleeper, the deadline sends SIGTERM to the group, waits
     the grace, sends SIGKILL to the group, and after the finalize drain no
     process of that group -- and no process carrying the stub's marker --
@@ -386,7 +408,9 @@ def test_launch_site_uses_job_control_and_claims_no_setsid() -> None:
     launch = block.index(") &", on)
     off = block.index("set +m", launch)
     assert on < launch < off, "Expected `set -m` before the background launch and `set +m` right after it."
-    assert "trap ':' TERM" in block, "Expected the wrapper subshell to install a no-op SIGTERM handler."
+    assert (
+        "trap '_wd_call_terminated=true' TERM" in block
+    ), "Expected the wrapper subshell to install a SIGTERM handler that only records the kill."
     assert 'kill -TERM -- "-${_provider_pgid}"' in block
     assert 'kill -KILL -- "-${_provider_pgid}"' in block
     assert (

@@ -7,7 +7,10 @@ Unit coverage for the shared subprocess-environment builder
 The contract under test: `build_scrubbed_env` never inherits the invoking
 process's own environment, builds PATH/HOME/LANG from an explicit set of
 names, layers *extra_path_dirs* ahead of the standard toolchain, and lets
-*extra_env* win over the base for any name both define.
+*extra_env* win over the base for any name both define. The one exception,
+the test run's own scratch root (`TEST_RUN_ENV_NAMES`), is carried into
+the result and into a `shell_harness.run_bash` *base_env* when the pytest
+process has it set and not blank.
 """
 
 from __future__ import annotations
@@ -20,9 +23,11 @@ import pytest
 
 from tests.fixtures.scrubbed_subprocess_env import (
     AGENT_SCOPED_ENV_NAMES,
+    TEST_RUN_ENV_NAMES,
     build_scrubbed_env,
     scrub_agent_scoped_env,
 )
+from tests.unit.shell_harness import run_bash
 
 # A name no production code or fixture in this tree sets -- safe to plant
 # in the current process's environment for the duration of a single test
@@ -53,6 +58,8 @@ def test_result_contains_no_other_ambient_name_either(monkeypatch: pytest.Monkey
     of `os.environ` filtered down, but a fixed, small set built from
     scratch. A real ambient variable this test process happens to carry
     (PWD, if present) must not appear either."""
+    for name in TEST_RUN_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
     env = build_scrubbed_env(home_dir=tmp_path / "home")
 
     assert set(env) == {"PATH", "HOME", "LANG"}, (
@@ -141,6 +148,108 @@ def test_home_is_required_and_reflected_verbatim(tmp_path: pathlib.Path) -> None
 
     assert env["HOME"] == str(home_dir)
     assert env["HOME"] != os.environ.get("HOME")
+
+
+# ---------------------------------------------------------------------------
+# The test run's scratch root is carried into the environments built here.
+# ---------------------------------------------------------------------------
+
+_TEST_TEMP_PARENT = "PGAI_TEST_TEMP_PARENT"
+_PROVIDER_TOOL_PATH = "PGAI_PROVIDER_TOOL_PATH"
+
+
+def test_test_temp_parent_is_a_test_run_name() -> None:
+    assert _TEST_TEMP_PARENT in TEST_RUN_ENV_NAMES
+
+
+def test_build_scrubbed_env_carries_the_test_temp_parent_when_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A subprocess built from the explicit set still answers its temp root
+    under the run's scratch root, so it never writes the live one."""
+    scratch = str(tmp_path / "scratch")
+    monkeypatch.setenv(_TEST_TEMP_PARENT, scratch)
+
+    env = build_scrubbed_env(home_dir=tmp_path / "home")
+
+    assert env.get(_TEST_TEMP_PARENT) == scratch, f"expected {_TEST_TEMP_PARENT}={scratch!r}; got {env!r}"
+    # The suite's autouse fixture sets the provider tool-lookup path too.
+    assert set(env) == {"PATH", "HOME", "LANG", _TEST_TEMP_PARENT, _PROVIDER_TOOL_PATH}
+
+
+def test_build_scrubbed_env_carries_the_provider_tool_path_and_a_blank_override_wins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """The provider report in a subprocess looks tools up where the suite
+    says (no real provider CLI); a caller passing it blank gets it blank."""
+    tools = str(tmp_path / "no-tools")
+    monkeypatch.setenv(_PROVIDER_TOOL_PATH, tools)
+
+    assert build_scrubbed_env(home_dir=tmp_path / "home").get(_PROVIDER_TOOL_PATH) == tools
+    blank = build_scrubbed_env(home_dir=tmp_path / "home", extra_env={_PROVIDER_TOOL_PATH: ""})
+    assert blank[_PROVIDER_TOOL_PATH] == ""
+
+
+@pytest.mark.parametrize("value", [None, "", "   "], ids=["unset", "empty", "blank"])
+def test_build_scrubbed_env_omits_an_unset_or_blank_test_temp_parent(
+    value: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    if value is None:
+        monkeypatch.delenv(_TEST_TEMP_PARENT, raising=False)
+    else:
+        monkeypatch.setenv(_TEST_TEMP_PARENT, value)
+
+    env = build_scrubbed_env(home_dir=tmp_path / "home")
+
+    assert _TEST_TEMP_PARENT not in env, f"an unset or blank {_TEST_TEMP_PARENT} must not be carried; got {env!r}"
+
+
+def test_build_scrubbed_env_extra_env_wins_over_the_carried_test_temp_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A caller that needs the variable unset passes it blank; its value wins."""
+    monkeypatch.setenv(_TEST_TEMP_PARENT, str(tmp_path / "scratch"))
+
+    env = build_scrubbed_env(home_dir=tmp_path / "home", extra_env={_TEST_TEMP_PARENT: ""})
+
+    assert env[_TEST_TEMP_PARENT] == ""
+
+
+def test_run_bash_carries_the_test_temp_parent_into_a_base_env_lacking_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    scratch = str(tmp_path / "scratch")
+    monkeypatch.setenv(_TEST_TEMP_PARENT, scratch)
+    base = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+
+    result = run_bash(tmp_path, f'printf "%s" "${{{_TEST_TEMP_PARENT}-unset}}"', base_env=base)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == scratch, f"run_bash must carry {_TEST_TEMP_PARENT} into base_env; got {result.stdout!r}"
+
+
+def test_run_bash_keeps_a_base_env_value_for_the_test_temp_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A base_env that names the variable (blank, to read as unset) keeps its own value."""
+    monkeypatch.setenv(_TEST_TEMP_PARENT, str(tmp_path / "scratch"))
+    base = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"), _TEST_TEMP_PARENT: ""}
+
+    result = run_bash(tmp_path, f'printf "%s" "${{{_TEST_TEMP_PARENT}-unset}}"', base_env=base)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_run_bash_inherits_the_test_temp_parent_without_a_base_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    scratch = str(tmp_path / "scratch")
+    monkeypatch.setenv(_TEST_TEMP_PARENT, scratch)
+
+    result = run_bash(tmp_path, f'printf "%s" "${{{_TEST_TEMP_PARENT}-unset}}"')
+
+    assert result.stdout == scratch
 
 
 # scrub_agent_scoped_env operates only on a dict the test itself constructs

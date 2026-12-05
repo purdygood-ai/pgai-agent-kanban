@@ -14,12 +14,13 @@ other route runs its script:
   POST /operations/defer                 → ops: defer           (CLI: defer.sh --project <name> --until vX.Y.Z)
   POST /operations/undefer               → ops: undefer         (CLI: undefer.sh --project <name>)
   POST /operations/deep-verify           → deep-verify.sh --project <name> [--scheduled]
-                                                    [--image <name|all> ...]
+                                                    [-- <hook argument> ...]
                                                     (backgrounded -- see "Long-running
                                                     verbs" below; the optional
-                                                    ``image`` field is one --image
-                                                    per entry -- see "Container
-                                                    image selection" below)
+                                                    ``args`` list follows the --
+                                                    that hands it to the project's
+                                                    hook -- see "Hook arguments"
+                                                    below)
   POST /operations/wake-now              → wake-now.sh --agent <role> [--bg]
                                                     OR wake-now.sh --all
   POST /operations/halt-global           → ops: halt_global     (CLI: halt-global.sh)
@@ -29,7 +30,8 @@ other route runs its script:
                                                     [--discard-branch])
   POST /operations/close                 → ops: close_item      (CLI: close.sh --project <name> --key <key>
                                                     [--state ...] [--note ...])
-  POST /operations/wontdo                → ops: wontdo_item     (CLI: wontdo.sh --project <name> --key <key>)
+  POST /operations/wontdo                → ops: wontdo_item     (CLI: wontdo.sh --project <name> --key <key>
+                                                    [--note ...])
   POST /operations/delete                → ops: delete_item     (CLI: delete.sh --project <name> --key <key>
                                                     [--force])
   POST /operations/intake                → writes content to a temp file, then
@@ -48,6 +50,9 @@ other route runs its script:
   POST /operations/set-version-ceiling   → ops: set_version_ceiling (CLI: set-version-ceiling.sh
                                                     --project <name> [--show] [--minor N]
                                                     [--major N] [--no-minor] [--no-major])
+  POST /operations/set-integration-tests → ops: set_integration_tests (CLI: set-integration-tests.sh
+                                                    --project <name> [--show]
+                                                    [--level off|standard|full])
   POST /operations/switch-provider       → ops: switch_provider (CLI: switch-provider.sh --provider <name>)
   POST /operations/create-project        → ops: projects.create_project (CLI: create-project.sh
                                                     --project <name> [--workflow-type <type>]
@@ -75,11 +80,12 @@ other route runs its script:
                                            ship_rc runs — a wrong or missing confirm string
                                            never reaches it. ship-rc takes no force.
   POST /operations/cold-build-now        → cold-build-now.sh --project <name>
-                                                    [--image <name|all> ...]
+                                                    [-- --image <name|all> ...]
                                                     (backgrounded -- see "Long-running
                                                     verbs" below; the script is a named
                                                     alias for deep-verify.sh --project;
-                                                    ``image`` maps as for deep-verify)
+                                                    see "Container image selection"
+                                                    below)
   POST /operations/cancel-rc             → cm: cancel.cancel_rc (CLI: cm/cancel-rc.sh
                                            --project <name> --key vX.Y.Z --yes [--force])
                                            NOTE: requires yes == true in the body unless
@@ -139,7 +145,7 @@ Design:
 
 Routes that call the shared ops function (halt, unhalt, halt-after,
 halt-global, unhalt-global, defer, undefer, set-version-ceiling,
-switch-provider, create-project, add-project, remove-project, release-locks,
+set-integration-tests, switch-provider, create-project, add-project, remove-project, release-locks,
 cancel-rc, unwind-rc, ship-rc, intake, close, wontdo, delete, reset, archive,
 inbox-answer):
   - The route runs the steps its CLI script runs around the ops call, in the
@@ -156,7 +162,9 @@ inbox-answer):
     reports every refusal at exit code 1. ``set-version-ceiling`` resolves
     ``project`` first, then reports the function's refusals at the codes
     ``ops.write.set_version_ceiling_exit_code`` gives (2 for a project with
-    no project.cfg, 1 otherwise), as the script does. ``create-project``,
+    no project.cfg, 1 otherwise), as the script does; ``set-integration-tests``
+    does the same with ``ops.write.set_integration_tests_exit_code``, the
+    same codes. ``create-project``,
     ``add-project`` and ``remove-project`` name a project that is not (or no
     longer) registered, so they resolve nothing; each makes the one
     ``ops.projects`` call and reports its refusals at the codes
@@ -206,9 +214,9 @@ inbox-answer):
   - ``stdout`` carries the narration the CLI script prints on success (set /
     already set / cleared / deposited / closed ...), and a failure adds the
     script's own failure line, so the envelope reads as the CLI's output did.
-    reset.sh's extra TESTER-worktree teardown after a successful reset has
-    nothing left to remove once ``reset_item`` has refused or cleaned up any
-    worktree for the task, and is not repeated.
+    For reset, ``reset_item`` refuses (or, with ``force``, removes) any
+    worktree for the task before it resets anything, for every role; neither
+    reset.sh nor the route runs any further teardown.
   - The dry-run short-circuit is unchanged: it describes the equivalent CLI
     call and runs nothing.
 
@@ -216,8 +224,9 @@ Long-running verbs (deep-verify, cold-build-now, wake-now):
   - cold-build-now.sh is a named alias that execs deep-verify.sh --project NAME,
     so POST /operations/cold-build-now takes exactly deep-verify's detached
     path below: it returns as soon as the child starts, never with a verdict.
-  - deep-verify.sh itself blocks for the duration of the cold-build lane it runs
-    (budget: ~13 minutes). An HTTP request must not block that long, so POST /operations/deep-verify
+  - deep-verify.sh itself blocks for as long as the project's deep-verify hook
+    runs (up to project.cfg [hooks] deep_verify_hook_timeout_seconds, an hour
+    by default). An HTTP request must not block that long, so POST /operations/deep-verify
     launches the script detached (subprocess.Popen, not shell_out) and returns
     immediately with a narration that a verdict is NOT yet available -- the
     caller polls the project's deep-verify ledger (or GET /verdicts) for the
@@ -244,26 +253,53 @@ Long-running verbs (deep-verify, cold-build-now, wake-now):
     contract -- it blocks for as long as the fired agent's wake cycle takes,
     exactly as running the bare CLI command would.
 
-Container image selection (deep-verify, cold-build-now):
+Hook arguments (deep-verify):
+  - The optional ``args`` body field is a list of strings, the hook
+    arguments: they are placed after a bare ``--`` on deep-verify.sh's argv,
+    unchanged and in order, and deep-verify.sh hands them to the project's
+    deep-verify hook. What they mean is the hook's business; the kanban's own
+    hook reads ``--image NAME`` and ``--operator-approved`` there. Omitting
+    ``args`` (or sending an empty list) passes no ``--`` at all. A dry_run
+    describes the call shell-quoted, so ``["one", "two words"]`` reads
+    ``-- one 'two words'``.
+  - An entry holding a NUL character cannot be placed on any process argv,
+    so it is refused 422 (``deep_verify.nul_in_args``) before anything is
+    spawned, on a real call and on a ``dry_run`` alike.
+  - deep-verify.sh takes no ``image`` field: an ``image`` key in the body is
+    an unknown field (a warning names it) and never becomes an argument.
+
+Container image selection (cold-build-now):
   - The optional ``image`` body field is the REST form of the container-tier
     ``--image`` flag: a list of image names, or the string ``"all"``. Each
-    entry becomes one ``--image <entry>`` pair on the dispatched script's
-    argv, in order (an entry may itself be a comma-separated list, as on the
-    CLI). Names come from ``config/container-images.txt`` -- the manifest
+    entry becomes one ``--image <entry>`` pair, in order (an entry may
+    itself be a comma-separated list, as on the CLI), after a bare ``--`` on
+    cold-build-now.sh's argv; cold-build-now.sh passes them on to
+    deep-verify.sh after its own ``--``, which hands them to the project's
+    deep-verify hook. A name is one of two kinds: a flavor declared in
+    ``config/container-images.txt`` -- the manifest
     ``scripts/lib/container_tier.sh`` reads, beside this server's
-    ``scripts/`` directory.
-  - The selection is checked against that manifest BEFORE dispatch, with the
-    harness's own vocabulary (``pgai_agent_kanban.lib.container_images``): an
-    undeclared name is refused 422 with the harness's machine key
-    ``container_tier.unknown_image`` and nothing is spawned, on a real call
-    and on a ``dry_run`` alike. A detached child's own refusal would land in
-    a log file no HTTP caller reads, so the check runs one layer earlier.
-  - Omitting ``image`` (or sending an empty list) passes no ``--image``: the
-    script falls back to ``kanban.cfg [release] container_images``, and with
-    that unset it lists the available images and builds nothing.
-  - No body field grants the container tier's operator authorization: the
-    server's own environment must carry ``PGAI_CONTAINER_TIER=1``, and
-    ``--operator-approved`` is never placed on the argv.
+    ``scripts/`` directory -- or any other ``docker/<flavor>/Dockerfile`` of
+    the tree the kanban's hook builds (the dev tree: ``PGAI_DEV_TREE_PATH``,
+    else ``kanban.cfg [paths] dev_tree_path``, else this server's own
+    checkout). ``"all"`` selects the declared flavors only; an undeclared
+    one is built only when named.
+  - The selection is checked BEFORE dispatch, with the harness's own
+    vocabulary (``pgai_agent_kanban.lib.container_images``): a name that is
+    neither declared nor buildable is refused 422 with the harness's machine
+    key ``container_tier.unknown_image``, naming both kinds, and nothing is
+    spawned, on a real call and on a ``dry_run`` alike. A detached child's
+    own refusal would land in a log file no HTTP caller reads, so the check
+    runs one layer earlier.
+  - Omitting ``image`` (or sending an empty list) passes no ``--image`` and
+    no ``--``, so what runs is the project's own default: the kanban's hook
+    falls back to ``kanban.cfg [release] container_images``, and a project
+    with no hook runs nothing.
+  - No body field grants the container tier's operator authorization, on
+    either route: the server's own environment must carry
+    ``PGAI_CONTAINER_TIER=1``, ``--operator-approved`` is never placed on
+    the argv, and a deep-verify ``args`` entry that is
+    ``--operator-approved`` is refused 422
+    (``deep_verify.operator_approved_in_args``) before anything is spawned.
 
 Dual-channel refusal envelope (every action route):
   Every route in this router returns the standard envelope on success and,
@@ -284,9 +320,11 @@ Dual-channel refusal envelope (every action route):
   API-layer refusals (a missing required field, a project/key/selector
   field that is not one plain name, reset's exactly-one selector rule,
   remove-project's and unwind-rc's confirm gates, ship-rc's confirm gate,
-  cancel-rc's confirmation, deep-verify's and cold-build-now's undeclared
-  ``image``) carry the same three keys at HTTP 422 through
-  ``_refusal_response`` -- never the framework's ``{"detail": [...]}``
+  cancel-rc's confirmation, cold-build-now's undeclared
+  ``image``, deep-verify's ``--operator-approved`` hook argument and its
+  NUL-holding hook argument, wake-now's
+  unknown ``agent`` on its detached path) carry the
+  same three keys at HTTP 422 through ``_refusal_response`` -- never the framework's ``{"detail": [...]}``
   list -- so a client reads one refusal shape whichever layer refused. The
   census names this shape "DualChannelShellEnvelope"
   (team/config/operator_verbs.manifest), the schema every action row
@@ -318,13 +356,26 @@ Request-field confinement (every action route):
 Envelope format (from adapter.py):
   {"exit_code": int, "stdout": str, "stderr": str}
 
-HTTP status mapping:
-  exit_code == 0  → 200 OK
-  non-zero        → 500 Internal Server Error (body carries error/message/remedy)
-  validation fail → 422 Unprocessable Entity (body carries error/message/remedy)
+HTTP status mapping (adapter.http_status_for; every refusal body carries
+error/message/remedy):
+  exit_code == 0            → 200 OK
+  non-zero, a shell-out past its timeout                       → 504
+  non-zero, an I/O failure (an ops IoError; a key naming       → 500
+    something unreadable, a failed step, an unavailable one)
+  non-zero, by the refusal's error key (adapter.status_for_error_key):
+    an invalid, malformed, required or not-one-component value → 422
+    something missing or not found                             → 404
+    an ambiguous or conflicting state                          → 409
+  non-zero, an ops NotFound / Refused or Ambiguous error       → 404 / 409
+  non-zero, any other refusal carrying its own key (a typed    → 409
+    CM refusal, a dual-channel block, an existing intake target)
+  any other non-zero exit (a plain-text failure under the      → 500
+    route's ``<verb>.refused`` fallback key)
+  an API-layer refusal before anything runs (_refusal_response) → 422
 
-Security note: no authentication or TLS in this release.  Loopback-only binding
-is the sole access-control mechanism.
+Security note: no authentication or TLS.  The bind is the sole access-control
+mechanism: loopback by default, beyond loopback with ``[api] localhost_only =
+false`` in kanban.cfg.
 """
 
 from __future__ import annotations
@@ -332,6 +383,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import uuid
@@ -344,6 +396,7 @@ from ..dependencies import route_temp_root
 from ..dependencies import route_script_path as _script_path
 from ..dependencies import route_scripts_dir as _scripts_dir
 from ..adapter import (
+    HTTP_CONFLICT,
     HTTP_UNPROCESSABLE_ENTITY,
     OpsOutcome,
     ShellResult,
@@ -356,7 +409,7 @@ from ..adapter import (
 )
 from ...archive import run as archive_run
 from ...halt_after.token import describe_token
-from ...lib import container_images, semver
+from ...lib import container_images, dev_tree, semver
 from ...cm import cancel as cm_cancel
 from ...cm import ship as cm_ship
 from ...cm import unwind as cm_unwind
@@ -539,6 +592,8 @@ def _dry_run_envelope(
     dry_run: bool,
     planned_argv: list[str],
     warnings: list[str],
+    *,
+    shell_quoted: bool = False,
 ) -> JSONResponse | None:
     """Return a short-circuit dry-run envelope when dry_run is True.
 
@@ -556,6 +611,10 @@ def _dry_run_envelope(
                       Used to build the stdout description.
         warnings:     Warnings already accumulated for this request (unknown
                       body fields, etc.).  Included verbatim in the envelope.
+        shell_quoted: When True, each argument is shell-quoted in the
+                      description (``shlex.join``), so an argument holding a
+                      space reads as the one word it is -- for a route whose
+                      argv carries caller-supplied free text.
 
     Returns:
         A JSONResponse (HTTP 200) when dry_run is True.
@@ -565,7 +624,8 @@ def _dry_run_envelope(
         return None
 
     script_name = pathlib.Path(planned_argv[0]).name if planned_argv else "unknown"
-    args_preview = " ".join(planned_argv[1:]) if len(planned_argv) > 1 else ""
+    rest = planned_argv[1:]
+    args_preview = (shlex.join(rest) if shell_quoted else " ".join(rest)) if rest else ""
     stdout_desc = f"dry-run: would execute {script_name}"
     if args_preview:
         stdout_desc += f" {args_preview}"
@@ -908,8 +968,8 @@ def _routable_intake_example_curl(request: Request, project: str, refused_name: 
 
 
 # ---------------------------------------------------------------------------
-# Container image selection (deep-verify, cold-build-now -- see the module
-# docstring's "Container image selection" note).
+# Container image selection (cold-build-now -- see the module docstring's
+# "Container image selection" note).
 # ---------------------------------------------------------------------------
 
 
@@ -935,6 +995,24 @@ def _image_argv(entries: list[str]) -> list[str]:
     return argv
 
 
+def _container_build_tree(request: Request) -> pathlib.Path | None:
+    """Return the tree whose ``docker/`` the kanban's deep-verify hook builds from.
+
+    The same resolution the hook's image selection makes:
+    ``PGAI_DEV_TREE_PATH``, else ``kanban.cfg [paths] dev_tree_path`` beside
+    this server's ``scripts/``, and when neither names a directory, the tree
+    two levels above ``scripts/`` (this server's own checkout). Only the
+    names of its ``docker/<flavor>/Dockerfile`` files are read. None when no
+    candidate is a directory.
+    """
+    scripts_dir = _scripts_dir(request)
+    configured = dev_tree.global_dev_tree(scripts_dir.parent)
+    if configured and pathlib.Path(configured).is_dir():
+        return pathlib.Path(configured)
+    own_tree = scripts_dir.parent.parent
+    return own_tree if own_tree.is_dir() else None
+
+
 def _unknown_image_refusal(
     request: Request,
     script_name: str,
@@ -942,15 +1020,17 @@ def _unknown_image_refusal(
     example_body: dict,
     warnings: list[str],
 ) -> JSONResponse | None:
-    """Refuse an ``image`` selection the manifest does not declare, or return None.
+    """Refuse an ``image`` selection the harness would refuse, or return None.
 
     Checks *entries* against ``config/container-images.txt`` beside this
     server's ``scripts/`` directory -- the file the dispatched script's
-    ``container_tier_select_images`` reads -- with the same vocabulary
+    ``container_tier_select_images`` reads -- and the other
+    ``docker/<flavor>/Dockerfile`` flavors of the tree it builds
+    (:func:`_container_build_tree`), with the same vocabulary
     (``pgai_agent_kanban.lib.container_images``). Returns None when every
-    name is declared or ``all`` (or there are no entries), and otherwise a
-    422 refusal carrying the harness's own machine key. No subprocess has
-    run when this returns.
+    name is declared, buildable or ``all`` (or there are no entries), and
+    otherwise a 422 refusal carrying the harness's own machine key. No
+    subprocess has run when this returns.
 
     Args:
         request:      The incoming request (locates the manifest and builds
@@ -965,24 +1045,28 @@ def _unknown_image_refusal(
         return None
     manifest = container_images.manifest_path(_scripts_dir(request).parent)
     declared = container_images.declared_container_images(manifest)
-    unknown = container_images.undeclared_image_names(entries, declared)
+    buildable = container_images.buildable_container_images(_container_build_tree(request), declared)
+    unknown = container_images.unknown_image_names(entries, declared, buildable)
     if not unknown:
         return None
     named = " ".join(f"'{name}'" for name in unknown)
     declared_list = " ".join(declared) if declared else "(none declared)"
+    buildable_list = " ".join(buildable) if buildable else "(none)"
     # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design,
     # the same one container_tier.sh's container-tier-unknown-image-01
-    # enforces -- the manifest is the one declared list of images the
-    # container tier builds, so an undeclared name is never dispatched.
-    # Refused here, dual-channel, because a detached child's own refusal
-    # would reach only a log file the HTTP caller never reads.
+    # enforces -- the container tier builds a declared flavor or one with
+    # its own docker/<flavor>/Dockerfile, so any other name is never
+    # dispatched. Refused here, dual-channel, because a detached child's own
+    # refusal would reach only a log file the HTTP caller never reads.
     # CENSUS-ANCHOR: operations-container-image-unknown-01
     return _refusal_response(
         HTTP_UNPROCESSABLE_ENTITY,
         "container_tier.unknown_image",
         f"{script_name} refused: the 'image' field names {named}, which "
-        f"team/config/container-images.txt does not declare. Declared "
-        f"images: {declared_list}. Nothing was built, pulled or started, "
+        f"team/config/container-images.txt does not declare and no "
+        f"docker/<flavor>/Dockerfile provides. Declared images: "
+        f"{declared_list}. Other buildable flavors (named explicitly only): "
+        f"{buildable_list}. Nothing was built, pulled or started, "
         "and no process was spawned.",
         _example_curl(request, json.dumps(example_body)),
         warnings,
@@ -1103,14 +1187,17 @@ class DeepVerifyBody(BaseModel):
                    through this endpoint should leave this False (on-demand
                    mode, matching cold-build-now.sh's own single-purpose
                    contract).
-        image:     Optional container image selection for this call -- a
-                   list of names from team/config/container-images.txt, or
-                   the string ``"all"``. Each entry is passed as one
-                   ``--image <entry>``; an undeclared name is refused 422
-                   (``container_tier.unknown_image``) before dispatch.
-                   Omitted: no ``--image``, so kanban.cfg [release]
-                   container_images applies, else nothing is built. Never
-                   grants operator authorization.
+        args:      Optional hook arguments -- a list of strings placed after
+                   a bare ``--`` on deep-verify.sh's argv, unchanged and in
+                   order, which deep-verify.sh hands to the project's
+                   deep-verify hook (the kanban's own hook reads
+                   ``--image NAME`` there). Omitted or empty: no ``--``. An
+                   entry ``--operator-approved`` is refused 422
+                   (``deep_verify.operator_approved_in_args``) before
+                   dispatch: no body field grants the container tier's
+                   operator authorization. An entry holding a NUL character,
+                   which no process argument can carry, is refused 422
+                   (``deep_verify.nul_in_args``) before dispatch.
         dry_run:   When True, short-circuits dispatch — no subprocess spawned
                    and no detached process is started.
     """
@@ -1119,7 +1206,7 @@ class DeepVerifyBody(BaseModel):
 
     project: str | None = None
     scheduled: bool = False
-    image: list[str] | str | None = None
+    args: list[str] | None = None
     dry_run: bool = False
 
 
@@ -1261,6 +1348,8 @@ class WontdoBody(BaseModel):
     Fields:
         project: Project name.
         key:     Task ID to mark WONT-DO (folder name under tasks/).
+        note:    Optional reason, as wontdo.sh's ``--note``; recorded in the
+                 task's status.md under ``## Close Note``.
         dry_run: When True, short-circuits dispatch — nothing is changed.
 
     Required fields are declared Optional so a body that omits one is refused
@@ -1272,6 +1361,7 @@ class WontdoBody(BaseModel):
 
     project: str | None = None
     key: str | None = None
+    note: str | None = None
     dry_run: bool = False
 
 
@@ -1373,10 +1463,14 @@ class SetVersionCeilingBody(BaseModel):
     Fields:
         project:  Project name (required).
         show:     When True, passes ``--show`` to print current ceiling values.
+        patch:    Non-negative integer; sets ``max_patch`` in project.cfg.
+                  Passed as ``--patch N`` to the script.
         minor:    Non-negative integer; sets ``max_minor`` in project.cfg.
                   Passed as ``--minor N`` to the script.
         major:    Non-negative integer; sets ``max_major`` in project.cfg.
                   Passed as ``--major N`` to the script.
+        no_patch: When True, passes ``--no-patch`` to write ``max_patch = none``
+                  (no patch ceiling).
         no_minor: When True, passes ``--no-minor`` to write ``max_minor = none``
                   (no minor ceiling).
         no_major: When True, passes ``--no-major`` to write ``max_major = none``
@@ -1392,10 +1486,41 @@ class SetVersionCeilingBody(BaseModel):
 
     project: str | None = None
     show: bool | None = None
+    patch: int | None = None
     minor: int | None = None
     major: int | None = None
+    no_patch: bool | None = None
     no_minor: bool | None = None
     no_major: bool | None = None
+    dry_run: bool = False
+
+
+class SetIntegrationTestsBody(BaseModel):
+    """Body for POST /operations/set-integration-tests.
+
+    Mirrors the operator flags of set-integration-tests.sh verbatim
+    (body fields use underscores; script flags use hyphens); the values go to
+    ``ops.write.set_integration_tests`` as the script passes them.
+
+    Fields:
+        project:  Project name (required).
+        show:     When True, passes ``--show`` to print the level in effect.
+        level:    ``off``, ``standard`` or ``full``; sets ``[testing]
+                  integration_tests`` in project.cfg. Passed as
+                  ``--level LEVEL`` to the script. Any other value is
+                  refused by the shared function, not by this layer.
+        dry_run:  When True, short-circuits dispatch — nothing is written.
+
+    Required fields are declared Optional so a body that omits one is refused
+    by the route itself, dual-channel (``_missing_field_refusal``), rather than
+    by the framework's ``{"detail": [...]}`` validation list.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    project: str | None = None
+    show: bool | None = None
+    level: str | None = None
     dry_run: bool = False
 
 
@@ -1403,7 +1528,7 @@ class SwitchProviderBody(BaseModel):
     """Body for POST /operations/switch-provider.
 
     Fields:
-        provider: LLM provider name (e.g. ``claude``, ``codex``, ``gemini``).
+        provider: LLM provider name (``claude`` or ``codex``).
                   Passed verbatim to ``ops.write.switch_provider``, the
                   function switch-provider.sh reaches, which validates it;
                   this layer only checks that it is present.
@@ -1586,8 +1711,9 @@ class ColdBuildNowBody(BaseModel):
     """Body for POST /operations/cold-build-now.
 
     Mirrors cold-build-now.sh's declared flags (``project``) plus the
-    container-tier ``--image`` flag it passes through to deep-verify.sh
-    (``image``); ``dry_run`` is the universal dispatch-layer preview. See the
+    container-tier ``--image`` flag it passes on to deep-verify.sh after a
+    bare ``--`` (``image``); ``dry_run`` is the universal dispatch-layer
+    preview. See the
     module docstring's "Long-running verbs" note: a real call launches the
     script detached and returns immediately, never with a verdict.
 
@@ -1598,9 +1724,11 @@ class ColdBuildNowBody(BaseModel):
                  dispatching a child that would refuse where no client can
                  see it.
         image:   Optional container image selection for this call -- a list
-                 of names from team/config/container-images.txt, or the
-                 string ``"all"``. Each entry is passed as one
-                 ``--image <entry>``; an undeclared name is refused 422
+                 of names (a flavor team/config/container-images.txt
+                 declares, or any other docker/<flavor>/Dockerfile of the
+                 tree built), or the string ``"all"`` (the declared flavors
+                 only). Each entry is passed as one ``--image <entry>``
+                 after a bare ``--``; a name of neither kind is refused 422
                  (``container_tier.unknown_image``) before dispatch.
                  Omitted: no ``--image``, so kanban.cfg [release]
                  container_images applies, else nothing is built. Never
@@ -1770,7 +1898,9 @@ def post_halt(body: HaltBody, request: Request) -> JSONResponse:
     Calls ``pgai_agent_kanban.ops.write.halt`` -- the function halt.sh
     reaches through ``pp_run_ops`` -- after resolving ``project`` exactly
     as halt.sh does; no subprocess is started. ``stdout`` carries the
-    narration halt.sh prints (set, or already halted).
+    narration halt.sh prints (``ops.write.halt_narration``): set; already
+    halted by the chain, with the operator's stop now recorded on that HALT
+    so OVERWATCH leaves it in place; or already halted by the operator.
 
     Body fields:
 
@@ -1821,18 +1951,15 @@ def post_halt(body: HaltBody, request: Request) -> JSONResponse:
     ctx = _ops_context(request)
     project, outcome = _resolve_project(ctx, body.project)
     if project is not None:
-        project_root = ctx.project_root(project)
-        halt_path = project_root / "HALT"
-        if halt_path.is_file():
-            outcome.stdout += f"halt: project {project} already halted ({halt_path} exists; no change made)\n"
+        halt_path = ctx.project_root(project) / "HALT"
+        result = ops_write.HALT_UNCHANGED
+        with ops_call() as outcome:
+            result = ops_write.halt(ctx, project)
+        if outcome.ok:
+            outcome.stdout += ops_write.halt_narration(project, halt_path, result) + "\n"
         else:
-            with ops_call() as outcome:
-                ops_write.halt(ctx, project)
-            if outcome.ok:
-                outcome.stdout += f"halt: HALT signal set for project {project} ({project_root}/HALT)\n"
-            else:
-                outcome.stderr += f"halt: failed to set HALT signal for project {project}\n"
-                outcome.exit_code = 1
+            outcome.stderr += f"halt: failed to set HALT signal for project {project}\n"
+            outcome.exit_code = 1
 
     return _make_dual_channel_envelope(
         outcome.as_shell_result(),
@@ -2063,7 +2190,9 @@ def _halt_after_result(request: Request, project_raw: str, key_raw: str, until_r
     kanban root); then
     ``ops.write.halt_after`` writes the token (``rc:vX.Y.Z`` for a valid
     ``until``, else ``key``, else ``rc``) and ``stdout`` carries the
-    script's arm confirmation.
+    script's arm confirmation. A token the wake's reader does not accept is
+    refused by ``ops.write.halt_after`` itself (``halt-after.token_invalid``,
+    exit code 2, as the script exits) and nothing is written.
     """
     if until_raw and key_raw and key_raw.lower() != "rc":
         # BLOCK-WORTHY (docs/blocking-site-census.md): --until names a release
@@ -2115,6 +2244,10 @@ def _halt_after_result(request: Request, project_raw: str, key_raw: str, until_r
     project_root = ctx.project_root(project)
     with ops_call() as outcome:
         ops_write.halt_after(ctx, project, token)
+    if isinstance(outcome.error, Refused):
+        # The unsupported-token refusal: its dual-channel block and exit 2
+        # pass through as halt-after.sh passes them (HTTP 422 by its key).
+        return outcome.as_shell_result()
     if not outcome.ok:
         outcome.stderr += f"halt-after: failed to arm HALT-AFTER signal for project {project}\n"
         outcome.exit_code = 1
@@ -2532,12 +2665,10 @@ def post_reset(body: ResetBody, request: Request) -> JSONResponse:
     exactly as reset.sh does; no subprocess is started. Its refusals
     (WORKING state, ambiguous or unknown key, a stale worktree without
     ``force``) carry the same exit code and stderr text reset.sh produces,
-    including the stale-worktree removal recipe. reset.sh's extra step for
-    a ``TESTER-`` key -- tearing down a retained TESTER worktree -- is not
-    repeated here: ``reset_item`` itself refuses (or, with ``force``,
-    removes) any registered or on-disk worktree for the task before it
-    resets anything, so after a successful reset there is none left for
-    that step to find.
+    including the stale-worktree removal recipe. ``reset_item`` refuses
+    (or, with ``force``, removes) any registered or on-disk worktree for
+    the task before it resets anything, for every role; neither reset.sh
+    nor this route runs any further teardown after the reset.
 
     Body fields (exactly one kind selector is required):
 
@@ -2718,8 +2849,13 @@ def post_close(body: CloseBody, request: Request) -> JSONResponse:
     - ``project`` (required) — project name.
     - ``key``     (required) — task key or intake identifier.
     - ``state``   (optional) — close state (``done``, ``wont-do`` or
-                               ``duplicate``, the closed states); intake-only;
-                               defaults to ``done``.  Any other value (the
+                               ``duplicate``, the closed states); defaults to
+                               ``done``.  On an agent task ``wont-do`` writes
+                               ``WONT-DO`` (as ``POST /operations/wontdo``
+                               does) and any other closed state ``DONE``; the
+                               ``stdout`` line names the state written.  An
+                               intake file with no ``## Status`` section gets
+                               one before the state is written.  Any other value (the
                                retired ``superseded`` included) is refused
                                ``close.invalid_state``.  ``duplicate`` needs a
                                ``note`` naming an existing bug, priority or
@@ -2727,9 +2863,10 @@ def post_close(body: CloseBody, request: Request) -> JSONResponse:
                                without one it is refused
                                ``close.duplicate_pointer_missing`` and nothing
                                is written.
-    - ``note``    (optional) — note text recorded in the intake item's ``## Close Note``;
-                               required for ``duplicate``, where it names the
-                               surviving item (``duplicate of BUG-NNNN``).
+    - ``note``    (optional) — note text recorded in the item's or task's
+                               ``## Close Note``; required for an intake
+                               ``duplicate``, where it names the surviving item
+                               (``duplicate of BUG-NNNN``).
     - ``dry_run`` (optional, bool) — when True, returns the planned action description
                                       without closing anything.
 
@@ -2791,10 +2928,11 @@ def post_close(body: CloseBody, request: Request) -> JSONResponse:
     ctx = _ops_context(request)
     project, outcome = _resolve_project(ctx, body.project)
     if project is not None:
+        written = state
         with ops_call() as outcome:
-            ops_write.close_item(ctx, project, body.key, state=state, note=body.note or "")
+            written = ops_write.close_item(ctx, project, body.key, state=state, note=body.note or "")
         if outcome.ok:
-            outcome.stdout += f"close: {body.key} closed (status: {state})\n"
+            outcome.stdout += f"close: {body.key} closed (status: {written})\n"
 
     return _make_dual_channel_envelope(
         outcome.as_shell_result(),
@@ -2829,6 +2967,9 @@ def post_wontdo(body: WontdoBody, request: Request) -> JSONResponse:
 
     - ``project`` (required) — project name.
     - ``key``     (required) — task ID (folder name under tasks/).
+    - ``note``    (optional) — the reason the task is retired, recorded in its
+                               status.md under ``## Close Note`` (wontdo.sh's
+                               ``--note``); omitted or empty records none.
     - ``dry_run`` (optional, bool) — when True, returns the planned action description
                                       without modifying any task state.
 
@@ -2874,6 +3015,8 @@ def post_wontdo(body: WontdoBody, request: Request) -> JSONResponse:
 
     script = _script_path(request, "wontdo.sh")
     flags: dict = {"project": body.project, "key": body.key}
+    if body.note:
+        flags["note"] = body.note
     planned_argv = build_argv(script, flags)
 
     short_circuit = _dry_run_envelope(body.dry_run, planned_argv, warnings)
@@ -2884,14 +3027,15 @@ def post_wontdo(body: WontdoBody, request: Request) -> JSONResponse:
     project, outcome = _resolve_project(ctx, body.project)
     if project is not None:
         with ops_call() as outcome:
-            ops_write.wontdo_item(ctx, project, body.key)
+            ops_write.wontdo_item(ctx, project, body.key, note=body.note or "")
         if outcome.ok:
             outcome.stdout += f"wontdo: task {body.key} marked WONT-DO\n"
         elif outcome.exit_code == 2:
-            outcome.stderr += (
-                f"wontdo: ambiguous task prefix {body.key} — multiple matches; " "task NOT marked WONT-DO\n"
-            )
-        else:
+            # An ambiguous key: wontdo_item's own message already says nothing
+            # was changed and lists every candidate; wontdo.sh adds nothing.
+            pass
+        elif parse_error_contract(outcome.stderr) is None:
+            # wontdo.sh adds this line only when the refusal printed no remedy.
             outcome.stderr += f"wontdo: failed to mark task {body.key} as WONT-DO (rc={outcome.exit_code})\n"
 
     return _make_dual_channel_envelope(
@@ -3407,22 +3551,22 @@ def post_unwind_rc(body: UnwindRcBody, request: Request) -> JSONResponse:
 
 @router.post(
     "/set-version-ceiling",
-    summary="Read or set max_minor / max_major version ceilings for a project",
+    summary="Read or set max_patch / max_minor / max_major version ceilings for a project",
     response_description=(
         "JSON envelope with exit_code, stdout, and stderr of the set-version-ceiling "
         "operation (the same text and exit code set-version-ceiling.sh produces)."
     ),
 )
 def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> JSONResponse:
-    """Read or mutate max_minor / max_major version ceilings in a project's project.cfg.
+    """Read or mutate max_patch / max_minor / max_major version ceilings in a project's project.cfg.
 
     Resolves ``project`` as set-version-ceiling.sh does, then calls
     ``pgai_agent_kanban.ops.write.set_version_ceiling`` -- the function the
     script reaches through ``pp_run_ops`` -- which validates the values and
     shows or edits the ``[versioning]`` section; no subprocess is started.
-    ``stdout`` carries the lines the script prints (``max_minor=...`` for
-    ``show``: the value in effect, ``13 (default)`` for an absent key, or
-    ``none``). The refusals (unknown project, no action, a value that is not
+    ``stdout`` carries the lines the script prints (``max_patch=...``,
+    ``max_minor=...`` and ``max_major=...`` for ``show``: the value in
+    effect, ``13 (default)`` for an absent key, or ``none``). The refusals (unknown project, no action, a value that is not
     a non-negative integer, no project.cfg) land in the envelope as the
     script prints them.
 
@@ -3430,8 +3574,11 @@ def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> J
 
     - ``project``  (required) — project name or unambiguous prefix.
     - ``show``     (optional, bool) — when True, passes ``--show`` to print current values.
+    - ``patch``    (optional, int) — sets ``max_patch``; passed as ``--patch N``.
     - ``minor``    (optional, int) — sets ``max_minor``; passed as ``--minor N``.
     - ``major``    (optional, int) — sets ``max_major``; passed as ``--major N``.
+    - ``no_patch`` (optional, bool) — when True, passes ``--no-patch`` to write
+                                       ``max_patch = none`` (no patch ceiling).
     - ``no_minor`` (optional, bool) — when True, passes ``--no-minor`` to write
                                        ``max_minor = none`` (no minor ceiling).
     - ``no_major`` (optional, bool) — when True, passes ``--no-major`` to write
@@ -3439,8 +3586,8 @@ def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> J
     - ``dry_run``  (optional, bool) — when True, returns the planned action description
                                        without writing project.cfg.
 
-    At least one action (``show``, ``minor``, ``major``, ``no_minor``, or
-    ``no_major``) is required.  Supplying none returns exit_code 1 with the
+    At least one action (``show``, ``patch``, ``minor``, ``major``,
+    ``no_patch``, ``no_minor``, or ``no_major``) is required.  Supplying none returns exit_code 1 with the
     refusal line in stderr (the CLI also prints its usage text after it).
 
     Response envelope (exit_code 0):
@@ -3487,10 +3634,14 @@ def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> J
     flags: dict = {"project": body.project}
     if body.show:
         flags["show"] = True
+    if body.patch is not None:
+        flags["patch"] = str(body.patch)
     if body.minor is not None:
         flags["minor"] = str(body.minor)
     if body.major is not None:
         flags["major"] = str(body.major)
+    if body.no_patch:
+        flags["no-patch"] = True
     if body.no_minor:
         flags["no-minor"] = True
     if body.no_major:
@@ -3509,8 +3660,10 @@ def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> J
                 ctx,
                 project,
                 show=bool(body.show),
+                patch=body.patch,
                 minor=body.minor,
                 major=body.major,
+                no_patch=bool(body.no_patch),
                 no_minor=bool(body.no_minor),
                 no_major=bool(body.no_major),
             )
@@ -3525,6 +3678,116 @@ def post_set_version_ceiling(body: SetVersionCeilingBody, request: Request) -> J
         warnings,
         fallback_error="set_version_ceiling.refused",
         fallback_remedy=_cli_remedy(request, "set-version-ceiling.sh", planned_argv),
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /operations/set-integration-tests
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/set-integration-tests",
+    summary="Read or set the integration test level (off, standard or full) for a project",
+    response_description=(
+        "JSON envelope with exit_code, stdout, and stderr of the set-integration-tests "
+        "operation (the same text and exit code set-integration-tests.sh produces)."
+    ),
+)
+def post_set_integration_tests(body: SetIntegrationTestsBody, request: Request) -> JSONResponse:
+    """Read or set the ``[testing] integration_tests`` level in a project's project.cfg.
+
+    Resolves ``project`` as set-integration-tests.sh does, then calls
+    ``pgai_agent_kanban.ops.write.set_integration_tests`` -- the function the
+    script reaches through ``pp_run_ops`` -- which validates the level and
+    shows or edits the ``[testing]`` section; no subprocess is started.
+    ``stdout`` carries the lines the script prints (for ``show``: ``off``,
+    ``standard`` or ``full``, ``standard (default)`` for an absent key, or
+    ``standard (invalid value '<v>')``). The refusals (unknown or ambiguous
+    project, no action, a level that is not off, standard or full, no
+    project.cfg) land in the envelope as the script prints them. The level is
+    reported by the gated run, never enforced.
+
+    Body fields:
+
+    - ``project``  (required) — project name or unambiguous prefix.
+    - ``show``     (optional, bool) — when True, passes ``--show`` to print the level in effect.
+    - ``level``    (optional, str) — ``off``, ``standard`` or ``full``; passed as ``--level LEVEL``.
+    - ``dry_run``  (optional, bool) — when True, returns the planned action description
+                                       without writing project.cfg.
+
+    At least one action (``show`` or ``level``) is required.  Supplying
+    neither returns exit_code 1 with the refusal line in stderr (the CLI also
+    prints its usage text after it).
+
+    Response envelope (exit_code 0):
+      ``{"exit_code": int, "stdout": str, "stderr": str, "warnings": list}``
+
+    Response on a refused call:
+      ``{"exit_code": int, "stdout": str, "stderr": str, "error": str,
+      "message": str, "remedy": str, "warnings": list}`` at 404 / 409 / 422 (or 500 for an
+      unexpected failure; ``http_status_for``) when the
+      operation refused -- the dual-channel triple in ``stderr``
+      (``project_resolve.not_found``, ``set_integration_tests.invalid_level``,
+      for two) lifted to top-level keys, or the plain stderr text as
+      ``message`` under the stable fallback key ``set_integration_tests.refused``
+      with a runnable CLI remedy (``_make_dual_channel_envelope``);
+      ``{"error": "set_integration_tests.<field>_required", "message": str, "remedy": str,
+      "warnings": list}`` at 422 when this layer refused a body missing a
+      required field, before anything runs -- never the framework's
+      ``{"detail": [...]}`` list.
+
+    HTTP status: 200 on exit_code 0, the refusal's own status on non-zero
+    (404 / 409 / 422, else 500), 422 on validation failure.
+    """
+    known_fields = list(SetIntegrationTestsBody.model_fields.keys())
+    warnings = _capture_unknown_fields(body.model_extra or {}, known_fields)
+
+    try:
+        validate_required({"project": body.project}, required_keys=["project"])
+    except ValidationError as exc:
+        return _missing_field_refusal(
+            request, "set-integration-tests", exc, '{"project": "my-app", "show": true}', warnings
+        )
+
+    refused = _component_refusal(
+        request,
+        "set-integration-tests",
+        {"project": body.project},
+        '{"project": "my-app", "show": true}',
+        warnings,
+    )
+    if refused is not None:
+        return refused
+
+    script = _script_path(request, "set-integration-tests.sh")
+    flags: dict = {"project": body.project}
+    if body.show:
+        flags["show"] = True
+    if body.level:
+        flags["level"] = body.level
+    planned_argv = build_argv(script, flags)
+
+    short_circuit = _dry_run_envelope(body.dry_run, planned_argv, warnings)
+    if short_circuit is not None:
+        return short_circuit
+
+    ctx = _ops_context(request)
+    project, outcome = _resolve_project(ctx, body.project)
+    if project is not None:
+        with ops_call() as outcome:
+            report = ops_write.set_integration_tests(ctx, project, show=bool(body.show), level=body.level)
+        if outcome.ok:
+            if report.lines:
+                outcome.stdout += f"{report.narration}\n"
+        else:
+            outcome.exit_code = ops_write.set_integration_tests_exit_code(outcome.error)
+
+    return _make_dual_channel_envelope(
+        outcome.as_shell_result(),
+        warnings,
+        fallback_error="set_integration_tests.refused",
+        fallback_remedy=_cli_remedy(request, "set-integration-tests.sh", planned_argv),
     )
 
 
@@ -3553,7 +3816,7 @@ def post_switch_provider(body: SwitchProviderBody, request: Request) -> JSONResp
 
     Body fields:
 
-    - ``provider`` (required) — LLM provider name (e.g. ``claude``, ``codex``, ``gemini``),
+    - ``provider`` (required) — LLM provider name (``claude`` or ``codex``),
                                any case. An unrecognized name is refused with
                                ``switch_provider.unknown_provider``.
     - ``dry_run``  (optional, bool) — when True, returns the planned action description
@@ -3916,7 +4179,7 @@ def post_remove_project(body: RemoveProjectBody, request: Request) -> JSONRespon
     anything runs.
 
     In both modes a project whose release-state.md records an Active RC is
-    refused before anything changes: a 500 envelope at exit code 2 carrying
+    refused before anything changes: a 409 envelope at exit code 2 carrying
     ``remove_project.active_rc`` (or ``remove_project.release_state_invalid``
     when that field does not validate) -- the same block the CLI prints,
     with or without ``--force``.
@@ -4049,6 +4312,17 @@ def post_remove_project(body: RemoveProjectBody, request: Request) -> JSONRespon
         "(the ship-rc.sh output); on a refused call the body also carries "
         "error, message and remedy."
     ),
+    responses={
+        HTTP_CONFLICT: {
+            "description": (
+                "ship_rc refused by design: the body carries exit_code 1 and error, message and remedy. "
+                "cm-release.approval-gate-not-done when the RC's HUMAN-APPROVE gate is not DONE "
+                "(pending or WONT-DO; a dry_run reports the gate and answers 200 instead), "
+                "ship_rc.active_rc_mismatch when the key is not the project's Active RC, "
+                "or another refusal ship_rc names."
+            ),
+        }
+    },
 )
 def post_ship_rc(body: ShipRcBody, request: Request) -> JSONResponse:
     """Ship a release candidate by squash-merging it directly into main.
@@ -4097,9 +4371,15 @@ def post_ship_rc(body: ShipRcBody, request: Request) -> JSONResponse:
       required field, before anything runs -- never the framework's
       ``{"detail": [...]}`` list.
 
+    An RC whose approval gate (its current cut's ``HUMAN-APPROVE`` task)
+    is not ``DONE`` -- pending or ``WONT-DO`` -- is refused before any
+    branch or tag changes with ``cm-release.approval-gate-not-done`` at
+    409, the message and remedy ship-rc.sh prints; a ``DONE`` gate ships,
+    and a dry run reports the gate's state and answers 200.
+
     HTTP status: 200 on exit_code 0, the refusal's own status on non-zero
-    (404 / 409 / 422, else 500), 422 on validation
-    failure or confirm-gate mismatch.
+    (404 / 409 / 422, else 500), 409 for an approval gate that is not
+    DONE, 422 on validation failure or confirm-gate mismatch.
     """
     known_fields = list(ShipRcBody.model_fields.keys())
     warnings = _capture_unknown_fields(body.model_extra or {}, known_fields)
@@ -4196,6 +4476,24 @@ def post_ship_rc(body: ShipRcBody, request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
+def _is_operator_approval(arg: str) -> bool:
+    """True when *arg* is the container tier's ``--operator-approved`` word.
+
+    Matches the bare word and its ``--operator-approved=<value>`` form, so
+    neither spelling of the operator's authorization reaches a hook.
+    """
+    return arg == "--operator-approved" or arg.startswith("--operator-approved=")
+
+
+def _holds_nul(arg: str) -> bool:
+    """True when *arg* holds a NUL character, which no process argument can carry.
+
+    The operating system passes argv entries as NUL-terminated strings, so
+    the detached spawn cannot place such an entry on deep-verify.sh's argv.
+    """
+    return "\x00" in arg
+
+
 @router.post(
     "/deep-verify",
     summary="Run the DEEP-VERIFY tier for a project on demand (backgrounded)",
@@ -4206,14 +4504,16 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
 
     Unlike every other operation in this router, a real (non-dry-run) call
     does NOT wait for the underlying script to finish: deep-verify.sh itself
-    blocks for the duration of the cold-build lane (budget ~13 minutes), and
-    holding an HTTP connection open that long is the exact case this endpoint
-    exists to avoid. The script is launched detached
+    blocks for as long as the project's deep-verify hook runs (up to its
+    configured time limit, an hour by default), and holding an HTTP
+    connection open that long is the exact case this endpoint exists to
+    avoid. The script is launched detached
     (see ``_spawn_detached`` above) and this handler returns as soon as the
     child process starts. The response confirms the run STARTED; it never
-    reports a verdict, because the lane has not produced one yet. Poll the
-    project's deep-verify ledger (``$KANBAN_ROOT/projects/<name>/deep-verify-
-    ledger.md``) or ``GET /verdicts`` once the backgrounded run completes.
+    reports a verdict, because the hook has not produced one yet. Poll the
+    project's deep-verify ledger (``GET /deep-verify-status``, or
+    ``$KANBAN_ROOT/projects/<name>/deep-verify-ledger.md``) or
+    ``GET /verdicts`` once the backgrounded run completes.
 
     Body fields:
 
@@ -4222,16 +4522,16 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
                      run is filed under.
     - ``scheduled`` (optional, bool) — passed as ``--scheduled``; self-gates
                      on the project's ledger age and off-hours window.
-    - ``image``     (optional, list of names or ``"all"``) — the container
-                     images this call builds, from
-                     team/config/container-images.txt; one ``--image <entry>``
-                     per entry, in order. Omitted: no ``--image``, so
-                     kanban.cfg [release] container_images applies, else the
-                     script lists the images and builds nothing. See the
-                     module docstring's "Container image selection" note.
+    - ``args``      (optional, list of strings) — the hook arguments: placed
+                     after a bare ``--``, unchanged and in order, so
+                     deep-verify.sh hands them to the project's deep-verify
+                     hook (the kanban's own hook reads ``--image NAME`` and
+                     ``--image all`` there). Omitted or empty: no ``--``. See
+                     the module docstring's "Hook arguments" note.
     - ``dry_run``   (optional, bool) — when True, returns the planned action
-                     description; no subprocess (detached or otherwise) is
-                     started.
+                     description, shell-quoted (``["one", "two words"]``
+                     reads ``-- one 'two words'``); no subprocess (detached
+                     or otherwise) is started.
 
     Response envelope (real invocation):
       ``{"exit_code": 0, "stdout": "deep-verify: started ...", "stderr": "", "warnings": list}``
@@ -4239,16 +4539,21 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
     Response on a refused call (422, ``project`` missing and ``scheduled`` not true):
       ``{"error": "deep_verify.project_required", "message": str, "remedy": str, "warnings": list}``
 
-    Response on a refused call (422, ``image`` names an undeclared image):
-      ``{"error": "container_tier.unknown_image", "message": str, "remedy": str, "warnings": list}``
+    Response on a refused call (422, an ``args`` entry is ``--operator-approved``):
+      ``{"error": "deep_verify.operator_approved_in_args", "message": str, "remedy": str, "warnings": list}``
+
+    Response on a refused call (422, an ``args`` entry holds a NUL character):
+      ``{"error": "deep_verify.nul_in_args", "message": str, "remedy": str, "warnings": list}``
 
     HTTP status: 200 once the detached run has started (dispatch success, NOT
-    a verdict), 422 when ``project`` is missing and ``scheduled`` is not true
-    or when ``image`` names an image the manifest does not declare (both
-    refused before anything is spawned, ``dry_run`` included).
-    A start failure (e.g. the script is not executable) raises rather than
-    returning a fabricated envelope — there is no completed subprocess to
-    report exit_code/stdout/stderr from.
+    a verdict), 422 when ``project`` is missing and ``scheduled`` is not true,
+    when an ``args`` entry is ``--operator-approved``, or when an ``args``
+    entry holds a NUL character, which no process argument can carry (all
+    refused before anything is spawned, ``dry_run`` included). An ``image``
+    key in the body is an unknown field: a warning names it and it never
+    becomes an argument. A start failure (e.g. the script is not executable) raises
+    rather than returning a fabricated envelope — there is no completed
+    subprocess to report exit_code/stdout/stderr from.
     """
     known_fields = list(DeepVerifyBody.model_fields.keys())
     warnings = _capture_unknown_fields(body.model_extra or {}, known_fields)
@@ -4281,18 +4586,62 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
     if refused is not None:
         return refused
 
-    image_entries = _image_entries(body.image)
-    example_body: dict = {}
-    if body.project:
-        example_body["project"] = body.project
-    if body.scheduled:
-        example_body["scheduled"] = True
-    example_body["image"] = container_images.SELECT_ALL
-    if body.dry_run:
+    hook_args = list(body.args or [])
+    if any(_is_operator_approval(arg) for arg in hook_args):
+        example_body: dict = {}
+        if body.project:
+            example_body["project"] = body.project
+        if body.scheduled:
+            example_body["scheduled"] = True
+        kept = [arg for arg in hook_args if not _is_operator_approval(arg)]
+        if kept:
+            example_body["args"] = kept
         example_body["dry_run"] = True
-    refusal = _unknown_image_refusal(request, "deep-verify.sh", image_entries, example_body, warnings)
-    if refusal is not None:
-        return refusal
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by
+        # design -- the container tier is operator-only, and over HTTP its
+        # authorization is the server's own PGAI_CONTAINER_TIER=1, never a
+        # request field. The kanban's hook would read --operator-approved as
+        # that authorization, so the word is never dispatched.
+        # CENSUS-ANCHOR: operations-deep-verify-operator-approved-01
+        return _refusal_response(
+            HTTP_UNPROCESSABLE_ENTITY,
+            "deep_verify.operator_approved_in_args",
+            "deep-verify refused: an 'args' entry is --operator-approved, the "
+            "container tier's operator authorization, which no request field "
+            "grants. Over HTTP the authorization is PGAI_CONTAINER_TIER=1 in "
+            "the API server's own environment. Nothing was spawned.",
+            _example_curl(request, json.dumps(example_body)),
+            warnings,
+        )
+
+    unplaceable = [(index, arg) for index, arg in enumerate(hook_args) if _holds_nul(arg)]
+    if unplaceable:
+        example_body = {}
+        if body.project:
+            example_body["project"] = body.project
+        if body.scheduled:
+            example_body["scheduled"] = True
+        kept = [arg for arg in hook_args if not _holds_nul(arg)]
+        if kept:
+            example_body["args"] = kept
+        example_body["dry_run"] = True
+        named = ", ".join(f"entry {index} {json.dumps(arg)}" for index, arg in unplaceable)
+        # BLOCK-WORTHY (docs/blocking-site-census.md): verification unable to
+        # run -- an argv entry holding a NUL character cannot be passed to
+        # any process, so the detached spawn would fail after the response
+        # promised a run. Refused here, dual-channel, before anything is
+        # spawned, dry_run included, so the preview never describes a call
+        # that cannot be made.
+        # CENSUS-ANCHOR: operations-deep-verify-nul-arg-01
+        return _refusal_response(
+            HTTP_UNPROCESSABLE_ENTITY,
+            "deep_verify.nul_in_args",
+            f"deep-verify refused: 'args' {named} holds a NUL character, "
+            "which no process argument can carry. Remove the NUL character "
+            "from the entry, or drop the entry. Nothing was spawned.",
+            _example_curl(request, json.dumps(example_body)),
+            warnings,
+        )
 
     script = _script_path(request, "deep-verify.sh")
     flags: dict = {}
@@ -4300,9 +4649,12 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
         flags["project"] = body.project
     if body.scheduled:
         flags["scheduled"] = True
-    planned_argv = build_argv(script, flags) + _image_argv(image_entries)
+    # The hook arguments are the project's hook's to read: they follow the
+    # bare -- that ends deep-verify.sh's own options.
+    hook_argv = ["--", *hook_args] if hook_args else []
+    planned_argv = build_argv(script, flags) + hook_argv
 
-    short_circuit = _dry_run_envelope(body.dry_run, planned_argv, warnings)
+    short_circuit = _dry_run_envelope(body.dry_run, planned_argv, warnings, shell_quoted=True)
     if short_circuit is not None:
         return short_circuit
 
@@ -4330,6 +4682,57 @@ def post_deep_verify(body: DeepVerifyBody, request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 # POST /operations/wake-now
 # ---------------------------------------------------------------------------
+
+# wake-now.sh's own agent list, ``VALID_AGENTS=(pm coder ...)``, read from the
+# script the route runs so the two can never disagree.
+_WAKE_NOW_AGENTS_RE = re.compile(r"^[ \t]*VALID_AGENTS=\(([^)]*)\)", re.MULTILINE)
+
+
+def _wake_now_agents(script: str) -> tuple[str, ...] | None:
+    """Return the agent names *script* (wake-now.sh) accepts, or None when it names none.
+
+    None (an unreadable script, or one with no ``VALID_AGENTS=(...)`` line)
+    means the route cannot check the agent itself and leaves the check to
+    the script, as it always does on the foreground path.
+    """
+    try:
+        text = pathlib.Path(script).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _WAKE_NOW_AGENTS_RE.search(text)
+    if match is None:
+        return None
+    agents = tuple(match.group(1).split())
+    return agents or None
+
+
+def _wake_now_unknown_agent_refusal(
+    request: Request, script: str, agent: str, warnings: list[str]
+) -> JSONResponse | None:
+    """Refuse an *agent* outside wake-now.sh's own agent list, before anything is spawned.
+
+    Used on the detached (``bg``/``all``) path only: there the script's own
+    ``wake_now.unknown_agent`` refusal would land in a log file no HTTP
+    caller reads, while the route had already answered 200 "started". The
+    refusal carries the script's own key, message and remedy. Returns None
+    when the agent is known or the list cannot be read.
+    """
+    agents = _wake_now_agents(script)
+    if agents is None or agent in agents:
+        return None
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an agent name outside
+    # wake-now.sh's vocabulary has no wake to fire; the script refuses it
+    # itself, so this refuses one layer earlier, before the detached spawn
+    # would hide that refusal in a log file.
+    # CENSUS-ANCHOR: operations-wake-now-unknown-agent-01
+    return _refusal_response(
+        HTTP_UNPROCESSABLE_ENTITY,
+        "wake_now.unknown_agent",
+        f"wake-now.sh: unknown agent '{agent}'.",
+        f"Run {_installed_command(request, 'wake-now.sh', '--agent', 'pm')} (valid agents: {' '.join(agents)}).",
+        warnings,
+    )
+
 
 
 @router.post(
@@ -4375,16 +4778,22 @@ def post_wake_now(body: WakeNowBody, request: Request) -> JSONResponse:
                   ``all`` route to the detached path).
 
     Response envelope:
-      - Detached path (``bg`` or ``all``): ``{"exit_code": 0, "stdout":
-        "wake-now: started ...", "stderr": "", "warnings": list}`` — always
-        200, confirming dispatch started, never that the fired agent(s)
-        finished.
+      - Detached path (``bg`` or ``all``): an ``agent`` outside wake-now.sh's
+        own agent list (its ``VALID_AGENTS``) is refused first, before
+        anything is spawned, with the script's ``wake_now.unknown_agent``
+        error/message/remedy. Otherwise ``{"exit_code": 0, "stdout":
+        "wake-now: started ...", "stderr": "", "warnings": list}``,
+        confirming dispatch started, never that the fired agent(s) finished.
       - Foreground path (neither ``bg`` nor ``all``): the normal envelope
         with wake-now.sh's own completed exit_code/stdout/stderr.
 
-    HTTP status: 200 on the detached path or on foreground exit_code 0, 500
-    on a non-zero foreground exit_code (including wake-now.sh's own
-    agent/all guards).
+    HTTP status: 200 when dispatch started (detached) or wake-now.sh exited
+    0 (foreground). The detached unknown-agent refusal answers 422. A
+    foreground refusal answers the status its error key names (see the
+    module docstring's "HTTP status mapping"): ``wake_now.agent_required``
+    and ``wake_now.agent_value_required`` answer 422, while
+    ``wake_now.unknown_agent`` and ``wake_now.agent_all_mutually_exclusive``,
+    refusals that name no more specific kind, answer 409.
     """
     known_fields = list(WakeNowBody.model_fields.keys())
     warnings = _capture_unknown_fields(body.model_extra or {}, known_fields)
@@ -4414,6 +4823,10 @@ def post_wake_now(body: WakeNowBody, request: Request) -> JSONResponse:
         return short_circuit
 
     if body.all or body.bg:
+        if body.agent:
+            refused = _wake_now_unknown_agent_refusal(request, script, body.agent, warnings)
+            if refused is not None:
+                return refused
         label = "all pipeline agents" if body.all else f"agent '{body.agent}'"
         log_path = route_temp_root(request) / "wake_now" / f"{uuid.uuid4().hex[:12]}.log"
         pid = _spawn_detached(planned_argv, log_path)
@@ -4478,10 +4891,13 @@ def post_cold_build_now(body: ColdBuildNowBody, request: Request) -> JSONRespons
 
     - ``project`` (required) — project whose ledger the run is filed under.
     - ``image``   (optional, list of names or ``"all"``) — the container
-                   images this call builds, from
-                   team/config/container-images.txt; one ``--image <entry>``
-                   per entry, in order, which cold-build-now.sh passes on to
-                   deep-verify.sh. Omitted: no ``--image``, so kanban.cfg
+                   images this call builds: flavors
+                   team/config/container-images.txt declares, or any other
+                   docker/<flavor>/Dockerfile named explicitly (``"all"`` is
+                   the declared flavors only); one ``--image <entry>``
+                   per entry, in order, after a bare ``--``, which
+                   cold-build-now.sh passes on to deep-verify.sh after its
+                   own ``--``. Omitted: no ``--image``, so kanban.cfg
                    [release] container_images applies, else the script lists
                    the images and builds nothing. See the module docstring's
                    "Container image selection" note.
@@ -4495,12 +4911,12 @@ def post_cold_build_now(body: ColdBuildNowBody, request: Request) -> JSONRespons
     Response on a refused call (422, missing ``project``):
       ``{"error": "cold_build_now.project_required", "message": str, "remedy": str, "warnings": list}``
 
-    Response on a refused call (422, ``image`` names an undeclared image):
+    Response on a refused call (422, ``image`` names an image neither declared nor buildable):
       ``{"error": "container_tier.unknown_image", "message": str, "remedy": str, "warnings": list}``
 
     HTTP status: 200 once the detached run has started (dispatch success,
     NOT a verdict); 422 when ``project`` is missing or empty, or when
-    ``image`` names an image the manifest does not declare (both refused
+    ``image`` names an image neither declared nor buildable (both refused
     before anything is spawned, ``dry_run`` included). A start failure
     (e.g. the script is not executable) raises rather than returning a
     fabricated envelope.
@@ -4539,7 +4955,10 @@ def post_cold_build_now(body: ColdBuildNowBody, request: Request) -> JSONRespons
 
     script = _script_path(request, "cold-build-now.sh")
     flags: dict = {"project": body.project}
-    planned_argv = build_argv(script, flags) + _image_argv(image_entries)
+    # The image selection is the project's hook's to read: it follows a bare
+    # --, which cold-build-now.sh carries on to deep-verify.sh after its own.
+    hook_argv = ["--", *_image_argv(image_entries)] if image_entries else []
+    planned_argv = build_argv(script, flags) + hook_argv
 
     short_circuit = _dry_run_envelope(body.dry_run, planned_argv, warnings)
     if short_circuit is not None:

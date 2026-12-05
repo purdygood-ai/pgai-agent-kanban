@@ -10,11 +10,14 @@
 # two files, each only when absent:
 #   - projects/<name>/README.md — seeded from
 #     templates/project/README-TEMPLATE.md beside this script's scripts/
-#     directory, with a line telling the operator to fill it in;
+#     directory, with a line telling the operator to fill it in and one
+#     pointing at the guide: What each field controls and what to write:
+#     <kanban root>/docs/OPERATIONS.md, "The project README";
 #   - projects/<name>/project.cfg — rendered from the project.cfg template
 #     (config/project.cfg_example, every key documented) with this project's
-#     name and the template's defaults, narrated in one line; set its
-#     dev_tree_path and git_repo_url afterwards. Not written when a legacy
+#     name and the template's defaults (verify_project = true among them),
+#     narrated in one line; set its dev_tree_path and git_repo_url
+#     afterwards. Not written when a legacy
 #     PROJECT.cfg is present.
 # An existing README.md, project.cfg or PROJECT.cfg is never touched.
 #
@@ -49,9 +52,10 @@ set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     exit 3
 fi

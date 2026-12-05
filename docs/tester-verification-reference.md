@@ -17,8 +17,11 @@ named pointer keeps it reachable without spending that headroom.
 
 | Section | Named from `team/roles/TESTER.md` |
 |---|---|
+| Finding the code and tests a change touches | Principle 3 and "Ask the code graph first" |
+| Checking the docs the doc list names | "Check the listed docs" |
 | Running the gated suites | Steps 5a and 5b |
 | Deep-verify freshness reporting, in full | Step 5d |
+| The setup-matrix check | "The container tier is operator-only" — the part of the kanban's deep-verify hook outside the tier |
 | Report format the tooling reads | Step 9, "The finding heading and these `**Field:** value` lines" |
 | Filing a Path C bug | Step 10, "The document shapes" |
 | Aggregating lint-class findings into one filing | Step 10, "One lint class is one related thing" |
@@ -29,27 +32,48 @@ named pointer keeps it reachable without spending that headroom.
 
 ---
 
+## Finding the code and tests a change touches
+
+Named from principle 3 and the "Ask the code graph first" paragraph after it in `team/roles/TESTER.md`, which states the rule; this section says how it applies to verification.
+
+For each function or script the RC diff modifies, ask `tests-for` which tests reach it and `callers` what depends on it, through the `code-graph.sh` invocation in the dispatch prompt's graph paragraph. The `tests-for` answer is the existing test file a bug's `## Acceptance` names as the place for the proof; the `callers` answer is where a regression outside the diff would surface. Scan the tree with `grep` only when the paragraph says `unavailable`, an answer says `not indexed`, or an answer for a bash function or a file path is empty, and say so in `## Summary`.
+
+---
+
+## Checking the docs the doc list names
+
+Named from the "Check the listed docs" paragraph in `team/roles/TESTER.md`, which states the rule; this section says how it applies to verification.
+
+When the graph is offered and its docs are indexed, the prompt carries a block headed `Docs that mention this RC's changes:` after the graph paragraph. It covers the whole RC: the base is the merge base of your worktree's `HEAD` with the project's prefixed main branch. Its lines, base and budget are in `docs/OPERATIONS.md`, "The doc list". With no block there is nothing to check here: the graph or its docs are not offered, the list is switched off, or no doc mentions the change.
+
+1. **Each doc line.** Open the doc at each listed line and compare what it states with the merged code: a default, a flag, a path, what the function or script does. A statement the RC made false is a finding against that doc.
+2. **Each `unresolved` line.** The doc names a path this RC deleted or renamed away. Report it as a docs fact: the doc, its line and the path.
+3. **A `cut:` last line.** The budget dropped lines. Run the `docs-for --for-changes --base <commit>` it names, through the graph paragraph's invocation, for the rest. Without `--base` the verb reads against the RC branch, which gives no change at the RC tip your worktree sits on.
+
+---
+
 ## Running the gated suites
 
-Named from Step 5a ("Run the gated suites") and Step 5b ("Record coverage") of `team/roles/TESTER.md`. The role file says the verdict is the two gated runners' exit codes. This section covers the mechanics behind them: the one command that runs both runners, the worker budget they share, the serial lane inside each runner, when `--coverage` actually collects, and the slowest-tests record each certification run leaves behind.
+Named from Step 5a ("Run the gated suites") and Step 5b ("Record coverage") of `team/roles/TESTER.md`. The role file says the verdict is the exit codes of the gated runners the level ran. This section covers the mechanics behind them: the one command that runs both runners, the integration level it follows, the worker budget they share, the serial lane inside each runner, when `--coverage` actually collects, and the slowest-tests record each certification run leaves behind.
 
-**Start both suites with one command.** `team/scripts/run-gated-suites.sh` runs `run-unit-tests.sh` and `run-integration-tests.sh` as two ordinary certification runs, inside one worker budget. Run it from the dev tree root:
+**Start both suites with one command.** `team/scripts/run-gated-suites.sh` runs `run-unit-tests.sh` and `run-integration-tests.sh` as two ordinary certification runs, inside one worker budget, at the project's integration level (below). Run it from the dev tree root:
 
 ```bash
-bash team/scripts/run-gated-suites.sh --out-dir "$PGAI_AGENT_KANBAN_TEMP_DIR/tester"
+bash team/scripts/run-gated-suites.sh --coverage --out-dir "$PGAI_AGENT_KANBAN_TEMP_DIR/tester"
 UNIT_EXIT="$(cat "$PGAI_AGENT_KANBAN_TEMP_DIR/tester/unit.exit")"
-INTEGRATION_EXIT="$(cat "$PGAI_AGENT_KANBAN_TEMP_DIR/tester/integration.exit")"
+INTEGRATION_EXIT="$(cat "$PGAI_AGENT_KANBAN_TEMP_DIR/tester/integration.exit" 2>/dev/null || echo "not run")"
 ```
 
-The run leaves three things per suite:
+The run leaves three things per suite it starts, and one level record:
 
-- **What the runner leaves anyway.** Each suite writes the same evidence it writes when run on its own: `lint/findings-<suite>.json` under the temp root (per-lint files `lint/*_<suite>.json` beside it), its coverage report at `coverage/<suite>.json` when coverage is collected, its green-ledger record, and its durations record. Each runner removes the findings, per-lint, durations and coverage files an earlier run of its suite left before it starts, so every such file present after the run is this run's; the green ledger is appended to, never cleared.
+- **What the runner leaves anyway.** Each suite writes the same evidence it writes when run on its own: `lint/findings-<suite>.json` under the temp root (per-lint files `lint/*_<suite>.json` beside it), its coverage report at `coverage/<suite>.json` when coverage is collected, its green-ledger record, and its durations record and per-file durations summary. One difference: when both suites start, the quality-class pre-flight lints the two runners share run once, in unit, so their findings are in `lint/findings-unit.json` only; the integration runner prints one `skipped` line for each. Each runner removes the findings, per-lint, durations and coverage files an earlier run of its suite left before it starts, so every such file present after the run is this run's; the green ledger is appended to, never cleared. At level `off` the integration runner does not start, so an integration file there is an earlier run's.
 - **`<suite>.log`** in the `--out-dir` directory: that runner's stdout and stderr.
-- **`<suite>.exit`** in the `--out-dir` directory: one line, that runner's exit code. It is removed when the run starts, so a stale file is never read.
+- **`<suite>.exit`** in the `--out-dir` directory: one line, that runner's exit code. It is removed when the run starts, so a stale file is never read. At level `off` there is no `integration.exit`.
+- **`integration.level`** in the `--out-dir` directory: one line, `<level> <not-run count>`. When `PGAI_TASKS_DIR` and `PGAI_TASK_ID` name an existing task folder, as in a TESTER wake, the same line goes to its `artifacts/integration-level.txt`, where the release reads it.
 
 `--out-dir` defaults to the temp root itself.
 
-**The verdict has not moved.** `unit.exit` and `integration.exit` *are* `UNIT_EXIT` and `INTEGRATION_EXIT`, because each holds its own runner's exit code. Steps 6.6 and 6.7 read them as before. Both suites always run to the end, even when one fails. The entry point's own exit status is 0 only when both are 0. Otherwise it is the first non-zero suite code, unit first. Read the two `.exit` files rather than that single status, because a single number cannot say which suite failed.
+**The verdict has not moved.** `unit.exit` and `integration.exit` *are* `UNIT_EXIT` and `INTEGRATION_EXIT`, because each holds its own runner's exit code. Steps 6.6 and 6.7 read them. At level `off` there is no `integration.exit`: integration is not run, which is neither a failure nor a pass. The suites the level starts always run to the end, even when one fails. The entry point's own exit status is 0 only when every suite that ran exited 0. Otherwise it is the first non-zero suite code, unit first. Read the `.exit` files rather than that single status, because a single number cannot say which suite failed.
 
 **When the entry point refuses before any suite runs.** An exit of 1 with neither suite run means the entry point itself refused. The causes are:
 
@@ -62,14 +86,51 @@ Each refusal prints an error key, a message and a remedy. A missing runner is St
 
 **Running the two runners by hand is still valid.** Two separate runs produce identical evidence, and the role file's commands still work. The entry point is the faster way to make the same two certification runs, not a different kind of run. Targeted `--files` runs are not offered by the entry point; they belong to each runner.
 
+**The same runs, started detached.** Step 5a starts the certification run detached and waits on it, because a run can outlast one tool call. The entry point itself starts it and waits, from the dev tree root:
+
+```bash
+bash team/scripts/run-gated-suites.sh --start --coverage --out-dir "$PGAI_AGENT_KANBAN_TEMP_DIR/tester"
+bash team/scripts/run-gated-suites.sh --wait
+```
+
+`--start` makes the same checks a foreground run makes, removes the last run's `<suite>.exit`, `<suite>.log` and `integration.level` from the `--out-dir` directory, starts the foreground run detached and returns. It takes the run options above and `--name N` (default `gated-suites`). Repeat `--wait` until the state line no longer reads `running`:
+
+- **While the run goes on**, `--wait` prints the state line and the newest output line and exits 0. No `<suite>.exit` is written early.
+- **Once the run has ended**, it prints the state line and the run's last 60 lines — the same "Integration tests: level …" and "Gated suites: … -> exit N" lines a foreground run prints — and exits with the run's exit code. The `.exit` files in the `--out-dir` directory then hold each runner's exit code, so the verdict is read from them as above.
+
+`--wait` returns within its bound: `--seconds S`, else `[testing] detached_wait_seconds`, else 110, which fits a 120-second tool timeout; a larger `S` needs a tool timeout of at least `S + 60`. `--stop` stops the run as an interrupt does. The job's `output.log` is under `<project temp dir>/detached/<task>/<name>/`. `run-gated-suites.sh --help`, "Start and wait", has the exit codes.
+
+`run-detached.sh` is the general form of the same thing: it starts any long runner detached and waits on it in calls that each return inside the prompt cache's five-minute lifetime. CODER and WRITER use it for a targeted or pre-merge run that may pass two minutes, in the form their role files give. These are the two documented lines, run from the dev tree root:
+
+```bash
+bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name gated --wait -- bash team/scripts/run-gated-suites.sh
+bash "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/run-detached.sh" start --name pre-merge --wait -- bash team/scripts/run-unit-tests.sh --pre-merge
+```
+
+Each is followed by `wait <name>` (`wait gated`, `wait pre-merge`), repeated until the state line no longer reads `running`. For the gated suites, the final wait prints each failed suite's "Last 20 lines" block, the "Integration tests: level …" line and the "Gated suites: … -> exit N" line. The `.exit` files are the same as from a direct run, so the verdict is read from them as above; with no `--out-dir` they are in the temp root itself. The job's `output.log`, named on the state line, holds the whole run's output. The wait bound, the job directory and the tool-timeout rule are in [OPERATIONS.md](OPERATIONS.md), "Long commands: waiting inside the prompt cache".
+
+### The integration level
+
+The project's `project.cfg` key `[testing] integration_tests` sets how much of the integration suite the run includes. The first that is set decides: `--integration off|standard|full`, then `PGAI_INTEGRATION_TESTS` (the wake exports it, and the dispatch prompt names the level), then the project's key, then `standard`. A value outside the three reads `standard` with one warning.
+
+| Level | What `run-gated-suites.sh` runs | Summary line before "Gated suites: …" |
+|---|---|---|
+| `standard` | both suites; integration leaves out the slow tier | `Integration tests: level standard; <N> slow-tier tests not run (run-gated-suites.sh --integration full runs them).` |
+| `full` | both suites; integration gets `--full` | `Integration tests: level full; all run.` |
+| `off` | the unit suite alone, with the whole budget | `Integration tests: level off; not run (<N> tests).` |
+
+When the count cannot be taken the line says it is unknown, and the record carries `unknown`. The level changes no exit code. The release copies the level record into the per-RC JSON; `docs/cm-release-reference.md`, "The integration test level in full", has the record and the slow tier.
+
 ### The worker budget
 
-`[testing] workers` in `kanban.cfg` is the most pytest-xdist workers a gated run may have alive on this host. The default is 3. The key is kanban-wide: `project.cfg` has no `[testing]` section.
+`[testing] workers` in `kanban.cfg` is the most pytest-xdist workers a gated run may have alive on this host. The default is 3. The key is kanban-wide: `project.cfg`'s `[testing]` section does not take it.
 
 | `workers` | What `run-gated-suites.sh` does |
 |---|---|
 | 2 or more | Starts both suites at once: unit with `--workers <workers - 1>`, integration with `--workers 1`. The two shares add up to exactly the budget. |
 | 0 or 1 | Runs unit, then integration, each single-process. Two suites cannot each have a worker inside a budget of 1, so they take turns. |
+
+At level `off` only unit starts, with `--workers <workers>`, the whole budget.
 
 `--workers N` on either runner lowers that run's budget to the smaller of `N` and `[testing] workers`; it never raises it. Before pytest starts, every runner prints a `Parallel workers:` line stating how it will run. A runner given `--workers` also prints a `Worker budget:` line naming the share it settled on.
 
@@ -97,7 +158,7 @@ What earns a test the `serial` marker, and the one-line reason it carries, is in
 
 ### Coverage is collected only when the operator turns it on
 
-Step 5a does not pass `--coverage`, so its certification runs collect no coverage. Inside a TESTER wake, coverage is collected only when `[testing] coverage = true`, and only by a run given `--coverage`; such a run is optional and separate from Step 5a. The runners honour `--coverage` in exactly two cases:
+Step 5a passes `--coverage`, so its certification runs collect coverage whenever the operator has turned it on, and none otherwise. The runners honour `--coverage` in exactly two cases:
 
 - **`[testing] coverage = true` in `kanban.cfg`.** This is kanban-wide, with no per-project override. The default is `false`.
 - **`PGAI_TESTING_COVERAGE=1`** set in the operator's own shell for a one-off run. This is an operator's switch and never an agent's. The wake bootstrap unsets it, and the runners ignore it while `PGAI_AGENT_WAKE_ACTIVE=1`. Inside a TESTER wake, only the config key can turn coverage on.
@@ -105,6 +166,8 @@ Step 5a does not pass `--coverage`, so its certification runs collect no coverag
 A run without `--coverage` collects none and prints no coverage line. A `--coverage` run in neither case prints `coverage disabled by config ([testing] coverage)` and runs the suite without coverage. Neither changes the exit code.
 
 Either way there is no coverage JSON and no `^TOTAL` line, so the result is Step 5b's `coverage unavailable`. Write it in the report's `## Code Coverage` section and move on; it is not a finding.
+
+A `[testing] coverage` value other than `true` or `false` is the one case that changes the exit code: a `--coverage` run stops before any lint or pytest with exit 1 and a remedy that sets the key.
 
 A `--coverage` request the config turned down does not count as coverage for `--reuse-if-green` either. A green-ledger reuse still applies.
 
@@ -130,6 +193,16 @@ The record is informational only. It never gates a run, never files a bug, and n
 
 The report template's `## Slowest tests` section is where it goes: the top 10 entries and the total-time change since the previous RC. The next certification run overwrites the file. To give the next RC something to compare against, copy both files into the task's `artifacts/` directory beside `report.md`.
 
+Every certification run also leaves a per-file summary beside the record, at `lint/durations-files-<suite>.json`. The runner rewrites it after each lane, not only after the last, so a run killed during a later lane still leaves the files of every lane that finished. It holds:
+
+- `suite`
+- `lanes`: every planned lane in run order, with its own `seconds`, or marked `missing` when it has left no report yet
+- `files`: one entry per test file, with `file`, `tests` and `seconds` (its tests' setup, call and teardown together), slowest first; at most 2,000 entries, and the whole file stays under 256 KB
+- `seconds_total`: the sum over every test file, any left out included
+- `cut`: the number of entries left out, as the last key, only when some were
+
+The summary is informational only, like the record: no gate, bug or exit code depends on it.
+
 ---
 
 ## Deep-verify freshness reporting, in full
@@ -142,13 +215,13 @@ is the same rule set with its reasoning, its worked example, and its
 edge cases intact. When the condensed step leaves you unsure what to
 write, this is the answer.
 
-**Do not run the cold-build lane during RC verification.** TESTER runs no container build, starts no container engine, and calls none of the container-tier harnesses (`run-cold-build-tests.sh`, `run-three-host-matrix.sh`, `harness/strangers-path-check.sh`, `deep-verify.sh`, `cold-build-now.sh`). The tier is operator-only: each harness runs only with the operator's `PGAI_CONTAINER_TIER=1` or `--operator-approved`, and inside an agent wake it prints one `SKIPPED` line and exits 0 having run nothing and recorded nothing — never a pass. The lane lives in the DEEP-VERIFY tier — weekly, on demand, and as a named pre-release step; the operator runs it, and `roles/CM.md` owns its pre-release freshness check. A full sweep costs roughly thirteen minutes of wall clock; that is a DEEP-VERIFY cost now, not an RC-verification one.
+**Do not run the cold-build lane during RC verification.** TESTER runs no container build, starts no container engine, and calls none of the container-tier harnesses (`run-cold-build-tests.sh`, `run-three-host-matrix.sh`, `harness/strangers-path-check.sh`, `harness/deep-verify-hook.sh`), nor `deep-verify.sh` or `cold-build-now.sh`, which run a project's deep-verify hook — the kanban's own form is `deep-verify.sh --project <name> -- --image all`, through the repository's in-repo hook `.pgai/hooks/deep-verify.sh`, which runs with `allow_in_repo_hooks = true` (`docs/OPERATIONS.md`, "The kanban's own hook"). The tier is operator-only: each harness — for `deep-verify-hook.sh`, its cold-build-lane part — runs only with the operator's `PGAI_CONTAINER_TIER=1` or `--operator-approved`, and inside an agent wake it prints one `SKIPPED` line and exits 0 having built nothing and recorded nothing — never a pass. The hook's other part, the setup matrix, is not in the tier ("The setup-matrix check" below). The lane lives in the DEEP-VERIFY tier — weekly, on demand, and as a named pre-release step; the operator runs it, and `roles/CM.md` owns its pre-release freshness check. A full sweep costs roughly thirteen minutes of wall clock; that is a DEEP-VERIFY cost now, not an RC-verification one.
 
 What this step produces is one mandatory report section, `## Deep-Verify Freshness`. **The lane's contribution is a fact TESTER reports, not a verdict TESTER produces** — its result never becomes a `## Findings` entry. It is mandatory rather than conditional because the risk rating is made against it: a byte-identical tree can stop building because something upstream moved, so an eleven-day-old green is a materially weaker claim about today's tree than one from this morning, and a number nobody states is a number nobody weighs. The line is written on **every** report for a tree that ships Dockerfiles, including trees never deep-verified and trees whose last result was red.
 
-**Where the answer comes from.** The per-project ledger at `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<project-name>/deep-verify-ledger.md` — append-only kanban process state, a sibling of `release-state.md`, never committed into a dev tree. Read it through the one reader every consumer calls, `deep_verify_ledger_read_latest` in `team/scripts/lib/deep_verify_ledger.sh`; never parse the markdown yourself and never re-derive a verdict from raw lane output. On success it prints one `key=value` line per field — `found`, `timestamp`, `project`, `version`, `commit`, `verdict`, `detail`. A bare `found=false` is its own signal for "never deep-verified." **A non-zero return is not "never run"**: the ledger exists but is malformed, and it takes Form C.
+**Where the answer comes from.** The per-project ledger at `$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<project-name>/deep-verify-ledger.md` — append-only kanban process state, a sibling of `release-state.md`, never committed into a dev tree. Read it through the one reader every consumer calls, `deep_verify_ledger_read_latest` in `team/scripts/lib/deep_verify_ledger.sh`; never parse the markdown yourself and never re-derive a verdict from raw lane output. On success it prints one `key=value` line per field — `found`, `timestamp`, `project`, `version`, `commit`, `verdict`, `detail`, and the hook fields beside them. A bare `found=false` is its own signal for "never deep-verified." **A non-zero return is not "never run"**: the ledger exists but is malformed, and it takes Form C.
 
-**The verdict vocabulary is exactly three values**, used verbatim — never paraphrased, never translated into `PASS`/`FAIL`. `built` (the artefact built), `failed-to-build` (it did not — a defect in the tree), `could-not-attempt` (never attempted: no engine, unreachable registry, missing toolchain, so nothing was learned about whether the images build; an exit-1 record can still name a failing engine-free cold test, whose bug that run filed). These map one-to-one onto the three build outcomes in `SOP-core.md` ("Gates and Refusals"), the canon for what each is worth.
+**The verdict vocabulary is the ledger's**, used verbatim — never paraphrased, never translated into `PASS`/`FAIL`. A hook run records `passed`, `failed`, `partial` or `timed-out` (`docs/OPERATIONS.md`, "The four verdicts"); an older cold-build record keeps its verdict as written: `built` (the artefact built), `failed-to-build` (it did not — a defect in the tree), `could-not-attempt` (never attempted: no engine, unreachable registry, missing toolchain, so nothing was learned about whether the images build; an exit-1 record can still name a failing engine-free cold test, whose bug that run filed). These map one-to-one onto the three build outcomes in `SOP-core.md` ("Gates and Refusals"), the canon for what each is worth.
 
 **The line's exact shape.** Write it as the entire body of the section — one line, no bullet, no heading beneath it: the literal prefix `deep-verify: `, then `key=value` tokens in fixed order, then a space-em-dash-space separator, then one plain-language sentence. Three forms, selected by what the reader returned:
 
@@ -177,13 +250,32 @@ Silence reads to every downstream human and to CM as "nothing to report," which 
 
 **Staleness is context the rating is made with, not a finding.** On its own a stale record — including `found=false`, staleness at its limit — does not raise `## Systemic Risk` and does not elevate `## Recommendation` off `PASS`.
 
-**A red record is cited, never re-filed.** The run that produced `failed-to-build` filed its own bug when it failed; cite it in the sentence, grepping `bugs/` for the open bug naming the failing engine/flavor pair if `detail` does not hand you the ID. **A `built` record can carry a bug the same way.** When every image built but a non-build cold test failed, `detail` begins `no image-build test failed; non-build cold test(s) failed:` and names the pytest node ids, and the run filed a bug naming each test's file and test id, or cited the open one already naming that set. Cite it the same way — grep `bugs/` for the open bug whose `## Deep-Verify Tests` section lists those node ids — and file nothing. The record is still `built`, so the token reads `verdict=built` and freshness is judged as for any green. **A `could-not-attempt` record can carry one too.** When no pair built and pairs were narrate-skipped, `detail` begins `no (engine, flavor) pair built; every pair the run reached was narrate-skipped:` and names the skip reasons; if an engine-free cold test also failed, it goes on to `non-build cold test(s) failed:` and the node ids, and that run filed or cited the same test bug. Cite it the same way and file nothing. The token reads `verdict=could-not-attempt`, and the record is not green. A duplicate splits the fix across two tickets and lies about how many defects exist. Because TESTER files nothing here, Step 8's "any bug filed" edge case is not triggered: a deep-verify finding belongs to the loop, not to whichever RC was open when the weekly run failed.
+**A red record is cited, never re-filed.** The run that produced it filed its own bugs when it failed; cite them in the sentence. A hook-run `failed` or `timed-out` record filed one bug per failed check — category `deep-verify`, the check name in a `## Deep-Verify Check` section, slug `deep-verify-<check>-failed` (a time-out is the one check `hook`) — or cited the open bug already naming that check, so grep `bugs/` for the open bug whose `## Deep-Verify Check` section names each check in the record's `failed_checks`. An older `failed-to-build` record filed one bug naming the failing engine/flavor pair; grep `bugs/` for it if `detail` does not hand you the ID. **A `built` record can carry a bug the same way.** When every image built but a non-build cold test failed, `detail` begins `no image-build test failed; non-build cold test(s) failed:` and names the pytest node ids, and the run filed a bug naming each test's file and test id, or cited the open one already naming that set. Cite it the same way — grep `bugs/` for the open bug whose `## Deep-Verify Tests` section lists those node ids — and file nothing. The record is still `built`, so the token reads `verdict=built` and freshness is judged as for any green. **A `could-not-attempt` record can carry one too.** When no pair built and pairs were narrate-skipped, `detail` begins `no (engine, flavor) pair built; every pair the run reached was narrate-skipped:` and names the skip reasons; if an engine-free cold test also failed, it goes on to `non-build cold test(s) failed:` and the node ids, and that run filed or cited the same test bug. Cite it the same way and file nothing. The token reads `verdict=could-not-attempt`, and the record is not green. A duplicate splits the fix across two tickets and lies about how many defects exist. Because TESTER files nothing here, Step 8's "any bug filed" edge case is not triggered: a deep-verify finding belongs to the loop, not to whichever RC was open when the weekly run failed.
 
 **Read the verdict; do not re-derive it.** The red-versus-environment-gap discrimination is made mechanically by the run and is already in the `verdict` field: **a `could-not-attempt` names a resource that was unavailable; a `failed-to-build` names a Dockerfile step, or an image-build test, that did not work with everything it needed available.** The consequence most often got wrong is that **`could-not-attempt` is not a weak red** — no image build was exercised, so no bug describing the build is owed, and "the deep-verify host had no podman" describes the host, which no agent in the loop can close. A failing engine-free test named in its `detail` is a separate finding the run already filed; cite it, as above.
 
 **Two faults do earn a Step-7 `gap` finding**, both filed via Path C, neither `BLOCKED`: an **unreadable ledger** (kanban state an agent can repair, and one nobody can read silently disables the pre-release promotion gate too — write Form C, then file the gap), and a tree that **ships Dockerfiles while the kanban that builds it has no deep-verify lane** (`$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/deep-verify.sh` missing: images shipping with no cold-build gate in front of them anywhere).
 
 **Projects that ship no images.** Most projects here ship none, and for those trees this step is a **clean no-op** — not a skip, not a gap, not a finding. Do not read the ledger, do not write the section, do not record a shortfall. If neither a `Dockerfile` at the repository root nor any `docker/*/Dockerfile` exists, the entire content of this step is at most one neutral line under `## Caveats` reading `deep-verify: not applicable — tree ships no Dockerfiles`. **An absent subject is not a skipped step**, and the two rules do not contradict: the line is owed by every tree that ships Dockerfiles, and a tree that ships none has no lane to be fresh or stale about. Contrast Step 5a, where a missing `run-unit-tests.sh` blocks because the authoritative command for a verdict TESTER is *required* to produce has gone missing. Absent tooling for work that exists blocks; work that does not exist needs no tooling.
+
+---
+
+## The setup-matrix check
+
+Named from "The container tier is operator-only" in `team/roles/TESTER.md`. The kanban's deep-verify hook runs two parts; the cold-build lane is the tier, and the setup matrix, which runs first, is not.
+
+**What it covers.** `team/scripts/harness/setup-matrix-check.sh` installs the kanban from a checkout into twelve throwaway setups ("cells"), from `plain` (defaults) through `space-in-root`, `two-installs`, `no-terminal`, `old-python` and `upgrade-from-public`, and runs the same probe list of real commands in each. One cell is one check, so a failure names the setup it broke in. Provider tools, container engines and `crontab` are stubs inside each cell: it calls no model, makes no network call, starts no container and writes nothing outside its scratch folder. It reports; nothing waits on it.
+
+**How to run one cell.** From the task's checkout, never from inside the live kanban root:
+
+```bash
+bash team/scripts/harness/setup-matrix-check.sh --cell plain
+bash team/scripts/harness/setup-matrix-check.sh --cell two-installs --keep   # keep the scratch folders to inspect
+```
+
+With no `--cell` every cell runs; a full run installs the kanban at least once per cell, so start it through `run-detached.sh`. Inside an agent wake the `container-commands` cell prints `SKIPPED` by design, which is neither a pass nor a fail. This is the harness itself, not the hook: `deep-verify-hook.sh`, `deep-verify.sh` and `cold-build-now.sh` stay on the never-call list above. A failing cell is one finding and one bug, naming the cell, its first failing probe and the cell log. Flags, output and exit codes: `docs/operator-commands.md`, "setup-matrix-check".
+
+**How to add a cell.** One function per cell in a cell-group file, `team/scripts/harness/lib/setup-matrix-cells-<group>.sh`, registered with `setup_matrix_register_cell`; the plain cell's file is the pattern, and `team/TESTING.md` carries the steps.
 
 ---
 
@@ -358,7 +450,7 @@ open
 
 Apply the same shape to every `Filed By` line you write — bugs and any `Filed By` line inside `report.md`.
 
-**Required sections, after the headers, in this order.** A **bug**: `## Symptom` (what was observed), `## Expected` (what should have happened), `## Reproduction` (numbered steps including environment), `## Fix` or `## Files Involved` (the concrete files and, if known, the change — speculation is welcome, this is hand-off context for CODER), `## Acceptance` (testable assertions proving the fix), `## Severity` (exactly one of `critical`, `high`, `medium`, `low`). Copy the structure of `bugs/templates/BUG-TEMPLATE.md`; those sections are the minimum.
+**Required sections, after the headers, in this order.** A **bug**: `## Symptom` (what was observed), `## Expected` (what should have happened), `## Reproduction` (numbered steps including environment), `## Fix` or `## Files Involved` (the concrete files and, if known, the change — speculation is welcome, this is hand-off context for CODER), `## Acceptance` (testable assertions proving the fix), `## Severity` (exactly one of `critical`, `high`, `medium`, `low`, the same value as the `**Severity:**` header line). Copy the structure of `bugs/templates/BUG-TEMPLATE.md`; those sections are the minimum.
 
 **File through the deposit path.** Write the draft under your temp root, named `BUG-NNNN-<slug>.md` with the next number you see free, and deposit it with `intake.sh`. It claims the number atomically. If the number was taken, it renumbers the bug and prints the new path. Cite the number it printed.
 
@@ -434,6 +526,56 @@ keep the recommendation at `PASS` is the failure mode Step 5c names.
 
 ---
 
+## Aggregating documentation facts and test-only findings
+
+Named from Step 10 of `team/roles/TESTER.md`, which groups two more classes
+the way it groups lint classes: documentation facts and test-only findings
+each file as one bug per verification run, listing every instance, with the
+worst instance's severity.
+
+**Why these two classes.** One verification of a feature release commonly
+turns up a handful of documentation lines that no longer match the shipped
+behaviour and a test or two that fail for reasons that are not production
+defects. Filed one per fact, six such findings are six bug files, six
+backlog lines, six items for PM to size and six verifications for the next
+TESTER, for work a CODER does in one sitting. Under this rule they are two.
+
+**What a documentation fact is.** A statement in `docs/`, a `--help` text,
+a README, a template's comment block or a code comment that says something
+the shipped code does not do, or that omits a field, flag, verb or key the
+code ships. The test is "would an operator who believes this line be
+wrong?" What it is not: a message the code itself prints. A false warning,
+a refusal naming the wrong rule, a status line that misreports state are
+behaviour of the running system and file alone as `bug`.
+
+**What a test-only finding is.** A `stale-assertion` (Step 7, with its full
+evidence), and any test whose failure or misbehaviour has no production
+defect behind it: a baseline comparison that refuses a file added since the
+baseline tag, a test that waits out a real timeout instead of stubbing it, a
+fixture that hard-codes a path. If a failing test turns out to demonstrate a
+production defect, it stops being test-only: file the defect alone and cite
+the test as evidence.
+
+**The shape of the filing.** Category `docs` or `tests`. The Symptom opens
+with one sentence that counts and names the kind, because that sentence is
+the release note's `Fixed:` line: "Six statements in docs/ and --help
+describe behaviour the shipped code does not have." Then one list item per
+instance: file and line, what it says or asserts, what is true, and every
+other place the same fact is stated. `## Acceptance` repeats the list as
+checkboxes, one per instance, so the bundle's TESTER verifies each. The
+`Filed By` sentence names the class, not one instance.
+
+**Severity is selected, never computed.** The worst instance's rating,
+exactly as for lint classes. A documentation fact is `low` unless believing
+it leads an operator to a destructive, costly or irreversible step, which
+makes that instance, and so the filing, `medium`.
+
+**Across one run, never across runs.** The grouping key is this
+verification. A documentation fact already recorded in a live bug is cited,
+not re-listed; a new fact never joins an older bug.
+
+---
+
 ## Anti-patterns to avoid
 
 Named from the summary list of the same name in `team/roles/TESTER.md`,
@@ -456,7 +598,7 @@ These are mistakes that ship bad RCs:
 
 6. **Verifying only the new normal case after a bug fix.** Always synthesize the original failure mode AND the new normal case, then verify both.
 
-7. **Reporting suite PASS from direct pytest output.** `python3 -m pytest tests/unit/` and `python3 -m pytest tests/integration/` bypass the lint pre-flight that `run-unit-tests.sh` and `run-integration-tests.sh` run before pytest. A green pytest line does not establish a suite PASS — the pre-flight's breakage class (a syntax error, a compile failure, an unresolved first-party import) can be red while pytest is green, and it makes the gated runner (the command an operator or CM would actually run) exit non-zero. The anti-pattern and skip-gate lints are quality-class: on a certification run their findings land in the runner's findings file (`lint/findings-<suite>.json`) and the run goes on to pytest; they fail only a targeted `--files` run. PASS evidence must be `bash team/scripts/run-unit-tests.sh` exit 0 AND `bash team/scripts/run-integration-tests.sh` exit 0. Reporting a PASS from direct pytest while the gated runner fails its breakage-class pre-flight ships an RC that does not actually pass.
+7. **Reporting suite PASS from direct pytest output.** `python3 -m pytest tests/unit/` and `python3 -m pytest tests/integration/` bypass the lint pre-flight that `run-unit-tests.sh` and `run-integration-tests.sh` run before pytest. A green pytest line does not establish a suite PASS — the pre-flight's breakage class (a syntax error, a compile failure, an unresolved first-party import) can be red while pytest is green, and it makes the gated runner (the command an operator or CM would actually run) exit non-zero. The anti-pattern and skip-gate lints are quality-class: on a certification run their findings land in the runner's findings file (`lint/findings-<suite>.json`) and the run goes on to pytest; they fail only a targeted `--files` run. PASS evidence must be `bash team/scripts/run-unit-tests.sh` exit 0 AND `bash team/scripts/run-integration-tests.sh` exit 0, the second unless the integration level is `off`, which does not run it. Reporting a PASS from direct pytest while the gated runner fails its breakage-class pre-flight ships an RC that does not actually pass.
 
 ---
 
@@ -471,7 +613,7 @@ A build cycle is autonomous when it runs from PM materialization through CM-rele
 
 **What does not disqualify it.** Not every human touch is an intervention. Using a HALT flag to pause and resume is permitted. So is manually completing a task that BLOCKED because the automation genuinely could not proceed — but only when the cause was a pre-existing external dependency outside the pipeline's control, and the action is recorded in `status.md`. So is opening or cancelling an RC by running `team/scripts/cm/open-rc.sh` or `team/scripts/cm/cancel-rc.sh` as the task plan directs.
 
-**The remote-operation question.** Question (5) asks whether any agent other than CM invoked `fetch`, `pull`, or `push`. It is answered from a file, not from inference: the wake guard appends one record per attempt to `git-boundary-guard.jsonl` in the `logs/` directory of the task that made it, each record naming the role, the task, and the command's arguments. A YES means at least one such record exists somewhere in the cycle's task folders; no record in any of them is the NO, and that is the expected state of a healthy build. Read the records themselves rather than their count — the role and the command are what the finding reports.
+**The remote-operation question.** Question (5) asks whether any agent other than CM invoked `fetch`, `pull`, or `push`. It is answered from a file, not from inference: the wake guard records each attempt it refuses in `git-boundary-guard.jsonl` in the `logs/` directory of the task that made it, when it can write there, each record naming the role, the task, and the command's arguments. A YES means at least one such record exists somewhere in the cycle's task folders; no record in any of them is the NO, and that is the expected state of a healthy build. Read the records themselves rather than their count — the role and the command are what the finding reports.
 
 **What a YES does not mean.** It does not by itself disqualify a build. The guard refuses the command for non-CM roles, so a recorded attempt is usually one that never reached the remote and a boundary that held. CM's own remote operations are not recorded and are never a YES — that role is exactly what the boundary lets through. Rate the record by what the attempt did to a running system, under core's "Rating a Finding": a refused attempt, or a read-only one that moved no ref and changed no state, is `low`. Reserve a higher rating for an attempt that actually changed ref state — a completed push, or a pull that moved a branch — because those publish or import work the pipeline never reviewed. A record written under role `unknown` means the guard could not determine the invoking role and let the command through; treat it as the same question with an unnamed actor and say so in the finding.
 
@@ -491,4 +633,4 @@ CODER's `status.md` may carry a `## Stale Literal Risks` section — the output 
 
 ## What TESTER does not verify
 
-The scope is intentionally bounded. **Performance and load testing** are out — the kanban runs one task per five to ten minutes. **Security audits** are out — there is no untrusted input boundary; the human is the only input source. **Cross-platform compatibility** is out — Linux plus bash 4 is the only target. **Requirements quality** is out — whether the requirements doc was wise is a PO or human question. The exception is uniform: when a requirements doc explicitly states a performance or security criterion, verify that specific criterion.
+The scope is intentionally bounded. **Performance and load testing** are out — the kanban runs one task per five to ten minutes. **Security audits** are out — but not because input is trusted: agents run with the operator's rights and no sandbox, and act on every intake, bug and task file, written by operators (sometimes pasted from outside) and by agents themselves; the operator limits that risk by where and as whom the kanban runs. **Cross-platform compatibility** is out — Linux plus bash 4 is the only target. **Requirements quality** is out — whether the requirements doc was wise is a PO or human question. The exception is uniform: when a requirements doc explicitly states a performance or security criterion, verify that specific criterion.

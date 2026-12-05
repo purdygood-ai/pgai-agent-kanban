@@ -27,8 +27,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 # else runs: no kanban root is resolved and no argument is read as data.
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve script dir ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -40,8 +41,8 @@ source "${SCRIPT_DIR}/../lib/project_paths.sh"
 source "${SCRIPT_DIR}/../lib/dev_tree.sh"
 # shellcheck source=lib/script_common.sh
 source "${SCRIPT_DIR}/../lib/script_common.sh"
-# read_md_field, the one bash section reader (the Goal, Summary and Blockers
-# reads below)
+# read_md_fields, the bash section reader (the Goal read of the README and
+# the Summary and Blockers read of status.md below, one start each)
 # shellcheck source=../lib/md_field.sh
 source "${SCRIPT_DIR}/../lib/md_field.sh"
 
@@ -115,14 +116,15 @@ WORKING_MTIME="$(get_val WORKING_TASK_MTIME "")"
 WORKING_ROLE="$(get_val WORKING_TASK_ROLE "")"
 
 # --- Section head helper ---
-# _sa_section_lines <file> <heading> <max_lines>
-# Print up to <max_lines> non-blank lines of the "## <heading>" section of
-# <file>, read by read_md_field (the next "##" heading that is not "###"
+# _sa_section_lines <status> <body> <max_lines>
+# Print up to <max_lines> non-blank lines of a section <body> that
+# read_md_fields read with <status> (the next "##" heading that is not "###"
 # ends the section; the body's first line is printed without its leading
-# blanks). Prints nothing when the file or the heading is missing.
+# blanks). Prints nothing unless <status> is 0: the file or the heading is
+# missing, or the read could not run.
 _sa_section_lines() {
-  local body line count=0
-  body="$(read_md_field "$1" "$2" 2>/dev/null)" || return 0
+  local body="$2" line count=0
+  [[ "$1" == 0 ]] || return 0
   while IFS= read -r line; do
     [[ "$line" =~ [^[:space:]] ]] || continue
     printf '%s\n' "$line"
@@ -216,7 +218,9 @@ echo ""
 
 if [[ -f "$README_FILE" ]]; then
   # Extract ## Goal section (first 3 lines of content)
-  GOAL="$(_sa_section_lines "$README_FILE" Goal 3)"
+  _sa_readme=()
+  read_md_fields _sa_readme --section=Goal -- "$README_FILE" 2>/dev/null || _sa_readme=()
+  GOAL="$(_sa_section_lines "${_sa_readme[0]:-1}" "${_sa_readme[1]:-}" 3)"
   if [[ -n "$GOAL" ]]; then
     printf '%sGoal:%s\n' "$C_LABL" "$RESET"
     while IFS= read -r line; do
@@ -227,8 +231,12 @@ if [[ -f "$README_FILE" ]]; then
 fi
 
 if [[ -f "$STATUS_FILE" ]]; then
+  # ## Summary and ## Blockers, read together
+  _sa_status=()
+  read_md_fields _sa_status --section=Summary --section=Blockers -- "$STATUS_FILE" 2>/dev/null || _sa_status=()
+
   # Extract ## Summary section (first 5 lines of content)
-  SUMMARY="$(_sa_section_lines "$STATUS_FILE" Summary 5)"
+  SUMMARY="$(_sa_section_lines "${_sa_status[0]:-1}" "${_sa_status[1]:-}" 5)"
   if [[ -n "$SUMMARY" ]] && [[ "$SUMMARY" != "TBD" ]] && [[ "$SUMMARY" != "none" ]]; then
     printf '%sSummary:%s\n' "$C_LABL" "$RESET"
     while IFS= read -r line; do
@@ -238,7 +246,7 @@ if [[ -f "$STATUS_FILE" ]]; then
   fi
 
   # Extract ## Blockers section
-  BLOCKERS="$(_sa_section_lines "$STATUS_FILE" Blockers 3)"
+  BLOCKERS="$(_sa_section_lines "${_sa_status[2]:-1}" "${_sa_status[3]:-}" 3)"
   if [[ -n "$BLOCKERS" ]] && [[ "$BLOCKERS" != "none" ]]; then
     printf '%sBlockers:%s\n' "$C_LABL" "$RESET"
     while IFS= read -r line; do

@@ -12,7 +12,8 @@ Behaviour under test:
      Symptom, a ``|`` in a cell, a missing file, a Status placeholder behind
      a comment, carry-forward markers absent, comment-only and already set
      -- stdout, exit codes and every file written are byte-identical to the
-     output recorded from the stage before its Python moved into the module.
+     output recorded from the stage before its Python moved into the module,
+     except that a stamped block keeps one blank line below its heading.
   2. The inline-Python lint reports no heredoc and no ``python3 -c`` in
      release_known_issue.sh.
   3. A Bugs Skipped row's severity comes from ``## Severity``, else the
@@ -21,6 +22,10 @@ Behaviour under test:
      through the end of its real first sentence, and the release-notes and
      CHANGELOG first-sentence splits agree.
   5. A Symptom's commit id, RC branch name and task id never reach the row.
+  6. ``stamp-status ... keep-status`` writes the blocks and leaves the
+     Status value as written; a second run over its output changes nothing
+     and prints nothing. The Known Issues block lands only for KNOWN-ISSUE
+     and NON-FUNCTIONAL.
 
 Every fixture lives under tmp_path; nothing touches a kanban root.
 """
@@ -34,7 +39,7 @@ import sys
 import pytest
 
 from pgai_agent_kanban.cm import changelog_writer, release_notes_generator
-from pgai_agent_kanban.cm.release_notes_blocks import bugs_skipped_rows
+from pgai_agent_kanban.cm.release_notes_blocks import bugs_skipped_rows, stamp_release_notes
 from tests.unit.shell_harness import run_bash
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -54,7 +59,8 @@ _EXPECTED_FILES = {
     "BUG-0001-a.md": "# BUG-0001-a\n\n## Status\nopen\n\n## Severity\nmedium\nexplained further. ---\n\n## Public ID\n`KI-0042`\n\n## Symptom\n<!-- note -->\nThe widget | breaks when CODER-20260101-001-x runs.  Second sentence here.\n\n## Known Issue Carry Forward\nv1.2.3\n",
     "BUG-0002-b.md": "# BUG-0002-b\n\n## Symptom\nNothing about BUG-0099 here\nover two lines\n\n## Known Issue Carry Forward\n<!-- set by CM -->\nv1.2.3\n\n",
     "BUG-0003-c.md": "# BUG-0003-c\n\n## Known Issue Carry Forward\nv1.0.0\n",
-    "notes.md": "# Release v1.2.3\n\n## Status\n<!-- guidance -->\n\nKNOWN-ISSUE\n\n## Known Issues\n\n\n- ki line\n\n## Bugs Skipped\n\n\n| a | b |\n\n",
+    # The block replaces the body below the heading line, one blank line kept after it.
+    "notes.md": "# Release v1.2.3\n\n## Status\n<!-- guidance -->\n\nKNOWN-ISSUE\n\n## Known Issues\n\n- ki line\n\n## Bugs Skipped\n\n| a | b |\n\n",
 }
 
 _DRIVER = """\
@@ -171,3 +177,42 @@ def test_bugs_skipped_substance_carries_no_commit_branch_or_task_id(tmp_path: pa
     for token in ("a1b2c3d4", "ai_rc/v1.2.3", "TESTER-20260101-001", "()"):
         assert token not in substance
     assert substance == "On the release candidate the unit suite fails, as another item found."
+
+
+@pytest.mark.parametrize(
+    ("status", "known_issues"),
+    [("NON-FUNCTIONAL", "- broken"), ("FUNCTIONAL", "None.")],
+    ids=["known-issues-status", "functional"],
+)
+def test_keep_status_writes_the_blocks_once_and_leaves_the_status(
+    tmp_path: pathlib.Path, status: str, known_issues: str
+) -> None:
+    notes = tmp_path / "v1.2.3.md"
+    original = f"# Release v1.2.3\n\n## Status: {status}\n\n## Known Issues\nNone.\n\n## Features\n- x\n"
+    notes.write_text(original, encoding="utf-8")
+
+    first = stamp_release_notes(str(notes), status, "- broken", "| a | b |", keep_status=True)
+    stamped = notes.read_text(encoding="utf-8")
+    second = stamp_release_notes(str(notes), status, "- broken", "| a | b |", keep_status=True)
+
+    assert stamped.startswith(f"# Release v1.2.3\n\n## Status: {status}\n\n## Known Issues\n")
+    assert stamped.split("## Known Issues\n", 1)[1].split("\n## ", 1)[0].strip() == known_issues
+    assert stamped.endswith("\n## Bugs Skipped\n\n| a | b |\n")
+    assert "  Stamped ## Bugs Skipped in release-notes/v1.2.3.md" in first
+    assert not any("## Status" in line for line in first)
+    assert second == [], "nothing left to write"
+    assert notes.read_text(encoding="utf-8") == stamped
+
+
+def test_keep_status_command_prints_nothing_when_the_blocks_are_already_there(tmp_path: pathlib.Path) -> None:
+    notes = tmp_path / "v1.2.3.md"
+    text = "# Release v1.2.3\n\n## Status\nKNOWN-BUGS\n\n## Bugs Skipped\n\n| a | b |\n"
+    notes.write_text(text, encoding="utf-8")
+
+    result = run_bash(
+        tmp_path,
+        f"source {_STAGE} && cm_stamp_release_notes_status '{notes}' KNOWN-BUGS '' '| a | b |' keep-status; echo rc=$?",
+    )
+
+    assert result.stdout == "rc=0\n", result.stderr
+    assert notes.read_text(encoding="utf-8") == text

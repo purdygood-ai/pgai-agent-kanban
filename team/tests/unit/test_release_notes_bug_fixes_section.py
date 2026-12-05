@@ -9,8 +9,11 @@ under that version's ``### Fixed``.
 Bug reports carry free-form subsystem categories (``release``, ``api``,
 ``wake``, ``docs``, ...) rather than the literal ``bugfix``; the release
 notes generator therefore classifies a bundled item as a bug fix by its
-filename (``BUG-NNNN-*.md``), not by its category. Priority and
-requirements-document items keep the category-to-section mapping.
+filename (``BUG-NNNN-*.md``), not by its category. Priority items keep the
+category-to-section mapping. A requirements document -- a bundle file with no
+Bundled Items section -- is a feature under Features whether or not it names a
+Category, unless its Category maps to another section, and a feature reaches
+the CHANGELOG under Implemented.
 
 Each bug's bullet states the defect, built from the lead sentence of its
 ``## Symptom`` section; its ``## Fix`` section is a proposed remedy written
@@ -218,31 +221,128 @@ class TestRegeneratedChangelogFixed:
         assert not leaked, f"internal ids leaked into CHANGELOG: {leaked}"
 
 
-def test_requirement_bundle_lands_under_features_and_changelog_implemented(tmp_path: pathlib.Path) -> None:
-    """A release whose bundle is a requirements document (Category
-    Requirement, no bundled items) names it under Features in the notes,
-    and the CHANGELOG regenerated from those notes lists it under
-    Implemented."""
-    version = "v9.9.0"
-    requirement = tmp_path / f"{version}-new-metrics-pane.md"
-    requirement.write_text(
-        f"# {version}-new-metrics-pane\n\n## Status\nrunning\n\n## Target Version\n{version}\n\n"
-        "## Category\nRequirement\n\n## Deliverables\n- a new pane\n",
-        encoding="utf-8",
-    )
+_REQUIREMENT_VERSION = "v9.9.0"
+_REQUIREMENT_HEAD = (
+    f"## Status\nrunning\n\n## Target Version\n{_REQUIREMENT_VERSION}\n\n"
+)
+
+
+def _generate_for(tmp_path: pathlib.Path, bundle: pathlib.Path, version: str) -> tuple[pathlib.Path, str]:
+    """Run the shipped generator on *bundle* for *version*; return the repo
+    root and the notes text it wrote."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     rc = release_notes_main(
-        [str(requirement), str(repo_root), version, "FUNCTIONAL", "2026-09-30", "test-project", "none", "rc/" + version]
+        [str(bundle), str(repo_root), version, "FUNCTIONAL", "2026-09-30", "test-project", "none", "rc/" + version]
     )
     assert rc == 0
-    notes = (repo_root / "release-notes" / f"{version}.md").read_text(encoding="utf-8")
-    assert f"- {version}-new-metrics-pane" in _section_body(notes, r"^##\s+Features\s*$")
-    assert _section_body(notes, r"^##\s+Other Changes\s*$") == ["None"]
+    return repo_root, (repo_root / "release-notes" / f"{version}.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "slug, body, section, bullet",
+    [
+        pytest.param(
+            "new-metrics-pane",
+            f"# {_REQUIREMENT_VERSION}-new-metrics-pane\n\n{_REQUIREMENT_HEAD}"
+            "## Category\nRequirement\n\n## Deliverables\n- a new pane\n",
+            "Features",
+            f"- {_REQUIREMENT_VERSION}-new-metrics-pane",
+            id="category_requirement_is_a_feature",
+        ),
+        pytest.param(
+            "hello-world",
+            f"# Requirements: {_REQUIREMENT_VERSION} — Hello World\n\n## Title\n"
+            "A `hello.py` that prints `Hello, World!`, with its unit test\n\n"
+            f"{_REQUIREMENT_HEAD}## Overview\nShip the smallest program.\n",
+            "Features",
+            "- A `hello.py` that prints `Hello, World!`, with its unit test",
+            id="no_category_is_a_feature_titled_from_its_title_line",
+        ),
+        pytest.param(
+            "hello-world",
+            f"# Requirements: {_REQUIREMENT_VERSION} — Hello World\n\n{_REQUIREMENT_HEAD}"
+            "## Overview\nShip the smallest program.\n",
+            "Features",
+            "- Hello World",
+            id="no_category_no_title_lists_the_h1_without_label_and_version",
+        ),
+        pytest.param(
+            "tunnels",
+            f"# {_REQUIREMENT_VERSION} — warp tunnels\n\n{_REQUIREMENT_HEAD}## Category\nsubsystem-x\n",
+            "Features",
+            "- warp tunnels",
+            id="unmapped_category_is_a_feature",
+        ),
+        pytest.param(
+            "lock-reaper",
+            f"# Requirements: {_REQUIREMENT_VERSION} — Reap stale locks\n\n{_REQUIREMENT_HEAD}"
+            "## Category\nbugfix\n",
+            "Bug Fixes",
+            "- Reap stale locks",
+            id="mapped_category_keeps_its_section",
+        ),
+    ],
+)
+def test_requirements_document_lands_in_its_section_and_changelog(
+    tmp_path: pathlib.Path, slug: str, body: str, section: str, bullet: str
+) -> None:
+    """A release whose bundle is a requirements document (no Bundled Items
+    section) lists it under Features -- with or without a Category -- unless
+    its Category maps to another section. A feature reaches the regenerated
+    CHANGELOG under Implemented; any other section leaves Implemented
+    reading the bugfix placeholder."""
+    version = _REQUIREMENT_VERSION
+    requirement = tmp_path / f"{version}-{slug}.md"
+    requirement.write_text(body, encoding="utf-8")
+    repo_root, notes = _generate_for(tmp_path, requirement, version)
+
+    assert _section_body(notes, rf"^##\s+{section}\s*$") == [bullet]
+    for other in ("Features", "Bug Fixes", "Other Changes"):
+        if other != section:
+            assert _section_body(notes, rf"^##\s+{other}\s*$") == ["None"]
 
     bugs_dir = tmp_path / "bugs"
     bugs_dir.mkdir()
     changelog = regenerate(repo_root, [version], [], bugs_dir)
     implemented = changelog.split("### Implemented", 1)[1].split("###", 1)[0]
-    assert f"{version}-new-metrics-pane" in implemented
-    assert "None (bugfix release)" not in implemented
+    if section == "Features":
+        assert bullet in implemented
+        assert "None (bugfix release)" not in implemented
+    else:
+        assert "None (bugfix release)" in implemented
+
+
+def test_bundle_without_items_or_category_stays_under_other_changes(tmp_path: pathlib.Path) -> None:
+    """A bundle file -- one with a Bundled Items section -- that lists no
+    item and names no Category is not a requirements document: its title
+    stays under Other Changes."""
+    bundle = tmp_path / f"{_VERSION}-bugfix-bundle.md"
+    bundle.write_text("# Requirements: v9.9.9 — BUG bundle\n\n## Bundled Items\n\n(none)\n", encoding="utf-8")
+    _, notes = _generate_for(tmp_path, bundle, _VERSION)
+    assert _section_body(notes, r"^##\s+Other Changes\s*$") == ["- BUG bundle"]
+    assert _section_body(notes, r"^##\s+Features\s*$") == ["None"]
+
+
+def test_bug_only_bundle_lists_no_feature(tmp_path: pathlib.Path) -> None:
+    """A bundle of bug reports alone renders Features as None and a CHANGELOG
+    entry whose Implemented reads the bugfix placeholder."""
+    bugs_dir = tmp_path / "bugs"
+    bugs_dir.mkdir()
+    filename, category, symptom, expected, _ = _BUGS[2]
+    bug = bugs_dir / filename
+    bug.write_text(
+        f"# {bug.stem}\n\n## Status\n\nrunning\n\n## Category\n\n{category}\n\n## Symptom\n\n{symptom}\n",
+        encoding="utf-8",
+    )
+    bundle = tmp_path / f"{_VERSION}-bugfix-bundle.md"
+    bundle.write_text(
+        f"# Requirements: v9.9.9 — BUG bundle\n\n## Bundled Items\n\n- {bug.name} (`{bug}`)\n", encoding="utf-8"
+    )
+    repo_root, notes = _generate_for(tmp_path, bundle, _VERSION)
+    assert _section_body(notes, r"^##\s+Features\s*$") == ["None"]
+    assert _section_body(notes, r"^##\s+Bug Fixes\s*$") == [f"- {expected}"]
+
+    changelog = regenerate(repo_root, [_VERSION], [], bugs_dir, published_changelog=None)
+    implemented = changelog.split("### Implemented", 1)[1].split("###", 1)[0]
+    assert implemented.strip() == "None (bugfix release)"

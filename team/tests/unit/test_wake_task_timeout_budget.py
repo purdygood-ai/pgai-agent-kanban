@@ -78,6 +78,7 @@ _LIB_DIR = _TEAM_DIR / "scripts" / "lib"
 _TASK_BUDGET_SH = _LIB_DIR / "wake_task_budget.sh"
 _DRIVER_INVOKE = _LIB_DIR / "wake_driver_invoke.sh"
 _DRIVER_SH = _LIB_DIR / "wake_driver.sh"
+_GATES_SH = _LIB_DIR / "wake_dispatch_gates.sh"
 _DRIVER_FINALIZE = _LIB_DIR / "wake_driver_finalize.sh"
 _BOOTSTRAP_SH = _LIB_DIR / "wake_bootstrap.sh"
 _LOCK_PROVENANCE_SH = _LIB_DIR / "lock_provenance.sh"
@@ -365,13 +366,14 @@ if wd_batch_budget_reached {elapsed}; then echo "REACHED=yes"; else echo "REACHE
 
 
 def _dispatch_loop_batch_check() -> str:
-    """run_project_chain's between-tasks batch check, verbatim: from the
-    ELAPSED reading through the end of the if that stops the loop."""
+    """run_project_chain's between-tasks budget check, verbatim: the line
+    that asks wd_chain_budget_spent (wake_dispatch_gates.sh) and stops the
+    loop."""
     text = _DRIVER_SH.read_text(encoding="utf-8")
     chain = text[text.index("run_project_chain() {") :]
-    begin = chain.index("    ELAPSED=$(( $(date +%s) - WAKE_START_EPOCH ))")
-    end = chain.index("\n    fi\n", begin) + len("\n    fi\n")
-    return chain[begin:end]
+    line = "    if wd_chain_budget_spent; then break; fi\n"
+    begin = chain.index(line)
+    return chain[begin : begin + len(line)]
 
 
 @pytest.mark.parametrize("budget", _BUDGET_SETTINGS)
@@ -383,9 +385,10 @@ def test_dispatch_loop_batch_stop_follows_the_configured_budget(tmp_path: pathli
     script = f"""
 set -uo pipefail
 source {str(_TASK_BUDGET_SH)!r}
+source {str(_GATES_SH)!r}
 {_budget_assignment(budget)}
 FAKE_NOW=1000; WAKE_START_EPOCH=1000; STOP_REASON=""; DISPATCHED=0
-date() {{ echo "$FAKE_NOW"; }}
+clock_epoch_into() {{ printf -v "$1" '%s' "$FAKE_NOW"; }}
 while (( DISPATCHED < 40 )); do
 {_dispatch_loop_batch_check()}
   DISPATCHED=$(( DISPATCHED + 1 )); FAKE_NOW=$(( FAKE_NOW + 500 ))
@@ -431,7 +434,7 @@ set -uo pipefail
 source {str(_TASK_BUDGET_SH)!r}
 {_budget_assignment(budget)}
 FAKE_NOW=$(( 1000 + {pass_elapsed} )); WAKE_START_EPOCH=1000
-date() {{ echo "$FAKE_NOW"; }}
+clock_epoch_into() {{ printf -v "$1" '%s' "$FAKE_NOW"; }}
 log() {{ echo "LOG: $*"; }}
 wake_stop_file_present() {{ return 1; }}
 pp_project_halted() {{ return 1; }}

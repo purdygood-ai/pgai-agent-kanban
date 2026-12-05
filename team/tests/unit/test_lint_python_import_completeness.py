@@ -3,7 +3,8 @@ test_lint_python_import_completeness.py
 ========================================
 Tests for team/scripts/lint_python_import_completeness.py — the import-
 completeness lint that reports every third-party Python import across the
-team/ source trees not declared in requirements.txt or requirements-test.txt.
+team/ source trees not declared in requirements.txt, requirements-test.txt or
+requirements-codegraph-languages.txt.
 The lint is quality class: it exits 0 whatever it finds, so each case below
 reads its verdict from the --findings-file it writes (an empty array is a
 clean run).
@@ -65,6 +66,14 @@ Test cases:
      actually covers the import, and the lint re-run against the fixture
      records no finding.
 
+ 15. **The optional language-pack file is a declared requirements file** — an
+     import of tree_sitter_language_pack under team/pgai_agent_kanban/ is no
+     finding when requirements-codegraph-languages.txt declares the pack, and
+     one finding when that file is absent.
+
+ 16. **The real repository's union reads the optional file** — the requirements
+     union at the repository root covers tree_sitter_language_pack.
+
 All tests use pytest's ``tmp_path`` for isolation — no bare /tmp paths,
 no live kanban state mutations.
 """
@@ -118,7 +127,9 @@ def _make_minimal_tree(
     *,
     requirements_txt: str = "",
     requirements_test_txt: str = "",
+    codegraph_languages_txt: str | None = None,
     script_content: str = "",
+    script_subdir: str = "scripts",
 ) -> tuple[Path, Path]:
     """Build a minimal project tree in tmp_path.
 
@@ -126,19 +137,22 @@ def _make_minimal_tree(
         tmp_path/
             requirements.txt
             requirements-test.txt
+            requirements-codegraph-languages.txt   (only when given)
             team/
-                scripts/
+                <script_subdir>/                   (default scripts/)
                     test_script.py
 
     Returns (team_dir, repo_root).
     """
     repo_root = tmp_path
     team_dir = tmp_path / "team"
-    scripts_dir = team_dir / "scripts"
+    scripts_dir = team_dir / script_subdir
     scripts_dir.mkdir(parents=True)
 
     (repo_root / "requirements.txt").write_text(requirements_txt, encoding="utf-8")
     (repo_root / "requirements-test.txt").write_text(requirements_test_txt, encoding="utf-8")
+    if codegraph_languages_txt is not None:
+        (repo_root / "requirements-codegraph-languages.txt").write_text(codegraph_languages_txt, encoding="utf-8")
 
     if script_content:
         (scripts_dir / "test_script.py").write_text(script_content, encoding="utf-8")
@@ -473,6 +487,53 @@ def test_pyyaml_maps_to_yaml(tmp_path):
     covered = _lint._packages_to_import_names(packages)
 
     assert "yaml" in covered, f"PyYAML declaration should produce 'yaml' in covered imports, got: {covered}"
+
+
+# ---------------------------------------------------------------------------
+# Test 15: the optional language-pack requirements file covers its import
+# ---------------------------------------------------------------------------
+
+_LANGUAGE_PACK_REQUIREMENT = "# optional code-graph language pack\ntree-sitter-language-pack>=1.25,<2\n"
+
+
+@pytest.mark.parametrize(
+    ("codegraph_languages_txt", "expected_modules"),
+    [(_LANGUAGE_PACK_REQUIREMENT, []), (None, ["tree_sitter_language_pack"])],
+    ids=["declared-in-optional-file", "optional-file-absent"],
+)
+def test_codegraph_languages_file_covers_language_pack_import(
+    tmp_path: Path, codegraph_languages_txt: str | None, expected_modules: list[str]
+) -> None:
+    """An import declared only in requirements-codegraph-languages.txt is covered."""
+    team_dir, repo_root = _make_minimal_tree(
+        tmp_path,
+        requirements_txt="tree-sitter>=0.25,<0.27\n",
+        codegraph_languages_txt=codegraph_languages_txt,
+        script_content="import tree_sitter\nimport tree_sitter_language_pack\n",
+        script_subdir="pgai_agent_kanban",
+    )
+    exit_code, findings = run_main(
+        _lint.main,
+        ["--team-dir", str(team_dir), "--repo-root", str(repo_root)],
+        tmp_path / "findings.json",
+    )
+    assert exit_code == 0
+    assert [f["module"] for f in findings] == expected_modules, findings
+
+
+# ---------------------------------------------------------------------------
+# Test 16: the real repository's union reads the optional file
+# ---------------------------------------------------------------------------
+
+
+def test_real_requirements_union_covers_language_pack() -> None:
+    """The repository root's requirements union covers the language pack's import name."""
+    covered = _lint._packages_to_import_names(_lint.build_requirements_union(_REPO_ROOT))
+
+    assert "tree_sitter_language_pack" in covered, (
+        "requirements-codegraph-languages.txt at the repository root must be read with the other "
+        f"requirements files; covered imports: {sorted(covered)}"
+    )
 
 
 # ---------------------------------------------------------------------------

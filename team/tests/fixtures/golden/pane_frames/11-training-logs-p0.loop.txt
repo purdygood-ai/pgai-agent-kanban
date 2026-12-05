@@ -1,0 +1,5 @@
+[H[2J[3J[1;1H[K
+  [training-logs] no trace files found yet[K
+[K
+  Active projects checked: project-a project-b[K
+[J

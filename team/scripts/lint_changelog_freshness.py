@@ -293,16 +293,17 @@ def _get_temp_root() -> pathlib.Path:
     return root
 
 
-def _resolve_bugs_dir() -> pathlib.Path:
+def _resolve_bugs_dir() -> pathlib.Path | None:
     """Resolve the project-scoped bug ledger directory.
 
     Derives the path from PGAI_AGENT_KANBAN_ROOT_PATH via the canonical
     resolver (:func:`pgai_agent_kanban.env.resolve_kanban_root`).  Returns
     the resolved path regardless of whether it exists — the caller decides
-    how to handle an absent ledger.
+    how to handle an absent ledger.  There is no fixed fallback root.
 
     Returns:
-        Path to the bugs directory (may not exist).
+        Path to the bugs directory (may not exist), or None when the root
+        variable is unset or blank — the caller records that as a finding.
     """
     # Ensure the team package is importable (mirrors the sys.path setup that
     # _regenerate_changelog() performs for changelog_writer).
@@ -315,9 +316,9 @@ def _resolve_bugs_dir() -> pathlib.Path:
 
         kanban_root = resolve_kanban_root()
     except (ImportError, RuntimeError):
-        # Graceful fallback: if the env var is unset, the caller will handle
-        # the missing bugs directory.
-        kanban_root = pathlib.Path.home() / "pgai_agent_kanban"
+        # No root: the ledger cannot be located, and guessing one would read
+        # some other install's bugs. check_freshness records the finding.
+        return None
 
     return kanban_root / "projects" / _DEFAULT_PROJECT_NAME / "bugs"
 
@@ -1089,12 +1090,9 @@ def _build_remedy_commands(changelog_path: pathlib.Path, bugs_dir: pathlib.Path)
     The regenerate command invokes changelog_writer directly (the same
     ``regenerate()`` call _regenerate_to_temp() uses internally), not the
     ``regenerate-changelog.sh --project <name>`` operator script — that
-    script resolves release-notes/ under the kanban root's per-project
-    metadata folder (``$PGAI_AGENT_KANBAN_ROOT_PATH/projects/<name>/``),
-    which is empty for the kanban-self dev tree; the actual release-notes/
-    and CHANGELOG.md this gate compares live in the dev tree checked out at
-    repo_root. Printing the operator script here would hand the reader a
-    command that fails.
+    script reads the project's configured dev tree, which need not be the
+    tree checked out at repo_root that this gate compares; the direct call
+    regenerates exactly the release-notes/ and CHANGELOG.md the gate read.
 
     The invocation is routed through the shared ``pp_run_ops.sh`` helper's
     direct-exec entry point (``bash pp_run_ops.sh <module> [args...]``)
@@ -1186,6 +1184,36 @@ def _record(
     )
 
 
+def _report_unlocated_ledger(changelog_path: pathlib.Path, findings: list | None) -> None:
+    """Narrate, and record as one finding, that no bug ledger could be located.
+
+    Called when no ``bugs_dir`` was given and PGAI_AGENT_KANBAN_ROOT_PATH is
+    unset or blank.  Freshness is not checked: the writer renders Known
+    Issues from the ledger, so a render without it would compare against
+    nothing real.  The remedy re-runs this check with ``--bugs-dir`` naming
+    the ledger of the default install location, as an example.
+    """
+    example_bugs_dir = f"$HOME/pgai_agent_kanban/projects/{_DEFAULT_PROJECT_NAME}/bugs"
+    cause = (
+        f"{changelog_path} could not be checked: no bug ledger to render from "
+        "(PGAI_AGENT_KANBAN_ROOT_PATH is not set and --bugs-dir was not given)"
+    )
+    remedy = f'python3 "{_THIS_FILE}" --changelog "{changelog_path}" --bugs-dir "{example_bugs_dir}"'
+    print(
+        f"lint_changelog_freshness: FAIL — {cause}\n\nTo fix (the ledger path is an example):\n  {remedy}",
+        file=sys.stderr,
+    )
+    if findings is not None:
+        findings.append(
+            quality_finding(
+                _LINT_NAME,
+                cause,
+                remedy,
+                file=display_path(changelog_path, _DEV_TREE_ROOT),
+            )
+        )
+
+
 def check_freshness(
     changelog_path: pathlib.Path = _DEFAULT_CHANGELOG_PATH,
     bugs_dir: pathlib.Path | None = None,
@@ -1220,7 +1248,8 @@ def check_freshness(
     Args:
         changelog_path: Path to the checked-in CHANGELOG.md artifact to verify.
         bugs_dir:       Path to the project-scoped bug ledger.  When None,
-                        resolved via _resolve_bugs_dir().
+                        resolved via _resolve_bugs_dir(); when that finds no
+                        root, the check records one finding and returns False.
         extra_release_notes_dir: Optional overlay directory of additional
                         vX.Y.Z.md release-notes files, consulted alongside
                         the real release-notes/ directory during
@@ -1238,10 +1267,14 @@ def check_freshness(
 
     Returns:
         True when the artifact is fresh (or all staleness is tolerable in RC
-        mode); False when stale, missing, or regeneration failed.
+        mode); False when stale, missing, no bug ledger could be located, or
+        regeneration failed.
     """
     if bugs_dir is None:
         bugs_dir = _resolve_bugs_dir()
+    if bugs_dir is None:
+        _report_unlocated_ledger(changelog_path, findings)
+        return False
 
     temp_root = _get_temp_root()
     rc_mode = _is_rc_mode()
@@ -1408,8 +1441,8 @@ def main(argv: list[str] | None = None) -> int:
         # runtime-failure risk -- narrated and recorded; main returns 0 below.
         emit_error_contract(
             "lint.changelog-freshness",
-            f"{changelog_path} does not match a fresh render by the changelog "
-            f"writer; {len(findings)} cause(s) are printed above.",
+            f"{changelog_path} did not pass the freshness check against a fresh "
+            f"render by the changelog writer; {len(findings)} cause(s) are printed above.",
             findings[0]["remedy"],
         )
     return 0

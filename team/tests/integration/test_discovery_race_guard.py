@@ -8,6 +8,8 @@ Coverage:
   Race guard:
     - Reset + immediate discovery tick does NOT double-handle the intake item.
     - After the settle window expires, the item IS picked up on the next tick.
+    - A held-back item's settle window end is reported to
+      DISCOVERY_HOLD_ENDS_FILE; an item bundled normally reports nothing.
 
   Drill fixture (the post-cancel reset shape):
     - Active RC exists, a hardcoded-Target requirement is in 'open' state
@@ -408,6 +410,43 @@ class TestSettleGuardPreventsDoubleHandling:
             "Expected bug bundle when no settle file exists (guard inactive).\n"
             f"stdout: {result.stdout}\nstderr: {result.stderr}"
         )
+
+    def test_a_held_item_reports_when_its_settle_window_ends(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        """The held item's window end -- settle time plus the window -- is reported, and nothing else changes."""
+        root = two_project_root
+        bug_file = _add_bug_file(root, "project-a", bug_id="BUG-0104", slug="settle-end-report")
+        _arm_settle_marker(root, "project-a", bug_file)
+        settle_file = root / "projects" / "project-a" / ".discovery-state" / "settle" / f"{bug_file.name}.settle"
+        settle_epoch = int(settle_file.read_text(encoding="utf-8").splitlines()[0])
+        report = tmp_path / "hold-ends"
+        report.write_text("", encoding="utf-8")
+
+        result = _run_discovery(
+            root, "project-a", settle_seconds=3600, extra_env={"DISCOVERY_HOLD_ENDS_FILE": str(report)}
+        )
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "DISCOVERY_STATUS=idle" in result.stdout, result.stdout
+        assert f"settle guard active for {bug_file.name}" in result.stderr, result.stderr
+        assert report.read_text(encoding="utf-8") == f"{settle_epoch + 3600}\tthe settle window of {bug_file.name}\n"
+
+    def test_an_item_bundled_normally_reports_no_hold_end(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        _add_bug_file(root, "project-a", bug_id="BUG-0105", slug="no-hold")
+        report = tmp_path / "hold-ends"
+        report.write_text("", encoding="utf-8")
+
+        result = _run_discovery(
+            root, "project-a", settle_seconds=3600, extra_env={"DISCOVERY_HOLD_ENDS_FILE": str(report)}
+        )
+
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "DISCOVERY_STATUS=produced_work" in result.stdout, result.stdout
+        assert report.read_text(encoding="utf-8") == ""
 
 
 # ---------------------------------------------------------------------------

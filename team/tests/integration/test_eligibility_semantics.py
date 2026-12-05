@@ -22,12 +22,16 @@ Test coverage (four acceptance items from an earlier defect):
      On a release-project fixture, _disc_list_all_eligible_requirements with
      version_semantics=semver produces the expected ascending-version ordering,
      identical to the plain semver ordering.  This is a byte-identical
-     assertion over a deterministic fixture.
+     assertion over a deterministic fixture.  The version in a vX.Y.Z-<slug>.md
+     name is the target: a section that is absent, empty or the template's
+     placeholder lists the file as ":from-name:<version>", auto / next-patch
+     as ":auto", and a different dotted version on a file not yet handed to
+     PM as ":version-mismatch:<section>:<name>".
 
   3. Skip-logging (TestSkipLogging):
      A genuinely malformed item on each semantics produces the named log line.
-     - Semver: requirements file with a non-semver Target Version produces
-       "discovery: skipping <file>: non-semver Target Version '<val>' on semver project"
+     - Semver: a terminal-state requirements file produces
+       "discovery: skipping <file>: terminal state '<state>'"
      - Label: requirements file with an auto-sentinel Target Version produces
        "discovery: skipping <file>: auto-sentinel Target Version is not valid
        for label-semantics projects"
@@ -786,6 +790,12 @@ class TestSemverEligibilityRegression:
         assert "v0.0.1-bundle-20260712.md" not in output_names, "v0.0.1 must be excluded (below last_released v0.0.2)"
         assert "v0.0.2-bundle-20260712.md" not in output_names, "v0.0.2 must be excluded (at last_released v0.0.2)"
         assert "v0.0.3-bundle-20260712.md" in output_names, "v0.0.3 must be included (above last_released v0.0.2)"
+        for ver in ("v0.0.1", "v0.0.2"):
+            assert (
+                f"discovery: skipping {ver}-bundle-20260712.md: its version {ver} is at or below the last release "
+                "v0.0.2, so no pass will queue it; file it again under a higher version"
+            ) in result.stderr, result.stderr
+        assert "skipping v0.0.3-bundle-20260712.md" not in result.stderr, result.stderr
 
     def test_eligible_list_excludes_file_above_ceiling(
         self,
@@ -865,6 +875,59 @@ class TestSemverEligibilityRegression:
             f"v0.0.2 must appear with ':ceiling-blocked:...' suffix.\n"
             f"ceiling-blocked lines: {ceiling_blocked_lines}\nOutput lines: {stdout_lines}"
         )
+
+    def test_the_file_name_version_is_the_target_unless_the_section_asks_otherwise(
+        self,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        """Each Target Version reading on a semver project, against last released v0.1.0.
+
+        A placeholder, empty or absent section takes the name's version (and,
+        above the last release and within the ceilings, is listed with it);
+        auto asks for the next patch; a different dotted version is refused
+        while the file is not yet handed to PM and read as written once it
+        is (an auto file's resolved patch); a name version at or below the
+        last release is not listed.
+        """
+        root = _build_release_project_root(tmp_path)
+        req_dir = root / "projects" / "rel_proj" / "requirements"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        files = {
+            "v0.3.0-big-feature.md": ("open", "## Target Version\nvX.Y.Z\n\n"),
+            "v0.2.0-empty.md": ("open", "## Target Version\n\n"),
+            "v0.2.5-absent.md": ("open", ""),
+            "v0.4.0-asks-next.md": ("open", "## Target Version\nauto\n\n"),
+            "v0.5.0-mismatch.md": ("open", "## Target Version\nv0.6.0\n\n"),
+            "v0.7.0-resolved.md": ("running", "## Target Version\nv0.1.1\n\n"),
+            "v0.1.0-shipped.md": ("open", "## Target Version\nvX.Y.Z\n\n"),
+        }
+        for name, (status, target) in files.items():
+            (req_dir / name).write_text(
+                f"# {name}\n\n## Status\n{status}\n\n{target}## Summary\nx.\n", encoding="utf-8"
+            )
+
+        script = textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            source "{_SCRIPTS_LIB}/ini_parser.sh"
+            source "{_SCRIPTS_LIB}/temp.sh"
+            source "{_SCRIPTS_LIB}/semver.sh"
+            source "{_SCRIPTS_LIB}/project_paths.sh"
+            source "{_SCRIPTS_LIB}/discovery.sh"
+            _disc_list_all_eligible_requirements "{req_dir}" "v0.1.0" "" "" "" "semver"
+        """)
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=str(root), timeout=30)
+
+        assert result.returncode == 0, result.stderr
+        listed = [line.replace(f"{req_dir.resolve()}/", "") for line in result.stdout.splitlines()]
+        assert listed == [
+            "v0.7.0-resolved.md",
+            "v0.2.0-empty.md:from-name:v0.2.0",
+            "v0.2.5-absent.md:from-name:v0.2.5",
+            "v0.3.0-big-feature.md:from-name:v0.3.0",
+            "v0.5.0-mismatch.md:version-mismatch:v0.6.0:v0.5.0",
+            "v0.4.0-asks-next.md:auto",
+        ], result.stderr
 
     def test_label_version_files_are_all_eligible_on_label_project(
         self,
@@ -1188,3 +1251,27 @@ class TestSkipLogging:
         assert (
             "v1.0.0-closed-testing-run.md" not in output_names
         ), f"Wont-do file must not appear in eligible list; got {output_names!r}"
+
+
+def test_a_dotted_target_version_without_the_v_is_listed_for_write_back(tmp_path: pathlib.Path) -> None:
+    """A dotted section not written vX.Y.Z is listed ``:normalize:<vX.Y.Z>``; one already in that form is bare."""
+    from pgai_agent_kanban.discovery.eligibility import list_eligible_requirements
+
+    req_dir = tmp_path / "requirements"
+    req_dir.mkdir()
+    for name, target in (
+        ("v0.2.0-novee.md", "0.2.0"),
+        ("v0.3.0-upper.md", "V0.3.0"),
+        ("v0.4.0-canonical.md", "v0.4.0"),
+    ):
+        (req_dir / name).write_text(
+            f"# {name}\n\n## Status\nopen\n\n## Target Version\n{target}\n\n## Summary\nx.\n", encoding="utf-8"
+        )
+
+    listed = [line.replace(f"{req_dir.resolve()}/", "") for line in list_eligible_requirements(req_dir, "v0.1.0")]
+
+    assert listed == [
+        "v0.2.0-novee.md:normalize:v0.2.0",
+        "v0.3.0-upper.md:normalize:v0.3.0",
+        "v0.4.0-canonical.md",
+    ]

@@ -1,0 +1,6 @@
+[0;36m═══ project-a ═══[0m
+[0;36mProgress:[0m [0;32m██████░░░░░░░░░░░░░░[0m 33%  (2/6 done, 1 working, 1 blocked)
+
+[0;36m═══ project-b ═══[0m
+[0;36mProgress:[0m [0;32m░░░░░░░░░░░░░░░░░░░░[0m 0%  (0/0 done)
+

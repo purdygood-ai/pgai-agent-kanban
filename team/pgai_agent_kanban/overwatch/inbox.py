@@ -52,10 +52,13 @@ Writes and safety
   it is never an error. The project directory itself must already exist.
 - Every write replaces the file through ``lib.atomic_write``: a failure at
   any point leaves the previous file, or no file, never a partial one.
-- Writers hold an advisory lock, ``<kanban root>/locks/operator-inbox-<project>.lock``,
-  taken through ``ops.locks.acquire_lock`` with its holder/pid/op/task
-  provenance. Read, change and write all happen under the lock, so two
-  writers never lose each other's entries. A writer waits up to
+- Writers hold an advisory lock in the project's own lock folder,
+  ``<project root>/locks/operator-inbox-<project>.lock``, taken through
+  ``ops.locks.acquire_lock`` with its holder/pid/op/task provenance. It
+  needs only the project directory the inbox is written in to be writable,
+  so an unwritable ``<kanban root>/locks`` still gets its inbox entry.
+  Read, change and write all happen under the lock, so two writers never
+  lose each other's entries. A writer waits up to
   :data:`LOCK_WAIT_SECONDS` for the lock; readers take no lock, since the
   atomic replace means they always see a complete file.
 - Bad input is refused before anything is written: an empty source,
@@ -85,6 +88,20 @@ Public API
     inbox_summary(ctx, project) -> InboxSummary  # open count, newest open
     normalize_entry_id(text) -> str | None
     render_entry(entry) -> str                   # one entry, on-disk shape
+    undo_firing_entries(ctx, project, before_text, *, entry_ids=(),
+                        written_by=None, force=False, dry_run=False) -> FiringUndo
+
+Undoing one OVERWATCH firing
+----------------------------
+``overwatch-revert.sh`` never copies an inbox backup back over the file: the
+inbox is shared, and entries and answers written after the firing would go
+with it. It calls :func:`undo_firing_entries` instead, which removes only the
+entries the firing added -- those absent from the backup (the inbox before
+the firing) that the firing's action-log rows name, or, when no row names
+one, that are dated no later than the firing's last row. Every other entry,
+open or done, keeps its bytes. An entry the firing added that has been
+answered or closed since is reported as changed and, unless forced, nothing
+is removed.
 
 ``ctx`` is an :class:`pgai_agent_kanban.ops.context.OpsContext`; the inbox
 lives at ``ctx.project_root(project) / "operator-inbox.md"``.
@@ -100,6 +117,13 @@ defaults to the root the environment names (``OpsContext.from_env``)::
     python3 -m pgai_agent_kanban.overwatch.inbox answer --project NAME --id ID --answer TEXT
     python3 -m pgai_agent_kanban.overwatch.inbox close --project NAME --id ID
     python3 -m pgai_agent_kanban.overwatch.inbox summary --project NAME
+    python3 -m pgai_agent_kanban.overwatch.inbox undo-firing --project NAME --before BACKUP \\
+        [--id ID ...] [--written-by ISO-TIME] [--force] [--dry-run]
+
+``undo-firing`` prints one line per entry it considered: ``removed <ID>``
+(``would-remove <ID>`` under ``--dry-run``, or when a changed entry kept
+everything) and ``changed <ID>`` for an entry answered or closed since the
+firing.
 
 ``write --once`` writes nothing when an open entry already has the same
 source and question (compared with runs of whitespace read as one space)
@@ -162,6 +186,7 @@ from pgai_agent_kanban.ops.errors import (  # noqa: E402
 from pgai_agent_kanban.ops.locks import (  # noqa: E402
     LockContended,
     acquire_lock,
+    project_locks_dir,
 )
 from pgai_agent_kanban.ops import write as _ops_write  # noqa: E402
 
@@ -175,6 +200,7 @@ __all__ = [
     "InboxNotFound",
     "InboxRefused",
     "InboxSummary",
+    "FiringUndo",
     "answer_entry",
     "close_entry",
     "inbox_lock_path",
@@ -185,6 +211,7 @@ __all__ = [
     "normalize_entry_id",
     "read_inbox",
     "render_entry",
+    "undo_firing_entries",
     "write_entry",
 ]
 
@@ -410,12 +437,16 @@ def inbox_path(ctx: OpsContext, project: str) -> pathlib.Path:
 
 
 def inbox_lock_path(ctx: OpsContext, project: str) -> pathlib.Path:
-    """Return the advisory lock writers hold: ``<kanban root>/locks/operator-inbox-<project>.lock``.
+    """Return the advisory lock writers hold: ``<project root>/locks/operator-inbox-<project>.lock``.
 
-    The ``-<project>.lock`` ending lets ``ops.locks.project_lock_files`` and
-    ``release-locks.sh`` list it with the project's other locks.
+    It sits in the project's own lock folder (``ops.locks.project_locks_dir``),
+    not ``<kanban root>/locks``, so a root lock folder that cannot be written
+    does not also stop the inbox entry that reports it. ``release-locks.sh``
+    and ``ops.locks.project_lock_files`` list that folder with the project's
+    other locks; the ``-<project>`` ending keeps its name apart from every
+    other project's inbox lock.
     """
-    return ctx.kanban_root / "locks" / f"{_LOCK_HOLDER}-{project}.lock"
+    return project_locks_dir(ctx.kanban_root, project) / f"{_LOCK_HOLDER}-{project}.lock"
 
 
 def _module_command(*args: str) -> str:
@@ -988,6 +1019,75 @@ def close_entry(
     return _mutate(ctx, project, "inbox close", "none", change)
 
 
+@dataclasses.dataclass(frozen=True)
+class FiringUndo:
+    """What :func:`undo_firing_entries` did, or would do.
+
+    Attributes:
+        candidates: The entries the firing added, in file order.
+        changed:    Those of them answered or closed since the firing.
+        removed:    The entries removed (empty under *dry_run*, and when a
+                    changed entry kept everything without *force*).
+    """
+
+    candidates: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+
+
+def undo_firing_entries(
+    ctx: OpsContext,
+    project: str,
+    before_text: str,
+    *,
+    entry_ids: tuple[str, ...] | list[str] = (),
+    written_by: datetime.datetime | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> FiringUndo:
+    """Remove the entries one OVERWATCH firing added to *project*'s inbox, and nothing else.
+
+    An entry is the firing's when its ID is absent from *before_text* (the
+    inbox as it was before the firing, ``""`` for none) and it is named in
+    *entry_ids*; with no *entry_ids*, when its date is no later than
+    *written_by* (an entry with no readable date is never taken). One that
+    carries an answer or a close is changed since the firing: without
+    *force* nothing is removed. Every other entry keeps its bytes, and the
+    file is not rewritten when nothing is removed.
+
+    Raises:
+        InboxRefused:  a malformed project name or entry ID, or the lock
+            stayed busy.
+        InboxNotFound: the project directory does not exist.
+        InboxIoError:  the file or lock could not be read or written.
+    """
+    before = _parse(before_text.replace("\r\n", "\n"))
+    before_ids = {entry.entry_id for entry in before.open_entries + before.done_entries}
+    named = {_checked_entry_id(entry_id, project) for entry_id in entry_ids}
+
+    def is_firings(entry: InboxEntry) -> bool:
+        if entry.entry_id in before_ids:
+            return False
+        if named:
+            return entry.entry_id in named
+        dated = try_parse_iso(entry.date) if entry.date else None
+        return written_by is not None and dated is not None and dated <= written_by
+
+    def change(doc: _Document) -> FiringUndo | _Unchanged:
+        entries = doc.open_entries + doc.done_entries
+        candidates = tuple(entry.entry_id for entry in entries if is_firings(entry))
+        changed = tuple(
+            entry.entry_id for entry in entries if entry.entry_id in candidates and (entry.answer or entry.closed_at)
+        )
+        if dry_run or not candidates or (changed and not force):
+            return _Unchanged(FiringUndo(candidates, changed))
+        doc.open_entries[:] = [entry for entry in doc.open_entries if entry.entry_id not in candidates]
+        doc.done_entries[:] = [entry for entry in doc.done_entries if entry.entry_id not in candidates]
+        return FiringUndo(candidates, changed, candidates)
+
+    return _mutate(ctx, project, "inbox undo-firing", "none", change)
+
+
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
@@ -1001,12 +1101,13 @@ _COMMAND_ALIASES: dict[str, str] = {
     "answer_entry": "answer",
     "close_entry": "close",
     "inbox_summary": "summary",
+    "undo_firing_entries": "undo-firing",
 }
 _ALIASES_BY_COMMAND: dict[str, list[str]] = {command: [alias] for alias, command in _COMMAND_ALIASES.items()}
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Return the argument parser for the five subcommands."""
+    """Return the argument parser for the six subcommands."""
     parser = argparse.ArgumentParser(
         prog="inbox.py",
         description=(
@@ -1082,7 +1183,55 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Print the open count and newest open question.",
     )
     common(summary)
+
+    undo = sub.add_parser(
+        "undo-firing",
+        aliases=_ALIASES_BY_COMMAND["undo-firing"],
+        help="remove the entries one OVERWATCH firing added, keeping every other entry",
+        description=(
+            "Remove the entries one OVERWATCH firing added: those absent from the --before backup "
+            "that an --id names, or with no --id, dated no later than --written-by. An entry "
+            "answered or closed since keeps everything unless --force."
+        ),
+    )
+    common(undo)
+    undo.add_argument("--before", default="", help="the firing's backup of the inbox (the inbox before it)")
+    undo.add_argument("--id", action="append", default=[], help="an entry the firing wrote, e.g. INBOX-0007")
+    undo.add_argument("--written-by", default="", help="ISO-8601 time the firing's last row was written")
+    undo.add_argument("--force", action="store_true", help="remove the firing's entries even if answered or closed")
+    undo.add_argument("--dry-run", action="store_true", help="report what would be removed; write nothing")
     return parser
+
+
+def _undo_firing_command(ctx: OpsContext, args: argparse.Namespace) -> None:
+    """Run ``undo-firing`` and print its one-line-per-entry report (or JSON)."""
+    before_text = ""
+    if args.before:
+        before_text = _read_text(pathlib.Path(args.before))
+    written_by = try_parse_iso(args.written_by) if args.written_by.strip() else None
+    if args.written_by.strip() and written_by is None:
+        _refuse(
+            InboxRefused,
+            "inbox.bad_time",
+            f"--written-by {args.written_by!r} is not an ISO-8601 time; nothing was written.",
+            _module_command("undo-firing", "--project", args.project, "--written-by", "2026-01-01T12:00:00Z"),
+        )
+    undo = undo_firing_entries(
+        ctx,
+        args.project,
+        before_text,
+        entry_ids=args.id,
+        written_by=written_by,
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(dataclasses.asdict(undo), indent=2))
+        return
+    for entry_id in undo.candidates:
+        print(f"{'removed' if entry_id in undo.removed else 'would-remove'} {entry_id}")
+    for entry_id in undo.changed:
+        print(f"changed {entry_id}")
 
 
 def _context(kanban_root: str) -> OpsContext:
@@ -1136,6 +1285,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.all:
                     print()
                     _print_entries(_DONE_HEADING, inbox.done)
+        elif args.command == "undo-firing":
+            _undo_firing_command(ctx, args)
         elif args.command in ("answer", "close"):
             if args.command == "answer":
                 entry = answer_entry(ctx, args.project, args.id, args.answer)

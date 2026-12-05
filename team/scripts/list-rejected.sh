@@ -32,7 +32,7 @@
 #   --help, -h       Print this help and exit
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH — kanban root (when unset, read from this install's shell-env)
 #   NO_COLOR=1 — suppress ANSI codes
 
 set -euo pipefail
@@ -48,7 +48,7 @@ source "${SCRIPT_DIR}/lib/operator_args.sh"
 # ---------------------------------------------------------------------------
 # Resolve kanban root
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 # Declared flag vocabulary: all flags this command accepts.
 OPERATOR_VALID_FLAGS=(project help h)

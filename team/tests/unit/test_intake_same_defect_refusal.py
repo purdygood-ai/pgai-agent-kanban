@@ -19,6 +19,10 @@ What is proven here, against throwaway kanban roots only:
      message and remedy -- the existing ID in the message -- with exit_code
      5, and writes nothing under bugs/.
   5. The ops exit-code table maps the refusal to 5.
+  6. A stale draft of a bug that was filed and then closed -- intake.sh,
+     close.sh, then intake.sh on the same file -- is refused with exit 5
+     and a message naming the closed bug, writing nothing; the same draft
+     with a changed Symptom is deposited as a new bug.
 
 Fixture bug IDs are in the fictitious BUG-9xxx range.
 """
@@ -97,6 +101,11 @@ def _stage(base: pathlib.Path, name: str, text: str) -> pathlib.Path:
 
 def _run_intake(root: pathlib.Path, base: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
     """Run the real intake.sh with *args*, every root-resolving name at *root*."""
+    return _run_script("intake.sh", root, base, *args)
+
+
+def _run_script(script: str, root: pathlib.Path, base: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+    """Run the real team/scripts/*script* with *args*, every root-resolving name at *root*."""
     env = build_scrubbed_env(
         home_dir=base / "home",
         extra_env={
@@ -106,7 +115,7 @@ def _run_intake(root: pathlib.Path, base: pathlib.Path, *args: str) -> subproces
         },
     )
     return subprocess.run(
-        ["bash", str(_INTAKE_SH), *args],
+        ["bash", str(_TEAM_DIR / "scripts" / script), *args],
         capture_output=True,
         text=True,
         env=env,
@@ -286,3 +295,64 @@ def test_deposit_intake_raises_same_defect_refused_naming_the_live_bug(tmp_path:
     assert excinfo.value.existing_id == "BUG-9172"
     assert cli_exit_code(excinfo.value) == 5
     assert sorted(os.listdir(project / "bugs")) == [_EXISTING_NAME]
+
+
+# ---------------------------------------------------------------------------
+# 6. A stale draft of a closed bug is refused; a changed one deposits
+# ---------------------------------------------------------------------------
+
+_REDRAFT_NAME = "BUG-9500-queue-file-truncated.md"
+
+
+def _file_and_close(tmp_path: pathlib.Path, status: str) -> tuple[pathlib.Path, OpsContext, pathlib.Path]:
+    """Intake a draft with intake.sh, close it with close.sh, stamp its Fixed In; return the board and draft."""
+    project, ctx = _make_board(tmp_path, "open")
+    source = _stage(tmp_path, _REDRAFT_NAME, _draft(_REDRAFT_NAME[:-3], "The queue file is truncated."))
+    filed = _run_intake(ctx.kanban_root, tmp_path, "--project", _PROJECT, str(source))
+    assert filed.returncode == 0, (filed.stdout, filed.stderr)
+    close_args = ["--project", _PROJECT, "--key", "BUG-9500", "--state", status, "--note", "closed in the fixture"]
+    closed = _run_script("close.sh", ctx.kanban_root, tmp_path, *close_args)
+    assert closed.returncode == 0, (closed.stdout, closed.stderr)
+    bug = project / "bugs" / _REDRAFT_NAME
+    bug.write_text(bug.read_text(encoding="utf-8") + "\n## Fixed In\nv9.1.0\n", encoding="utf-8")
+    return project, ctx, source
+
+
+@pytest.mark.parametrize("status", ["done", "wont-do"])
+def test_intake_sh_refuses_a_stale_draft_of_a_closed_bug_naming_it(tmp_path: pathlib.Path, status: str) -> None:
+    project, ctx, source = _file_and_close(tmp_path, status)
+    bugs = project / "bugs"
+    before = _snapshot(bugs)
+
+    proc = _run_intake(ctx.kanban_root, tmp_path, "--project", _PROJECT, str(source))
+
+    assert proc.returncode == SAME_DEFECT_EXIT_CODE == 5, (proc.stdout, proc.stderr)
+    assert _snapshot(bugs) == before
+    assert proc.stdout == ""
+    contract = parse_error_contract(proc.stderr)
+    assert contract is not None, proc.stderr
+    assert contract["error"] == "intake.same_defect"
+    assert "BUG-9500" in contract["message"] and f"status {status}" in contract["message"]
+    assert "<" not in contract["remedy"]
+    assert shlex.join(["cat", str(bugs / _REDRAFT_NAME)]) in contract["remedy"]
+
+
+def test_intake_sh_deposits_a_closed_bug_s_slug_with_a_changed_symptom_as_a_new_bug(tmp_path: pathlib.Path) -> None:
+    project, ctx, source = _file_and_close(tmp_path, "done")
+    source.write_text(_draft(_REDRAFT_NAME[:-3], "The queue file is truncated again after the fix."), encoding="utf-8")
+
+    proc = _run_intake(ctx.kanban_root, tmp_path, "--project", _PROJECT, str(source))
+
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    deposited = sorted(name for name in os.listdir(project / "bugs") if name.endswith("-queue-file-truncated.md"))
+    assert deposited == [_REDRAFT_NAME, "BUG-9501-queue-file-truncated.md"], deposited
+
+
+def test_deposit_intake_raises_same_defect_refused_naming_the_closed_bug(tmp_path: pathlib.Path) -> None:
+    project, ctx, source = _file_and_close(tmp_path, "done")
+
+    with pytest.raises(SameDefectRefused) as excinfo:
+        ops_write.deposit_intake(ctx, _PROJECT, source)
+
+    assert excinfo.value.existing_id == "BUG-9500"
+    assert cli_exit_code(excinfo.value) == 5

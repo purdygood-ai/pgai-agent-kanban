@@ -119,7 +119,7 @@ Enhancements, design changes and features the code was never asked to provide, o
 
 ## Code Coverage
 
-Python code coverage, when collected. Coverage is opt-in: the Step 5a certification runs do not use `--coverage`, and a separate run with it is optional. This section is informational only — it does not feed the Recommendation, the Systemic Risk rating, or the PASS / SHIP-WITH-CONCERNS decision. `coverage unavailable` and `not collected` are both valid values: when coverage was not run, `pytest-cov` is absent, or the measurement failed, record that and move on. It is never a finding or a blocker.
+Python code coverage, when collected. The Step 5a certification runs pass `--coverage`; they collect it only when `[testing] coverage = true` in `kanban.cfg`. This section is informational only — it does not feed the Recommendation, the Systemic Risk rating, or the PASS / SHIP-WITH-CONCERNS decision. `coverage unavailable` and `not collected` are both valid values: when coverage was not run, `pytest-cov` is absent, or the measurement failed, record that and move on. It is never a finding or a blocker.
 
 - **Line coverage:** `<NN%>` | `coverage unavailable` | `not collected`
 - **Branch coverage:** `<NN%>` | `coverage unavailable` | `not collected`
@@ -154,6 +154,14 @@ The next certification run overwrites both files. Save copies of this run's two 
 
 - **Total:** `<total_seconds>` s over `<test_count>` tests | `not recorded`
 - **Change since previous RC:** `<+/-N.N s (+/-N%)> vs <vX.Y.Z>` | `no previous record`
+
+---
+
+## Integration Tests
+
+<!-- One line, the whole body: the integration test level of the certification run (the level line in your prompt: off, standard or full) and how many integration tests it left out, e.g. "standard; 12 not run", "full; 0 not run"; write unknown when the count cannot be taken. A suite the level did not run is neither a failure nor a source of PASS. The release records this line when the task has no artifacts/integration-level.txt. It never changes the Recommendation or the Systemic Risk. -->
+
+<level>; <N|unknown> not run
 
 ---
 

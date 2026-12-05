@@ -444,7 +444,7 @@ _csw_do_remove() {
         # CENSUS-ANCHOR: stale-worktrees-state-changed-01
         pgai_emit_error_contract "overwatch.stale_worktree_kept" \
             "the old worktree of task ${task_id} at ${wt_path} was kept: the task is ${state:-in no readable state} now, no longer DONE or WONT-DO." \
-            "git -C ${wt_path} status --short" "${OVERWATCH_PROJECT:-}" || true
+            "git -C $(printf '%q' "${wt_path}") status --short" "${OVERWATCH_PROJECT:-}" || true
         overwatch_log_action "check-stale-worktrees" "${wt_path}" "worktree-kept:task-not-finished" "none" \
             "Task ${task_id} is ${state:-unreadable} under the repo lock, no longer finished; worktree kept" || true
         return 0
@@ -662,7 +662,7 @@ overwatch_check_stale_worktrees() {
                 # CENSUS-ANCHOR: stale-worktrees-kept-01
                 pgai_emit_error_contract "overwatch.stale_worktree_kept" \
                     "the old worktree of finished task ${task_id} at ${wt_path} was kept, not removed: ${verdict_detail}" \
-                    "git -C ${wt_path} status --short" "${project_name}" || true
+                    "git -C $(printf '%q' "${wt_path}") status --short" "${project_name}" || true
                 overwatch_log_action \
                     "check-stale-worktrees" \
                     "${wt_path}" \

@@ -206,7 +206,7 @@ def get_queues(ctx: OpsContext, project: str) -> dict[str, Any]:
       - ``dashboard.queue_details.resolve_queue_details`` -- the per-agent,
         per-state listing with queue-reconciliation warnings;
       - ``dashboard.halt_state.halt_flag_and_text`` -- the halt flag/text
-        pair, with the kanban-wide HALT as fallback;
+        pair; the kanban-wide HALT halts every project;
       - ``pm_status.scan_queue_files`` -- the raw queue entry lines.
 
     Args:
@@ -606,10 +606,18 @@ def get_deep_verify_status(ctx: OpsContext, project: str) -> dict[str, Any]:
         A dict with three keys:
           - ``"mode"``: ``"weekly"`` or ``"off"`` -- this project's
             resolved cadence.
-          - ``"entries"``: list of every ledger record (dicts with
-            ``timestamp``, ``project``, ``version``, ``commit``,
-            ``verdict``, ``detail``), in file (append) order. Empty list
-            when the project has never been deep-verified.
+          - ``"entries"``: list of every ledger record, in file (append)
+            order, each a dict carrying every
+            ``deep_verify.ledger.RECORD_KEYS`` key: ``timestamp``,
+            ``project``, ``version``, ``commit``, ``verdict`` (as written:
+            a hook run's ``passed``/``failed``/``partial``/``timed-out``,
+            an older cold-build record's ``built``/``failed-to-build``/
+            ``could-not-attempt``), ``detail``, ``images``, ``hook``,
+            ``hook_source``, and the lists ``hook_args``,
+            ``failed_checks``, ``partial_reasons`` and ``notes``. A scalar
+            field the record does not state is ``None``; a list field it
+            does not state is ``[]``. Empty list when the project has
+            never been deep-verified.
           - ``"latest"``: the most recent record dict, or ``None`` when
             never run ("found=false" in the bash adapter's vocabulary).
 
@@ -806,17 +814,17 @@ def get_metrics(
 
 
 def get_next_firings(ctx: OpsContext) -> dict[str, str]:
-    """Return the next scheduled cron firing times for each agent.
+    """Return the next scheduled firing label for each agent.
 
-    Delegates to ``dashboard.cron_firings.cron_firings``.  Reads the
-    kanban's pseudocron schedule file (``pseudocron.cfg``) at
-    ``ctx.kanban_root`` to obtain the crontab text.  Returns an empty dict
-    when no schedule file is found, matching the graceful-degradation
-    behavior of the bash dashboard scripts.
+    Reads the kanban's pseudocron schedule (``pseudocron.cfg`` at
+    ``ctx.kanban_root``) through ``dashboard.schedule_text.schedule_text`` --
+    the reader the dashboard's schedule pane uses, which writes the
+    ``<minute> <command>`` jobs as crontab lines -- and labels those lines
+    with ``dashboard.cron_firings.cron_firings``, so this answer matches the
+    dashboard's on a pseudocron host.
 
-    Note: reading the system crontab (via ``crontab -l``) is only available
-    in bash today — that path is a Class-A follow-up.  This facade reads
-    ``pseudocron.cfg`` as the pure-Python alternative.
+    The system crontab (``crontab -l``) is not read here; the bash dashboard
+    scripts read it and pass it to the same reader.
 
     Args:
         ctx: OpsContext carrying the kanban root path.
@@ -824,36 +832,23 @@ def get_next_firings(ctx: OpsContext) -> dict[str, str]:
     Returns:
         Dict mapping agent name (str) to a human-readable firing label such
         as ``"in 6 min"``, ``"in 1 min"``, ``"now"``, or ``"Sun 4am"``.
-        Empty dict when no schedule file is found or parsing fails.
+        Empty dict when no ``pseudocron.cfg`` exists, it schedules no agent,
+        the cron parser is missing, or reading or parsing fails; never raises.
     """
     from pgai_agent_kanban.dashboard.cron_firings import cron_firings
+    from pgai_agent_kanban.dashboard.schedule_text import schedule_text
 
-    # Locate the pseudocron.cfg schedule file at the kanban root.
-    pseudocron_cfg = ctx.kanban_root / "pseudocron.cfg"
-    if not pseudocron_cfg.is_file():
-        # No schedule file present — degrade gracefully.
-        return {}
-
-    try:
-        crontab_text = pseudocron_cfg.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-
-    if not crontab_text.strip():
-        return {}
-
-    # Locate cron_parser.py relative to this module's package root.
-    # team/pgai_agent_kanban/ops/read.py -> team/ -> pm-agent/lib/cron_parser.py
-    _pkg_root = pathlib.Path(__file__).parent.parent.parent  # team/
-    cron_parser_path = _pkg_root / "pm-agent" / "lib" / "cron_parser.py"
-
+    # The cron parser beside this package: team/pm-agent/lib/cron_parser.py in
+    # the repository, <kanban root>/pm-agent/lib/cron_parser.py in an install.
+    cron_parser_path = pathlib.Path(__file__).resolve().parents[2] / "pm-agent" / "lib" / "cron_parser.py"
     if not cron_parser_path.is_file():
         return {}
 
-    return cron_firings(
-        crontab_text=crontab_text,
-        cron_parser_path=str(cron_parser_path),
-    )
+    try:
+        text = schedule_text("", ctx.kanban_root, cron_parser_path)
+        return cron_firings(crontab_text=text, cron_parser_path=str(cron_parser_path))
+    except Exception:  # noqa: BLE001 — a schedule read degrades to no firings, never raises
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -981,21 +976,27 @@ def get_status(ctx: OpsContext, project: str) -> Any:
       - ``Active RC`` (whitespace removed; anything but ``vX.Y.Z`` reads as
         ``none``) and ``RC Opened At`` from the project's release-state.md,
         through ``cm.read_state_field``;
-      - the halt flag (``dashboard.halt_state.halt_flag_and_text``, the
-        project's sentinels with the kanban-wide HALT as fallback);
+      - the halt flag (``dashboard.halt_state.halt_flag_and_text``: the
+        project's sentinels, and the kanban-wide HALT, which halts every
+        project);
       - the task counts (``dashboard.task_counts.scan_task_counts``) and the
         tasks whose State is exactly ``BLOCKED``;
       - the number of files quarantined in the project's ``rejected/``
         (``dashboard._rejected.count_quarantined``);
       - the resolved ship posture, ``matrix`` or ``always``
-        (``overwatch.resolution_matrix.resolve_ship_posture``, remote-lane
-        guard applied). Any warning line the resolver writes is kept on the
-        snapshot (``ship_posture_notice``) rather than written to stderr, so
-        the CLI and the REST envelope carry it alike.
+        (``overwatch.resolution_matrix.resolve_ship_posture``). Any warning
+        or note line the resolver writes is kept on the snapshot
+        (``ship_posture_notice``) rather than written to stderr, so the CLI
+        and the REST envelope carry it alike.
 
-    A project with no directory reads as empty: zero counts, no RC,
-    ``v0.0.0`` released, the posture from kanban.cfg alone. Nothing is
-    written.
+    *project* is resolved against ``projects.cfg`` first
+    (``ops.resolve.resolve_project_name``: an exact name, else an
+    unambiguous prefix); a name no entry matches is refused, so a typing
+    mistake never reads as an idle project. A registered project with no
+    directory reads as empty: zero counts, no RC, ``v0.0.0`` released, the
+    posture from kanban.cfg alone. Nothing is written, except the one
+    operator inbox entry the posture resolver leaves for a project whose
+    ship_posture is absent or unrecognized.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -1005,7 +1006,10 @@ def get_status(ctx: OpsContext, project: str) -> Any:
         ``dashboard.status_summary.StatusSnapshot``.
 
     Raises:
-        CliRefusal: *project* is empty (exit 1).
+        CliRefusal: *project* is empty, matches no registered project
+            (``project_resolve.not_found``, naming the registered names), is
+            an ambiguous prefix (``project_resolve.ambiguous``), or
+            projects.cfg cannot be read; exit 1 each.
     """
     from pgai_agent_kanban.cm.read_state_field import read_state_field
     from pgai_agent_kanban.dashboard._rejected import count_quarantined
@@ -1013,6 +1017,7 @@ def get_status(ctx: OpsContext, project: str) -> Any:
     from pgai_agent_kanban.dashboard.status_summary import StatusSnapshot
     from pgai_agent_kanban.dashboard.task_counts import scan_task_counts
     from pgai_agent_kanban.lib.released_version import kanban_version, last_released_version
+    from pgai_agent_kanban.ops.resolve import resolve_project_name
     from pgai_agent_kanban.overwatch.resolution_matrix import resolve_ship_posture
 
     if not project:
@@ -1020,6 +1025,21 @@ def get_status(ctx: OpsContext, project: str) -> Any:
             "kanban_status.no_project",
             "ERROR: no project specified; pass --project <name> or set PGAI_PROJECT_NAME\n",
         )
+
+    try:
+        project = resolve_project_name(ctx, project)
+    except OpsError as exc:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an unidentifiable
+        # target -- a summary of a project that is not registered would show
+        # an empty board, reading a typing mistake as an idle lane. The
+        # resolver's own dual-channel block is printed unchanged.
+        error = (
+            "project_resolve.not_found"
+            if isinstance(exc, NotFound)
+            else "project_resolve.ambiguous" if isinstance(exc, Ambiguous) else "kanban_status.registry_unreadable"
+        )
+        # CENSUS-ANCHOR: ops-read-status-project-unresolved-01
+        raise CliRefusal(error, f"{str(exc).rstrip()}\n") from exc
 
     release_state = str(ctx.release_state_path(project))
     active_rc = "".join(read_state_field(release_state, "Active RC").split())
@@ -1205,8 +1225,8 @@ def render_deep_verify_status(ctx: OpsContext, project: str) -> ReadOutput:
         latest: <verdict> (<timestamp>, <version>, <commit>)
 
         Ledger (<N> entries):
-        <one deep_verify.ledger.format_record block per entry, oldest
-        first, each followed by a blank line>
+        <one block per entry, oldest first, each followed by a blank line;
+        see _deep_verify_status_block>
 
     Refusals print nothing to stdout:
 
@@ -1222,7 +1242,6 @@ def render_deep_verify_status(ctx: OpsContext, project: str) -> ReadOutput:
     Returns:
         :class:`ReadOutput`.
     """
-    from pgai_agent_kanban.deep_verify.ledger import DeepVerifyRecord, format_record
 
     def _render() -> tuple[str, str, int]:
         try:
@@ -1244,10 +1263,30 @@ def render_deep_verify_status(ctx: OpsContext, project: str) -> ReadOutput:
             )
         entries = status["entries"]
         lines.append(f"\nLedger ({len(entries)} entries):\n")
-        lines.extend(f"{format_record(DeepVerifyRecord.from_dict(entry))}\n\n" for entry in entries)
+        lines.extend(f"{_deep_verify_status_block(entry)}\n\n" for entry in entries)
         return "".join(lines), "", 0
 
     return _script_output(_render)
+
+
+def _deep_verify_status_block(entry: dict[str, Any]) -> str:
+    """Render one ledger record *entry* as deep-verify-status.sh prints it.
+
+    The block is the ledger's own ``format_record`` shape: a hook run shows
+    its verdict, ``Hook``, ``Hook Source``, ``Hook Arguments`` and one line
+    per failed check, partial reason and note; an older cold-build record
+    shows its verdict word as written (``built``, say) with its
+    ``Images`` and ``Detail``. A field the record does not state is left
+    out rather than printed as a placeholder, so an older record reads back
+    as it was written.
+    """
+    from pgai_agent_kanban.deep_verify.ledger import DeepVerifyRecord, format_record
+
+    stated = {key: value for key, value in entry.items() if value is not None}
+    lines = format_record(DeepVerifyRecord.from_dict(stated)).splitlines()
+    if entry.get("detail") is None:
+        lines = [line for line in lines if not line.startswith("- Detail:")]
+    return "\n".join(lines)
 
 
 # --- TESTER report ---------------------------------------------------------
@@ -1308,8 +1347,10 @@ def get_test_report(ctx: OpsContext, project: str, key: str) -> VerificationRepo
     The one read behind ``show-test-report.sh`` and ``GET /test-report``.
 
       - A ``vX.Y.Z`` key selects, among the folders under the project's
-        ``tasks/`` named ``TESTER-...`` and containing ``-verify-X-Y-Z``,
-        the greatest name (latest date, then highest sequence).
+        ``tasks/`` named ``TESTER-...`` whose ``-verify-X-Y-Z`` slug matches
+        the version exactly (the name ends there or continues with ``-``,
+        so ``v0.93.1`` never reads ``-verify-0-93-10``), the greatest name
+        (latest date, then highest sequence).
       - Any other key resolves through ``ops.resolve.resolve_item`` (exact,
         then unambiguous prefix); it must name a task whose folder starts
         ``TESTER-``. An ambiguous prefix reads the first match and reports
@@ -1334,12 +1375,16 @@ def get_test_report(ctx: OpsContext, project: str, key: str) -> VerificationRepo
                 f"show-test-report.sh: tasks directory not found: {tasks_dir}\n",
                 exit_code=3,
             )
-        verify = f"-verify-{match.group(1)}-{match.group(2)}-{match.group(3)}"
+        # The version slug ends the name or is followed by "-": -verify-0-93-1
+        # never matches -verify-0-93-10 or -verify-0-93-11-hotfix.
+        verify = re.compile(rf"-verify-{match.group(1)}-{match.group(2)}-{match.group(3)}(?:-|$)")
         with os.scandir(tasks_dir) as entries:
             matching = [
                 entry.name
                 for entry in entries
-                if entry.is_dir(follow_symlinks=False) and entry.name.startswith("TESTER-") and verify in entry.name
+                if entry.is_dir(follow_symlinks=False)
+                and entry.name.startswith("TESTER-")
+                and verify.search(entry.name)
             ]
         if not matching:
             raise CliRefusal(

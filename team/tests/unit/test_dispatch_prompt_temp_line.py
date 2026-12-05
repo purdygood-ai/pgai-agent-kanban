@@ -45,14 +45,14 @@ from tests.unit.shell_harness import run_bash
 # ---------------------------------------------------------------------------
 # Paths relative to team/ (pytest cwd when run via run-unit-tests.sh)
 # ---------------------------------------------------------------------------
-# This prompt block now lives once in the shared wake driver's invoke
-# stage, sourced by both wake/claude.sh and wake/codex.sh (v2.9.20-engine-
-# decomposition: process_one_task's inline body was lifted
-# out of wake/claude.sh; wake/codex.sh now sources the
-# same shared driver instead of carrying its own inline copy). Both
-# constants below point at the one shared file the block now lives in.
-_CLAUDE_SH = pathlib.Path("scripts/lib/wake_driver_invoke.sh")
-_CODEX_SH = pathlib.Path("scripts/lib/wake_driver_invoke.sh")
+# This prompt block lives once, in the shared wake driver's prompt stage,
+# which the invoke stage sources for both wake/claude.sh and wake/codex.sh.
+# Both constants below point at that one shared file.
+_CLAUDE_SH = pathlib.Path("scripts/lib/wake_driver_prompt.sh")
+_CODEX_SH = pathlib.Path("scripts/lib/wake_driver_prompt.sh")
+# The pre-dispatch litter snapshot (checked further below) stays in the
+# invoke stage that sources the prompt stage.
+_CLAUDE_INVOKE_SH = pathlib.Path("scripts/lib/wake_driver_invoke.sh")
 # The post-session litter check (checked further below) lives one stage
 # later than the scratch line and the pre-dispatch snapshot: the finalize
 # stage, not the invoke stage — shared by both siblings the same way.
@@ -330,7 +330,7 @@ def test_scratch_line_text_matches_brief(sibling: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("sibling", _PROVIDER_SIBLINGS, ids=_PROVIDER_IDS)
+@pytest.mark.parametrize("sibling", [_CLAUDE_INVOKE_SH, _CLAUDE_INVOKE_SH], ids=_PROVIDER_IDS)
 def test_pre_dispatch_litter_marker_still_present(sibling: pathlib.Path) -> None:
     """
     The pre-dispatch /tmp litter snapshot marker must still be present

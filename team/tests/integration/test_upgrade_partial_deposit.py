@@ -18,6 +18,8 @@ range. These tests pin the behaviour that prevents it:
     full deposit: it stamps VERSION and runs migrations as before;
   - the migrations come from the source tree's own runner, never from the
     copy already installed under the root;
+  - the success summary names the installed root's
+    scripts/container-build.sh --all as the way to rebuild container images;
   - a staged shipped skill edited in the skill staging directory is such an
     item: without --force it is left as edited and the refusal names it and
     the --force re-run, with --force it is overwritten -- while an
@@ -152,6 +154,17 @@ class TestFullDepositStampsAndMigrates:
         assert "upgrade.partial-deposit" not in result.stdout + result.stderr, diagnostic(result)
         assert sandbox.version_file.read_text(encoding="utf-8").strip() == _tree_version(), diagnostic(result)
         _assert_every_migration_ran(sandbox, result)
+
+    def test_success_summary_names_container_build_all(self, tmp_path: pathlib.Path) -> None:
+        sandbox = _deposited_sandbox(tmp_path)
+
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode == 0, diagnostic(result)
+        rebuild = [ln.strip() for ln in result.stdout.splitlines() if "container-build.sh" in ln]
+        assert rebuild == [
+            f"Container images:  rebuild with {sandbox.root}/scripts/container-build.sh --all"
+        ], diagnostic(result)
 
     def test_migrations_come_from_the_source_tree_runner(self, tmp_path: pathlib.Path) -> None:
         sandbox = _deposited_sandbox(tmp_path)

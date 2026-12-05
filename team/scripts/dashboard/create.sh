@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # create.sh
-# Creates and attaches to the pgai-kanban tmux dashboard session.
+# Creates the pgai-kanban tmux dashboard session and attaches to it (run from
+# inside another tmux session, it switches that client to it instead).
 #
 # Layout (Window "main" — dashboard overview):
 #   ┌─────────────────────────────────────────┬──────────────────────────────┐
@@ -54,9 +55,9 @@
 #                           LEFT region (~40%): bugs / priority / requirements
 #                           RIGHT region (~60%): pm / coder / writer / tester / cm
 #                           Side-by-side horizontal split
-#                           Each pane runs: cadence-loop.sh --interval <interval> -- dashboard/column-render.sh <args>
+#                           Each pane runs: cadence-loop.sh --interval <interval> --redraw change -- dashboard/column-render.sh <args>
 #                           Designed for 120-char-wide terminals
-#   attention      — cadence-loop.sh -- dashboard/attention.sh (BLOCKED tasks)
+#   attention      — cadence-loop.sh --redraw change+slow -- dashboard/attention.sh (BLOCKED tasks)
 #   schedule       — cron/schedule content, split out of window "main"'s former
 #                           CRON FIRINGS pane into its own window: two
 #                           full-width bands stacked top to bottom.
@@ -68,25 +69,31 @@
 #                             event-band.sh — merged, signal-only,
 #                             chronologic wake-log stream across every agent.
 #   git            — two vertical panes, each under cadence-loop.sh at a 10s
-#                           active-window interval (visibility-aware: 10x slower
-#                           while hidden, immediate refresh on activation — see
-#                           lib/cadence.sh):
-#                           Left:  dashboard/git-status.sh
+#                           active-window interval (visibility-aware: no render
+#                           while hidden, visibility re-checked every interval x
+#                           PGAI_DASHBOARD_HIDDEN_MULTIPLIER, immediate render on
+#                           activation — see lib/cadence.sh):
+#                           Left:  dashboard/git-status.sh, redrawn every tick
+#                                  (--redraw periodic)
 #                                  (branch, sync status, uncommitted changes, rc/* branches,
 #                                   recent commits on main)
-#                           Right: dashboard/git-recent-tags.sh
+#                           Right: dashboard/git-recent-tags.sh, redrawn on a change
+#                                  (--redraw change)
 #                                  (Recent Tags listing, >=10 newest tags)
 #   metadata       — single pane running dashboard/metadata.sh under
-#                           cadence-loop.sh at a 10s active-window interval
-#                           (visibility-aware — see lib/cadence.sh); shows
+#                           cadence-loop.sh at a 10s active-window interval,
+#                           redrawn on a change and on the slow tick
+#                           (--redraw change+slow; visibility-aware — see
+#                           lib/cadence.sh); shows
 #                           kanban version, PM mode, HALT, and per-project rows
 #                           (workflow type, active RC, last released, max_minor, max_major)
 #   rc-metrics     — two vertical panes (history and current-RC economics),
 #                           each under cadence-loop.sh at the standard
-#                           $REFRESH_INTERVAL active-window interval
-#                           (visibility-aware — see lib/cadence.sh):
+#                           $REFRESH_INTERVAL active-window interval, redrawn
+#                           on a change and on the slow tick (--redraw
+#                           change+slow; visibility-aware — see lib/cadence.sh):
 #                           Left:  dashboard/metrics.sh
-#                                  shows today's per-project metrics (RCs shipped, wall time, tokens, tasks)
+#                                  shows today's per-project metrics (RCs shipped and touched, wall time, tokens, tasks)
 #                                  and current-RC progress (tasks done, elapsed, tokens so far)
 #                           Right: show-metrics.sh
 #                                  shows historical RC metrics from history.csv (last 10 RCs)
@@ -94,20 +101,24 @@
 #                           time, tokens, task count and totals per agent, per project;
 #                           thousands-separated; CLI twin of the REST endpoint), each under
 #                           cadence-loop.sh at the standard $REFRESH_INTERVAL active-window
-#                           interval (visibility-aware — see lib/cadence.sh):
+#                           interval, redrawn on a change and on the slow tick
+#                           (--redraw change+slow; visibility-aware — see lib/cadence.sh):
 #                           Left:  live table over the newest 10 shipped RCs (the default span)
 #                           Right: full-history report over every shipped RC (--all)
 #   logs           — Logs full-screen — dashboard/logs.sh
 #   debug-logs     — single-pane unified merged stream of all agents' debug logs
-#                           ($KANBAN_ROOT/logs/debug/<agent>.log)
-#                           color-coded per agent; gated by PGAI_VERBOSE_MODE=1
+#                           ($KANBAN_ROOT/projects/<project>/logs/debug/<agent>.log)
+#                           color-coded per agent; gated per project by project.cfg
+#                           [debug] verbose_mode = true
 #                           missing log files tolerated (tail -F waits for them)
 #   training-logs  — single-pane unified view of all agents' newest training traces
 #                           ($KANBAN_ROOT/projects/<project>/logs/training/<agent>/<ts>-<task-id>.md)
 #                           color-coded per agent, sorted by mtime (newest at top)
 #                           gated by PGAI_REASONING_TRACE=1; runs under cadence-loop.sh
-#                           at a 30s active-window interval (visibility-aware — see lib/cadence.sh)
-#   terminal       — three interactive shell panes
+#                           at a 30s active-window interval, redrawn on a change
+#                           (--redraw change; visibility-aware — see lib/cadence.sh)
+#   terminal       — two panes: the live log stream (logs.sh) on the left, one
+#                           interactive shell at $KANBAN_ROOT on the right
 #   human-review   — two vertical panes:
 #                           Left (Approvals, ~65%): listing of all pending HUMAN-APPROVE
 #                             gate tasks across ALL projects; one row per pending gate
@@ -120,10 +131,11 @@
 #                             Empty state: "no auto-resolutions." No action affordances —
 #                             informs only, never approves or mutates state.
 #                           Both panes run under cadence-loop.sh at the standard
-#                           $REFRESH_INTERVAL active-window interval (visibility-aware
-#                           — see lib/cadence.sh).
+#                           $REFRESH_INTERVAL active-window interval, redrawn on a
+#                           change and on the slow tick (--redraw change+slow;
+#                           visibility-aware — see lib/cadence.sh).
 #   drill-N (N=1,2,...) — one window per registered project (all workflow types),
-#                           numbered in projects.cfg registration order (drill-1, drill-2, ...).
+#                           numbered in projects.cfg priority order (drill-1, drill-2, ...).
 #                           Release/feature projects: 5-pane release layout scoped to
 #                           project N (header / queues / progress / cron / logs).
 #                           Document-workflow projects: 2-pane document layout —
@@ -149,6 +161,14 @@
 #   With 1 project: cycles dashboard → drill-1 → dashboard (drill == overview).
 #   With 2+ projects: each drill-N shows only project N's panes.
 #
+# One install per session: the session is stamped with this install's kanban
+# root (tmux user option @pgai_kanban_root), and every pane, loop, hook and key
+# binding runs with this install's root, KANBAN_ROOT, temp root and session
+# name, whatever the tmux server's own environment holds. A session of the
+# same name stamped with another install's root is refused (exit 1, error
+# dashboard_create.session_of_another_install), never attached to; an
+# unstamped session (built by an earlier version) is this install's.
+#
 # Usage:
 #   create.sh [--no-tmux] [--print-schedule-floors] [--kanban-root <path>] [--session <name>]
 #
@@ -162,7 +182,10 @@
 #   --kanban-root           Override the kanban root path
 #   --session               Override the tmux session name. Resolved as --session,
 #                           then PGAI_DASHBOARD_SESSION_NAME, then kanban.cfg
-#                           [dashboard] session_name, then pgai-kanban-dashboard
+#                           [dashboard] session_name, then pgai-kanban-dashboard.
+#                           A name holding '.' or ':' is refused before anything
+#                           is created (exit 1, error
+#                           dashboard_create.session_name_invalid)
 #   -h, --help              Show this help and exit
 #
 # Environment variables:
@@ -181,6 +204,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -241,9 +265,15 @@ source "${SCRIPT_DIR}/lib/board_window.sh"
 # shellcheck source=lib/operator_shell.sh
 source "${SCRIPT_DIR}/lib/operator_shell.sh"
 
-# Source the dual-channel error-contract emitter for the all-armed timeout
-# refusal below (BLOCK-WORTHY; see that refusal site for the classification
-# argument).
+# Source the redraw_on_change off-switch resolution the panes' loops use
+# (dashboard_cadence_redraw_on_change), so the status bar follows the same
+# switch: under redraw_on_change = false it keeps the periodic bar.
+# shellcheck source=lib/cadence_redraw.sh
+source "${SCRIPT_DIR}/lib/cadence_redraw.sh"
+
+# Source the dual-channel error-contract emitter for the incomplete-session
+# and all-armed timeout refusals below (both BLOCK-WORTHY; see each refusal
+# site for the classification argument).
 # shellcheck source=../lib/error_contract.sh
 source "${SCRIPT_DIR}/../lib/error_contract.sh"
 
@@ -297,22 +327,20 @@ done
 RENDERER_ARGS=(--kanban-root "$KANBAN_ROOT")
 
 # ---------------------------------------------------------------------------
-# Establish framework environment — source shell-env (mirrors wake_common.sh)
+# Establish framework environment — shell-env (mirrors wake_common.sh)
 #
 # PRINCIPLE: every kanban entry point must establish its own environment by
-# sourcing shell-env before spawning child processes.  Wake scripts do this via
-# wake_common.sh; the dashboard must do the same so pane scripts (logs.sh,
-# debug-logs.sh, next-cron-firings.sh, etc.) inherit PGAI_AGENT_KANBAN_ROOT_PATH,
-# PATH, the Python venv activation, and model vars — without relying on the
-# operator's interactive shell having pre-loaded any of these values.
+# sourcing shell-env before spawning child processes.  env_bootstrap.sh,
+# sourced at the top of this script, has already sourced the root's shell-env
+# once, so pane scripts (logs.sh, debug-logs.sh, next-cron-firings.sh, etc.)
+# inherit PGAI_AGENT_KANBAN_ROOT_PATH, PATH, the Python venv activation, and
+# model vars — without relying on the operator's interactive shell having
+# pre-loaded any of these values.  A second source here, under strict mode,
+# would stop on a shell-env that tests an unset variable.
 #
 # shell-env is optional — the dashboard works without it if the operator's shell
 # already carries the required vars, or if the operator prefers not to use it.
 # ---------------------------------------------------------------------------
-if [[ -f "${KANBAN_ROOT}/shell-env" ]]; then
-    # shellcheck source=../../shell-env
-    source "${KANBAN_ROOT}/shell-env"
-fi
 # Export PGAI_AGENT_KANBAN_ROOT_PATH so spawned pane child processes inherit it
 # even when shell-env does not re-export it (belt-and-suspenders).
 export PGAI_AGENT_KANBAN_ROOT_PATH
@@ -338,8 +366,40 @@ export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
 # [dashboard] session_name, then the default (lib/session_name.sh). Exported
 # so every child this script starts sees the session it is building.
 SESSION_NAME="$(dashboard_resolve_session_name "$SESSION_FLAG" "$KANBAN_ROOT")"
+if [[ "$SESSION_NAME" == *[.:]* ]]; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): tmux stores a session name
+  # holding '.' or ':' under another name ('kb.1' becomes 'kb_1'), so the
+  # build could not find the session it created and kill.sh, attach.sh and
+  # detach.sh could not name it. Refused before anything is created; the
+  # remedy is the same command with those characters made '-'.
+  _session_name_safe="${SESSION_NAME//[.:]/-}"
+  pgai_emit_error_contract \
+    "dashboard_create.session_name_invalid" \
+    "tmux session name '${SESSION_NAME}' holds '.' or ':', which tmux does not keep in a session name (it would store another name), so the dashboard could not find or kill the session it built. Nothing was created." \
+    "$(printf '%q' "$(realpath -m -s -- "$KANBAN_ROOT")/scripts/dashboard/create.sh") --session $(printf '%q' "$_session_name_safe")"
+  # CENSUS-ANCHOR: dashboard-create-session-name-invalid-01
+  exit 1
+fi
 export PGAI_DASHBOARD_SESSION_NAME="$SESSION_NAME"
 unset SESSION_FLAG
+
+# ---------------------------------------------------------------------------
+# Install scope — the root, KANBAN_ROOT, temp root and session name every
+# pane, loop, hook and key binding of this dashboard runs with. The tmux
+# server's own environment may be another install's (whichever client
+# started the server), so none of them is left to it: create.sh exports the
+# four here for its own children, every pane's first command exports them
+# (DASHBOARD_PANE_INSTALL_ENV, lib/pane_readiness.sh "INSTALL SCOPE"), and
+# the session's environment is set to them right after new-session. The
+# root is this run's own --kanban-root, made absolute, so a shell-env
+# sourced above that names another root does not move it.
+# ---------------------------------------------------------------------------
+KANBAN_ROOT="$(realpath -m -s -- "$KANBAN_ROOT")"
+export KANBAN_ROOT
+export PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT"
+PGAI_AGENT_KANBAN_TEMP_DIR="$(pgai_temp_dir)"
+export PGAI_AGENT_KANBAN_TEMP_DIR
+DASHBOARD_PANE_INSTALL_ENV="$(dashboard_install_env_export "$KANBAN_ROOT" "$PGAI_AGENT_KANBAN_TEMP_DIR" "$SESSION_NAME")"
 
 # ---------------------------------------------------------------------------
 # Refresh interval — PGAI_DASHBOARD_REFRESH_SECONDS (default: 5)
@@ -604,11 +664,18 @@ if ! command -v tmux &>/dev/null; then
   exit 1
 fi
 
-# Check tmux version >= 3.1 (split-window -l N% requires 3.1+)
-TMUX_VERSION="$(tmux -V 2>/dev/null | awk '{print $2}' | sed 's/[^0-9.]//g')"
-TMUX_MAJOR="$(echo "$TMUX_VERSION" | cut -d. -f1)"
-TMUX_MINOR="$(echo "$TMUX_VERSION" | cut -d. -f2 | sed 's/[^0-9]//g')"
-TMUX_MINOR="${TMUX_MINOR:-0}"
+# Check tmux version >= 3.1 (split-window -l N% requires 3.1+). The version
+# is read by pgai_agent_kanban.lib.tmux_version, the reader the cold image
+# test uses too: "tmux 3.3a" reads 3.3, "tmux next-3.4" reads 3.4.
+# shellcheck source=../lib/pp_run_ops.sh
+source "${SCRIPT_DIR}/../lib/pp_run_ops.sh"
+TMUX_VERSION="$(pp_run_ops pgai_agent_kanban.lib.tmux_version "$(tmux -V 2>/dev/null || true)" 2>/dev/null || true)"
+TMUX_MAJOR=""
+TMUX_MINOR=0
+if [[ "$TMUX_VERSION" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+  TMUX_MAJOR="${BASH_REMATCH[1]}"
+  TMUX_MINOR="${BASH_REMATCH[2]}"
+fi
 if [[ -z "$TMUX_MAJOR" ]] || \
    [[ "$TMUX_MAJOR" -lt 3 ]] || \
    { [[ "$TMUX_MAJOR" -eq 3 ]] && [[ "$TMUX_MINOR" -lt 1 ]]; }; then
@@ -626,7 +693,7 @@ fi
 # a hardcoded count, and never the pre-OVERWATCH literal five.
 # ---------------------------------------------------------------------------
 SCHEDULE_CRON_PARSER_LIB="${SCRIPT_DIR}/../../pm-agent/lib/cron_parser.py"
-SCHEDULE_ROSTER_COUNT="$(dashboard_schedule_roster_count "$SCHEDULE_CRON_PARSER_LIB")"
+SCHEDULE_ROSTER_COUNT="$(dashboard_schedule_roster_count "$SCHEDULE_CRON_PARSER_LIB" "$KANBAN_ROOT")"
 [[ "$SCHEDULE_ROSTER_COUNT" =~ ^[0-9]+$ ]] || SCHEDULE_ROSTER_COUNT=0
 
 # HEADER_MIN_H, STATUS_BAND_MIN_H and SCHED_LIST_H — the roster-derived
@@ -656,25 +723,70 @@ if [[ "$PRINT_SCHEDULE_FLOORS" == "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# If session already exists, attach and exit
+# If session already exists, attach and exit -- only to a finished build
 # ---------------------------------------------------------------------------
-if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
-  echo "Session '$SESSION_NAME' already exists — attaching."
-  exec tmux attach-session -t "$SESSION_NAME"
+# "=NAME" targets exactly that session; a bare name would prefix-match another.
+# The build's last step sets the session's @pgai_build_complete option to 1
+# (just before the final attach, below). A session without it is one whose
+# build stopped after new-session -- a pane-arm timeout, any failure, an
+# interrupt -- or is still running in another terminal: missing panes, no
+# activation hook. It is never attached to; the run names the rebuild.
+if tmux has-session -t "=$SESSION_NAME" 2>/dev/null; then
+  # A session stamped with another install's root (@pgai_kanban_root, set
+  # right after new-session below) is that install's dashboard: attaching
+  # would hand this install's operator the other install's panes. An
+  # unstamped session, built by an earlier version, is read as this
+  # install's (lib/session_name.sh, dashboard_session_foreign_root).
+  if _foreign_root="$(dashboard_session_foreign_root "$SESSION_NAME" "$KANBAN_ROOT")"; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): attaching acts on another
+    # install's dashboard under this install's name. The remedy gives this
+    # install a session of its own, runnable as printed.
+    pgai_emit_error_contract \
+      "dashboard_create.session_of_another_install" \
+      "$(dashboard_foreign_session_message "$SESSION_NAME" "$_foreign_root" "$KANBAN_ROOT" "attaching to it")" \
+      "$(dashboard_foreign_session_remedy create.sh "$KANBAN_ROOT" "$SESSION_NAME")"
+    # CENSUS-ANCHOR: dashboard-create-session-of-another-install-01
+    exit 1
+  fi
+  if [[ "$(tmux show-options -qv -t "=${SESSION_NAME}:" @pgai_build_complete 2>/dev/null)" == "1" ]]; then
+    echo "Session '$SESSION_NAME' already exists — attaching."
+    dashboard_attach_session "$SESSION_NAME"
+    exit
+  fi
+  # BLOCK-WORTHY (docs/blocking-site-census.md): attaching would hand the
+  # operator a session that does not satisfy the dashboard's invariants
+  # (every pane built and armed, the activation hook installed), and tearing
+  # it down unasked could kill a build still running elsewhere or the state
+  # an operator is inspecting. The remedy is the rebuild, runnable as printed.
+  _incomplete_create_cmd="$(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/create.sh") --session $(printf '%q' "${SESSION_NAME}")"
+  pgai_emit_error_contract \
+    "dashboard_create.session_incomplete" \
+    "tmux session '${SESSION_NAME}' exists but its dashboard build never finished (no @pgai_build_complete marker): an earlier create.sh stopped after creating it, or one is still building it, so it may be missing panes and the activation hook. Not attaching." \
+    "If no other create.sh is still building it, rebuild it: $(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/kill.sh") --session $(printf '%q' "${SESSION_NAME}") && ${_incomplete_create_cmd}"
+  # CENSUS-ANCHOR: dashboard-create-session-incomplete-01
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
 # Build per-pane shell commands
 # ---------------------------------------------------------------------------
-HEADER_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-multi.sh --mode header ${RENDERER_ARGS[*]}"
-QUEUES_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-multi.sh --mode queues ${RENDERER_ARGS[*]}"
-PROGRESS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-multi.sh --mode progress ${RENDERER_ARGS[*]}"
-ATTENTION_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/attention.sh --kanban-root ${KANBAN_ROOT}"
+# Every path a pane command, hook or key binding carries is written
+# shell-quoted (printf %q): the commands are typed into a pane's shell, or run
+# by tmux through one, so an unquoted path holding a space would split into
+# two words. A path with no such character reads the same either way.
+Q_SCRIPT_DIR="$(printf '%q' "$SCRIPT_DIR")"
+Q_KANBAN_ROOT="$(printf '%q' "$KANBAN_ROOT")"
+Q_RENDERER_ARGS="$(printf '%q ' "${RENDERER_ARGS[@]}")"
+Q_RENDERER_ARGS="${Q_RENDERER_ARGS% }"
+HEADER_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-multi.sh --mode header ${Q_RENDERER_ARGS}"
+QUEUES_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-multi.sh --mode queues ${Q_RENDERER_ARGS}"
+PROGRESS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-multi.sh --mode progress ${Q_RENDERER_ARGS}"
+ATTENTION_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/attention.sh --kanban-root ${Q_KANBAN_ROOT}"
 # The log panes stream forever (logs.sh follows its logs with tail -F), so
 # they run under cadence-loop.sh --stream: the stream is stopped while its
 # pane is hidden and continued when it is visible again (lib/cadence.sh).
-LOGS_PANE_CMD="${SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/logs.sh --kanban-root ${KANBAN_ROOT}"
-LOGS_WIN_CMD="${SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/logs.sh --kanban-root ${KANBAN_ROOT}"
+LOGS_PANE_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${Q_SCRIPT_DIR}/logs.sh --kanban-root ${Q_KANBAN_ROOT}"
+LOGS_WIN_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${Q_SCRIPT_DIR}/logs.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Visibility window — unified 8-column mixed-project layout (Dashboard 2.1)
 #
@@ -707,7 +819,7 @@ LOGS_WIN_CMD="${SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERV
 #   them immediately) and staggers their first render with a bounded per-pane
 #   jitter. Cleanup: tmux pane exit kills the shell running the loop; no
 #   orphaned processes.
-_vis_render_script="${SCRIPT_DIR}/column-render.sh"
+_vis_render_script="${Q_SCRIPT_DIR}/column-render.sh"
 # Render widths of the board's input and queue columns, and the same widths
 # declared to every board column with --board-widths: whichever column builds
 # a tick pre-renders all eight at these widths, so the other seven print
@@ -716,7 +828,7 @@ _vis_render_script="${SCRIPT_DIR}/column-render.sh"
 # follow.
 _vis_input_width=29
 _vis_queue_width=26
-_all_proj_flags="--all-projects --kanban-root ${KANBAN_ROOT} --board-widths input=${_vis_input_width},queue=${_vis_queue_width}"
+_all_proj_flags="--all-projects --kanban-root ${Q_KANBAN_ROOT} --board-widths input=${_vis_input_width},queue=${_vis_queue_width}"
 
 # Top row: discovery pipeline columns — input subcommand with placeholder paths.
 # "none" placeholders satisfy positional arg requirements; --all-projects overrides.
@@ -726,17 +838,19 @@ _all_proj_flags="--all-projects --kanban-root ${KANBAN_ROOT} --board-widths inpu
 # lib/cadence.sh) instead of a hand-rolled "clear; while true; do ...;
 # sleep; done" loop with a flat interval. The renderer invocation after
 # `--` is unchanged; cadence-loop.sh's render step reproduces the exact
-# same flicker-free tput redraw the old inline loop body used.
-VIS_BUGS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_all_proj_flags}"
-VIS_PRIORITY_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_all_proj_flags}"
-VIS_REQUIREMENTS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_all_proj_flags}"
+# same flicker-free tput redraw the old inline loop body used. Every board
+# column and the legend redraw only when their inputs change (--redraw
+# change, the class their census C records declare).
+VIS_BUGS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_all_proj_flags}"
+VIS_PRIORITY_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_all_proj_flags}"
+VIS_REQUIREMENTS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_all_proj_flags}"
 
 # Bottom row: agent queue columns — queue subcommand with placeholder path.
-VIS_PM_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label PM ${_all_proj_flags}"
-VIS_CODER_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CODER ${_all_proj_flags}"
-VIS_WRITER_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label WRITER ${_all_proj_flags}"
-VIS_TESTER_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label TESTER ${_all_proj_flags}"
-VIS_CM_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CM ${_all_proj_flags}"
+VIS_PM_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label PM ${_all_proj_flags}"
+VIS_CODER_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CODER ${_all_proj_flags}"
+VIS_WRITER_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label WRITER ${_all_proj_flags}"
+VIS_TESTER_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label TESTER ${_all_proj_flags}"
+VIS_CM_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CM ${_all_proj_flags}"
 
 # Merged operator board (operator_board_agents = merged): the three input
 # columns, then one AGENTS column listing every task of the five role
@@ -749,16 +863,16 @@ VIS_CM_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_v
 # other three print their slice without starting Python. The input commands
 # are the VIS_* ones above with only that --board-widths value changed.
 _op_agents_width=30
-_op_merged_proj_flags="--all-projects --kanban-root ${KANBAN_ROOT} --board-widths input=${_vis_input_width},queue=${_vis_queue_width},agents=${_op_agents_width}"
-OP_BUGS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_op_merged_proj_flags}"
-OP_PRIORITY_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_op_merged_proj_flags}"
-OP_REQUIREMENTS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_op_merged_proj_flags}"
-OP_AGENTS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_op_agents_width} --label AGENTS --column-type agents ${_op_merged_proj_flags}"
+_op_merged_proj_flags="--all-projects --kanban-root ${Q_KANBAN_ROOT} --board-widths input=${_vis_input_width},queue=${_vis_queue_width},agents=${_op_agents_width}"
+OP_BUGS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_op_merged_proj_flags}"
+OP_PRIORITY_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_op_merged_proj_flags}"
+OP_REQUIREMENTS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_op_merged_proj_flags}"
+OP_AGENTS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_op_agents_width} --label AGENTS --column-type agents ${_op_merged_proj_flags}"
 
 # Legend bar: persistent color legend beneath the board columns.
 # Runs under cadence-loop.sh (not watch) to preserve the 24-bit truecolor
 # sequences legend-render.sh emits for per-project color swatches.
-VIS_LEGEND_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/legend-render.sh --kanban-root ${KANBAN_ROOT}"
+VIS_LEGEND_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change -- ${Q_SCRIPT_DIR}/legend-render.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Operator window aggregated commands:
 # Each command combines all columns for its region into a single pane — stacked vertically
@@ -768,50 +882,57 @@ VIS_LEGEND_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- 
 # passed to cadence-loop.sh as a single argv element cadence-loop.sh's
 # render step can execute directly (see lib/cadence.sh
 # dashboard_cadence_render_once), exactly reproducing the old inline
-# compound-group body.
+# compound-group body. No current layout sends either aggregate to a pane,
+# so neither maps to a census pane: both redraw every tick (--redraw periodic).
 #
 # Left aggregate: bugs + priority + requirements (mirrors Visibility window left region).
-OP_VIS_LEFT_AGG_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- bash -c '{ ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_all_proj_flags}; echo; ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_all_proj_flags}; echo; ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_all_proj_flags}; }'"
+OP_VIS_LEFT_AGG_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw periodic -- bash -c '{ ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label BUGS ${_all_proj_flags}; echo; ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label PRIORITIES ${_all_proj_flags}; echo; ${_vis_render_script} input none none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_input_width} --label REQUIREMENTS ${_all_proj_flags}; }'"
 # Right aggregate: pm + coder + writer + tester + cm (mirrors Visibility window right region).
-OP_VIS_RIGHT_AGG_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- bash -c '{ ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label PM ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CODER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label WRITER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label TESTER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CM ${_all_proj_flags}; }'"
+OP_VIS_RIGHT_AGG_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw periodic -- bash -c '{ ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label PM ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CODER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label WRITER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label TESTER ${_all_proj_flags}; echo; ${_vis_render_script} queue none ${DASHBOARD_ROWS_PER_COLUMN} ${_vis_queue_width} --label CM ${_all_proj_flags}; }'"
 
 # Git window — two vertical panes, each under cadence-loop.sh at a 10s
 # active-window interval (visibility-aware — see lib/cadence.sh).
-# Left pane: git-status.sh (branch/working-tree/remotes).
-# Right pane: git-recent-tags.sh (recent tags >=10, newest first).
+# Left pane: git-status.sh (branch/working-tree/remotes), redrawn every tick
+# (--redraw periodic).
+# Right pane: git-recent-tags.sh (recent tags >=10, newest first), redrawn on
+# a change (--redraw change).
 # Both scripts are multi-project-aware and resolve each project's dev_tree_path from
 # per-project config (project.cfg); neither depends on the global PGAI_DEV_TREE_PATH.
-GIT_STATUS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval 10 -- ${SCRIPT_DIR}/git-status.sh --kanban-root ${KANBAN_ROOT}"
-GIT_RECENT_TAGS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval 10 -- ${SCRIPT_DIR}/git-recent-tags.sh --kanban-root ${KANBAN_ROOT}"
+GIT_STATUS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval 10 --redraw periodic -- ${Q_SCRIPT_DIR}/git-status.sh --kanban-root ${Q_KANBAN_ROOT}"
+GIT_RECENT_TAGS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval 10 --redraw change -- ${Q_SCRIPT_DIR}/git-recent-tags.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Metadata window — single pane running metadata.sh under
-# cadence-loop.sh at a 10s active-window interval (visibility-aware —
-# see lib/cadence.sh). Shows kanban-wide state (version, PM mode, HALT)
+# cadence-loop.sh at a 10s active-window interval, redrawn on a change and
+# on the slow tick (--redraw change+slow; visibility-aware — see
+# lib/cadence.sh). Shows kanban-wide state (version, PM mode, HALT)
 # and per-project rows (workflow type, active RC, last released, max_minor,
 # max_major).
-METADATA_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval 10 -- ${SCRIPT_DIR}/metadata.sh --kanban-root ${KANBAN_ROOT}"
+METADATA_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval 10 --redraw change+slow -- ${Q_SCRIPT_DIR}/metadata.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Metrics window — left pane running metrics.sh under
 # cadence-loop.sh (visibility-aware — see lib/cadence.sh).
-# Shows today's per-project metrics (RCs shipped, wall time, tokens with cache
+# Shows today's per-project metrics (RCs shipped and touched, wall time, tokens with cache
 # hit %, task count) and current-RC progress (tasks done, elapsed, tokens so
-# far).  Reads from metrics/day/<date>.json and metrics/rc/<v>.json.
-# Uses the same refresh interval as other dashboard panes.
-METRICS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/metrics.sh --kanban-root ${KANBAN_ROOT}"
+# far).  Computes today (the UTC day) from the tasks' tokens.json and reads
+# metrics/rc/<v>.json.
+# Uses the same refresh interval as other dashboard panes, redrawn on a
+# change and on the slow tick (--redraw change+slow).
+METRICS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/metrics.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Human-review window — left pane listing pending HUMAN-APPROVE gate tasks.
-HUMAN_REVIEW_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/human-review.sh --kanban-root ${KANBAN_ROOT}"
+HUMAN_REVIEW_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/human-review.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Human-review window — right pane: read-only OVERWATCH auto-resolutions
 # ledger listing (RC, attempt N/M, decision, outcome, evidence links).
 # Beside Approvals; informs only, never approves or mutates state.
-AUTO_RESOLUTIONS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/auto-resolutions.sh --kanban-root ${KANBAN_ROOT}"
+AUTO_RESOLUTIONS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/auto-resolutions.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Metrics window — right pane running show-metrics.sh under cadence-loop.sh.
 # Shows historical RC metrics from history.csv (last 10 RCs): rc, wall time,
 # input/output/cache tokens, cache hit rate, task count.
-# Uses the same refresh interval as other dashboard panes.
-SHOW_METRICS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-metrics.sh --kanban-root ${KANBAN_ROOT}"
+# Uses the same refresh interval as other dashboard panes, redrawn on a
+# change and on the slow tick (--redraw change+slow).
+SHOW_METRICS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-metrics.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # Debug-logs and training-logs windows — the helper scripts resolve log paths
 # internally via pp_project_root.  We only need to pass
@@ -819,7 +940,8 @@ SHOW_METRICS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -
 #
 # PGAI_VERBOSE_MODE and PGAI_REASONING_TRACE are passed through the environment
 # at session-creation time so pane commands respect the operator's current
-# settings. The helper scripts gate on these vars at startup.
+# settings. training-logs.sh reads PGAI_REASONING_TRACE as a global override;
+# debug-logs.sh gates on each project's project.cfg [debug] verbose_mode.
 _VERBOSE_MODE="${PGAI_VERBOSE_MODE:-}"
 _REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
 
@@ -827,35 +949,48 @@ _REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
 # Create the session (detached) with Window 0 — dashboard
 # Split sequence (full-height right pane for per-project status):
 #   Step 1: session created  — pane 0 fills full window
-#   Step 2: split pane 0 -h -l $QUEUES_PCT% — pane 0=left ~65%, pane 1=right ~35% (QUEUES, full height)
-#   Step 3: split pane 0 -v -l 40%  — pane 0=left-top ~60%, pane 2=left-bottom 40% (LOGS)
-#   Step 4: split pane 0 -v -l 82%  — pane 0=HEADER (~11% of left), pane 3=middle left (~49%, PROGRESS)
-#   Step 5: send commands to all panes
+#   Step 2: split pane 0 -h -l $QUEUES_PCT% — pane 0=left ~75%, right ~25% (QUEUES, full height)
+#   Step 3: split pane 0 -v -l 40%  — left-top ~60%, left-bottom 40% (becomes PROGRESS)
+#   Step 4: split pane 0 -v -l 82%  — pane 0=HEADER (~11% of left), middle-left below it (becomes LOGS)
+#   Step 5: resize every pane to absolute sizes, then send commands to all panes
 #
 # Cron/schedule content (the former CRON FIRINGS pane) now lives in its own
 # "schedule" window instead of a pane here — the PROGRESS pane takes the
-# full width of the middle-left row that CRON used to share with it.
+# full width of the bottom-left row.
 #
 # Target proportions at 120-char terminal:
-#   pane 1 (QUEUES/per-project): ~48 chars wide, full height
-#   Left column (~72 chars):
-#     pane 0 (HEADER):    ~72 chars wide, ~5-6 rows tall
-#     pane 3 (PROGRESS):  ~72 chars wide, middle height (full left-column width)
-#     pane 2 (LOGS):      ~72 chars wide, bottom 40% height
+#   pane 3 (QUEUES/per-project): ~30 chars wide, full height
+#   Left column (~89 chars):
+#     pane 0 (HEADER):    full left-column width, ~11% height (roster-floored)
+#     pane 1 (LOGS):      full left-column width, middle row, ~40% height
+#     pane 2 (PROGRESS):  full left-column width, bottom row, remaining height
 #
-# Final pane indices after all splits:
+# Final pane indices after all splits (tmux numbers them top-to-bottom,
+# left-to-right):
 #   0 = HEADER (top-left, ~11% height)
-#   1 = QUEUES / per-project status (right column, ~35% width, full height)
-#   2 = LOGS (bottom-left, ~40% height)
-#   3 = PROGRESS (middle-left, full width of left column)
+#   1 = LOGS (middle-left, ~40% height)
+#   2 = PROGRESS (bottom-left, full width of left column)
+#   3 = QUEUES / per-project status (right column, ~25% width, full height)
 #
-# Drill-N windows: left as-is with the original 5-pane layout (HEADER /
-# QUEUES-middle-left / PROGRESS-middle-center / CRON-middle-right / LOGS-bottom).
+# Drill-N windows: left as-is with the original 5-pane layout (HEADER-top /
+# LOGS-middle / QUEUES, PROGRESS and CRON side by side along the bottom).
 # Drill windows scope to ONE project, so the multi-project overflow problem that
 # motivated this change does not apply there. Drill-N geometry consistency with
 # window 0 is nice-to-have and deferred to a future ticket if desired.
 # ---------------------------------------------------------------------------
 tmux new-session -d -s "$SESSION_NAME" -n "main" -x "220" -y "50"
+
+# The session belongs to this install: stamp it with this install's root
+# (the option create, attach, detach and kill compare against, see
+# lib/session_name.sh), and set the install values in its environment, so
+# every pane, hook and run-shell the session starts from here on carries
+# them. The session's first pane was started by new-session with the
+# server's environment; respawning it, before anything is typed into it,
+# restarts its shell with the session's.
+tmux set-option -t "$SESSION_NAME" "$DASHBOARD_ROOT_STAMP_OPTION" "$(dashboard_root_stamp_value "$KANBAN_ROOT")"
+tmux set-option -t "$SESSION_NAME" @pgai_dashboard_scripts "$SCRIPT_DIR"
+dashboard_set_session_install_env "$SESSION_NAME" "$KANBAN_ROOT" "$PGAI_AGENT_KANBAN_TEMP_DIR"
+tmux respawn-pane -k -t "${SESSION_NAME}:main.0"
 
 # ---------------------------------------------------------------------------
 # Pane signal-safety: readiness directory + armed-pane tracking
@@ -1018,10 +1153,10 @@ dashboard_dispatch_board_panes() {
 # 8-color ANSI (status colors: green/amber/red) is unaffected.
 #
 # Status bar — three-line layout:
-# Line 0 (top):    session name on left + FRAMEWORK windows only (index 0-9,
-#                  names NOT starting with drill-).  Drills excluded so the
-#                  framework window list never truncates.
-# Line 1 (middle): DRILL windows only (index 10+, names starting with drill-).
+# Line 0 (top):    session name on left + FRAMEWORK windows only (main through
+#                  human-review, index 0-13: names NOT starting with drill-).
+#                  Drills excluded so the framework window list never truncates.
+# Line 1 (middle): DRILL windows only (index 14+, names starting with drill-).
 #                  Each drill tab uses its project's dashboard_color via the
 #                  per-window tab-color option set at creation time (see below).
 #                  Renders blank (no error) when no drill windows exist.
@@ -1042,12 +1177,47 @@ dashboard_dispatch_board_panes() {
 # Line 2 is the session's @pgai_status_bottom option, which tmux expands
 # with no fork. One background loop (status-bottom-loop.sh), started below
 # with the session and exiting when the session ends, renders
-# status-bottom.sh into that option every REFRESH_INTERVAL seconds while a
-# client is attached. A #() job here would be re-run by tmux on almost
-# every status redraw, once per attached client.
+# status-bottom.sh into that option. A #() job here would be re-run by tmux
+# on almost every status redraw, once per attached client. The bar has two
+# forms, chosen once per session by dashboard_status_bar_clock_by_tmux:
+#   - tmux draws the clock: status-format[2] reads
+#     #{T:@pgai_status_bottom}, the loop runs status-bottom.sh
+#     --tmux-format (the clock as its strftime form, every other % and #
+#     escaped) under --redraw change+slow, and tmux fills in the date and
+#     time -- the tmux server's local time -- on every status redraw. The
+#     loop renders only when the bar's inputs change, a slow tick or full
+#     repaint is due, or the activation signal arrives.
+#   - otherwise (a tmux without the T: format modifier, or
+#     [dashboard] redraw_on_change = false): status-format[2] reads
+#     #{@pgai_status_bottom} and the loop renders status-bottom.sh every
+#     REFRESH_INTERVAL seconds while a client is attached.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# dashboard_status_bar_clock_by_tmux <session>
+#
+# True when tmux draws the status bar's clock for <session>: the
+# redraw_on_change off-switch is not set (dashboard_cadence_redraw_on_change,
+# lib/cadence_redraw.sh) and the session's tmux expands the T: format
+# modifier. T: support is probed, not read from the version: #{T:@pgai_dashboard}
+# reads back the marker dashboard_apply_session_options sets ("1"), while a
+# tmux without the modifier expands it to nothing. Call it after
+# @pgai_dashboard is set.
+# ---------------------------------------------------------------------------
+dashboard_status_bar_clock_by_tmux() {
+  local session="$1" probe
+  dashboard_cadence_redraw_on_change || return 1
+  probe="$(tmux display-message -p -t "$session" '#{T:@pgai_dashboard}' 2>/dev/null)" || return 1
+  [[ "$probe" == "1" ]]
+}
+
+# DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX: 1 when dashboard_apply_session_options
+# chose the tmux-drawn clock for status-format[2], else 0. The status loop
+# below starts in the matching mode.
+DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX=0
+
 dashboard_apply_session_options() {
-  local session="$1" interval="$2" override existing
+  local session="$1" interval="$2" override existing bottom='#{@pgai_status_bottom}'
   tmux set-option -t "$session" @pgai_dashboard 1
   tmux set-option -t "$session" default-terminal "tmux-256color"
   existing="$(tmux show-options -sv terminal-overrides 2>/dev/null || true)"
@@ -1062,8 +1232,13 @@ dashboard_apply_session_options() {
     "#[bg=#2a2a2a,fg=cyan,bold][#S]#[default,bg=#2a2a2a] #{W:#{?#{m:drill-*,#{window_name}},,#{?window_active,${DASHBOARD_TMUX_ACTIVE_WINDOW_STYLE},#[window-status-style]}#{window_index}:#{window_name}#{?window_active,*,} }}"
   tmux set-option -t "$session" "status-format[1]" \
     "#[bg=#2a2a2a,fg=colour250]#{W:#{?#{m:drill-*,#{window_name}},#{?window_active,${DASHBOARD_TMUX_ACTIVE_WINDOW_STYLE},#[window-status-style]}#{window_index}:#{window_name}#{?window_active,*,} ,}}"
+  DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX=0
+  if dashboard_status_bar_clock_by_tmux "$session"; then
+    DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX=1
+    bottom='#{T:@pgai_status_bottom}'
+  fi
   tmux set-option -t "$session" "status-format[2]" \
-    "#[bg=#1a1a1a,fg=colour250]#{@pgai_status_bottom}#[default]"
+    "#[bg=#1a1a1a,fg=colour250]${bottom}#[default]"
 }
 
 # ---------------------------------------------------------------------------
@@ -1083,11 +1258,31 @@ dashboard_apply_window_status_style() {
   done < <(tmux list-windows -t "$session" -F '#{window_id}' 2>/dev/null || true)
 }
 
+# ---------------------------------------------------------------------------
+# dashboard_start_status_loop <session> <refresh_interval> <kanban_root>
+#
+# Start <session>'s status-bottom-loop.sh in the background, in the mode
+# dashboard_apply_session_options chose for status-format[2]
+# (DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX): change+slow over
+# status-bottom.sh --tmux-format for the tmux-drawn clock, else the
+# periodic loop over the plain renderer.
+# ---------------------------------------------------------------------------
+dashboard_start_status_loop() {
+  local session="$1" interval="$2" root="$3"
+  if [[ "$DASHBOARD_STATUS_BAR_CLOCK_BY_TMUX" == "1" ]]; then
+    nohup "${SCRIPT_DIR}/status-bottom-loop.sh" --session "$session" \
+      --interval "$interval" --option "@pgai_status_bottom" --redraw change+slow \
+      -- "${SCRIPT_DIR}/status-bottom.sh" --tmux-format "$root" </dev/null >/dev/null 2>&1 &
+  else
+    nohup "${SCRIPT_DIR}/status-bottom-loop.sh" --session "$session" \
+      --interval "$interval" --option "@pgai_status_bottom" \
+      -- "${SCRIPT_DIR}/status-bottom.sh" "$root" </dev/null >/dev/null 2>&1 &
+  fi
+  disown
+}
+
 dashboard_apply_session_options "$SESSION_NAME" "$REFRESH_INTERVAL"
-nohup "${SCRIPT_DIR}/status-bottom-loop.sh" --session "$SESSION_NAME" \
-  --interval "$REFRESH_INTERVAL" --option "@pgai_status_bottom" \
-  -- "${SCRIPT_DIR}/status-bottom.sh" "$KANBAN_ROOT" </dev/null >/dev/null 2>&1 &
-disown
+dashboard_start_status_loop "$SESSION_NAME" "$REFRESH_INTERVAL" "$KANBAN_ROOT"
 
 # Step 2: split full window horizontally — right ~25% (full height, eventually QUEUES).
 # This creates the full-height right-column pane.
@@ -1097,12 +1292,13 @@ disown
 # QUEUES_PCT is sourced from lib/dashboard_constants.sh (value 25).
 tmux split-window -t "${SESSION_NAME}:main.0" -h -l "${QUEUES_PCT}%"
 
-# Step 3: split the left area (pane 0) vertically — left-bottom 40% = LOGS.
+# Step 3: split the left area (pane 0) vertically — left-bottom 40% (becomes PROGRESS).
 # After split: left-top (pane 0), left-bottom (pane 1), right (pane 2 after renumber).
 tmux split-window -t "${SESSION_NAME}:main.0" -v -l 40%
 
 # Step 4: split the top-left area (pane 0) vertically — HEADER at top (~11%), middle below.
-# After split: pane 0=HEADER(top-left), pane 1=middle-left, pane 2=LOGS(bottom-left), pane 3=RIGHT.
+# After split: pane 0=HEADER(top-left), pane 1=middle-left (LOGS), pane 2=bottom-left
+# (PROGRESS), pane 3=RIGHT.
 tmux split-window -t "${SESSION_NAME}:main.0" -v -l 82%
 
 # After steps 2-4, tmux renumbers panes in top-to-bottom, left-to-right order,
@@ -1398,7 +1594,8 @@ dashboard_send_armed_keys "attention" "${ATTENTION_CMD}"
 # (ahead of this command, in the wrap), and cadence-loop.sh's one-time
 # per-pane jitter plus its `clear` before the first render are what a bare
 # renderer invocation would otherwise be missing (see
-# lint_pane_refresh_cadence.py).
+# lint_pane_refresh_cadence.py). Both bands redraw on a change and on the
+# slow tick (--redraw change+slow).
 #
 # Split sequence:
 #   Step 1: window created → pane 0 (full)
@@ -1406,8 +1603,8 @@ dashboard_send_armed_keys "attention" "${ATTENTION_CMD}"
 #           resize below sets the list to SCHED_LIST_H and the event band
 #           takes the rest.
 # ---------------------------------------------------------------------------
-SCHED_STATUS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/status-band.sh --kanban-root ${KANBAN_ROOT}"
-SCHED_EVENT_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/event-band.sh --kanban-root ${KANBAN_ROOT}"
+SCHED_STATUS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/status-band.sh --kanban-root ${Q_KANBAN_ROOT}"
+SCHED_EVENT_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/event-band.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 tmux new-window -t "${SESSION_NAME}" -n "schedule"
 
@@ -1427,15 +1624,18 @@ dashboard_send_armed_keys "schedule.1" "${SCHED_EVENT_CMD}"
 # Window: Git — two vertical panes
 #
 # Left pane:  git-status.sh, under cadence-loop.sh at a 10s
-#   active-window interval (visibility-aware: 10x slower while hidden,
-#   immediate refresh on activation — see lib/cadence.sh)
+#   active-window interval, redrawn every tick (--redraw periodic;
+#   visibility-aware: no render while hidden,
+#   visibility re-checked every interval x PGAI_DASHBOARD_HIDDEN_MULTIPLIER,
+#   immediate render on activation — see lib/cadence.sh)
 #   Shows live git state of the dev tree:
 #     - Current branch + sync-with-origin status
 #     - Uncommitted changes summary
 #     - In-flight rc/* branches
 #     - Recent commits on <branch_prefix>main (top 5)
 #
-# Right pane: git-recent-tags.sh, same cadence-loop.sh 10s cadence
+# Right pane: git-recent-tags.sh, same cadence-loop.sh 10s cadence,
+#   redrawn on a change (--redraw change)
 #   Shows Recent Tags listing (>=10 newest tags, newest first).
 #
 # Both panes are multi-project-aware and resolve each project's dev_tree_path
@@ -1457,8 +1657,9 @@ dashboard_send_armed_keys "git.1" "${GIT_RECENT_TAGS_CMD}"
 #
 # Shows kanban version, PM_MODE, HALT, and per-project rows including
 # workflow type, active RC, last released, max_minor, max_major.
-# Runs under cadence-loop.sh at a 10s active-window interval
-# (visibility-aware — see lib/cadence.sh).
+# Runs under cadence-loop.sh at a 10s active-window interval, redrawn on a
+# change and on the slow tick (--redraw change+slow; visibility-aware — see
+# lib/cadence.sh).
 # ---------------------------------------------------------------------------
 tmux new-window -t "${SESSION_NAME}" -n "metadata"
 dashboard_send_armed_keys "metadata" "${METADATA_CMD}"
@@ -1467,13 +1668,14 @@ dashboard_send_armed_keys "metadata" "${METADATA_CMD}"
 # Window: rc-metrics — two vertical panes (history and current-RC economics)
 #
 # Left pane:  metrics.sh, under cadence-loop.sh at the standard
-#   $REFRESH_INTERVAL active-window interval (visibility-aware — see lib/cadence.sh)
-#   Shows today's per-project metrics (RCs shipped, wall time, tokens with
+#   $REFRESH_INTERVAL active-window interval, redrawn on a change and on the
+#   slow tick (--redraw change+slow; visibility-aware — see lib/cadence.sh)
+#   Shows today's per-project metrics (RCs shipped and touched, wall time, tokens with
 #   cache hit %, task count) and current-RC block (tasks done, elapsed wall
-#   time, tokens so far).  Reads from metrics/day/<date>.json and
-#   metrics/rc/<v>.json.
+#   time, tokens so far).  Computes today (the UTC day) from the tasks'
+#   tokens.json and reads metrics/rc/<v>.json.
 #
-# Right pane: show-metrics.sh, same cadence-loop.sh interval
+# Right pane: show-metrics.sh, same cadence-loop.sh interval and redraw class
 #   Shows historical RC metrics from history.csv (last 10 RCs):
 #   rc, wall time, input/output/cache tokens, cache hit rate, task count.
 #
@@ -1498,7 +1700,8 @@ dashboard_send_armed_keys "rc-metrics.1" "${SHOW_METRICS_CMD}"
 #   (agent-metrics.sh --all).
 #
 # Both panes run under cadence-loop.sh at the standard $REFRESH_INTERVAL
-# active-window interval (visibility-aware — see lib/cadence.sh), so a
+# active-window interval, redrawn on a change and on the slow tick
+# (--redraw change+slow; visibility-aware — see lib/cadence.sh), so a
 # hidden window slows down like every other interval pane.
 #
 # Split sequence (same shape as the rc-metrics window above):
@@ -1506,8 +1709,8 @@ dashboard_send_armed_keys "rc-metrics.1" "${SHOW_METRICS_CMD}"
 #   Step 2: split pane 0 -h -l 50% → pane 0=left ~50% (live table),
 #           pane 1=right ~50% (full-history report)
 # ---------------------------------------------------------------------------
-AGENT_METRICS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/agent-metrics.sh --kanban-root ${KANBAN_ROOT}"
-AGENT_METRICS_ALL_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/agent-metrics.sh --all --kanban-root ${KANBAN_ROOT}"
+AGENT_METRICS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/agent-metrics.sh --kanban-root ${Q_KANBAN_ROOT}"
+AGENT_METRICS_ALL_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/agent-metrics.sh --all --kanban-root ${Q_KANBAN_ROOT}"
 tmux new-window -t "${SESSION_NAME}" -n "agent-metrics"
 tmux split-window -t "${SESSION_NAME}:agent-metrics.0" -h -l 50%
 dashboard_send_armed_keys "agent-metrics.0" "${AGENT_METRICS_CMD}"
@@ -1524,10 +1727,11 @@ dashboard_send_armed_keys "logs" "${LOGS_WIN_CMD}"
 #
 # Single pane showing all agents' central debug logs in one interleaved,
 # color-coded stream (same color scheme as logs.sh).
-# When PGAI_VERBOSE_MODE=1: tails all agents' debug logs merged via tail -F.
-# When PGAI_VERBOSE_MODE=0 or unset: shows a placeholder and waits.
+# When at least one project has project.cfg [debug] verbose_mode = true: tails
+# those projects' agents' debug logs merged via tail -F.
+# When none has: shows a placeholder and re-checks every 30 seconds.
 #
-# Debug log files: $KANBAN_ROOT/logs/debug/<agent>.log
+# Debug log files: $KANBAN_ROOT/projects/<project>/logs/debug/<agent>.log
 # Missing log files are tolerated (tail -F waits for them to appear).
 #
 # Layout: single pane (full window).
@@ -1535,20 +1739,22 @@ dashboard_send_armed_keys "logs" "${LOGS_WIN_CMD}"
 tmux new-window -t "${SESSION_NAME}" -n "debug-logs"
 
 # Single pane: send the unified merged stream command.
-# env passes PGAI_VERBOSE_MODE so the helper script sees it at startup.
+# env passes PGAI_VERBOSE_MODE through; debug-logs.sh's own gate is project.cfg.
 dashboard_send_armed_keys "debug-logs.0" \
-  "${SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- env PGAI_VERBOSE_MODE=${_VERBOSE_MODE} ${SCRIPT_DIR}/debug-logs.sh --kanban-root ${KANBAN_ROOT}"
+  "${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- env PGAI_VERBOSE_MODE=${_VERBOSE_MODE} ${Q_SCRIPT_DIR}/debug-logs.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # ---------------------------------------------------------------------------
 # Window: training-logs — unified, merged, color-coded training trace viewer
 #
 # Single pane showing all agents' newest training traces in one color-coded
-# view (same color scheme as logs.sh), refreshed every 30 seconds.
-# When PGAI_REASONING_TRACE=1: shows each agent's newest trace sorted by
-#   modification time (oldest first, most recent at bottom).
-# When PGAI_REASONING_TRACE=0 or unset: shows a placeholder message.
+# view (same color scheme as logs.sh), checked every 30 seconds and redrawn
+# when a trace changed.
+# When PGAI_REASONING_TRACE=1, or a project has [training] reasoning_trace =
+#   true or an existing training folder: shows each agent's newest trace per
+#   project, sorted by modification time (newest first, at the top).
+# When none of those holds: shows a placeholder message.
 #
-# Trace file location: $KANBAN_ROOT/logs/training/<agent>/<ts>-<task-id>.md
+# Trace file location: $KANBAN_ROOT/projects/<project>/logs/training/<agent>/<ts>-<task-id>.md
 # Missing training directories are tolerated gracefully.
 #
 # Layout: single pane (full window).
@@ -1556,10 +1762,11 @@ dashboard_send_armed_keys "debug-logs.0" \
 tmux new-window -t "${SESSION_NAME}" -n "training-logs"
 
 # Single pane: send the unified merged trace command under cadence-loop.sh
-# (30s active-window interval, visibility-aware — see lib/cadence.sh).
+# (30s active-window interval, redrawn on a change with --redraw change;
+# visibility-aware — see lib/cadence.sh).
 # env passes PGAI_REASONING_TRACE so the helper script sees it at startup.
 dashboard_send_armed_keys "training-logs.0" \
-  "${SCRIPT_DIR}/cadence-loop.sh --interval 30 -- env PGAI_REASONING_TRACE=${_REASONING_TRACE} ${SCRIPT_DIR}/training-logs.sh --kanban-root ${KANBAN_ROOT}"
+  "${Q_SCRIPT_DIR}/cadence-loop.sh --interval 30 --redraw change -- env PGAI_REASONING_TRACE=${_REASONING_TRACE} ${Q_SCRIPT_DIR}/training-logs.sh --kanban-root ${Q_KANBAN_ROOT}"
 
 # ---------------------------------------------------------------------------
 # Window: Terminal — two-pane split: live logs (left) + KANBAN_ROOT shell (right)
@@ -1578,7 +1785,7 @@ dashboard_send_armed_keys "terminal.0" "${LOGS_WIN_CMD}"
 # the operator shell's matching first command -- the armed-report touch must
 # wait for the re-arm below, not land here ahead of the `exec bash` that
 # drops the ignore trap this line installs.
-dashboard_send_armed_keys "terminal.1" "cd ${KANBAN_ROOT} && exec bash" --defer-marker
+dashboard_send_armed_keys "terminal.1" "cd ${Q_KANBAN_ROOT} && exec bash" --defer-marker
 # Re-arm after the exec: `exec bash` above starts a brand new bash that
 # does NOT keep the ignore trap the wrapped first command installed (see
 # "WHY THE RE-ARM" in lib/operator_shell.sh's header for the empirical
@@ -1588,7 +1795,7 @@ dashboard_send_armed_keys "terminal.1" "cd ${KANBAN_ROOT} && exec bash" --defer-
 # marker can never exist ahead of this specific, actually-resident
 # process's own trap install -- the same header says why that ordering is
 # load-bearing.
-tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; : > $(printf '%q' "${PANE_ARMED_DIR}/terminal.1")")" Enter
+tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' ${PGAI_DASHBOARD_PANE_SIGNAL}; $(dashboard_pane_arm_report "$PANE_ARMED_DIR" "terminal.1")")" Enter
 
 # ---------------------------------------------------------------------------
 # Window: human-review — Approvals (left) + Auto-Resolutions (right)
@@ -1613,7 +1820,8 @@ tmux send-keys -t "${SESSION_NAME}:terminal.1" "$(dashboard_typed_line "trap '' 
 #   convention (a compact secondary listing beside the primary one).
 #
 # Both panes run under cadence-loop.sh at the standard $REFRESH_INTERVAL
-# active-window interval (visibility-aware — see lib/cadence.sh).
+# active-window interval, redrawn on a change and on the slow tick
+# (--redraw change+slow; visibility-aware — see lib/cadence.sh).
 # ---------------------------------------------------------------------------
 tmux new-window -t "${SESSION_NAME}" -n "human-review"
 tmux split-window -t "${SESSION_NAME}:human-review.0" -h -l 35%
@@ -1624,9 +1832,10 @@ dashboard_send_armed_keys "human-review.1" "${AUTO_RESOLUTIONS_CMD}"
 # Windows drill-N (N=1,2,...): Per-project drill windows (Feature 4 — per-project view selector)
 #
 # One window named "drill-<N>" is created for each project registered in
-# projects.cfg.  Each drill window uses the same 4-pane layout as the
-# main window but filters all pane commands to a single project by
-# passing --project <name> to the show-* scripts.
+# projects.cfg.  A release/feature drill window carries the main window's
+# HEADER / LOGS / QUEUES / PROGRESS panes plus a CRON pane (five panes) and
+# filters its pane commands to a single project by passing --project <name>
+# to the show-* scripts; a document drill window has two panes (below).
 #
 # With a single registered project, drill-1 is effectively identical to the
 # main overview — no error, just one view.
@@ -1638,17 +1847,18 @@ dashboard_send_armed_keys "human-review.1" "${AUTO_RESOLUTIONS_CMD}"
 # drill windows scope to ONE project and do not need the multi-project overflow
 # handling used by window 0):
 #   Step A: window created → pane 0 (full)
-#   Step B: split pane 0 -v -l 40% → pane 0 (top 60%), pane 1 (bottom LOGS 40%)
-#   Step C: split pane 0 -v -l 82% → pane 0 (HEADER ~11%), pane 2 (middle 49%)
-#   Step D: split pane 2 -h -l 70% → pane 2 (QUEUES ~30%), pane 3 (right 70%)
+#   Step B: split pane 0 -v -l 40% → pane 0 (top 60%), pane 1 (bottom row 40%)
+#   Step C: split pane 0 -v -l 82% → pane 0 (HEADER ~11%), pane 1 (middle ~49%,
+#           LOGS); the bottom row renumbers to pane 2
+#   Step D: split pane 2 -h -l 70% → pane 2 (QUEUES ~30% of the bottom row), pane 3 (right 70%)
 #   Step E: split pane 3 -h -l 36% → pane 3 (PROGRESS ~45%), pane 4 (CRON ~25%)
 #
 # Final pane indices:
-#   0 = HEADER (top ~11%)          — scoped to project N
-#   1 = LOGS (bottom 40%)          — shared (log stream not project-gated)
-#   2 = QUEUES (middle left ~30%)  — scoped to project N
-#   3 = PROGRESS (middle center ~45%) — scoped to project N
-#   4 = CRON FIRINGS (middle right ~25%) — shared (cron is a system schedule)
+#   0 = HEADER (top ~11%)                — scoped to project N
+#   1 = LOGS (middle ~49%, full width)   — shared (log stream not project-gated)
+#   2 = QUEUES (bottom left ~30%)        — scoped to project N
+#   3 = PROGRESS (bottom center ~45%)    — scoped to project N
+#   4 = CRON FIRINGS (bottom right ~25%) — shared (cron is a system schedule)
 # ---------------------------------------------------------------------------
 
 # Read registered projects (priority-sorted) from projects.cfg.
@@ -1684,7 +1894,7 @@ for _DRILL_PROJ in "${_DRILL_PROJECTS[@]}"; do
   # ---------------------------------------------------------------------------
   _drill_proj_color="$(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_color "${_DRILL_PROJ}" 2>/dev/null || echo "")"
 
-  _DRILL_LOGS_CMD="${SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/logs.sh --kanban-root ${KANBAN_ROOT}"
+  _DRILL_LOGS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} -- ${Q_SCRIPT_DIR}/logs.sh --kanban-root ${Q_KANBAN_ROOT}"
 
   if [[ "$_drill_wftype" == "document" ]]; then
     # ---------------------------------------------------------------------------
@@ -1695,9 +1905,10 @@ for _DRILL_PROJ in "${_DRILL_PROJECTS[@]}"; do
     # This replaces the release-shaped drill (RC state / agent queues / task
     # progress) which would show empty or misleading data for a document project.
     # show-document-drill.sh renders artifact basenames from
-    # projects/<name>/artifacts/ and WRITER/TESTER/CM task-state summaries.
+    # projects/<name>/artifacts/ and WRITER/TESTER/CM task-state summaries,
+    # redrawn on a change and on the slow tick (--redraw change+slow).
     # ---------------------------------------------------------------------------
-    _DRILL_DOC_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-document-drill.sh --project ${_DRILL_PROJ} ${RENDERER_ARGS[*]}"
+    _DRILL_DOC_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-document-drill.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
 
     tmux new-window -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
 
@@ -1711,24 +1922,25 @@ for _DRILL_PROJ in "${_DRILL_PROJECTS[@]}"; do
     # ---------------------------------------------------------------------------
     # Release/feature-workflow drill: 5-pane layout (original behavior, unchanged)
     #
-    # Per-project cadence-loop.sh pane commands — scoped to project N where applicable.
+    # Per-project cadence-loop.sh pane commands — scoped to project N where applicable,
+    # each redrawn on a change and on the slow tick (--redraw change+slow).
     # CRON FIRINGS is shared: cron entries are registered system-wide against the
     # host crontab and are not per-project; showing the same next-firing countdown
     # in every drill window gives operators consistent orientation regardless of
     # which project drill they are viewing.
     # ---------------------------------------------------------------------------
-    _DRILL_HEADER_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-header.sh --project ${_DRILL_PROJ} ${RENDERER_ARGS[*]}"
-    _DRILL_QUEUES_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-queues.sh --project ${_DRILL_PROJ} ${RENDERER_ARGS[*]}"
-    _DRILL_PROGRESS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/show-progress.sh --project ${_DRILL_PROJ} ${RENDERER_ARGS[*]}"
-    _DRILL_CRON_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/next-cron-firings.sh --kanban-root ${KANBAN_ROOT}"
+    _DRILL_HEADER_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-header.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
+    _DRILL_QUEUES_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-queues.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
+    _DRILL_PROGRESS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-progress.sh --project ${_DRILL_PROJ} ${Q_RENDERER_ARGS}"
+    _DRILL_CRON_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/next-cron-firings.sh --kanban-root ${Q_KANBAN_ROOT}"
 
     tmux new-window -t "${SESSION_NAME}" -n "${_DRILL_WIN}"
 
-    # Step B: bottom 40% = LOGS
+    # Step B: bottom 40% = the QUEUES / PROGRESS / CRON row
     tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 40%
-    # Step C: split top area — HEADER at top (~11%), middle below
+    # Step C: split top area — HEADER at top (~11%), LOGS in the middle below
     tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.0" -v -l 82%
-    # Step D: split middle — QUEUES left (~30%), right 70%
+    # Step D: split the bottom row — QUEUES left (~30%), right 70%
     tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.2" -h -l 70%
     # Step E: split right half — PROGRESS (~45% total), CRON right (~25% total)
     tmux split-window -t "${SESSION_NAME}:${_DRILL_WIN}.3" -h -l 36%
@@ -1779,12 +1991,22 @@ done
 # Key bindings are server-wide, so the binding is conditional: in a session
 # marked @pgai_dashboard (dashboard_apply_session_options) it toggles that
 # session; in every other session it is tmux's own prefix+p,
-# previous-window. kill.sh restores the plain default once no dashboard
+# previous-window. The toggle it runs is the one of the install that built
+# the session (its @pgai_dashboard_scripts option, set after new-session),
+# whichever install bound the key last; a session built before that option
+# existed runs this install's. run-shell takes the session's environment, so
+# the toggle runs with that install's root. kill.sh restores the plain default once no dashboard
 # session remains.
 # ---------------------------------------------------------------------------
 dashboard_apply_window_status_style "$SESSION_NAME"
+# The scripts folder and session name are shell-quoted when the binding runs
+# (tmux's #{q:...}; this install's fallback with printf %q) and the command
+# is tmux-quoted, so a path holding a space reaches the toggle whole.
+# shellcheck disable=SC2016  # '#{...}' is a tmux format, not a shell expansion
+_toggle_cmd="$(printf '#{?@pgai_dashboard_scripts,#{q:@pgai_dashboard_scripts},%s}/project-toggle.sh --session #{q:session_name}' "${Q_SCRIPT_DIR}")"
 tmux bind-key -T prefix p if-shell -F '#{@pgai_dashboard}' \
-  "run-shell \"${SCRIPT_DIR}/project-toggle.sh --session '#{session_name}'\"" previous-window
+  "run-shell $(dashboard_tmux_quote "$_toggle_cmd")" previous-window
+unset _toggle_cmd
 
 # ---------------------------------------------------------------------------
 # All-armed readiness handshake — create.sh's return is gated on this.
@@ -1832,13 +2054,17 @@ if [[ "$_ARM_STATUS" -ne 0 ]]; then
   _arm_pending_oneline="$(printf '%s, ' $_ARM_PENDING)"
   _arm_pending_oneline="${_arm_pending_oneline%, }"
   # The first still-unarmed pane names a real capture-pane target, and a
-  # doubled bound a real retry value, so the remedy runs as printed.
+  # doubled bound a real retry value, so the remedy runs as printed. The
+  # half-built session must go first: create.sh refuses a session whose
+  # build never finished (dashboard_create.session_incomplete), so the
+  # rebuild is kill.sh then create.sh, both naming this session.
   _arm_first_pending="${_arm_pending_oneline%%, *}"
-  _create_cmd="$(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/create.sh")"
+  _session_q="$(printf '%q' "${SESSION_NAME}")"
+  _rebuild_cmd="$(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/kill.sh") --session ${_session_q} && PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS=$(( ARM_TIMEOUT_SECONDS * 2 )) $(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/create.sh") --session ${_session_q}"
   pgai_emit_error_contract \
     "dashboard_create.pane_arm_timeout" \
     "create.sh gave up after ${ARM_TIMEOUT_SECONDS}s with no further pane reporting its signal trap armed; still-unarmed pane(s): ${_arm_pending_oneline}." \
-    "Inspect the stalled pane(s) directly: tmux attach -t $(printf '%q' "${SESSION_NAME}") (or tmux capture-pane -t $(printf '%q' "${SESSION_NAME}:${_arm_first_pending}") -p) to see why that pane's script has not reached its first line yet. Once fixed, tear down with $(printf '%q' "${KANBAN_ROOT}/scripts/dashboard/kill.sh") --session $(printf '%q' "${SESSION_NAME}") and re-run ${_create_cmd}. To raise the bound instead, re-run with it set higher than ${ARM_TIMEOUT_SECONDS}, e.g. PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS=$(( ARM_TIMEOUT_SECONDS * 2 )) ${_create_cmd}."
+    "Inspect the stalled pane first (tmux capture-pane -t $(printf '%q' "${SESSION_NAME}:${_arm_first_pending}") -p shows why its script has not reached its first line), then tear the session down and rebuild it with a doubled bound: ${_rebuild_cmd}"
   # CENSUS-ANCHOR: dashboard-create-pane-arm-timeout-01
   exit 1
 fi
@@ -1879,10 +2105,14 @@ dashboard_install_board_reflow_hook "${SESSION_NAME}:operator" "${SCRIPT_DIR}/bo
 dashboard_install_board_reflow_hook "${SESSION_NAME}:visibility" "${SCRIPT_DIR}/board-reflow.sh"
 
 # ---------------------------------------------------------------------------
-# Return focus to main window and attach
+# Mark the build complete, return focus to main window and attach
 # ---------------------------------------------------------------------------
+# The last build step: a later create.sh attaches to this session only when
+# the marker is set (the existing-session check above).
+tmux set-option -t "$SESSION_NAME" @pgai_build_complete 1
 tmux select-window -t "${SESSION_NAME}:main"
 tmux select-pane -t "${SESSION_NAME}:main.0"
 
-echo "Attaching to session '${SESSION_NAME}'..."
-exec tmux attach-session -t "$SESSION_NAME"
+# Inside another tmux session the client is switched instead of nested
+# (lib/session_name.sh, dashboard_attach_session).
+dashboard_attach_session "$SESSION_NAME"

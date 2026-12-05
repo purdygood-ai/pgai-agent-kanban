@@ -51,7 +51,9 @@ from tests.unit.shell_harness import run_bash
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]  # team/
 _LOCK_PROVENANCE_SH = _TEAM_DIR / "scripts" / "lib" / "lock_provenance.sh"
 
-_COMPLETE_RECORD = re.compile(r"\Aholder=[^\n]*\npid=[^\n]*\nop=[^\n]*\ntask=[^\n]*\nacquired_at=[^\n]*\n\Z")
+_COMPLETE_RECORD = re.compile(
+    r"\Aholder=[^\n]*\npid=[^\n]*\nop=[^\n]*\ntask=[^\n]*\nacquired_at=[^\n]*\n(?:pid_start=[0-9]+\n)?\Z"
+)
 _HARNESS_TIMEOUT_SECONDS = 90
 
 

@@ -14,7 +14,12 @@ hung script without bound.
   (2) Status codes: an unknown project and a missing key are 404 and an
       invalid field 422, on an ops-call action route (POST
       /operations/close) and on the show read (GET /show); a valid request
-      is unchanged.
+      is unchanged. A refusal by design that carries its own key answers
+      404, 409 or 422 with error/message/remedy -- wontdo of a bug, an
+      intake of a file already filed, the test-report, costs and rejected
+      reads of an unknown project -- while an unreadable state file is
+      still 500. The close route retires a task as wont-do, and the
+      test-report route matches a version exactly.
   (3) Timeout: a pane script that sleeps past [api]
       shell_out_timeout_seconds is stopped -- its whole process group --
       and the route answers the ``shell_out.timeout`` dual-channel refusal
@@ -29,6 +34,7 @@ written here.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import time
 
@@ -106,8 +112,13 @@ def test_the_environment_variable_still_wins(tmp_path: pathlib.Path, monkeypatch
     assert kanban_temp_root(root) == tmp_path / "from-env"
 
 
-def test_no_config_reads_as_the_documented_last_resort(tmp_path: pathlib.Path) -> None:
+def test_no_config_reads_as_the_documented_last_resort(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from pgai_agent_kanban.api import config
+
+    # A set scratch-root parent rebases the last resort under it by design; the unset answer is the documented one.
+    monkeypatch.delenv("PGAI_TEST_TEMP_PARENT", raising=False)
 
     assert kanban_temp_root(_board(tmp_path)) == pathlib.Path(config._FALLBACK_TEMP_ROOT)
 
@@ -147,6 +158,107 @@ def test_close_refusals_carry_their_own_status(tmp_path: pathlib.Path, body: dic
 def test_show_answers_404_422_or_200(tmp_path: pathlib.Path, params: dict, status: int) -> None:
     response = _client(_board(tmp_path)).get("/show", params=params)
     assert response.status_code == status, response.text
+
+
+def _seed(root: pathlib.Path) -> pathlib.Path:
+    project = root / "projects" / _PROJECT
+    (project / "bugs").mkdir()
+    (project / "bugs" / "BUG-0001-x.md").write_text("# BUG-0001-x\n\n## Status\nopen\n", encoding="utf-8")
+    (project / "requirements").mkdir()
+    (project / "requirements" / "v0.3.0-new.md").write_text("# Req\n\n## Status\nopen\n", encoding="utf-8")
+    return project
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "status", "error"),
+    [
+        ("post", "/operations/wontdo", {"project": _PROJECT, "key": "BUG-0001-x"}, 422, "wontdo.not_a_task"),
+        (
+            "post",
+            "/operations/intake",
+            {"project": _PROJECT, "filename": "v0.3.0-new.md", "content": "# Req\n"},
+            409,
+            "intake.refused",
+        ),
+        ("get", "/test-report", {"project": "no-such-project", "key": "v0.1.0"}, 404, "test_report.project_not_found"),
+        ("get", "/test-report", {"project": "no-such-project", "key": _TASK}, 404, "test_report.project_not_found"),
+        ("get", "/costs", {"project": "no-such-project"}, 404, "costs.project_not_found"),
+        ("get", "/rejected", {"project": "no-such-project"}, 404, "rejected.project_not_found"),
+    ],
+    ids=["wontdo-of-a-bug", "intake-of-a-filed-name", "test-report-version", "test-report-key", "costs", "rejected"],
+)
+def test_a_designed_refusal_answers_its_own_status_with_the_triple(
+    tmp_path: pathlib.Path, method: str, path: str, payload: dict, status: int, error: str
+) -> None:
+    root = _board(tmp_path, kanban_cfg=f"[paths]\ntmp_root = {tmp_path / 'scratch'}\ntmp_subdir = kanban\n")
+    project = _seed(root)
+    before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+    client = _client(root)
+
+    response = client.post(path, json=payload) if method == "post" else client.get(path, params=payload)
+
+    assert response.status_code == status, response.text
+    body = response.json()
+    assert body["error"] == error, body
+    assert body["message"].strip() and body["remedy"].strip(), body
+    assert "<" not in body["remedy"] and "\n" not in body["remedy"].strip(), body["remedy"]
+    assert {p: p.read_bytes() for p in project.rglob("*") if p.is_file()} == before
+
+
+def test_close_route_retires_a_task_as_wont_do(tmp_path: pathlib.Path) -> None:
+    root = _board(tmp_path)
+    response = _client(root).post(
+        "/operations/close", json={"project": _PROJECT, "key": _TASK, "state": "wont-do", "note": "why"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["stdout"] == f"close: {_TASK} closed (status: WONT-DO)\n"
+    status = (root / "projects" / _PROJECT / "tasks" / _TASK / "status.md").read_text(encoding="utf-8")
+    assert "## State\nWONT-DO\n" in status and "## Close Note\nwhy\n" in status
+
+
+def test_test_report_route_matches_the_version_exactly(tmp_path: pathlib.Path) -> None:
+    root = _board(tmp_path)
+    tasks = root / "projects" / _PROJECT / "tasks"
+    for name in ("TESTER-20260201-001-verify-0-93-1", "TESTER-20260202-002-verify-0-93-11-hotfix"):
+        (tasks / name / "artifacts").mkdir(parents=True)
+        (tasks / name / "status.md").write_text("# Status\n\n## State\nDONE\n", encoding="utf-8")
+        (tasks / name / "artifacts" / "report.md").write_text(f"REPORT of {name}\n", encoding="utf-8")
+    client = _client(root)
+
+    for version, name in (("v0.93.1", "-0-93-1"), ("v0.93.11", "-0-93-11-hotfix")):
+        response = client.get("/test-report", params={"project": _PROJECT, "key": version})
+        assert response.status_code == 200, response.text
+        assert response.json()["stdout"].endswith(f"verify{name}\n"), response.json()
+    missing = client.get("/test-report", params={"project": _PROJECT, "key": "v0.93.10"})
+    assert (missing.status_code, missing.json()["exit_code"]) == (404, 3), missing.text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_an_unreadable_state_file_is_still_500(tmp_path: pathlib.Path) -> None:
+    import subprocess
+
+    root = _board(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    project = root / "projects" / _PROJECT
+    (project / "project.cfg").write_text(
+        f"[project]\ndev_tree_path = {repo}\npush_to_remote = false\n", encoding="utf-8"
+    )
+    (project / "HALT").write_text("operator\n", encoding="utf-8")
+    state = project / "release-state.md"
+    state.write_text("# Release State\n\n## Active RC\nv0.1.0\n", encoding="utf-8")
+    state.chmod(0)
+    try:
+        response = _client(root).post(
+            "/operations/unwind-rc", json={"project": _PROJECT, "key": "v0.1.0", "confirm": True}
+        )
+    finally:
+        state.chmod(0o644)
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"] == "unwind_rc.state_unreadable", response.json()
 
 
 def test_an_unexpected_failure_is_still_500() -> None:

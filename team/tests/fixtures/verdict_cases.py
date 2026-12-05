@@ -32,7 +32,10 @@ DETERMINISM
   the ``acquired_at`` of a lock held "three hours" is stamped at build time
   (token ``AGO``) so the rendered ``3h 0m`` is stable.
 - The board root, this process's pid (a live lock holder, token ``LIVE``)
-  and the ``AGO`` stamp are replaced by placeholders.
+  and the ``AGO`` stamp are replaced by placeholders. A lock whose record
+  names this process is also flocked by it (:func:`lock`) until
+  :func:`release_held_locks`, so it reads as held -- a record whose pid
+  answers while nothing holds the flock is a dead holder's leftover.
 
 Every CLI run gets an explicit, minimal environment (``build_scrubbed_env``);
 every REST request runs with the kanban root and ``VERDICT_NOW_EPOCH`` set
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import fcntl
 import os
 import pathlib
 import re
@@ -111,8 +115,24 @@ def task(proj: pathlib.Path, task_id: str, state: str, mtime: int | None = None,
     write(proj / "tasks" / task_id / "status.md", text, mtime)
 
 
+#: Descriptors through which this process holds the flock of each lock a
+#: board records it as holding (see :func:`lock`).
+HELD_LOCK_FDS: list[int] = []
+
+
 def lock(root: pathlib.Path, name: str, record: str, mtime: int | None = None) -> None:
-    write(root / "locks" / f"{name}.lock", record, mtime)
+    """Write the lock *name* under ``<root>/locks``; flock it here when *record* names this process."""
+    path = write(root / "locks" / f"{name}.lock", record, mtime)
+    if f"pid={os.getpid()}\n" in record:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        HELD_LOCK_FDS.append(fd)
+
+
+def release_held_locks() -> None:
+    """Drop every flock :func:`lock` took for this process."""
+    while HELD_LOCK_FDS:
+        os.close(HELD_LOCK_FDS.pop())
 
 
 def record(holder: str, pid: str, op: str, task_id: str, acquired_at: str | None) -> str:
@@ -133,10 +153,16 @@ def release_state(proj: pathlib.Path, active_rc: str, extra: str = "") -> None:
     )
 
 
+#: When every :func:`decision` event is written: 2026-01-02T00:00:00Z.
+DECISION_EPOCH = 1_767_312_000
+#: An mtime for a HALT a :func:`decision` event is about: an hour before it was written.
+HALT_BEFORE_DECISION = DECISION_EPOCH - 3600
+
+
 def decision(lane: str, version: str, outcome: str) -> str:
     return (
         "\n## OVERWATCH Decision\n"
-        f"Timestamp: 2026-01-02T00:00:00Z\nLane: {lane}\nVersion: {version}\nOutcome: {outcome}\n"
+        f"Timestamp: {stamp(DECISION_EPOCH)}\nLane: {lane}\nVersion: {version}\nOutcome: {outcome}\n"
     )
 
 
@@ -202,7 +228,7 @@ def _build_walk(root: pathlib.Path, tokens: Tokens) -> None:
     release_state(eta, "v1.2.3")
 
     theta = project(root, "theta")
-    write(theta / "HALT", "# ship-policy\n")
+    write(theta / "HALT", "# ship-policy\n", mtime=HALT_BEFORE_DECISION)
     release_state(
         theta,
         "v2.0.0",
@@ -211,7 +237,7 @@ def _build_walk(root: pathlib.Path, tokens: Tokens) -> None:
     )
 
     iota = project(root, "iota")
-    write(iota / "HALT", "")
+    write(iota / "HALT", "", mtime=HALT_BEFORE_DECISION)
     release_state(iota, "v3.0.0", decision("A", "v2.9.9", "recovered"))
 
     kappa = project(root, "kappa")
@@ -571,6 +597,16 @@ def run_scenario(tmp_path: pathlib.Path, name: str, client=None) -> dict:
     (root / "tmp").mkdir()
     home = tmp_path / f"home-{name}"
     home.mkdir()
+    try:
+        return _run_commands(root, home, tokens, builder, commands, client)
+    finally:
+        release_held_locks()
+
+
+def _run_commands(
+    root: pathlib.Path, home: pathlib.Path, tokens: Tokens, builder: Callable, commands: list, client
+) -> dict:
+    """Build the board with *builder* and run each of *commands*, normalising their outcomes."""
     builder(root, tokens)
     client = client or api_client(root)
     outcomes: dict = {}

@@ -36,6 +36,19 @@ Coverage:
   - That failure also leaves exactly one operator inbox entry naming the
     rollup and the command that re-runs the refresh, sourced as the task
     whose tokens.json landed; a refresh that succeeds leaves none.
+  - Both tokens.json shapes: a late-landing release task whose latest call
+    failed after a costed call is counted from its top-level totals, once,
+    in the old shape and the dispatch shape alike.
+  - The CM finalize metrics steps (the aggregate_tokens call in
+    lib/cm/release_finalize.sh and the metrics_aggregator call in
+    cm/finalize.sh, with the arguments they pass) roll a board mixing both
+    shapes up to the same RC roll-ups as the all-old board, carrying the
+    tasks' summed top-level totals.
+  - The token-usage roll-up the cost report reads (usage/rc/, written by
+    lib/cm/release_finalize.sh's aggregate_tokens step) is refreshed beside
+    the metrics rollup, so after the release task's tokens.json lands
+    cost-report.sh --rc and metrics-report.sh --rc count the same tasks and
+    tokens, and the refresh keeps the roll-up's shipped_at.
   - An install whose aggregator is missing returns 0, keeps its stderr
     WARNING, and leaves exactly one operator inbox entry naming the missing
     aggregator path, the rollup and the by-hand command; a second run that
@@ -44,6 +57,8 @@ Coverage:
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import pathlib
@@ -54,6 +69,17 @@ from typing import Any
 
 import pytest
 
+from tests.fixtures import metrics_cases
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.tokens_json_shapes import (
+    FAILED_CALL,
+    old_shape,
+    per_model_call,
+    write_dispatch_shape,
+    write_record,
+    write_scripted_shape,
+    write_scripted_then_diagnosed_shape,
+)
 from tests.unit.shell_harness import run_bash
 
 # Paths relative to team/, the harness's own working directory.
@@ -225,6 +251,197 @@ def test_refresh_is_byte_identical_when_run_twice(tmp_path: pathlib.Path, rc_wit
     second = _refresh(tmp_path, release, root)
     assert second.returncode == 0, second.stderr
     assert _rollup_path(root).read_bytes() == bytes_after_first
+
+
+# ---------------------------------------------------------------------------
+# Both tokens.json shapes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", ["old", "dispatch"])
+def test_late_landing_tokens_json_reaches_the_rollup_with_its_top_level_totals_in_either_shape(
+    tmp_path: pathlib.Path, rc_with_release_task_pending, shape: str
+) -> None:
+    """A release task's tokens.json whose latest call failed after a costed call, landing
+    after the rollup, is counted by the refresh from its top-level totals, once: its
+    tokens, invocations and elapsed seconds, the same whichever shape the file is in."""
+    root, release = rc_with_release_task_pending
+    tokens_json = release / "artifacts" / "tokens.json"
+    costed = per_model_call(
+        cost_usd=0.4, input_tokens=5000, output_tokens=800, cache_creation_input_tokens=30, cache_read_input_tokens=9000
+    )
+    record = write_dispatch_shape(tokens_json, [costed, FAILED_CALL], agent="cm", rc_version=_VERSION)
+    if shape == "old":
+        record = old_shape(record)
+        write_record(tokens_json, record)
+    usage = record["model_usage"]["claude-sonnet-4-6"]
+
+    result = _refresh(tmp_path, release, root)
+
+    assert result.returncode == 0, result.stderr
+    after = _read_rollup(root)
+    assert after["tasks"]["by_agent"] == {"cm": 2}
+    assert after["tokens"]["by_agent"]["cm"] == {
+        "input": 1000 + usage["input_tokens"],
+        "output": 200 + usage["output_tokens"],
+        "cache_read": usage["cache_read_input_tokens"],
+        "cache_write": usage["cache_creation_input_tokens"],
+        "invocations": 1 + record["invocations"],
+    }
+    assert record["invocations"] == 2 and record["total_cost_usd"] == pytest.approx(0.4)
+    assert after["wall"]["by_agent"]["cm"] == {"seconds": 90 + record["elapsed_seconds"], "task_count": 2}
+
+
+@pytest.mark.parametrize(
+    "writer", [write_scripted_shape, write_scripted_then_diagnosed_shape], ids=["scripted", "scripted-then-diagnosed"]
+)
+def test_a_scripted_release_tasks_late_landing_tokens_json_counts_under_cm(
+    tmp_path: pathlib.Path, rc_with_release_task_pending, writer
+) -> None:
+    """A release task the wake scripted -- its run alone, or its run and then a diagnosis call --
+    landing after the rollup is counted by the refresh under cm, with no warning: only the
+    diagnosis call's tokens, every invocation and its elapsed seconds; a run alone counts under the
+    model script, a diagnosed one under the diagnosis call's model."""
+    root, release = rc_with_release_task_pending
+    record = writer(release / "artifacts" / "tokens.json", rc_version=_VERSION)
+    calls = record.get("model_usage") or {}
+    usage = next(iter(calls.values()), dict.fromkeys(("input_tokens", "output_tokens"), 0))
+
+    result = _refresh(tmp_path, release, root)
+
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr
+    after = _read_rollup(root)
+    assert after["tasks"]["by_agent"] == {"cm": 2}
+    cm = after["tokens"]["by_agent"]["cm"]
+    assert (cm["input"], cm["output"], cm["invocations"]) == (
+        1000 + usage["input_tokens"],
+        200 + usage["output_tokens"],
+        1 + record["invocations"],
+    )
+    by_model = {model: entry["invocations"] for model, entry in after["tokens"]["by_model"].items()}
+    assert by_model.get("script", 0) == (0 if calls else 1)
+    assert all(by_model.get(model, 0) >= record["invocations"] for model in calls)
+    assert after["wall"]["by_agent"]["cm"] == {"seconds": 90 + record["elapsed_seconds"], "task_count": 2}
+
+
+def _one_line(script: pathlib.Path) -> str:
+    """*script*'s text with its line continuations joined and its whitespace collapsed."""
+    return " ".join(script.read_text(encoding="utf-8").replace("\\\n", " ").split())
+
+
+def test_finalize_metrics_steps_roll_a_mixed_shape_board_up_to_the_tasks_summed_totals(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The RC roll-ups the CM finalize metrics steps write -- the token roll-up from
+    lib/cm/release_finalize.sh's aggregate_tokens step and the metrics roll-up from
+    cm/finalize.sh's metrics_aggregator step, run with the arguments those steps pass --
+    are, on a board mixing both shapes, the roll-ups the aggregators write for the same
+    tasks all in the old shape, and carry the sum of the tasks' top-level totals."""
+    release_finalize = _one_line(_team_dir() / "scripts" / "lib" / "cm" / "release_finalize.sh")
+    assert '_agg_script="$KANBAN_ROOT/pm-agent/aggregate_tokens.py"' in release_finalize
+    assert 'python3 "$_agg_script" --project "$PROJECT_NAME" --rc "$ACTIVE_RC" --kanban-root' in release_finalize
+    finalize = _one_line(_team_dir() / "scripts" / "cm" / "finalize.sh")
+    assert '_fin_metrics_agg_script="$KANBAN_ROOT/scripts/lib/metrics_aggregator.py"' in finalize
+    assert (
+        'python3 "$_fin_metrics_agg_script" --project "$_pub_kanban_project" --rc "$TARGET_VERSION"'
+        " --workflow-type document --kanban-root"
+    ) in finalize
+
+    rollups = {}
+    for shape in ("old", "mixed"):
+        root = metrics_cases.build_task_board(tmp_path / shape, shape)
+        for which, argv in (
+            ("tokens", ("--rc", metrics_cases.BOARD_RC)),
+            ("metrics", ("--rc", metrics_cases.BOARD_RC, "--workflow-type", "document")),
+        ):
+            built = metrics_cases.run_board_aggregator(root, which, *argv)
+            assert built.returncode == 0, built.stderr
+        project = root / "projects" / metrics_cases.BOARD_PROJECT
+        tokens = json.loads((project / "usage" / "rc" / f"{metrics_cases.BOARD_RC}-tokens.json").read_text("utf-8"))
+        tokens.pop("shipped_at")
+        metrics = json.loads((project / "metrics" / "rc" / f"{metrics_cases.BOARD_RC}.json").read_text("utf-8"))
+        rollups[shape] = (tokens, metrics)
+        expected = metrics_cases.board_totals(root)
+
+    assert rollups["mixed"] == rollups["old"]
+    tokens, metrics = rollups["mixed"]
+    assert tokens["totals"]["cost_usd"] == pytest.approx(expected["cost_usd"], abs=1e-6)
+    assert (tokens["totals"]["invocations"], tokens["totals"]["uncaptured_tasks"]) == (expected["invocations"], 0)
+    by_agent = {role: totals["cost_usd"] for role, totals in expected["by_agent"].items()}
+    assert {task["agent"]: task["cost_usd"] for task in tokens["tasks"]} == pytest.approx(by_agent, abs=1e-6)
+    assert metrics["workflow_type"] == "document"
+    assert metrics["tasks"]["total"] == expected["tasks"] == 4
+    assert metrics["tokens"]["total"] == {
+        key: expected[key] for key in ("input", "output", "cache_read", "cache_write", "invocations")
+    }
+
+
+def _usage_rollup_path(root: pathlib.Path) -> pathlib.Path:
+    return root / "projects" / _PROJECT / "usage" / "rc" / f"{_VERSION}-tokens.json"
+
+
+def _report(tmp_path: pathlib.Path, root: pathlib.Path, script: str, *args: str) -> str:
+    """The stdout of team/scripts/<script> run against *root* from a foreign cwd."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(exist_ok=True)
+    (root / "tmp").mkdir(exist_ok=True)
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_path_dirs=[pathlib.Path(sys.executable).parent],
+        extra_env={
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "KANBAN_ROOT": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
+            "NO_COLOR": "1",
+        },
+    )
+    command = [str(_team_dir() / "scripts" / script), "--project", _PROJECT, "--kanban-root", str(root), *args]
+    result = subprocess.run(command, capture_output=True, text=True, env=env, cwd=str(cwd), timeout=120)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_the_usage_rollup_is_refreshed_beside_the_metrics_rollup(
+    tmp_path: pathlib.Path, rc_with_release_task_pending
+) -> None:
+    """With the token-usage roll-up written at finalize too, the refresh after the release
+    task's tokens.json lands rebuilds it, keeping its shipped_at, and the two RC reports then
+    count the same tasks and tokens."""
+    root, release = rc_with_release_task_pending
+    finalize = subprocess.run(
+        [
+            sys.executable,
+            "pm-agent/aggregate_tokens.py",
+            "--project",
+            _PROJECT,
+            "--rc",
+            _VERSION,
+            "--kanban-root",
+            str(root),
+        ],
+        cwd=str(_team_dir()),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert finalize.returncode == 0, finalize.stderr
+    shipped_at = json.loads(_usage_rollup_path(root).read_text(encoding="utf-8"))["shipped_at"]
+    _write_tokens(release, input_tokens=5000, output_tokens=800, elapsed_seconds=300)
+
+    result = _refresh(tmp_path, release, root)
+
+    assert result.returncode == 0, result.stderr
+    assert "usage roll-up refresh" in result.stderr, result.stderr
+    usage = json.loads(_usage_rollup_path(root).read_text(encoding="utf-8"))
+    assert [task["task_id"] for task in usage["tasks"]] == ["CM-20260517-001-open-rc-1-4-2", release.name]
+    assert usage["shipped_at"] == shipped_at
+    cost_csv = _report(tmp_path, root, "cost-report.sh", "--rc", _VERSION, "--csv")
+    [cost_row] = [row for row in csv.DictReader(io.StringIO(cost_csv)) if row["agent"] == "ALL"]
+    metrics_rc = json.loads(_report(tmp_path, root, "metrics-report.sh", "--rc", _VERSION))
+    assert int(cost_row["total_input_tokens"]) == metrics_rc["tokens"]["total"]["input"] == 1000 + 5000
+    assert int(cost_row["total_output_tokens"]) == metrics_rc["tokens"]["total"]["output"] == 200 + 800
+    assert int(cost_row["total_invocations"]) == metrics_rc["tokens"]["total"]["invocations"] == 2
 
 
 # ---------------------------------------------------------------------------

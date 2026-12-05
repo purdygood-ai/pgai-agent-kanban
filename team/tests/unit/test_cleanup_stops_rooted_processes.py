@@ -15,8 +15,20 @@ working directory is inside it has been stopped, and logs each one
      purge still runs.
   3. --dry-run names the process it would stop and signals and removes
      nothing.
+  4. The operator stop file survives the purge: wakeup/stop (the old
+     default place) always, and the file [wake] stop_file names wherever it
+     sits under an aged listed entry, through both the --temp-only sweep
+     and the full run's sweep (temp_purge_sweep); everything else in
+     that entry is removed and one log line names the kept file. The
+     wakeup/ folder itself is a container and is never removed.
+  5. Whichever source gives the stop file -- the default <kanban root>/STOP,
+     the key, or STOP_FILE -- a whole cleanup.sh run, --temp-only and the
+     full run's sweep leave it, <kanban root>/STOP and wakeup/stop in place.
 
-Every run is cleanup.sh --temp-only against a sandbox kanban root under
+The purge keeps an entry younger than its age rule, so every fixture entry
+the purge should remove is aged two days with touch -d (_age) first. Every
+run but test 5's whole run is cleanup.sh --temp-only, or the full run's
+sweep, against a sandbox kanban root under
 tmp_path with all five root variables set or cleared together
 (docs/test-authoring-guidelines.md "Live-install safety"). Each rooted
 process carries a marker unique to the test in its argv and is killed in
@@ -64,6 +76,7 @@ def _sandbox(tmp_path: pathlib.Path) -> tuple[pathlib.Path, dict[str, str]]:
         "PGAI_PROJECT_NAME": "",
         "HOME": str(home),
         "KILL_GRACE_SECONDS": "2",
+        "STOP_FILE": "",
     }
     return root, env
 
@@ -139,6 +152,12 @@ def _wait_started(proc: subprocess.Popen, marker_label: str) -> None:
     raise AssertionError(f"process {proc.pid} never became {marker_label}")
 
 
+def _age(path: pathlib.Path, seconds: float = 2 * 86400) -> None:
+    """Set *path* and everything under it *seconds* old, with touch -d."""
+    stamp = f"@{int(time.time() - seconds)}"
+    subprocess.run(["find", str(path), "-exec", "touch", "-h", "-d", stamp, "{}", "+"], check=True, timeout=30)
+
+
 def _cleanup_log(root: pathlib.Path) -> str:
     """Every cleanup summary log the run wrote under the sandbox root."""
     logs = sorted(root.rglob("cleanup-*.log"))
@@ -152,6 +171,8 @@ def test_a_scratch_dir_is_removed_only_after_its_process_is_stopped(tmp_path, ro
     workdir.mkdir(parents=True)
     install_wide = root / "temp" / "pgai_tmp.work"
     install_wide.mkdir(parents=True)
+    _age(scratch)
+    _age(install_wide)
     stubborn = rooted.start(workdir, "stubborn", ignore_term=True)
     plain = rooted.start(install_wide, "plain")
     _wait_started(stubborn, f"{rooted.marker}-stubborn")
@@ -184,6 +205,8 @@ def test_a_terminal_held_scratch_dir_is_kept_and_its_process_left_alone(tmp_path
     scratch.mkdir(parents=True)
     other = root / "temp" / "projects" / "alpha" / "pgai_tmp.other"
     other.mkdir()
+    _age(scratch)
+    _age(other)
     shell = rooted.start(scratch, "operator-shell", tty=True)
     _wait_started(shell, f"{rooted.marker}-operator-shell")
 
@@ -203,6 +226,7 @@ def test_dry_run_names_the_process_and_touches_nothing(tmp_path, rooted) -> None
     root, env = _sandbox(tmp_path)
     scratch = root / "temp" / "projects" / "alpha" / "scratch"
     scratch.mkdir(parents=True)
+    _age(scratch)
     proc = rooted.start(scratch, "dry")
     _wait_started(proc, f"{rooted.marker}-dry")
 
@@ -218,3 +242,180 @@ def test_dry_run_names_the_process_and_touches_nothing(tmp_path, rooted) -> None
         rf"pid={proc.pid} outcome=would-stop .*command={rooted.marker}-dry 600",
         log,
     ), detail
+
+
+def test_the_temp_purge_keeps_the_operator_stop_file_and_purges_the_rest_of_wakeup(tmp_path) -> None:
+    root, env = _sandbox(tmp_path)
+    wakeup = root / "temp" / "wakeup"
+    wakeup.mkdir(parents=True)
+    (wakeup / "stop").write_text("", encoding="utf-8")
+    (wakeup / "leftover").write_text("x", encoding="utf-8")
+    project_wakeup = root / "temp" / "projects" / "alpha" / "wakeup"
+    project_wakeup.mkdir(parents=True)
+    (project_wakeup / "stop").write_text("", encoding="utf-8")
+    (project_wakeup / "leftover").mkdir()
+    _age(root / "temp")
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --temp-only", extra_env=env, timeout=60)
+    log = _cleanup_log(root)
+    detail = _diagnostic(result, f"--- cleanup log ---\n{log}")
+
+    assert result.returncode == 0, detail
+    for kept in (wakeup, project_wakeup):
+        assert (kept / "stop").is_file(), detail
+        assert not (kept / "leftover").exists(), detail
+        assert f"keeping the operator stop file: {kept / 'stop'}" in log, detail
+
+
+def test_the_temp_purge_empties_a_wakeup_dir_with_no_stop_file_and_keeps_the_folder(tmp_path) -> None:
+    root, env = _sandbox(tmp_path)
+    wakeup = root / "temp" / "wakeup"
+    wakeup.mkdir(parents=True)
+    (wakeup / "leftover").write_text("x", encoding="utf-8")
+    _age(wakeup)
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --temp-only", extra_env=env, timeout=60)
+    log = _cleanup_log(root)
+
+    assert result.returncode == 0, _diagnostic(result, log)
+    assert wakeup.is_dir(), _diagnostic(result, log)
+    assert not (wakeup / "leftover").exists(), _diagnostic(result, log)
+
+
+def test_the_temp_purge_removes_the_temp_files_kanban_scripts_leave(tmp_path) -> None:
+    root, env = _sandbox(tmp_path)
+    temp = root / "temp"
+    temp.mkdir(parents=True)
+    made = [
+        temp / "cm-release-hook.Ab12Cd",
+        temp / "tmp_cleanliness_snapshot.Ef34Gh",
+        temp / "sentinel_presuite_snapshot.Ij56Kl",
+        temp / "listener_presuite_snapshot.Mn78Op",
+    ]
+    for path in made:
+        path.write_text("x", encoding="utf-8")
+    foreign = temp / "operator-notes.txt"
+    foreign.write_text("keep", encoding="utf-8")
+    _age(temp)
+
+    result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT} --temp-only", extra_env=env, timeout=60)
+    log = _cleanup_log(root)
+    detail = _diagnostic(result, f"--- cleanup log ---\n{log}")
+
+    assert result.returncode == 0, detail
+    assert [path.name for path in made if path.exists()] == [], detail
+    assert foreign.exists(), detail
+
+
+_TEMP_PURGE_LIB = "scripts/lib/temp_purge.sh"
+
+# The full run's temp purge step, the sweep cleanup.sh's Step 6 calls, with
+# log and log_action writing to stdout.
+_FULL_RUN_SWEEP = f"""
+DRY_RUN=false
+TEAM_ROOT="$KANBAN_ROOT"
+TEMP_ITEMS_PURGED=0
+log() {{ echo "$*"; }}
+log_action() {{ echo "$*"; }}
+source scripts/lib/project_paths.sh
+source scripts/lib/temp.sh
+source scripts/lib/projects.sh
+source {_TEMP_PURGE_LIB}
+temp_purge_sweep
+echo "temp_purge: $TEMP_PURGE_SUMMARY"
+"""
+
+
+def _run_temp_purge(tmp_path: pathlib.Path, root: pathlib.Path, env: dict[str, str], sweep: str) -> tuple[object, str]:
+    """Run one temp sweep -- cleanup.sh --temp-only, the full run's step, or a
+    whole cleanup.sh run ("cleanup") -- and return it with its log."""
+    if sweep in ("temp-only", "cleanup"):
+        flags = " --temp-only" if sweep == "temp-only" else ""
+        result = run_bash(tmp_path, f"bash {_CLEANUP_SCRIPT}{flags}", extra_env=env, timeout=60)
+        return result, _cleanup_log(root)
+    result = run_bash(tmp_path, _FULL_RUN_SWEEP, extra_env=env, timeout=60)
+    return result, result.stdout
+
+
+@pytest.mark.parametrize("sweep", ["temp-only", "full-run"])
+@pytest.mark.parametrize("stop_file", ["scratch/stop", "wakeup/hold", "scratch/nested/deeper/stop"])
+def test_the_temp_purge_keeps_the_configured_stop_file(tmp_path, sweep: str, stop_file: str) -> None:
+    root, env = _sandbox(tmp_path)
+    temp = root / "temp"
+    stop = temp / stop_file
+    stop.parent.mkdir(parents=True)
+    stop.write_text("", encoding="utf-8")
+    junk = stop.parent / "junk"
+    junk.write_text("x", encoding="utf-8")
+    other = temp / "pgai_tmp.other"
+    other.write_text("x", encoding="utf-8")
+    foreign = temp / "operator-notes.txt"
+    foreign.write_text("keep", encoding="utf-8")
+    (root / "kanban.cfg").write_text(f"[wake]\nstop_file = {stop}\n", encoding="utf-8")
+    _age(temp)
+
+    result, log = _run_temp_purge(tmp_path, root, env, sweep)
+    detail = _diagnostic(result, f"--- log ---\n{log}")
+
+    assert result.returncode == 0, detail
+    assert stop.is_file(), detail
+    assert not junk.exists() and not other.exists(), detail
+    assert foreign.exists(), detail
+    assert log.count(f"keeping the operator stop file: {stop}") == 1, detail
+
+
+@pytest.mark.parametrize("sweep", ["temp-only", "full-run"])
+def test_the_temp_purge_without_a_stop_file_key_keeps_only_wakeup_stop(tmp_path, sweep: str) -> None:
+    root, env = _sandbox(tmp_path)
+    temp = root / "temp"
+    (temp / "wakeup").mkdir(parents=True)
+    (temp / "wakeup" / "stop").write_text("", encoding="utf-8")
+    (temp / "wakeup" / "leftover").write_text("x", encoding="utf-8")
+    (temp / "scratch").mkdir()
+    (temp / "scratch" / "stop").write_text("", encoding="utf-8")
+    _age(temp)
+
+    result, log = _run_temp_purge(tmp_path, root, env, sweep)
+    detail = _diagnostic(result, f"--- log ---\n{log}")
+
+    assert result.returncode == 0, detail
+    assert (temp / "wakeup" / "stop").is_file(), detail
+    assert not (temp / "wakeup" / "leftover").exists(), detail
+    assert not (temp / "scratch").exists(), detail
+    assert log.count("keeping the operator stop file:") == 1, detail
+
+
+@pytest.mark.parametrize("sweep", ["temp-only", "full-run", "cleanup"])
+@pytest.mark.parametrize("source", ["default", "key", "environment"])
+def test_every_stop_file_place_survives_cleanup_whatever_gives_the_stop_file(
+    tmp_path, sweep: str, source: str
+) -> None:
+    root, env = _sandbox(tmp_path)
+    temp = root / "temp"
+    new_place = root / "STOP"
+    old_place = temp / "wakeup" / "stop"
+    third = temp / "scratch" / "stop"
+    for stop in (new_place, old_place, third):
+        stop.parent.mkdir(parents=True, exist_ok=True)
+        stop.write_text("", encoding="utf-8")
+    junk = temp / "scratch" / "junk"
+    junk.write_text("x", encoding="utf-8")
+    if source == "key":
+        (root / "kanban.cfg").write_text(f"[wake]\nstop_file = {third}\n", encoding="utf-8")
+    elif source == "environment":
+        env["STOP_FILE"] = str(third)
+    # A whole run reads the release state before its first step.
+    release_state = "## Active RC\nnone\n\n## RC Opened At\nnone\n\n## RC Opened By Task\nnone\n"
+    for folder in (root, root / "projects" / "alpha"):
+        (folder / "release-state.md").write_text(release_state, encoding="utf-8")
+    _age(temp)
+
+    result, log = _run_temp_purge(tmp_path, root, env, sweep)
+    detail = _diagnostic(result, f"--- log ---\n{log}")
+
+    assert result.returncode == 0, detail
+    assert new_place.is_file(), detail
+    assert old_place.is_file(), detail
+    assert not junk.exists(), detail
+    # The third path is a stop file only when the key or STOP_FILE names it.
+    assert third.is_file() == (source != "default"), detail

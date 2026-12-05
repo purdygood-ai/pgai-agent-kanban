@@ -32,7 +32,9 @@ Covered:
   8. ``--dry-run`` writes no task file, backup or evidence; it logs what it
      would do.
   9. ``overwatch-sweep.sh`` discovers and runs the check; the overwatch wake
-     hook runs it only for the overwatch agent.
+     hook runs it only for the overwatch agent. A firing skipped because
+     another holds the project's firing lock prints a remedy that runs as
+     printed under a kanban root whose path holds a space.
  10. ``check-blocked-tasks.sh`` no longer promotes an "Active RC" block, and
      behaves the same when sourced by a relative path and run after the
      caller changes to an unrelated directory.
@@ -55,7 +57,7 @@ import pytest
 
 from pgai_agent_kanban.overwatch import block_triage as bt
 from pgai_agent_kanban.overwatch.block_record import load_block_record, write_block_record
-from tests.unit.shell_harness import run_bash
+from tests.unit.shell_harness import printed_remedy, run_bash, run_printed_remedy
 
 _CHECK = "scripts/lib/overwatch-checks/check-block-triage.sh"
 _CHECK_BLOCKED = "scripts/lib/overwatch-checks/check-blocked-tasks.sh"
@@ -224,6 +226,8 @@ def _assert_escalated(sb: Sandbox, code_token: str, result) -> str:
     assert f"reason_code {code_token}" in diagnosis
     assert "Evidence:" in diagnosis and "block-evidence/triage-" in diagnosis
     assert "Options: (1)" in diagnosis and "--state BACKLOG --needs-human no" in diagnosis
+    assert "--state WONT-DO --needs-human no --summary" in diagnosis
+    assert "--state WONT-DO --needs-human yes" not in diagnosis
     assert f"block-triage:{code_token}:escalate" in sb.actions
     assert len(sb.evidence_files()) == 1
     backup_names = {p.name for p in sb.backups()}
@@ -793,6 +797,29 @@ def test_overwatch_wake_skips_block_triage_while_another_firing_holds_the_lock(s
     assert "overwatch.firing_lock_held" in log
 
 
+@pytest.mark.parametrize("root_dir", ["plain", "sp ace/k 3"])
+def test_the_firing_lock_remedy_runs_as_printed_whatever_the_root_path_holds(tmp_path, root_dir):
+    sb = Sandbox(tmp_path / root_dir / "kanban")
+    (sb.root / "tmp").mkdir()
+    holder = _FiringLockHolder(sb, tmp_path)
+    try:
+        script = textwrap.dedent(f"""\
+            source scripts/lib/lock_provenance.sh
+            source scripts/lib/overwatch_lib.sh
+            overwatch_run_with_firing_lock {_PROJECT} fixture-entry echo RAN
+        """)
+        result = run_bash(tmp_path, script, extra_env=sb.env(), timeout=60)
+        ran = run_printed_remedy(tmp_path, result.stderr, "overwatch.firing_lock_held")
+    finally:
+        holder.release()
+
+    assert result.returncode == 0 and "RAN" not in result.stdout, result.stderr
+    lock = sb.root / "locks" / f"overwatch-{_PROJECT}.lock"
+    if " " not in root_dir:
+        assert printed_remedy(result.stderr, "overwatch.firing_lock_held") == f"cat {lock}"
+    assert ran.returncode == 0 and "No such file or directory" not in ran.stderr, ran.stderr
+
+
 # ---------------------------------------------------------------------------
 # 10. check-blocked-tasks.sh no longer promotes an "Active RC" block
 # ---------------------------------------------------------------------------
@@ -826,3 +853,40 @@ def test_blocked_tasks_check_no_longer_promotes_active_rc_blocks(sandbox, tmp_pa
     assert sandbox.snapshot() == before
     assert sandbox.actions == ""
     assert "no ## Block Record" in result.stderr and _TASK in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# No kanban root set: both checks refuse and never read a kanban under $HOME
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "check, entry, label",
+    [
+        (_CHECK, "overwatch_check_block_triage", "check-block-triage"),
+        (_CHECK_BLOCKED, "overwatch_check_blocked_tasks", "check-blocked-tasks"),
+    ],
+    ids=["block-triage", "blocked-tasks"],
+)
+def test_no_kanban_root_refuses_and_leaves_a_home_kanban_untouched(tmp_path, check, entry, label):
+    home = tmp_path / "home"
+    decoy = Sandbox(home / "pgai_agent_kanban")
+    decoy.seed(_status(_record()))
+    before = decoy.snapshot()
+    (decoy.root / "tmp").mkdir()
+    env = decoy.env(HOME=str(home))
+    del env["KANBAN_ROOT"], env["PGAI_AGENT_KANBAN_ROOT_PATH"]
+    result = run_bash(
+        tmp_path,
+        f"unset KANBAN_ROOT PGAI_AGENT_KANBAN_ROOT_PATH\nsource {check}\nrc=0\n{entry} || rc=$?\n"
+        'echo "CHECK_EXIT=$rc root=[${KANBAN_ROOT:-}]"\n',
+        extra_env=env,
+        timeout=120,
+    )
+    assert "CHECK_EXIT=1 root=[]\n" in result.stdout, result.stderr
+    assert "error:   projects.kanban_root_unset\n" in result.stderr
+    assert f"message: {label}: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset" in result.stderr
+    assert _TASK not in result.stderr, "the decoy's blocked task must not be read"
+    assert decoy.snapshot() == before
+    assert decoy.actions == ""
+    assert decoy.evidence_files() == [] and decoy.backups() == []

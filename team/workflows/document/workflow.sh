@@ -6,9 +6,7 @@
 # This plugin captures the document production behavior: no git repo, no RC
 # branch lifecycle, CM manages a versioned artifact lifecycle by opening a
 # working directory and finalizing by publishing the polished document to
-# projects/<name>/artifacts/.  It is a verbatim port of the document-workflow
-# behavior that was previously inline in the engine — all hooks reproduce the
-# prior behavior exactly.
+# projects/<name>/artifacts/.
 #
 # Hook implementations
 # --------------------

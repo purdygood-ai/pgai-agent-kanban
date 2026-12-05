@@ -19,6 +19,20 @@ real CLI is reached):
   3. Idle chain with an open bug: discovery bundles it, the scan and every
      discovery write happen while the wake holds its chain lock, and the
      post-discovery dispatch runs under that same hold.
+  4. Remote contacts of the wake's own pass, seen by a recording ``git``
+     stub (tests/fixtures/git_network_stub.py) first on the wake's PATH: a
+     pass that mints no release version runs no fetch or pull for any chain
+     role; with ``[wake] fetch_every_pass = true`` a PM pass fetches as the
+     previous release did. A pass that mints one, against a remote that
+     never answers, gives up the fetch and the ls-remote after
+     ``[wake] remote_timeout_seconds`` with one log line each, still
+     bundles, ends, and leaves the repo lock free.
+  5. A CM wake that dispatches its BACKLOG task: the agent's environment
+     (the ``claude`` stub's dump) carries none of FETCH_EVERY_PASS,
+     IDLE_FULL_PASS_MINUTES and REMOTE_TIMEOUT_SECONDS and every other
+     [wake] export, and a release-version lookup run from that environment,
+     as a CM script runs it, fetches on every call and waits out a slow
+     remote whatever ``remote_timeout_seconds`` says.
 
 How the lock is observed. The fixture appends a probe block to the copied
 scripts/lib/wake_driver.sh (by its end every function the probe wraps is
@@ -53,7 +67,8 @@ import shutil
 import subprocess
 
 from tests.fixtures.binary_guard import require_binary
-from tests.fixtures.claude_provider_stub import install_claude_provider_stub
+from tests.fixtures.claude_provider_stub import call_count, call_env, install_claude_provider_stub
+from tests.fixtures.git_network_stub import install_git_network_stub
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _WAKE_CLAUDE_REL = pathlib.Path("scripts") / "wake" / "claude.sh"
@@ -183,11 +198,12 @@ def _write_task(tasks_dir: pathlib.Path, task_id: str, role: str, state: str) ->
     )
 
 
-def _build_root(tmp_path: pathlib.Path, *, busy: bool) -> pathlib.Path:
+def _build_root(tmp_path: pathlib.Path, *, busy: bool, bug: bool = True, wake_cfg: str = "") -> pathlib.Path:
     """A full kanban root: one release-workflow project with an empty PM
-    queue, an open bug, ceilings configured (so discovery's ceilings line
-    appears whenever it gets that far), and -- when *busy* -- one CM task
-    in BACKLOG."""
+    queue, an open bug (unless *bug* is false), ceilings configured (so
+    discovery's ceilings line appears whenever it gets that far), and --
+    when *busy* -- one CM task in BACKLOG. *wake_cfg* adds lines to
+    kanban.cfg's [wake] section."""
     root = tmp_path / "kanban_root"
     proj = root / "projects" / _PROJECT
     repo = tmp_path / "dev_tree"
@@ -199,7 +215,7 @@ def _build_root(tmp_path: pathlib.Path, *, busy: bool) -> pathlib.Path:
         f"tmp_root = {tmp_path / 'scratch'}\n"
         "tmp_subdir = pgai_kanban_tmp\n\n"
         "[chain]\npm_mode = automatic\n\n"
-        "[wake]\nmax_tasks_per_wake = 1\n",
+        f"[wake]\nmax_tasks_per_wake = 1\n{wake_cfg}",
         encoding="utf-8",
     )
     (root / "projects.cfg").write_text(f"[project:{_PROJECT}]\npriority=1\nenabled=true\n", encoding="utf-8")
@@ -220,10 +236,11 @@ def _build_root(tmp_path: pathlib.Path, *, busy: bool) -> pathlib.Path:
     )
     (proj / "requirements").mkdir()
     (proj / "bugs").mkdir()
-    (proj / "bugs" / _BUG_NAME).write_text(
-        "# BUG-0001: sample defect\n\n**Severity:** high\n\n## Status\nopen\n\n## Summary\nA bug.\n",
-        encoding="utf-8",
-    )
+    if bug:
+        (proj / "bugs" / _BUG_NAME).write_text(
+            "# BUG-0001: sample defect\n\n**Severity:** high\n\n## Status\nopen\n\n## Summary\nA bug.\n",
+            encoding="utf-8",
+        )
     queues = proj / "tasks" / "queues"
     queues.mkdir(parents=True)
     for agent in ("pm", "coder", "writer", "tester", "cm"):
@@ -244,18 +261,23 @@ def _build_root(tmp_path: pathlib.Path, *, busy: bool) -> pathlib.Path:
     return root
 
 
-def _run_pm_wake(tmp_path: pathlib.Path, root: pathlib.Path) -> tuple[subprocess.CompletedProcess, list[str]]:
+def _run_pm_wake(
+    tmp_path: pathlib.Path, root: pathlib.Path, *, agent: str = "pm", git_bin: pathlib.Path | None = None
+) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run one wake for *agent*; *git_bin*, when given, goes first on its PATH."""
     record = tmp_path / "lock-record.txt"
     install_claude_provider_stub(tmp_path / "stub-bin", tmp_path / "stub-control")
     env = _clean_base_env()
     env["PATH"] = f"{tmp_path / 'stub-bin'}{os.pathsep}{env.get('PATH', '')}"
+    if git_bin is not None:
+        env["PATH"] = f"{git_bin}{os.pathsep}{env['PATH']}"
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
     env["HOME"] = str(tmp_path)
     env["FX_RECORD"] = str(record)
     env["FX_PROJECT"] = _PROJECT
 
     result = subprocess.run(
-        ["bash", str(root / _WAKE_CLAUDE_REL), "--agent=pm"],
+        ["bash", str(root / _WAKE_CLAUDE_REL), f"--agent={agent}"],
         cwd=str(root),
         env=env,
         capture_output=True,
@@ -352,3 +374,135 @@ def test_idle_chain_pm_wake_bundles_under_the_lock_and_dispatches_under_it(tmp_p
     assert "post-discovery iteration: chain idle and discovery produced work, processing" in output
     lock_file = root / "locks" / f"repo-wake-{_PROJECT}.lock"
     assert not lock_file.exists(), "the end-of-chain release must drop the chain lock"
+
+
+# ---------------------------------------------------------------------------
+# 4. Remote contacts of the wake's own pass
+# ---------------------------------------------------------------------------
+
+_CHAIN_ROLES = ("pm", "coder", "writer", "tester", "cm", "po")
+
+
+def _network_log(path: pathlib.Path) -> list[str]:
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def _batch_log_lines(root: pathlib.Path, needle: str) -> list[str]:
+    """Every line containing *needle* across the wake's batch logs."""
+    lines: list[str] = []
+    for log in sorted((root / "logs").rglob("*-batch-*.log")):
+        lines += [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if needle in line]
+    return lines
+
+
+def test_a_pass_that_mints_nothing_fetches_nothing_for_any_chain_role(tmp_path):
+    """No bug, no requirement: nothing is minted, so no wake pass of any chain role
+    runs git fetch or pull -- the recording stub ahead of the real git sees none."""
+    require_binary("git", label="pm-wake-discovery-lock-scope")
+    root = _build_root(tmp_path, busy=False, bug=False)
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(tmp_path / "git-bin", net_log)
+
+    for agent in _CHAIN_ROLES:
+        result, _record = _run_pm_wake(tmp_path, root, agent=agent, git_bin=tmp_path / "git-bin")
+        assert result.returncode == 0, f"{agent} wake failed:\n{result.stdout}{result.stderr}"
+        remote = [line for line in _network_log(net_log) if " fetch " in line or " pull " in line]
+        assert remote == [], f"the {agent} wake fetched or pulled in a pass that minted nothing: {remote}"
+    assert not (root / "locks" / f"repo-wake-{_PROJECT}.lock").exists()
+
+
+def test_fetch_every_pass_restores_a_fetch_on_every_pm_pass(tmp_path):
+    """[wake] fetch_every_pass = true: the same mint-nothing PM pass fetches again, once
+    per version lookup as the previous release did, each still through the bound."""
+    require_binary("git", label="pm-wake-discovery-lock-scope")
+    root = _build_root(tmp_path, busy=False, bug=False, wake_cfg="fetch_every_pass = true\n")
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(tmp_path / "git-bin", net_log)
+
+    result, _record = _run_pm_wake(tmp_path, root, git_bin=tmp_path / "git-bin")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    fetches = [line for line in _network_log(net_log) if " fetch " in line]
+    # The previous release's PM pass on this fixture makes one version lookup, so one fetch.
+    assert len(fetches) == 1, f"fetch_every_pass = true must fetch as before; the stub logged: {_network_log(net_log)}"
+    assert fetches[0].endswith(" fetch origin --tags --quiet"), fetches
+
+
+def test_a_minting_pass_gives_up_on_a_remote_that_never_answers_and_frees_the_lock(tmp_path):
+    """An open bug is bundled, so a release version is minted: the fetch before it and the
+    ls-remote for the candidate tag each meet a remote that never answers, are given up after
+    remote_timeout_seconds with one log line each, and the pass still bundles, ends and
+    releases the repo lock."""
+    require_binary("git", label="pm-wake-discovery-lock-scope")
+    root = _build_root(tmp_path, busy=False, wake_cfg="remote_timeout_seconds = 1\n")
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(tmp_path / "git-bin", net_log, hang_verbs=("fetch", "ls-remote"), hang_seconds=90)
+
+    result, _record = _run_pm_wake(tmp_path, root, git_bin=tmp_path / "git-bin")
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    contacts = _network_log(net_log)
+    assert [
+        line for line in contacts if line.startswith("answered after")
+    ] == [], f"every contact must be stopped at the bound, none waited out: {contacts}"
+    assert len([line for line in contacts if " fetch origin --tags --quiet" in line]) == 1, contacts
+    assert len([line for line in contacts if " ls-remote --tags origin refs/tags/ai_v0.1.1" in line]) == 1, contacts
+    gave_up = _batch_log_lines(root, "remote contact gave up after 1s")
+    assert len([line for line in gave_up if " fetch origin " in line]) == 1, gave_up
+    assert len([line for line in gave_up if " ls-remote " in line]) == 1, gave_up
+    assert len(_bundles(root)) == 1, output
+    assert not (root / "locks" / f"repo-wake-{_PROJECT}.lock").exists(), "the pass must end with the repo lock free"
+
+
+# ---------------------------------------------------------------------------
+# 5. A CM dispatch's environment
+# ---------------------------------------------------------------------------
+
+_WAKE_PASS_ONLY = ("FETCH_EVERY_PASS", "IDLE_FULL_PASS_MINUTES", "REMOTE_TIMEOUT_SECONDS")
+# [wake] exports a dispatched agent still inherits (a sample of CONFIG_LOADER_WAKE_ENV_NAMES).
+_WAKE_EXPORTS_KEPT = ("MAX_TASK_SECONDS", "LOCK_WAIT_SECONDS", "ZERO_PROGRESS_CAP", "KILL_GRACE_SECONDS")
+
+
+def test_a_cm_dispatch_env_omits_the_wake_pass_names_and_its_lookups_fetch_every_call_unbounded(tmp_path):
+    require_binary("git", label="pm-wake-discovery-lock-scope")
+    root = _build_root(tmp_path, busy=True, bug=False, wake_cfg="remote_timeout_seconds = 1\nfetch_every_pass = false\n")
+
+    result, _record = _run_pm_wake(tmp_path, root, agent="cm")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    control = tmp_path / "stub-control"
+    assert call_count(control) == 1, f"the CM wake must dispatch its task once:\n{result.stdout}{result.stderr}"
+    agent_env = call_env(control, 1)
+    assert set(agent_env).isdisjoint(_WAKE_PASS_ONLY), sorted(set(agent_env) & set(_WAKE_PASS_ONLY))
+    assert set(_WAKE_EXPORTS_KEPT) <= set(agent_env), sorted(set(_WAKE_EXPORTS_KEPT) - set(agent_env))
+    assert agent_env.get("PGAI_TASK_ID") == _CM_TASK
+
+    # A CM script the agent runs: loads kanban.cfg, then looks the release version up twice.
+    net_log = tmp_path / "network-calls.log"
+    install_git_network_stub(tmp_path / "git-bin", net_log, hang_verbs=("fetch",), hang_seconds=3)
+    _git(tmp_path / "dev_tree", "remote", "add", "origin", "git@example.invalid:org/repo.git")
+    env = {**agent_env, "PATH": f"{tmp_path / 'git-bin'}{os.pathsep}{agent_env['PATH']}"}
+    lib = root / "scripts" / "lib"
+    lookup = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{lib}/ini_parser.sh" && source "{lib}/config_loader.sh" && load_config "{root}/kanban.cfg" '
+            f'&& source "{lib}/project_paths.sh" '
+            f"&& pp_last_released_version {_PROJECT} && pp_last_released_version {_PROJECT}",
+        ],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_WAKE_TIMEOUT_SECONDS,
+    )
+
+    assert lookup.returncode == 0, lookup.stderr
+    assert lookup.stdout.split() == ["v0.1.0", "v0.1.0"], lookup.stdout + lookup.stderr
+    contacts = _network_log(net_log)
+    started = [line for line in contacts if line.startswith("git ") and " fetch origin --tags --quiet" in line]
+    answered = [line for line in contacts if line.startswith("answered after 3s: git ") and " fetch origin " in line]
+    assert (len(started), len(answered)) == (2, 2), contacts
+    assert "remote contact gave up" not in lookup.stderr, lookup.stderr

@@ -31,7 +31,9 @@ already exist. It never asks a model anything and adds no mutation path.
                                   task's verification block, through
                                   ``cm.verification_retry.requeue_task`` (the
                                   RC's retry record and a Triage Note with the
-                                  block cause first)
+                                  block cause first); either way one requeue
+                                  is then counted on the Block Record
+                                  (``update_block_record``)
     close-unverified              the status-writer: WONT-DO, Needs Human no,
                                   for a TESTER task still blocked after its
                                   RC's one requeue (skipped like reset-to-backlog)
@@ -171,7 +173,12 @@ from pgai_agent_kanban.overwatch import block_triage as bt  # noqa: E402
 from pgai_agent_kanban.overwatch import decide as dc  # noqa: E402
 from pgai_agent_kanban.overwatch import inbox as operator_inbox  # noqa: E402
 from pgai_agent_kanban.overwatch import runaway  # noqa: E402
-from pgai_agent_kanban.overwatch.block_record import ACTION_VERBS, update_block_record  # noqa: E402
+from pgai_agent_kanban.overwatch.block_record import (  # noqa: E402
+    ACTION_VERBS,
+    BlockRecordError,
+    load_block_record,
+    update_block_record,
+)
 from pgai_agent_kanban.overwatch.block_stage_deferral import (  # noqa: E402
     STAGE_EXECUTED,
     StageRunner,
@@ -570,6 +577,27 @@ def _return_to_backlog(run: _Run, cleared: str) -> None:
     )
 
 
+def _count_requeue(run: _Run) -> str:
+    """Count the task's return to BACKLOG as one requeue on its Block Record.
+
+    ``requeues`` goes up by one and the record's reason_code is appended to
+    ``requeue_reasons``, as a block-triage requeue records it, so the runaway
+    detector reads the task's next block as a retry rather than a repeat.
+    Best-effort: the task is already back in BACKLOG, so a record that is
+    absent or cannot be updated changes nothing else. Returns a note for the
+    verb's detail: empty when the requeue was counted.
+    """
+    assert run.status_file is not None
+    try:
+        record = load_block_record(run.status_file)
+        if record is None:
+            return "; no Block Record to count the requeue on"
+        update_block_record(run.status_file, record_requeue=record.reason_code)
+    except BlockRecordError as exc:
+        return f"; the requeue was not counted on the Block Record ({one_line(exc.message)})"
+    return ""
+
+
 def _clear_needs_human(run: _Run, entry_id: str | None) -> bool:
     """Set the task's Needs Human to no, and name a new inbox entry in its
     Blockers, through the status-writer; True when status.md changed. A task
@@ -716,6 +744,7 @@ def _run_reset_to_backlog(run: _Run, verb: str) -> _VerbRun:
         why = f"{why}; verification of {record.version} requeued once (cause: {record.cause})"
     else:
         _return_to_backlog(run, f"OVERWATCH decision {why}")
+    why += _count_requeue(run)
     detail = f"{verb} on {run.task_id}: returned to BACKLOG with Needs Human no ({why})"
     return _VerbRun(
         done=True,
@@ -1256,7 +1285,7 @@ def _resolve_yourself(ctx: OpsContext, inputs: dc.DecisionInput) -> str:
             "--state",
             "WONT-DO",
             "--needs-human",
-            "yes",
+            "no",
             "--summary",
             "Closed after an operator inbox question",
         )

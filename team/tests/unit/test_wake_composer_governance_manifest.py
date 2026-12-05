@@ -27,6 +27,10 @@ Acceptance criteria exercised (task README):
   - The prompt's non-governance sections are unchanged.
   - bash -n passes on the modified script (exercised directly by the CODER
     procedure, not repeated here as a pytest case).
+  - The caller's `_wd_governance_stack_files` array holds the same files in
+    reading order -- the manifest's (or the five fallback files), then the
+    project README's absolute path when a project README line is passed --
+    stays scoped to the caller, and feeds the dispatch_prompt stack verb.
 
 _wd_build_governance_line writes its result into the caller's own
 `_wd_governance_line` local (bash dynamic scoping) rather than echoing it,
@@ -53,6 +57,8 @@ from tests.unit.shell_harness import run_bash
 # ---------------------------------------------------------------------------
 _READ_ORDER_LIB = "scripts/lib/read_order.sh"
 _WAKE_DRIVER_INVOKE_LIB = "scripts/lib/wake_driver_invoke.sh"
+# The prompt heredoc lives in the prompt stage the invoke stage sources.
+_WAKE_DRIVER_PROMPT_LIB = "scripts/lib/wake_driver_prompt.sh"
 
 # The real, checked-in manifest and role file this task's fixtures compare
 # against for the end-to-end (real-tree) cases.
@@ -266,6 +272,100 @@ def test_empty_project_readme_line_appends_nothing_extra(
 
 
 # ---------------------------------------------------------------------------
+# The stack file array: the same files as the sentence, in reading order,
+# with the project README's absolute path last when a line is passed.
+# ---------------------------------------------------------------------------
+
+_README_LINE = " and your project README at /projects/demo/README.md"
+
+
+def _stack_files(tmp_path: pathlib.Path, root: pathlib.Path, readme_line: str, *, before_call: str = "") -> list[str]:
+    """Run the composer inside a caller that declares the array local, print
+    the array one entry per line, and confirm it did not leak to global
+    scope once the caller returned."""
+    call = f"""
+        _caller() {{
+          local _wd_governance_line=""
+          local -a _wd_governance_stack_files=()
+          {before_call}
+          _wd_build_governance_line testrole TESTROLE '{root}' '{readme_line}'
+          printf 'stack %s\\n' "${{_wd_governance_stack_files[@]}}"
+        }}
+        _caller
+        [[ -z "${{_wd_governance_stack_files+set}}" ]] && echo "scoped"
+    """
+    result = run_bash(tmp_path, _governance_script(call, tmp_path / "wake.log"))
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-1] == "scoped", "the array leaked out of the caller's scope"
+    return [line.removeprefix("stack ") for line in lines if line.startswith("stack ")]
+
+
+@pytest.mark.parametrize(
+    ("manifest", "readme_line", "expected"),
+    [
+        (
+            "DIRECTIVES.md\nSOP-core.md\nroles/TESTROLE.md\n",
+            _README_LINE,
+            ["DIRECTIVES.md", "SOP-core.md", "roles/TESTROLE.md", "/projects/demo/README.md"],
+        ),
+        ("DIRECTIVES.md\nSOP-core.md\nroles/TESTROLE.md\n", "", ["DIRECTIVES.md", "SOP-core.md", "roles/TESTROLE.md"]),
+        (None, "", ["DIRECTIVES.md", "OVERVIEW.md", "SOP-core.md", "README.md", "roles/TESTROLE.md"]),
+        (
+            "GHOST.md\n",
+            _README_LINE,
+            ["DIRECTIVES.md", "OVERVIEW.md", "SOP-core.md", "README.md", "roles/TESTROLE.md", "/projects/demo/README.md"],
+        ),
+    ],
+    ids=["manifest-with-readme", "manifest-no-readme", "fallback-no-readme", "fallback-with-readme"],
+)
+def test_stack_files_array_holds_the_files_in_reading_order(
+    tmp_path: pathlib.Path, manifest: str | None, readme_line: str, expected: list[str]
+) -> None:
+    root = _make_root(tmp_path)
+    if manifest is not None:
+        (root / "read-order" / "testrole.txt").write_text(manifest, encoding="utf-8")
+    expected_paths = [entry if entry.startswith("/") else f"{root}/{entry}" for entry in expected]
+    assert _stack_files(tmp_path, root, readme_line) == expected_paths
+
+
+def test_stack_files_array_makes_a_relative_project_readme_absolute(tmp_path: pathlib.Path) -> None:
+    root = _make_root(tmp_path)
+    (root / "read-order" / "testrole.txt").write_text("roles/TESTROLE.md\n", encoding="utf-8")
+    files = _stack_files(
+        tmp_path, root, " and your project README at projects/demo/README.md", before_call=f"cd '{tmp_path}'"
+    )
+    assert files == [f"{root}/roles/TESTROLE.md", f"{tmp_path}/projects/demo/README.md"]
+
+
+def test_stack_files_array_feeds_the_stack_verb(tmp_path: pathlib.Path) -> None:
+    """The array is the stack verb's FILE list as is: the stack file holds
+    each file's header line and contents, project README last."""
+    root = _make_root(tmp_path)
+    (root / "read-order" / "testrole.txt").write_text("DIRECTIVES.md\nroles/TESTROLE.md\n", encoding="utf-8")
+    project_readme = tmp_path / "project" / "README.md"
+    project_readme.parent.mkdir()
+    project_readme.write_text("project readme\n", encoding="utf-8")
+    out = tmp_path / "governance-stack.md"
+    call = f"""
+        local_call() {{
+          local _wd_governance_line=""
+          local -a _wd_governance_stack_files=()
+          _wd_build_governance_line testrole TESTROLE '{root}' ' and your project README at {project_readme}'
+          python3 -m pgai_agent_kanban.lib.dispatch_prompt stack '{out}' "${{_wd_governance_stack_files[@]}}"
+        }}
+        local_call
+    """
+    result = run_bash(tmp_path, _governance_script(call, tmp_path / "wake.log"), extra_env={"PYTHONPATH": "."})
+    assert result.returncode == 0, result.stderr
+    assert out.read_text(encoding="utf-8") == (
+        f"# File: {root}/DIRECTIVES.md\ndirectives\n"
+        f"# File: {root}/roles/TESTROLE.md\nrole file\n"
+        f"# File: {project_readme}\nproject readme\n"
+    )
+
+
+# ---------------------------------------------------------------------------
 # End-to-end against the real, checked-in coder.txt manifest.
 # ---------------------------------------------------------------------------
 
@@ -349,7 +449,7 @@ def test_real_coder_manifest_renamed_away_falls_back(tmp_path: pathlib.Path) -> 
 def test_prompt_builder_calls_governance_line_function() -> None:
     """_wd_build_task_prompt must call _wd_build_governance_line and embed
     its result in the heredoc -- not a residual hardcoded sentence."""
-    content = pathlib.Path(_WAKE_DRIVER_INVOKE_LIB).read_text(encoding="utf-8")
+    content = pathlib.Path(_WAKE_DRIVER_PROMPT_LIB).read_text(encoding="utf-8")
     assert "_wd_build_governance_line" in content
     assert "${_wd_governance_line}" in content
     # The old hardcoded sentence must be gone from the heredoc -- the
@@ -382,9 +482,9 @@ def test_wake_driver_sources_read_order_lib() -> None:
 def test_non_governance_prompt_sections_unchanged(marker: str) -> None:
     """Regression guard: every non-governance prompt section is still
     present verbatim in the heredoc."""
-    content = pathlib.Path(_WAKE_DRIVER_INVOKE_LIB).read_text(encoding="utf-8")
+    content = pathlib.Path(_WAKE_DRIVER_PROMPT_LIB).read_text(encoding="utf-8")
     assert marker in content, (
-        f"Expected non-governance marker not found in {_WAKE_DRIVER_INVOKE_LIB}: "
+        f"Expected non-governance marker not found in {_WAKE_DRIVER_PROMPT_LIB}: "
         f"{marker!r}. Only the governance-stack sentence is manifest-driven; "
         "every other prompt section must stay in place."
     )

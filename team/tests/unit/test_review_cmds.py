@@ -522,28 +522,28 @@ class TestReviewCmdsJsonVsWindow14:
 
 
 class TestIcdLifecycle:
-    """ICD version 1.23.0 lifecycle: version file, artifact, baselines, freeze."""
+    """ICD version 1.43.1 lifecycle: version file, artifact, baselines, freeze."""
 
-    def test_icd_version_file_is_1_23_0(self) -> None:
-        """docs/api/ICD_VERSION contains exactly '1.23.0\\n'.
+    def test_icd_version_file_is_1_43_1(self) -> None:
+        """docs/api/ICD_VERSION contains exactly '1.43.1\\n'.
 
         Note: When the ICD version is bumped in a future RC, update this
-        assertion to the new version. This bump (1.22.0 -> 1.23.0) is an
-        additive minor bump: POST /operations/reset gains the optional
-        discard_branch request field. No route was added or removed and no
-        response field changed.
+        assertion to the new version. This bump (1.43.0 -> 1.43.1) is a
+        description-only patch bump: POST /operations/deep-verify documents
+        its refusal of an ``args`` entry holding a NUL character. No route,
+        request field or response field changed.
         """
         icd_version_file = _DEV_TREE_ROOT / "docs" / "api" / "ICD_VERSION"
         assert icd_version_file.exists(), f"ICD_VERSION not found at {icd_version_file}"
         raw = icd_version_file.read_bytes()
-        assert raw == b"1.23.0\n", f"ICD_VERSION content is {raw!r}; expected b'1.23.0\\n'."
+        assert raw == b"1.43.1\n", f"ICD_VERSION content is {raw!r}; expected b'1.43.1\\n'."
 
-    def test_icd_json_info_version_is_1_23_0(self) -> None:
-        """docs/api/icd.json info.version is '1.23.0'."""
+    def test_icd_json_info_version_is_1_43_1(self) -> None:
+        """docs/api/icd.json info.version is '1.43.1'."""
         assert _ICD_JSON.exists(), f"icd.json not found at {_ICD_JSON}"
         artifact = json.loads(_ICD_JSON.read_text(encoding="utf-8"))
         version = artifact.get("info", {}).get("version")
-        assert version == "1.23.0", f"icd.json info.version is {version!r}; expected '1.23.0'."
+        assert version == "1.43.1", f"icd.json info.version is {version!r}; expected '1.43.1'."
 
     @pytest.mark.parametrize(
         "version",
@@ -585,6 +585,35 @@ class TestIcdLifecycle:
             "1.21.3",
             "1.22.0",
             "1.23.0",
+            "1.23.1",
+            "1.24.0",
+            "1.25.0",
+            "1.26.0",
+            "1.27.0",
+            "1.28.0",
+            "1.29.0",
+            "1.30.0",
+            "1.31.0",
+            "1.32.0",
+            "1.32.1",
+            "1.33.0",
+            "1.33.1",
+            "1.34.0",
+            "1.34.1",
+            "1.35.0",
+            "1.36.0",
+            "1.37.0",
+            "1.38.0",
+            "1.39.0",
+            "1.39.1",
+            "1.39.2",
+            "1.39.3",
+            "1.40.0",
+            "1.41.0",
+            "1.42.0",
+            "1.42.1",
+            "1.43.0",
+            "1.43.1",
         ],
     )
     def test_supported_contains_version(self, version: str) -> None:
@@ -636,8 +665,37 @@ class TestIcdLifecycle:
             ("1.21.2", "The 1.21.2 baseline must be preserved — it proves backward compatibility."),
             ("1.21.3", "The 1.21.3 baseline must be preserved — it proves backward compatibility."),
             ("1.22.0", "The 1.22.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.23.0", "The 1.23.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.23.1", "The 1.23.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.24.0", "The 1.24.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.25.0", "The 1.25.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.26.0", "The 1.26.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.27.0", "The 1.27.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.28.0", "The 1.28.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.29.0", "The 1.29.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.30.0", "The 1.30.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.31.0", "The 1.31.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.32.0", "The 1.32.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.32.1", "The 1.32.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.33.0", "The 1.33.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.33.1", "The 1.33.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.34.0", "The 1.34.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.34.1", "The 1.34.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.35.0", "The 1.35.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.36.0", "The 1.36.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.37.0", "The 1.37.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.38.0", "The 1.38.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.39.0", "The 1.39.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.39.1", "The 1.39.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.39.2", "The 1.39.2 baseline must be preserved — it proves backward compatibility."),
+            ("1.39.3", "The 1.39.3 baseline must be preserved — it proves backward compatibility."),
+            ("1.40.0", "The 1.40.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.41.0", "The 1.41.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.42.0", "The 1.42.0 baseline must be preserved — it proves backward compatibility."),
+            ("1.42.1", "The 1.42.1 baseline must be preserved — it proves backward compatibility."),
+            ("1.43.0", "The 1.43.0 baseline must be preserved — it proves backward compatibility."),
             (
-                "1.23.0",
+                "1.43.1",
                 "The file must be created as a byte-identical copy of docs/api/icd.json.",
             ),
         ],
@@ -647,26 +705,26 @@ class TestIcdLifecycle:
         baseline = _BASELINES_DIR / f"icd-v{version}.json"
         assert baseline.exists(), f"Baseline icd-v{version}.json not found at {baseline}.\n{extra_context}"
 
-    def test_icd_v1_23_0_baseline_byte_identical_to_icd_json(self) -> None:
-        """docs/api/baselines/icd-v1.23.0.json is byte-identical to docs/api/icd.json.
+    def test_icd_v1_43_1_baseline_byte_identical_to_icd_json(self) -> None:
+        """docs/api/baselines/icd-v1.43.1.json is byte-identical to docs/api/icd.json.
 
         Note: this test asserts the invariant for whichever version is
-        CURRENT (1.23.0, the additive minor bump). A
-        future version bump renames this test and repoints it at the new
-        current version -- the prior version's baseline (icd-v1.22.0.json)
+        CURRENT (1.43.1, the deep-verify NUL-argument description patch bump).
+        A future version bump renames this test and repoints it at the new
+        current version -- the prior version's baseline (icd-v1.43.0.json)
         remains frozen and untouched, proven by test_icd_baseline_exists
         above.
         """
-        baseline = _BASELINES_DIR / "icd-v1.23.0.json"
-        assert baseline.exists(), f"Baseline icd-v1.23.0.json not found at {baseline}"
+        baseline = _BASELINES_DIR / "icd-v1.43.1.json"
+        assert baseline.exists(), f"Baseline icd-v1.43.1.json not found at {baseline}"
 
         current_bytes = _ICD_JSON.read_bytes()
         baseline_bytes = baseline.read_bytes()
         assert current_bytes == baseline_bytes, (
-            "icd-v1.23.0.json is NOT byte-identical to docs/api/icd.json.\n"
+            "icd-v1.43.1.json is NOT byte-identical to docs/api/icd.json.\n"
             f"icd.json size: {len(current_bytes)} bytes\n"
-            f"icd-v1.23.0.json size: {len(baseline_bytes)} bytes\n"
-            "Create the baseline with: cp docs/api/icd.json docs/api/baselines/icd-v1.23.0.json"
+            f"icd-v1.43.1.json size: {len(baseline_bytes)} bytes\n"
+            "Create the baseline with: cp docs/api/icd.json docs/api/baselines/icd-v1.43.1.json"
         )
 
 

@@ -7,13 +7,16 @@ is never a hard error — agents should infer reasonable defaults and continue.
 
 Contract for agents reading requirements produced from this template:
   - Required fields: Overview, Goals, Deliverables, Acceptance Criteria
-  - Optional fields: Tech Stack, Constraints, Context Paths, Notes
+  - Optional fields: Title, Tech Stack, Constraints, Context Paths, Notes
   - If a required field is missing or vague, flag it in status.md and proceed
     with the best available interpretation
   - Never block work solely because a template section is absent
 -->
 
 # Project: <project-name>
+
+## Title
+One line naming the change as the release notes should list it (e.g. "Spend ceiling on every build").
 
 ## Overview
 What is this project? 2-3 sentences max.
@@ -76,7 +79,7 @@ Possible values:
 Branch convention enforced by the system:
   - CM opens a release-candidate branch `rc/vX.Y.Z` from the prefixed
     main branch (prefixed per project.cfg branch_prefix, e.g.
-    ai_rc/ai_vX.Y.Z branches from ai_main)
+    ai_rc/vX.Y.Z branches from ai_main)
   - Each task works in its own per-task git worktree on a feature branch
     named `feature/<task-id>`, branched from the RC branch — never from
     main, where <task-id> follows the agent-prefixed kebab-case format:
@@ -200,15 +203,14 @@ auto
 
 <!--
 Optional. Use this section to request that specific tasks use a particular
-model instead of the provider CLI's built-in default.
+model instead of the one kanban.cfg configures for their role.
 
 Recognized model values:
-  opus              (alias for claude-opus-4-7)
-  sonnet            (alias for claude-sonnet-4-6)
-  haiku             (alias for claude-haiku-4-5)
-  claude-opus-4-7   (full model ID)
-  claude-sonnet-4-6 (full model ID)
-  claude-haiku-4-5  (full model ID)
+  opus, sonnet, haiku   (Claude model aliases)
+  claude-opus-5-5       (full model ID; any claude-opus-*, claude-sonnet-*
+  claude-sonnet-5-5      or claude-haiku-* ID is recognized)
+Any other value, such as the Codex model gpt-6.1-sol, is still written to the
+task, with a warning from the PM materializer.
 
 Format: one hint per line in plain English. The PM agent reads these hints
 and sets model_override fields on matching tasks in the plan JSON.
@@ -217,9 +219,11 @@ Examples:
   - The scaffolding task should use haiku
   - The migration script task should use opus
   - All documentation tasks should use sonnet
-  - The integration test task should use claude-opus-4-7
+  - The integration test task should use claude-opus-5-5
 
-If this section is omitted or blank, all tasks use the provider CLI's built-in default.
+If this section is omitted or blank, each task runs on the active provider's
+[models.<provider>] key for its role, or that section's default when the role
+key is empty.
 -->
 
 ## Deliverables

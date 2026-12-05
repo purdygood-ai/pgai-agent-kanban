@@ -100,6 +100,17 @@ PROJECTS_CFG_NAME_RE='^[a-z0-9][a-z0-9-]*$'
 #   project_header(line)        NAME when <line> is a project section whose
 #                               name the registry accepts -- NAME matches
 #                               PROJECTS_CFG_NAME_RE -- and "" otherwise.
+#   project_value(text)         the text after a key's "=" as every registry
+#                               reader reads it: surrounding whitespace and a
+#                               trailing inline comment (whitespace, then '#'
+#                               or ';', to the end) removed, as read_ini
+#                               (lib/ini_parser.sh) and
+#                               pgai_agent_kanban.lib.ini.strip_inline_comment
+#                               read a value. What is left, when it is '#' or
+#                               ';' then whitespace then text ("color = #
+#                               note"), reads as empty; a value that begins
+#                               with '#' not followed by whitespace
+#                               (dashboard_color=#378ADD) is kept.
 #
 # Every registry reader lists and reads projects through project_header, so
 # a section whose name the registry does not accept ([project:bad.name],
@@ -142,12 +153,20 @@ function project_header(line,    name) {
     if (name !~ /'"${PROJECTS_CFG_NAME_RE}"'/) return ""
     return name
 }
+function project_value(val) {
+    sub(/^[[:space:]]+/, "", val)
+    sub(/[ \t]+[#;].*$/, "", val)
+    sub(/[[:space:]]+$/, "", val)
+    if (val ~ /^[#;][ \t]+[^ \t]/) val = ""
+    return val
+}
 '
 
 # ---------------------------------------------------------------------------
 # _projects_cfg_ini_value <cfg_path> <name> <key>
 # The one per-field reader of an INI projects.cfg. Echoes the value of <key>
-# for project <name>, whitespace-trimmed and otherwise unaltered.
+# for project <name>, read by project_value: whitespace-trimmed, a trailing
+# inline comment removed, and otherwise unaltered.
 #
 # A project registered by more than one [project:NAME] section reads per
 # key: the last section that sets <key> wins, and a key only an earlier
@@ -184,7 +203,7 @@ _projects_cfg_ini_value() {
             k = substr($0, 1, eq - 1)
             v = substr($0, eq + 1)
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            v = project_value(v)
             if (k == f) { val = v; found = 1 }
         }
         END {
@@ -204,8 +223,18 @@ _projects_cfg_ini_value() {
 # default palette; do not hand-transcribe its values elsewhere. Sourcing
 # this library fails loud (naming the file path, never a silent empty or
 # partial palette) if the definition file is missing or malformed.
+#
+# The file is found from this library's own directory, as `dirname` prints
+# it: BASH_SOURCE[0] by parameter expansion finds the path helpers
+# (path_builtins.sh), and path_dirname_into gives that directory.
 # ---------------------------------------------------------------------------
-_projects_cfg_palette_file="$(dirname "${BASH_SOURCE[0]}")/../../config/default_palette.txt"
+_projects_cfg_lib_dir="${BASH_SOURCE[0]%/*}"
+[[ "${_projects_cfg_lib_dir}" == "${BASH_SOURCE[0]}" ]] && _projects_cfg_lib_dir="."
+# shellcheck source=./path_builtins.sh
+source "${_projects_cfg_lib_dir}/path_builtins.sh"
+path_dirname_into _projects_cfg_lib_dir "${BASH_SOURCE[0]}"
+_projects_cfg_palette_file="${_projects_cfg_lib_dir}/../../config/default_palette.txt"
+unset _projects_cfg_lib_dir
 
 if [[ ! -f "$_projects_cfg_palette_file" ]]; then
     echo "projects_cfg.sh: FATAL: canonical palette definition file not found: '${_projects_cfg_palette_file}' — cannot build PGAI_DEFAULT_PALETTE" >&2
@@ -365,7 +394,7 @@ _projects_cfg_palette_index_for() {
                 key = substr($0, 1, eq - 1)
                 val = substr($0, eq + 1)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                val = project_value(val)
                 if (key == "priority") prio[cur] = val
                 next
             }
@@ -554,7 +583,7 @@ projects_cfg_next_color() {
                     key = substr($0, 1, eq - 1)
                     val = substr($0, eq + 1)
                     gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                    val = project_value(val)
                     if (key == "priority") prio[cur] = val
                     if (key == "dashboard_color" && val != "") explicit_color[cur] = val
                 }
@@ -734,7 +763,7 @@ projects_cfg_next_priority() {
                 key = substr($0, 1, eq - 1)
                 val = substr($0, eq + 1)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                val = project_value(val)
                 if (key == "priority") prio[cur] = val
             }
             END {

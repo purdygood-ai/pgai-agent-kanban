@@ -15,15 +15,17 @@
 # versioned protocol flags.  Phase 1 performs NO deposit, NO config changes,
 # and NO crontab work — it is a small, stable bootstrap that changes rarely.
 #
-# PHASE 2 (the actual upgrade — deposit, state preservation, crontab, VERSION
-# stamp, destination-keyed migrations) runs inside the DEV TREE's upgrade.sh,
-# which executes with full knowledge of the version being installed. After
-# the VERSION stamp, phase 2 applies every scripts/migrations/
-# migrate_vX.Y.Z_to_vA.B.C.sh script whose destination version falls in
-# (installed, target] via the SOURCE TREE's team/scripts/migrations/
-# run-migrations.sh (the runner and migrations being deposited, never the
-# installed copies) — see scripts/migrations/README.md for the selection rule
-# and contract.
+# PHASE 2 (the actual upgrade — deposit, state preservation, crontab,
+# destination-keyed migrations, VERSION stamp) runs inside the DEV TREE's
+# upgrade.sh, which executes with full knowledge of the version being
+# installed. Before the VERSION stamp, phase 2 applies every
+# scripts/migrations/migrate_vX.Y.Z_to_vA.B.C.sh script whose destination
+# version falls in (installed, target] via the SOURCE TREE's
+# team/scripts/migrations/run-migrations.sh (the runner and migrations being
+# deposited, never the installed copies) — see scripts/migrations/README.md
+# for the selection rule and contract. VERSION is stamped only when they all
+# pass: a failed migration exits non-zero with VERSION still naming the old
+# version, so re-running the same upgrade runs that migration again.
 #
 # PARTIAL DEPOSIT STOPS THE RUN: when any managed item that differs is left
 # undeposited — no TTY and no --force, or the operator answers N or q at a
@@ -53,7 +55,10 @@
 #   (semver-aware) than the live install's committed VERSION file, or the
 #   upgrade is refused before anything is deposited.
 #     - Target == installed version: refused; message points to
-#       `install.sh --force` as the repair path for a clean re-lay.
+#       `install.sh --force` as the repair path for a clean re-lay, and,
+#       when --add-claude-agents or --add-codex-agents was passed, to
+#       scripts/install-agents.sh, which deploys the installed version's
+#       agent files without one.
 #     - Target <  installed version: refused; message points to a fresh
 #       install (`install.sh <VERSION>`) as the sanctioned downgrade path —
 #       install.sh lays down everything from scratch and may go backwards.
@@ -81,11 +86,18 @@
 #   --wake-tier small|medium|large|none
 #                          Rewrite the crontab's kanban-managed lines for this
 #                          tier (other cron lines are kept; none = leave the
-#                          crontab alone). When OMITTED, the crontab is not
-#                          touched; its tier is detected and reported only.
+#                          crontab alone). When OMITTED, its tier is detected
+#                          and reported only, and the crontab is left as it is
+#                          unless the python3 the kanban jobs would run -- the
+#                          first on their crontab PATH line with the root's
+#                          shell-env sourced over it -- is older than 3.12:
+#                          then a PATH line inside the managed block is
+#                          repaired; otherwise the upgrade exits non-zero
+#                          printing the command that fixes it.
 #   --add-claude-agents    Deploy provider-agent wrappers to $CLAUDE_CONFIG_DIR/agents/
 #                          (default ~/.claude/agents/).
-#   --add-codex-agents     Deploy provider-agent wrappers to ~/.codex/agents/.
+#   --add-codex-agents     Deploy provider-agent wrappers to $CODEX_HOME/agents/
+#                          (default ~/.codex/agents/).
 #                          Either flag refreshes its provider even when
 #                          kanban.cfg [providers] available does not list it,
 #                          printing a notice that names the provider.
@@ -93,7 +105,8 @@
 #                          directory into $CLAUDE_CONFIG_DIR/skills/ (default
 #                          ~/.claude/skills/): runs
 #                          scripts/install-skills.sh --provider claude --force.
-#   --add-codex-skills     The same for ~/.codex/skills/ (--provider codex).
+#   --add-codex-skills     The same for $CODEX_HOME/skills/ (default
+#                          ~/.codex/skills/; --provider codex).
 #                          Like the agent flags, either one refreshes its
 #                          provider even when kanban.cfg [providers] available
 #                          does not list it, with a notice naming it.
@@ -115,8 +128,10 @@
 #                          only when a backup was made).
 #
 # ENVIRONMENT:
-#   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root (default: $HOME/pgai_agent_kanban)
-#   PGAI_DEV_TREE_PATH            Dev tree path (required when not set in kanban.cfg)
+#   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root (no default: when unset it is read from the
+#                                 shell-env of the root this script is installed in)
+#   PGAI_DEV_TREE_PATH            Dev tree path when --dev-tree is not given (else kanban.cfg
+#                                 [paths] dev_tree_path; one of the three names the dev tree)
 #   CLAUDE_CONFIG_DIR             Claude Code config dir (default: $HOME/.claude);
 #                                 --add-claude-agents deploys to its agents/ subdirectory,
 #                                 --add-claude-skills to its skills/ subdirectory
@@ -130,13 +145,17 @@
 #                   SEEDED INTAKE TEMPLATES below.
 #   Crontab:        left untouched unless --wake-tier / --crontab-tier names a
 #                   tier; then only its kanban-managed lines (the marked
-#                   pgai-agent-kanban block and lines naming this root) are
-#                   rewritten and every other line is kept
+#                   pgai-agent-kanban block and the template's own lines for
+#                   this root) are rewritten and every other line is kept.
+#                   Without a tier, the one exception is the managed block's
+#                   PATH line when the python3 the kanban jobs would run --
+#                   that line with the root's shell-env sourced over it -- is
+#                   older than 3.12 (see "Crontab Python check")
 #   pseudocron.cfg: never overwritten once it exists (it may be hand-tuned);
 #                   the pseudocron hook reads its tier from the file's
 #                   "# Tier:" header and is skipped when there is none
 #   Agent wrappers: $CLAUDE_CONFIG_DIR/agents/ (default ~/.claude/agents/) and
-#                   ~/.codex/agents/ (opt-in only; when --add-claude-agents /
+#                   $CODEX_HOME/agents/ (default ~/.codex/agents/) (opt-in only; when --add-claude-agents /
 #                   --add-codex-agents are NOT passed, the installed wrappers
 #                   are left exactly as-is). Every upgrade still compares them,
 #                   read-only, with the subagents/MANIFEST.txt wrappers it
@@ -147,7 +166,7 @@
 #                   whose agents directory does not exist is neither compared
 #                   nor created.
 #   Provider skills: $CLAUDE_CONFIG_DIR/skills/ (default ~/.claude/skills/) and
-#                   ~/.codex/skills/ (opt-in only; when --add-claude-skills /
+#                   $CODEX_HOME/skills/ (default ~/.codex/skills/) (opt-in only; when --add-claude-skills /
 #                   --add-codex-skills are NOT passed, nothing under them is
 #                   written or created). Every upgrade still compares them,
 #                   read-only, with the skills this tree ships under skills/:
@@ -223,6 +242,7 @@
 #   The tarball is chmod 600 on creation.
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -276,7 +296,7 @@ fi
 # so that sourcing failures do not kill the script prematurely).
 # ---------------------------------------------------------------------------
 if [[ "$_PHASE2_MODE" != "true" ]]; then
-  KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+  KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 fi
 
 # Source optional config files.
@@ -345,33 +365,68 @@ unset _SCRIPT_DIR
 script_log_init upgrade
 
 # ---------------------------------------------------------------------------
-# _upg_resolve_branch_prefix
+# _upg_first_registered_project
 #
-# Echoes the [project] branch_prefix (via pp_branch_prefix) of the first
-# project registered in an INI projects.cfg -- the first [project:NAME]
-# section in file order (projects_cfg_list --registration-order), not the
-# highest priority -- or "" when no project is registered, projects.cfg is
-# colon-legacy, a helper is unavailable, or lookup fails for any reason.
-# Single definition shared by the version-targeted-upgrade tag resolution
-# block and the VERSION_DETAIL git-describe advisory further down, so the
-# two call sites cannot drift on how the prefix is derived.
+# Echoes the first project registered in an INI projects.cfg -- the first
+# [project:NAME] section in file order (projects_cfg_list
+# --registration-order), not the highest priority -- or "" when no project is
+# registered, projects.cfg is colon-legacy, a helper is unavailable, or lookup
+# fails for any reason. The project whose branch prefix and remote the
+# version reads below use.
 # ---------------------------------------------------------------------------
-_upg_resolve_branch_prefix() {
-  local prefix=""
-  if declare -f pp_branch_prefix >/dev/null 2>&1 \
-      && declare -f projects_cfg_list >/dev/null 2>&1; then
+_upg_first_registered_project() {
+  local project_name=""
+  if declare -f projects_cfg_list >/dev/null 2>&1; then
     local projects_cfg
     projects_cfg="$(projects_cfg_path)"
     if [[ -f "$projects_cfg" && "$(projects_cfg_format "$projects_cfg")" == "ini" ]]; then
-      local names project_name
+      local names
       names="$(projects_cfg_list --registration-order 2>/dev/null)" || names=""
       project_name="${names%%$'\n'*}"
-      if [[ -n "$project_name" ]]; then
-        prefix="$(KANBAN_ROOT="$KANBAN_ROOT" pp_branch_prefix "$project_name" 2>/dev/null || true)"
-      fi
+    fi
+  fi
+  printf '%s' "$project_name"
+}
+
+# ---------------------------------------------------------------------------
+# _upg_resolve_branch_prefix
+#
+# Echoes the [project] branch_prefix (via pp_branch_prefix) of
+# _upg_first_registered_project, or "" when there is none or the lookup
+# fails for any reason. Single definition shared by the
+# version-targeted-upgrade tag resolution block and the VERSION_DETAIL
+# git-describe advisory further down, so the two call sites cannot drift on
+# how the prefix is derived.
+# ---------------------------------------------------------------------------
+_upg_resolve_branch_prefix() {
+  local prefix="" project_name
+  if declare -f pp_branch_prefix >/dev/null 2>&1; then
+    project_name="$(_upg_first_registered_project)"
+    if [[ -n "$project_name" ]]; then
+      prefix="$(KANBAN_ROOT="$KANBAN_ROOT" pp_branch_prefix "$project_name" 2>/dev/null || true)"
     fi
   fi
   printf '%s' "$prefix"
+}
+
+# ---------------------------------------------------------------------------
+# _upg_resolve_remote_name
+#
+# Echoes the [project] git_remote_name (via pp_git_remote_name --quiet) of
+# _upg_first_registered_project -- the remote whose <prefix>main the
+# latest-published-tag advisory reads -- or "" (the caller's default remote)
+# when there is none or the value is invalid. Reads config only; no remote
+# is contacted.
+# ---------------------------------------------------------------------------
+_upg_resolve_remote_name() {
+  local remote="" project_name
+  if declare -f pp_git_remote_name >/dev/null 2>&1; then
+    project_name="$(_upg_first_registered_project)"
+    if [[ -n "$project_name" ]]; then
+      remote="$(KANBAN_ROOT="$KANBAN_ROOT" pp_git_remote_name --quiet "$project_name" 2>/dev/null || true)"
+    fi
+  fi
+  printf '%s' "$remote"
 }
 
 # ---------------------------------------------------------------------------
@@ -636,7 +691,9 @@ Phase 2 also applies every migrations/migrate_vX.Y.Z_to_vA.B.C.sh script whose
 destination version falls in (installed, target], via the source tree's
 team/scripts/migrations/run-migrations.sh -- see scripts/migrations/README.md.
 Most upgrades select zero scripts (most version bumps need no migration); this
-is the normal, non-error case.
+is the normal, non-error case. VERSION is stamped only after every selected
+migration passes: when one fails the upgrade exits non-zero with VERSION
+unchanged, and re-running the same upgrade runs that migration again.
 
 When a changed item is left undeposited (no TTY and no --force, or an N or q
 answer at a prompt), the upgrade stops before the crontab/pseudocron hooks,
@@ -726,12 +783,22 @@ OPTIONS:
   --wake-tier small|medium|large|none
                           Rewrite the crontab's kanban-managed lines for this tier;
                           every other crontab line is kept (none = leave it alone).
-                          When OMITTED, the crontab is not touched: the installed
-                          tier is detected and reported only. pseudocron.cfg is
-                          never overwritten by an upgrade either way.
+                          When OMITTED, the installed tier is detected and reported
+                          only and the crontab is left as it is while the python3 the
+                          kanban cron jobs run -- the first on their crontab PATH line
+                          with the root's shell-env sourced over it -- is 3.12 or
+                          newer. When it is older: with no crontab PATH line it is
+                          only warned about; when shell-env puts it first the upgrade
+                          exits non-zero printing a shell-env edit; a PATH line inside
+                          the managed block gets the folder of the 3.12+ python3 on
+                          this upgrade's own PATH put first; any other case, or a
+                          repair that fails, exits non-zero printing the command that
+                          fixes it. pseudocron.cfg is never overwritten by an upgrade
+                          either way.
   --add-claude-agents     Deploy provider-agent wrappers to \$CLAUDE_CONFIG_DIR/agents/
                           (default ~/.claude/agents/).
-  --add-codex-agents      Deploy provider-agent wrappers to ~/.codex/agents/.
+  --add-codex-agents      Deploy provider-agent wrappers to \$CODEX_HOME/agents/
+                          (default ~/.codex/agents/).
                           A flag refreshes its provider even when kanban.cfg
                           [providers] available does not list it: a notice
                           names the provider and the summary carries its line.
@@ -747,7 +814,8 @@ OPTIONS:
                           directory into \$CLAUDE_CONFIG_DIR/skills/ (default
                           ~/.claude/skills/) by running
                           scripts/install-skills.sh --provider claude --force.
-  --add-codex-skills      The same for ~/.codex/skills/ (--provider codex).
+  --add-codex-skills      The same for \$CODEX_HOME/skills/ (default ~/.codex/skills/;
+                          --provider codex).
                           As with the agent flags, a provider not listed in
                           kanban.cfg [providers] available is still refreshed
                           when its flag is passed, with a notice naming it.
@@ -775,8 +843,10 @@ INTERNAL (phase-2 re-exec only; do not pass by hand):
                           only when a backup was made).
 
 ENVIRONMENT:
-  PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root (default: \$HOME/pgai_agent_kanban)
-  PGAI_DEV_TREE_PATH            Dev tree path (set via kanban.cfg or this env var)
+  PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root (no default: when unset it is read from the
+                                shell-env of the root this script is installed in)
+  PGAI_DEV_TREE_PATH            Dev tree path when --dev-tree is not given (else
+                                kanban.cfg [paths] dev_tree_path)
   CLAUDE_CONFIG_DIR             Claude Code config dir (default: \$HOME/.claude);
                                 --add-claude-agents deploys to its agents/ subdirectory,
                                 --add-claude-skills to its skills/ subdirectory
@@ -1068,14 +1138,48 @@ if [[ "$_PHASE2_MODE" == "true" ]]; then
 
     # ---- Forward-only enforcement (no --force override for direction) ----
     if semver_eq "$_UPG_TARGET_VERSION" "$_UPG_INSTALLED_VERSION"; then
+      # An --add-<provider>-agents flag asks for the provider agent files,
+      # which the installed scripts/install-agents.sh deploys at the
+      # installed version without a re-lay: the refusal names it (with
+      # --force when this run was given --force) when the root has it.
+      _upg_agents_provider=""
+      if [[ "$ADD_CLAUDE_AGENTS" == "true" && "$ADD_CODEX_AGENTS" == "true" ]]; then
+        _upg_agents_provider="all"
+      elif [[ "$ADD_CLAUDE_AGENTS" == "true" ]]; then
+        _upg_agents_provider="claude"
+      elif [[ "$ADD_CODEX_AGENTS" == "true" ]]; then
+        _upg_agents_provider="codex"
+      fi
+      _upg_relay_remedy="PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "$KANBAN_ROOT") $(printf '%q' "${_UPG_ORIGINAL_DEV_TREE}/install.sh") --force"
+      _upg_agents_remedy=""
+      if [[ -n "$_upg_agents_provider" && -f "$KANBAN_ROOT/scripts/install-agents.sh" ]]; then
+        _upg_agents_remedy="PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "$KANBAN_ROOT") $(printf '%q' "$KANBAN_ROOT/scripts/install-agents.sh") --provider ${_upg_agents_provider}"
+        [[ "$FORCE_UPGRADE" == "true" ]] && _upg_agents_remedy+=" --force"
+      fi
       err "ERROR: refusing to re-lay: requested version '${_UPG_TARGET_VERSION}' is ALREADY the installed version '${_UPG_INSTALLED_VERSION}'."
       err ""
       err "upgrade.sh's forward-only rule refuses same-version re-lays as well as downgrades."
       err "To force a clean re-lay of the currently installed version, use install.sh's repair path instead:"
       err ""
       err "  ./install.sh --force"
+      if [[ -n "$_upg_agents_remedy" ]]; then
+        err ""
+        err "To deploy only the provider agent files of the installed version, without a re-lay:"
+        err ""
+        err "  ${_upg_agents_remedy}"
+      fi
       err ""
       err "Nothing has been deposited; your existing installation at ${_UPG_INSTALLED_VERSION} is unchanged."
+      # shellcheck source=lib/error_contract.sh
+      source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/error_contract.sh"
+      # BLOCK-WORTHY (docs/blocking-site-census.md): re-laying the installed
+      # version through the forward-only upgrade path is refused before
+      # anything is deposited; the remedy is the command that does what the
+      # operator asked without moving the version.
+      pgai_emit_error_contract "upgrade.same-version-relay" \
+        "Requested version ${_UPG_TARGET_VERSION} is already the installed version at ${KANBAN_ROOT}; upgrade.sh only moves forward. Nothing has been deposited.${_upg_agents_remedy:+ The provider agent files of the installed version are deployed by install-agents.sh without a re-lay.}" \
+        "${_upg_agents_remedy:-${_upg_relay_remedy}}"
+      # CENSUS-ANCHOR: upgrade-same-version-01
       exit 1
     elif ! version_resolve_forward_only_check "$_UPG_INSTALLED_VERSION" "$_UPG_TARGET_VERSION"; then
       err "ERROR: refusing to upgrade: requested version '${_UPG_TARGET_VERSION}' is OLDER than the installed version '${_UPG_INSTALLED_VERSION}'."
@@ -1367,8 +1471,9 @@ unset _UPG_STAMP_LIB
 # ---------------------------------------------------------------------------
 # Detect the installed crontab tier (when --wake-tier was NOT supplied).
 #
-# The result is reported only: a plain upgrade never writes the crontab, so
-# detection can never turn into an applied tier.
+# The result is reported only: a plain upgrade never applies a tier, so
+# detection can never turn into an applied tier (the crontab Python check
+# below changes at most the managed block's PATH line).
 #
 # Detection order:
 #   1. crontab not available, no crontab installed, or no wake job line
@@ -1558,7 +1663,7 @@ deposit_item() {
   if [[ -e "$dst" && "$FORCE_UPGRADE" != "true" ]]; then
     # Interactive prompt path.
     local _tty_ok=false
-    if exec 3<>/dev/tty 2>/dev/null; then
+    if { exec 3<>/dev/tty; } 2>/dev/null; then
       exec 3>&-
       _tty_ok=true
     fi
@@ -1643,6 +1748,20 @@ for doc_item in "${DOCS_TO_DEPOSIT[@]}"; do
   _UPG_DEPOSITED_DOCS+=("${doc_item%/}")
 done
 unset doc_item DOCS_MANIFEST DOCS_TO_DEPOSIT doc_line
+
+# ---------------------------------------------------------------------------
+# Agent-file staging: subagents/ (one <name>.md per agent and the
+# MANIFEST.txt naming them) is a repository-root directory like docs/, laid
+# down at $KANBAN_ROOT/subagents/ through deposit_item so scripts/
+# install-agents.sh can deploy the installed version's agent files into a
+# provider home without a source tree. It is not an orphan-sweep root: the
+# sweep resolves its paths under team/, and install-agents.sh deploys only
+# the names MANIFEST.txt lists. The provider deploy below still copies from
+# ${DEV_TREE}/subagents.
+# ---------------------------------------------------------------------------
+if [[ -d "${DEV_TREE}/subagents" ]]; then
+  deposit_item "${DEV_TREE}/subagents" "subagents" "subagents"
+fi
 
 # Refresh example templates (active configs derived from these are preserved).
 # project.cfg_example is published from team/config/project.cfg_example, the
@@ -1862,8 +1981,8 @@ fi
 # Provider-agent wrapper deployment (opt-in; protected unless flag is passed).
 #
 # The deployed wrappers under $CLAUDE_CONFIG_DIR/agents/ (default
-# ~/.claude/agents/) and ~/.codex/agents/ are in the protected set by
-# default; provider_agents_dir (team/scripts/lib/subagent_deploy.sh) names
+# ~/.claude/agents/) and $CODEX_HOME/agents/ (default ~/.codex/agents/) are in
+# the protected set by default; provider_agents_dir (team/scripts/lib/subagent_deploy.sh) names
 # each provider's directory.  Passing --add-claude-agents / --add-codex-agents
 # explicitly OPTs IN to refreshing those wrappers for the named provider.
 # Without the flag, NOTHING is written under the provider directory. The
@@ -1926,7 +2045,9 @@ _WRAPPER_SUMMARY_LINES=()
 #   - agents directory absent: one skip line; not compared, not created.
 #   - drift: one warning per missing or differing wrapper, naming
 #     <provider>/<name>.md and the refresh command
-#     ($KANBAN_ROOT/scripts/upgrade.sh --add-<provider>-agents).
+#     ($KANBAN_ROOT/scripts/upgrade.sh --add-<provider>-agents, followed by
+#     --dev-tree <path> when this run was given one, so it reads the same
+#     source tree).
 #   - no drift: one line saying the wrappers are current.
 # Appends the provider's outcome to _WRAPPER_SUMMARY_LINES. Writes nothing
 # under any provider agents directory.
@@ -1936,6 +2057,9 @@ _report_protected_wrapper_drift() {
   local -a drifted=()
   agents_dir="$(provider_agents_dir "$provider")"
   refresh_cmd="$KANBAN_ROOT/scripts/upgrade.sh --add-${provider}-agents"
+  if argparse_has "dev-tree"; then
+    refresh_cmd+=" --dev-tree $(printf '%q' "$(realpath -m -- "${ARGPARSE_FLAGS[dev-tree]}")")"
+  fi
 
   if [[ ! -d "$agents_dir" ]]; then
     info "Provider-agent wrappers: skipping $provider (protected; no agents directory at $agents_dir, so nothing to compare)"
@@ -2059,8 +2183,8 @@ fi
 # Runs after PARTIAL DEPOSIT, so the staging directory it installs from holds
 # every shipped skill this run deposits. The provider skill homes
 # ($CLAUDE_CONFIG_DIR/skills/, default ~/.claude/skills/, and
-# ~/.codex/skills/, named by provider_skills_dir) are in the protected set by
-# default, as the agent wrapper directories are:
+# $CODEX_HOME/skills/, default ~/.codex/skills/, named by provider_skills_dir)
+# are in the protected set by default, as the agent wrapper directories are:
 #
 #   - No flag: nothing under the home is written or created. An existing
 #     home is compared, read-only (deploy_drift), with the skills this tree
@@ -2170,9 +2294,11 @@ unset _provider _upg_skill_providers _upg_skill_flag _upg_skill_cmd _upg_skill_r
 #
 # Crontab: written only when --wake-tier / --crontab-tier names a tier. Then
 #          install-crontab.sh rewrites the kanban-managed lines (the marked
-#          pgai-agent-kanban block and lines naming this root) and keeps every
-#          other line. With no tier given the crontab is not read for writing
-#          and not touched; the detected tier above is reported only.
+#          pgai-agent-kanban block and the template's own lines for this
+#          root) and keeps every other line. With no tier given no tier is
+#          applied; the detected tier above is reported only, and the crontab
+#          Python check after this hook is the one step that may rewrite the
+#          managed block's PATH line.
 #
 # Pseudocron: the tier is read from pseudocron.cfg's own "# Tier:" header,
 #          never from the host crontab (a container host runs pseudocron with
@@ -2212,18 +2338,12 @@ unset _kanban_root_real _system_tmp_real
 
 # _read_pseudocron_tier: echoes small|medium|large from the first
 # "# Tier: <x>" line of $KANBAN_ROOT/pseudocron.cfg, or "none" when the file
-# or the header is absent.
+# or the header is absent (existing_install_pseudocron_tier, the reader
+# install.sh uses too).
+# shellcheck source=lib/existing_install.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/existing_install.sh"
 _read_pseudocron_tier() {
-  local _cfg="$KANBAN_ROOT/pseudocron.cfg" _tier=""
-  [[ -f "$_cfg" ]] || { echo "none"; return 0; }
-  _tier="$(grep -iE '^[[:space:]]*#[[:space:]]*Tier:[[:space:]]*(small|medium|large)([[:space:]]|$)' "$_cfg" \
-    | head -1 \
-    | sed -E 's/^[[:space:]]*#[[:space:]]*Tier:[[:space:]]*//' \
-    | awk '{print tolower($1)}')" || true
-  case "$_tier" in
-    small|medium|large) echo "$_tier" ;;
-    *) echo "none" ;;
-  esac
+  existing_install_pseudocron_tier "$KANBAN_ROOT"
 }
 
 # Crontab hook.
@@ -2256,6 +2376,116 @@ else
 fi
 unset _INSTALL_CRONTAB_SH
 
+# ---------------------------------------------------------------------------
+# Crontab Python check (plain upgrade only; --wake-tier reinstalls the block).
+#
+# Every kanban cron job sources the root's shell-env and runs the first
+# python3 on the PATH that leaves. The check judges that python3: the crontab
+# PATH= line in force for the jobs (cron's default /usr/bin:/bin when there
+# is none) with the root's shell-env sourced over it, in a subshell
+# (crontab_job_python). When that python3 is 3.12+ the check passes, naming
+# shell-env when shell-env is what puts it first, and the crontab is left
+# as it is. When it is older:
+#   - with no PATH= line at all, it is only warned about;
+#   - when shell-env itself puts the old python3 first, no crontab change
+#     can help, so the refusal below is recorded;
+#   - when the PATH= line sits inside the managed block for this root, the
+#     folder of the 3.12+ python3 on this upgrade's own PATH is put first on
+#     it and the crontab is rewritten with that one line changed (backed up
+#     first, every other line kept byte-for-byte), then judged again;
+#   - otherwise, or when the repair fails, the refusal is recorded here and
+#     the upgrade stops before its success summary.
+# ---------------------------------------------------------------------------
+_UPG_CRON_PYTHON_REFUSAL=""
+_UPG_CRON_PYTHON_REMEDY=""
+_UPG_CRON_PATH_REPAIRED=""
+_upg_check_cron_python() {
+  local lib_dir crontab_cmd="${PGAI_CRONTAB_CMD:-crontab}"
+  lib_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib"
+  # shellcheck source=lib/python_version_guard.sh
+  source "${lib_dir}/python_version_guard.sh"
+  # shellcheck source=lib/crontab_python_path.sh
+  source "${lib_dir}/crontab_python_path.sh"
+  command -v "$crontab_cmd" >/dev/null 2>&1 || return 0
+  local raw root_abs where
+  raw="$("$crontab_cmd" -l 2>/dev/null)" || raw=""
+  root_abs="$(readlink -f "$KANBAN_ROOT" 2>/dev/null || printf '%s' "$KANBAN_ROOT")"
+  where="$(crontab_kanban_job_path "$root_abs" <<< "$raw")" || return 0
+  local path_line in_block cron_path judged ver decider job_py job_desc
+  IFS=$'\t' read -r path_line in_block cron_path <<< "$where"
+  if judged="$(crontab_job_python "$root_abs" "$cron_path")"; then
+    IFS=$'\t' read -r ver decider job_py <<< "$judged"
+    if [[ "$decider" == "shell-env" ]]; then
+      ok "Crontab Python: the kanban cron jobs' python3 is ${ver} (${job_py}), supplied by ${root_abs}/shell-env ahead of the crontab PATH line (${cron_path}); crontab left as it is."
+    else
+      ok "Crontab Python: the kanban cron jobs' python3 is ${ver} (${job_py}, PATH line: ${cron_path})."
+    fi
+    return 0
+  fi
+  IFS=$'\t' read -r ver decider job_py <<< "$judged"
+  job_desc="python3 ${ver:-0.0.0}${job_py:+ (${job_py})}"
+  if [[ "$decider" == "shell-env" ]]; then
+    warn "Crontab Python: ${root_abs}/shell-env puts ${job_desc} first on the kanban cron jobs' PATH, older than the 3.12 they need."
+  else
+    warn "Crontab Python: the kanban cron jobs' PATH (${cron_path}) reaches ${job_desc}, older than the 3.12 they need."
+  fi
+
+  local tier remedy reason=""
+  tier="${_UPG_DETECTED_TIER:-}"
+  [[ "$tier" =~ ^(small|medium|large)$ ]] || tier="$(crontab_tier_header <<< "$raw")"
+  remedy="$(crontab_python_remedy "$KANBAN_ROOT" "${tier:-small}")"
+  if [[ "$path_line" == "0" ]]; then
+    # No PATH= line at all: cron's default PATH applies and there is no line
+    # to repair. Not an install-crontab.sh crontab, so it is narrated rather
+    # than stopped on.
+    warn "Crontab Python: the crontab sets no PATH= line for the kanban jobs, so cron's default applies and they would run ${job_desc}. To give them a 3.12+ python3, run: ${remedy}"
+    return 0
+  fi
+
+  local py_dir=""
+  py_dir="$(pgai_python_dir 2>/dev/null)" || py_dir=""
+
+  if [[ "$decider" == "shell-env" ]]; then
+    reason="${root_abs}/shell-env puts ${job_desc} first on PATH, ahead of anything the crontab PATH line names, so no crontab change can give the jobs a 3.12+ python3"
+    remedy="grep -n PATH $(printf '%q' "${root_abs}/shell-env")  # edit the line(s) it lists so a 3.12+ python3 comes first, then re-run the upgrade"
+  elif [[ -z "$py_dir" ]]; then
+    reason="no Python 3.12+ python3 was found on this upgrade's PATH to put first on the crontab PATH line"
+  elif [[ "$in_block" != "1" ]]; then
+    reason="the PATH line in force for the kanban jobs is not inside the managed block for ${root_abs}, so the upgrade leaves it to the operator"
+  else
+    local new_text backup_file
+    new_text="$(crontab_path_line_prepend "$path_line" "$py_dir" <<< "$raw")"
+    backup_file="${HOME}/.crontab.before-install-$(date +%Y%m%d-%H%M%S).bak"
+    # shellcheck source=lib/safe_overwrite.sh
+    declare -F backup_current_crontab >/dev/null 2>&1 || source "${lib_dir}/safe_overwrite.sh"
+    if ! backup_current_crontab "$backup_file" >/dev/null; then
+      reason="the current crontab could not be backed up to ${backup_file}, so it was not rewritten"
+    elif ! printf '%s\n' "$new_text" | "$crontab_cmd" -; then
+      reason="writing the repaired crontab failed"
+    else
+      raw="$("$crontab_cmd" -l 2>/dev/null)" || raw=""
+      where="$(crontab_kanban_job_path "$root_abs" <<< "$raw")" || where=""
+      IFS=$'\t' read -r path_line in_block cron_path <<< "$where"
+      if judged="$(crontab_job_python "$root_abs" "$cron_path")"; then
+        IFS=$'\t' read -r ver decider job_py <<< "$judged"
+        _UPG_CRON_PATH_REPAIRED="$py_dir"
+        ok "Crontab Python: put ${py_dir} first on the managed block's PATH line (python3 ${ver}); every other crontab line kept. Backup: ${backup_file}"
+        return 0
+      fi
+      IFS=$'\t' read -r ver decider job_py <<< "$judged"
+      job_desc="python3 ${ver:-0.0.0}${job_py:+ (${job_py})}"
+      reason="the repaired PATH line (${cron_path}) still leaves the jobs running ${job_desc}"
+    fi
+  fi
+  _UPG_CRON_PYTHON_REFUSAL="The kanban cron jobs (the OVERWATCH sweep, cleanup) would run ${job_desc}, older than the Python 3.12 they need, and the upgrade could not fix that: ${reason}. Every such job would stop at its first step on each firing."
+  _UPG_CRON_PYTHON_REMEDY="$remedy"
+  warn "Crontab Python: not repaired (${reason}); the upgrade will stop before its summary."
+}
+if [[ -z "$WAKE_TIER" ]]; then
+  _upg_check_cron_python
+fi
+unset -f _upg_check_cron_python
+
 # Pseudocron hook.
 _INSTALL_PSEUDOCRON_SH="$KANBAN_ROOT/scripts/install-pseudocron.sh"
 _UPG_PSEUDOCRON_TIER="$(_read_pseudocron_tier)"
@@ -2283,8 +2513,10 @@ fi
 unset _INSTALL_PSEUDOCRON_SH _is_temp_root
 
 # ---------------------------------------------------------------------------
-# Capture the pre-upgrade VERSION for the migration runner below, before
-# stamp_version_files() overwrites $KANBAN_ROOT/VERSION with the new one.
+# Capture the pre-upgrade VERSION for the migration runner below. VERSION is
+# stamped only after the migrations pass (see "Write VERSION" below), so a
+# run whose migration fails leaves the old VERSION in place and re-running
+# the same upgrade selects that migration again.
 # Falls back to v0.0.0 (same fallback the version-targeted-upgrade forward-
 # only check above uses) for a very old install that predates VERSION
 # tracking -- the destination-keyed selection rule then simply selects every
@@ -2297,6 +2529,139 @@ if [[ -f "$KANBAN_ROOT/VERSION" ]]; then
   [[ -n "$_upg_pre_version" ]] && _UPG_MIGRATION_FROM_VERSION="$_upg_pre_version"
   unset _upg_pre_version
 fi
+
+
+# Branch prefix for the version helper (migration range and stamp below).
+_UPG_BRANCH_PREFIX=""
+if [[ -e "$DEV_TREE/.git" ]]; then
+  # Resolve branch_prefix for this project so the git-describe --match
+  # pattern uses the project's own tag shape (<prefix>v[0-9]*). Shared with
+  # the version-targeted-upgrade resolution block above so the two call
+  # sites cannot drift on how the prefix is derived.
+  _UPG_BRANCH_PREFIX="$(_upg_resolve_branch_prefix)"
+fi
+
+# ---------------------------------------------------------------------------
+# Apply destination-version-selected migrations (team/scripts/migrations/).
+#
+# This is the auto-runner team/scripts/migrations/README.md ("Auto-runner")
+# promises: every migration script whose destination version falls in
+# (installed, target] is applied automatically on upgrade, in ascending
+# order, so an existing install picks up a config/layout change (e.g. the
+# overwatch_resolve seed) without the operator needing to know a
+# migration script exists or run it by hand.
+#
+# _UPG_MIGRATION_FROM_VERSION is the installed VERSION, captured above. The
+# "to" version is the one the stamp after this step writes, so it names what
+# this run deposited on every path -- the --stamp-version value, or the dev
+# tree's committed VERSION, whether or not DEV_TREE is a git checkout. A
+# deposit from a tree with no .git that carries a newer committed VERSION
+# therefore selects the migrations in that range, as the same deposit from a
+# checkout does. Only when the stamp leaves VERSION
+# as it was (a re-deposit of the installed version, or a tree with neither a
+# committed VERSION nor a .git, where the helper writes no VERSION) does
+# _UPG_MIGRATION_TO_VERSION equal _UPG_MIGRATION_FROM_VERSION -- an empty
+# (X, X] range selects nothing, which is correct: the installed version did
+# not change.
+#
+# The runner is the SOURCE tree's own team/scripts/migrations/
+# run-migrations.sh, so the migrations selected are the ones shipped with the
+# version being stamped -- never an older installed runner's set. The root
+# it migrates is passed explicitly as PGAI_AGENT_KANBAN_ROOT_PATH.
+_UPG_MIGRATION_TO_VERSION="$_UPG_MIGRATION_FROM_VERSION"
+_upg_post_version=""
+if [[ -n "$STAMP_VERSION" ]]; then
+  _upg_post_version="$STAMP_VERSION"
+else
+  # The version the stamp below will write: the same helper, run into a
+  # scratch directory, so the range and the stamp cannot disagree. The
+  # scratch root is the shared temp root (PGAI_AGENT_KANBAN_TEMP_DIR, then
+  # this install's kanban.cfg [paths], then the resolver's fallback). An
+  # older install being upgraded may carry no temp.sh: then this tree's own
+  # copy answers, and with neither only the env var is used; an empty root,
+  # or one mktemp cannot write, falls to a hidden directory under the root.
+  if ! declare -F pgai_temp_dir >/dev/null 2>&1; then
+    _upg_temp_sh="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/temp.sh"
+    # shellcheck source=lib/temp.sh
+    [[ -f "$_upg_temp_sh" ]] && { source "$_upg_temp_sh" || true; }
+    unset _upg_temp_sh
+  fi
+  if declare -F pgai_temp_dir >/dev/null 2>&1; then
+    _upg_version_tmp_root="$(pgai_temp_dir "$KANBAN_ROOT/kanban.cfg" 2>/dev/null)" || _upg_version_tmp_root=""
+  else
+    _upg_version_tmp_root="${PGAI_AGENT_KANBAN_TEMP_DIR:-}"
+    [[ -n "$_upg_version_tmp_root" ]] && { mkdir -p "$_upg_version_tmp_root" 2>/dev/null || true; }
+  fi
+  _upg_version_scratch=""
+  if [[ -n "$_upg_version_tmp_root" ]]; then
+    _upg_version_scratch="$(mktemp -d -p "$_upg_version_tmp_root" upgrade-version.XXXXXX 2>/dev/null)" \
+      || _upg_version_scratch=""
+  fi
+  [[ -n "$_upg_version_scratch" ]] \
+    || _upg_version_scratch="$(mktemp -d -p "$KANBAN_ROOT" .upgrade-version.XXXXXX)"
+  stamp_version_files "$DEV_TREE" "$_upg_version_scratch" "" "$_UPG_BRANCH_PREFIX" "${_UPG_RESOLVED_TAG:-}"
+  if [[ -f "$_upg_version_scratch/VERSION" ]]; then
+    _upg_post_version="$(tr -d '[:space:]' < "$_upg_version_scratch/VERSION")"
+  fi
+  rm -rf -- "$_upg_version_scratch"
+  unset _upg_version_scratch _upg_version_tmp_root
+fi
+[[ -n "$_upg_post_version" ]] && _UPG_MIGRATION_TO_VERSION="$_upg_post_version"
+unset _upg_post_version
+
+_UPG_MIGRATIONS_RUNNER="$DEV_TREE/team/scripts/migrations/run-migrations.sh"
+if [[ -f "$_UPG_MIGRATIONS_RUNNER" ]]; then
+  # A stamped identity (--stamp-version, or --dev-tree/--stamp-version test
+  # fixtures) can legitimately be any operator-chosen string, not a released
+  # semver tag -- that escape hatch exists precisely to "bypass git tag
+  # resolution" (see --stamp-version's own header comment above). Real
+  # migrations are keyed off released vX.Y.Z tags, so a from/to pair that
+  # is not well-formed semver has nothing a migration script's destination
+  # could ever match; skip the check rather than fail the whole upgrade
+  # on an identity migrations were never meant to reason about.
+  if [[ ! "$_UPG_MIGRATION_FROM_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || [[ ! "$_UPG_MIGRATION_TO_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if [[ "$_UPG_MIGRATION_FROM_VERSION" != "$_UPG_MIGRATION_TO_VERSION" ]]; then
+      info "Migrations: skipped -- '${_UPG_MIGRATION_FROM_VERSION}' or '${_UPG_MIGRATION_TO_VERSION}' is not a released vX.Y.Z version (stamped/test identity)."
+    fi
+  elif [[ "$_UPG_MIGRATION_FROM_VERSION" != "$_UPG_MIGRATION_TO_VERSION" ]]; then
+    info "Checking for migrations in (${_UPG_MIGRATION_FROM_VERSION}, ${_UPG_MIGRATION_TO_VERSION}]..."
+    _upg_mig_rc=0
+    PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" bash "$_UPG_MIGRATIONS_RUNNER" \
+      --from "$_UPG_MIGRATION_FROM_VERSION" --to "$_UPG_MIGRATION_TO_VERSION" || _upg_mig_rc=$?
+    if [[ "$_upg_mig_rc" -ne 0 ]]; then
+      # The same upgrade again: the deposited upgrade.sh, the same version
+      # argument, dev tree and flags.
+      _upg_mig_rerun="PGAI_AGENT_KANBAN_ROOT_PATH='${KANBAN_ROOT}' '${KANBAN_ROOT}/scripts/upgrade.sh'"
+      [[ -n "$REQUESTED_VERSION" ]] && _upg_mig_rerun+=" '${REQUESTED_VERSION}'"
+      _upg_mig_rerun+=" --dev-tree '${_UPG_ORIGINAL_DEV_TREE:-$DEV_TREE}'"
+      [[ -n "$WAKE_TIER" ]] && _upg_mig_rerun+=" --wake-tier ${WAKE_TIER}"
+      [[ -n "$STAMP_VERSION" ]] && _upg_mig_rerun+=" --stamp-version '${STAMP_VERSION}'"
+      [[ "$FORCE_UPGRADE" == "true" ]] && _upg_mig_rerun+=" --force"
+      err "ERROR: migration runner failed (exit ${_upg_mig_rc}) applying (${_UPG_MIGRATION_FROM_VERSION}, ${_UPG_MIGRATION_TO_VERSION}]."
+      err "The files are deposited but VERSION was not stamped: it still reads ${_UPG_MIGRATION_FROM_VERSION}, so"
+      err "re-running the same upgrade selects these migrations again. After fixing the underlying"
+      err "cause, re-run: ${_upg_mig_rerun}"
+      err "Migrations are additive/idempotent, so re-running is safe and already-applied ones no-op."
+      unset _upg_mig_rerun
+      # Classification (docs/blocking-site-census.md vocabulary): BLOCK-WORTHY
+      # -- letting the upgrade report success here would silently leave an
+      # existing install missing a config change a later release depends on
+      # (see team/scripts/migrations/README.md, "Migration contract"); the
+      # operator has no other signal that this step did not complete.
+      # upgrade.sh is not on the census lint's scanned file list
+      # (team/scripts/lint_gate_census_compliance.py _CENSUS_BASH_FILES) as of
+      # this writing -- like every other pre-existing exit site in this file
+      # (e.g. the manifest hygiene check above) -- so this is recorded in
+      # prose rather than a formal CENSUS-ANCHOR / Locator Index entry.
+      exit 1
+    fi
+    unset _upg_mig_rc
+  fi
+else
+  warn "Migration runner not found (skipping): $_UPG_MIGRATIONS_RUNNER"
+fi
+unset _UPG_MIGRATIONS_RUNNER _UPG_MIGRATION_FROM_VERSION _UPG_MIGRATION_TO_VERSION
 
 # ---------------------------------------------------------------------------
 # Write VERSION and VERSION_DETAIL files.
@@ -2318,15 +2683,16 @@ fi
 #     VERSION_DETAIL names a deposit other than the stamped one.
 #
 # The helper was sourced before the deposit (see "PRE-DEPOSIT" above); a tree
-# without it never reaches this point.
+# without it never reaches this point. The stamp runs after the migrations:
+# a failed migration exits above with VERSION still naming the old version.
 
 # The stamp is written on every path, whether or not DEV_TREE is a git
 # checkout, exactly as install.sh calls the helper: the override always
 # lands in VERSION, and a normal deposit always copies the tree's committed
 # VERSION and replaces or removes VERSION_DETAIL (the helper skips its own
 # git work when there is no .git). Only the work that needs git sits under
-# the .git test below: the branch-prefix resolution and the describe-based
-# divergence advisory.
+# the .git test below: the describe-based divergence advisory. The branch
+# prefix it and the stamp use was resolved before the migrations.
 #
 # -e (exists), not -d (is-a-directory): a version-targeted upgrade redirects
 # DEV_TREE to a detached git worktree (see "VERSION-TARGETED UPGRADE" above),
@@ -2335,14 +2701,6 @@ fi
 # stamp_version_files does on every path, so VERSION_DETAIL is written from
 # either; a version-targeted upgrade also passes the tag it resolved so
 # VERSION_DETAIL names that tag. git -C works unchanged against either shape.
-_UPG_BRANCH_PREFIX=""
-if [[ -e "$DEV_TREE/.git" ]]; then
-  # Resolve branch_prefix for this project so the git-describe --match
-  # pattern uses the project's own tag shape (<prefix>v[0-9]*). Shared with
-  # the version-targeted-upgrade resolution block above so the two call
-  # sites cannot drift on how the prefix is derived.
-  _UPG_BRANCH_PREFIX="$(_upg_resolve_branch_prefix)"
-fi
 
 if [[ -n "$STAMP_VERSION" ]]; then
   # Operator override: write verbatim via shared helper; skip advisory.
@@ -2359,12 +2717,16 @@ else
 
     # Advisory: when the latest published tag differs from the describe result,
     # inform the operator of the staged-vs-published gap.  The advisory is one
-    # line only; never a prompt or a blocking error.
+    # line only; never a prompt or a blocking error.  It reads the project's
+    # remote and branch prefix -- the release lane the describe above matches
+    # -- from local refs only, and names the tag with its prefix, as the
+    # describe does.
     _VER_SH="$DEV_TREE/team/scripts/dashboard/lib/version.sh"
     if [[ -f "$_VER_SH" ]]; then
       # shellcheck source=team/scripts/dashboard/lib/version.sh
       source "$_VER_SH"
-      _old_answer="$(get_latest_released_tag "$DEV_TREE" || true)"
+      _old_answer="$(get_latest_released_tag "$DEV_TREE" "$(_upg_resolve_remote_name)" "$_UPG_BRANCH_PREFIX" || true)"
+      [[ -n "$_old_answer" ]] && _old_answer="${_UPG_BRANCH_PREFIX}${_old_answer}"
       if [[ -n "$_old_answer" ]] && [[ "$_cur_full_describe" != "$_old_answer" ]]; then
         info "deploying $_cur_full_describe ; latest published tag is $_old_answer"
       fi
@@ -2393,85 +2755,6 @@ else
   unset _upg_clean_tag
 fi
 unset _UPG_BRANCH_PREFIX
-
-# ---------------------------------------------------------------------------
-# Apply destination-version-selected migrations (team/scripts/migrations/).
-#
-# This is the auto-runner team/scripts/migrations/README.md ("Auto-runner")
-# promises: every migration script whose destination version falls in
-# (installed, target] is applied automatically on upgrade, in ascending
-# order, so an existing install picks up a config/layout change (e.g. the
-# overwatch_resolve seed) without the operator needing to know a
-# migration script exists or run it by hand.
-#
-# _UPG_MIGRATION_FROM_VERSION was captured above, before stamp_version_files
-# overwrote $KANBAN_ROOT/VERSION. The "to" version is read now, after the
-# stamp, so it names what this run deposited on every path -- the
-# --stamp-version value, or the dev tree's committed VERSION, whether or not
-# DEV_TREE is a git checkout. A deposit from a tree with no .git that carries
-# a newer committed VERSION therefore selects the migrations in that range,
-# as the same deposit from a checkout does. Only when the stamp leaves VERSION
-# as it was (a re-deposit of the installed version, or a tree with neither a
-# committed VERSION nor a .git, where the helper writes no VERSION) does
-# _UPG_MIGRATION_TO_VERSION equal _UPG_MIGRATION_FROM_VERSION -- an empty
-# (X, X] range selects nothing, which is correct: the installed version did
-# not change.
-#
-# The runner is the SOURCE tree's own team/scripts/migrations/
-# run-migrations.sh, so the migrations selected are the ones shipped with the
-# version being stamped -- never an older installed runner's set. The root
-# it migrates is passed explicitly as PGAI_AGENT_KANBAN_ROOT_PATH.
-_UPG_MIGRATION_TO_VERSION="$_UPG_MIGRATION_FROM_VERSION"
-if [[ -f "$KANBAN_ROOT/VERSION" ]]; then
-  _upg_post_version="$(tr -d '[:space:]' < "$KANBAN_ROOT/VERSION")"
-  [[ -n "$_upg_post_version" ]] && _UPG_MIGRATION_TO_VERSION="$_upg_post_version"
-  unset _upg_post_version
-fi
-
-_UPG_MIGRATIONS_RUNNER="$DEV_TREE/team/scripts/migrations/run-migrations.sh"
-if [[ -f "$_UPG_MIGRATIONS_RUNNER" ]]; then
-  # A stamped identity (--stamp-version, or --dev-tree/--stamp-version test
-  # fixtures) can legitimately be any operator-chosen string, not a released
-  # semver tag -- that escape hatch exists precisely to "bypass git tag
-  # resolution" (see --stamp-version's own header comment above). Real
-  # migrations are keyed off released vX.Y.Z tags, so a from/to pair that
-  # is not well-formed semver has nothing a migration script's destination
-  # could ever match; skip the check rather than fail the whole upgrade
-  # on an identity migrations were never meant to reason about.
-  if [[ ! "$_UPG_MIGRATION_FROM_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-    || [[ ! "$_UPG_MIGRATION_TO_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    if [[ "$_UPG_MIGRATION_FROM_VERSION" != "$_UPG_MIGRATION_TO_VERSION" ]]; then
-      info "Migrations: skipped -- '${_UPG_MIGRATION_FROM_VERSION}' or '${_UPG_MIGRATION_TO_VERSION}' is not a released vX.Y.Z version (stamped/test identity)."
-    fi
-  elif [[ "$_UPG_MIGRATION_FROM_VERSION" != "$_UPG_MIGRATION_TO_VERSION" ]]; then
-    info "Checking for migrations in (${_UPG_MIGRATION_FROM_VERSION}, ${_UPG_MIGRATION_TO_VERSION}]..."
-    _upg_mig_rc=0
-    PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" bash "$_UPG_MIGRATIONS_RUNNER" \
-      --from "$_UPG_MIGRATION_FROM_VERSION" --to "$_UPG_MIGRATION_TO_VERSION" || _upg_mig_rc=$?
-    if [[ "$_upg_mig_rc" -ne 0 ]]; then
-      err "ERROR: migration runner failed (exit ${_upg_mig_rc}) applying (${_UPG_MIGRATION_FROM_VERSION}, ${_UPG_MIGRATION_TO_VERSION}]."
-      err "Deposit and VERSION stamp already completed; re-run this upgrade (or"
-      err "PGAI_AGENT_KANBAN_ROOT_PATH=$KANBAN_ROOT $_UPG_MIGRATIONS_RUNNER --from ${_UPG_MIGRATION_FROM_VERSION} --to ${_UPG_MIGRATION_TO_VERSION} directly)"
-      err "after fixing the underlying cause -- migrations are additive/idempotent, so"
-      err "re-running is safe and already-applied ones no-op."
-      # Classification (docs/blocking-site-census.md vocabulary): BLOCK-WORTHY
-      # -- letting the upgrade report success here would silently leave an
-      # existing install missing a config change a later release depends on
-      # (see team/scripts/migrations/README.md, "Migration contract"); the
-      # operator has no other signal that this step did not complete.
-      # upgrade.sh is not on the census lint's scanned file list
-      # (team/scripts/lint_gate_census_compliance.py _CENSUS_BASH_FILES) as of
-      # this writing -- like every other pre-existing exit site in this file
-      # (e.g. the manifest hygiene check above) -- so this is recorded in
-      # prose rather than a formal CENSUS-ANCHOR / Locator Index entry.
-      exit 1
-    fi
-    unset _upg_mig_rc
-  fi
-else
-  warn "Migration runner not found (skipping): $_UPG_MIGRATIONS_RUNNER"
-fi
-unset _UPG_MIGRATIONS_RUNNER _UPG_MIGRATION_FROM_VERSION _UPG_MIGRATION_TO_VERSION
 
 # ---------------------------------------------------------------------------
 # Retired-file migration: move manifest-listed fossils to the graveyard.
@@ -2701,6 +2984,25 @@ unset _upg_sweep_roots _upg_sweep_root _upg_sweep_dir _upg_orphan_path _upg_orph
 unset _upg_prune_expr _upg_cache_name _UPG_GENERATED_FILES _UPG_OPERATOR_PLUGIN_ROOTS
 
 # ---------------------------------------------------------------------------
+# Crontab Python refusal (recorded by the crontab Python check above).
+# ---------------------------------------------------------------------------
+if [[ -n "$_UPG_CRON_PYTHON_REFUSAL" ]]; then
+  # shellcheck source=lib/error_contract.sh
+  source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/error_contract.sh"
+  # BLOCK-WORTHY (docs/blocking-site-census.md): reporting success over a
+  # crontab whose kanban jobs all refuse to start would leave the sweep and
+  # cleanup silently stopped while the board looks healthy. The deposit,
+  # VERSION stamp and migrations above stand; only the crontab needs the
+  # remedy.
+  pgai_emit_error_contract \
+    "upgrade.cron-python-too-old" \
+    "${_UPG_CRON_PYTHON_REFUSAL} The files, VERSION and migrations of this upgrade are in place; only the crontab needs the command below." \
+    "${_UPG_CRON_PYTHON_REMEDY}"
+  # CENSUS-ANCHOR: upgrade-cron-python-01
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
 # Success summary
 # ---------------------------------------------------------------------------
 echo ""
@@ -2714,14 +3016,25 @@ echo "  Kanban root:       $KANBAN_ROOT"
 if [[ -n "$BACKUP_PATH" && -f "$BACKUP_PATH" ]]; then
   echo "  Backup tarball:    $BACKUP_PATH  (chmod 600; includes secrets)"
 fi
-echo "  Dev tree:          $DEV_TREE"
+# A version-targeted upgrade lays down from a temporary worktree of the tag;
+# the summary names the dev tree it was cut from and the tag, never that
+# worktree, which is pruned on exit.
+if [[ -n "${_UPG_CLEAN_SRC_WORKTREE:-}" ]]; then
+  echo "  Dev tree:          ${_UPG_ORIGINAL_DEV_TREE} (tag ${_UPG_RESOLVED_TAG})"
+else
+  echo "  Dev tree:          $DEV_TREE"
+fi
 if [[ -n "$REQUESTED_VERSION" ]]; then
   echo "  Version:           ${_UPG_INSTALLED_VERSION} -> ${_UPG_TARGET_VERSION} (tag ${_UPG_RESOLVED_TAG})"
 fi
 if [[ -n "$WAKE_TIER" ]]; then
   echo "  Wake tier:         ${WAKE_TIER} (--wake-tier)"
 else
-  echo "  Wake tier:         ${_UPG_DETECTED_TIER:-none} (detected; crontab untouched)"
+  if [[ -n "$_UPG_CRON_PATH_REPAIRED" ]]; then
+    echo "  Wake tier:         ${_UPG_DETECTED_TIER:-none} (detected; only the managed block's PATH line changed)"
+  else
+    echo "  Wake tier:         ${_UPG_DETECTED_TIER:-none} (detected; crontab untouched)"
+  fi
 fi
 if [[ "$_RETIRED_COUNT" -gt 0 ]]; then
   echo "  Retired:           ${_RETIRED_COUNT} file(s) -> ${_RETIRED_DEST_LABEL}"
@@ -2759,11 +3072,14 @@ if [[ ${#_UPG_SKILLS_KEPT[@]} -gt 0 ]]; then
   echo "  Skills kept:       $(_upg_join_skills "${_UPG_SKILLS_KEPT[@]}") (no longer shipped; edited, so left in place and now yours)"
 fi
 echo "  Operator skills:   $(_upg_join_skills "${_UPG_OPERATOR_SKILLS[@]+"${_UPG_OPERATOR_SKILLS[@]}"}") (operator-owned; left alone)"
+echo "  Container images:  rebuild with $KANBAN_ROOT/scripts/container-build.sh --all"
 echo ""
 echo "${C_BOLD}Protected (preserved):${C_RESET}"
 echo "  kanban.cfg, projects.cfg, secrets, shell-env, claude-env, pseudocron.env"
 echo "  projects/ directory (all per-project state; seeded intake templates refreshed, see above)"
-if [[ -z "$WAKE_TIER" ]]; then
+if [[ -n "$_UPG_CRON_PATH_REPAIRED" ]]; then
+  echo "  crontab (detected tier: ${_UPG_DETECTED_TIER:-none}; every line kept but the managed block's PATH line, which now leads with ${_UPG_CRON_PATH_REPAIRED})"
+elif [[ -z "$WAKE_TIER" ]]; then
   echo "  crontab (left untouched; detected tier: ${_UPG_DETECTED_TIER:-none})"
 else
   echo "  crontab lines outside the kanban-managed block (tier ${WAKE_TIER} applied to the block)"
@@ -2785,13 +3101,23 @@ else
 fi
 echo "  operator skills under skills/ (never written, moved or deleted)"
 echo ""
-echo "See $KANBAN_ROOT/README.md for post-upgrade notes."
+if [[ -f "$KANBAN_ROOT/shell-env" ]]; then
+  echo "shell-env: kept as it is ($KANBAN_ROOT/shell-env)."
+else
+  # Not created here: the root's shell-env is the operator's file. Without it
+  # a script started from a shell that does not export the root stops there.
+  echo "shell-env: none at $KANBAN_ROOT/shell-env, and upgrade.sh does not create one. A script started"
+  echo "  without PGAI_AGENT_KANBAN_ROOT_PATH exported stops until it exists; to write it:"
+  echo "  printf 'export PGAI_AGENT_KANBAN_ROOT_PATH=\"\${PGAI_AGENT_KANBAN_ROOT_PATH:-%s}\"\n' $(printf '%q' "$KANBAN_ROOT") >> $(printf '%q' "$KANBAN_ROOT/shell-env")"
+fi
+echo ""
+echo "See $KANBAN_ROOT/docs/OPERATIONS.md for operating the upgraded install."
 echo ""
 
 unset _RETIRED_COUNT _RETIRED_DEST_LABEL _RETIRED_TS _WRAPPER_SUMMARY_LINES _wrapper_line
 unset _ORPHAN_COUNT _ORPHAN_MOVED _ORPHAN_KEPT
 unset _SKILL_SUMMARY_LINES _skill_line _UPG_SHIPPED_SKILLS _UPG_SKILLS_REMOVED _UPG_SKILLS_KEPT
 unset _UPG_OPERATOR_SKILLS INSTALLED_SKILLS_STATE
-unset _UPG_DETECTED_TIER _UPG_PSEUDOCRON_TIER
+unset _UPG_DETECTED_TIER _UPG_PSEUDOCRON_TIER _UPG_CRON_PATH_REPAIRED
 
 exit 0

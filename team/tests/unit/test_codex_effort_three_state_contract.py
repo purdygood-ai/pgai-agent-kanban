@@ -66,12 +66,15 @@ _BASELINE_ABSENT_EFFORT_ARGV = [
     "--dangerously-bypass-approvals-and-sandbox",
     "test prompt",
 ]
+# With [providers] prompt_files on, the prompt is read from stdin (`-`).
+_BASELINE_ABSENT_EFFORT_ARGV_PROMPT_FILES = [*_BASELINE_ABSENT_EFFORT_ARGV[:-1], "-"]
 
 _FAKE_CODEX_SCRIPT = """\
 #!/usr/bin/env bash
-# Fake codex CLI for effort-contract tests: records argv, emits a minimal
-# JSONL event stream (turn.completed usage block), exits 0.
+# Fake codex CLI for effort-contract tests: records argv and stdin, emits a
+# minimal JSONL event stream (turn.completed usage block), exits 0.
 printf '%s\\n' "$@" > "$ARGV_CAPTURE_FILE"
+cat > "$ARGV_CAPTURE_FILE.stdin"
 cat <<'JSONL'
 {"type":"thread.started"}
 {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1,"cached_input_tokens":0}}
@@ -88,11 +91,21 @@ def _write_fake_codex(bin_dir: pathlib.Path) -> pathlib.Path:
     return fake
 
 
-def _write_cfg(tmp_path: pathlib.Path, *, llm_effort: str | None) -> pathlib.Path:
-    """A minimal kanban.cfg, with an optional [providers] llm_effort key."""
+def _write_cfg(
+    tmp_path: pathlib.Path,
+    *,
+    llm_effort: str | None,
+    prompt_files: str | None = None,
+    stack_in_system_prompt: str | None = None,
+) -> pathlib.Path:
+    """A minimal kanban.cfg, with optional [providers] llm_effort, prompt_files and stack_in_system_prompt keys."""
     lines = ["[providers]", "active = codex"]
     if llm_effort is not None:
         lines.append(f"llm_effort = {llm_effort}")
+    if prompt_files is not None:
+        lines.append(f"prompt_files = {prompt_files}")
+    if stack_in_system_prompt is not None:
+        lines.append(f"stack_in_system_prompt = {stack_in_system_prompt}")
     cfg = tmp_path / "kanban.cfg"
     cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cfg
@@ -103,9 +116,10 @@ def _base_env(bin_dir: pathlib.Path, fake_home: pathlib.Path) -> dict[str, str]:
     env.pop("PGAI_CODER_EFFORT", None)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     # Isolate from any real ~/.codex/config.toml on the host --
-    # codex_read_model_from_config reads $HOME/.codex/config.toml, and this
-    # suite must not depend on (or be perturbed by) the operator's real
-    # Codex config.
+    # codex_read_model_from_config reads $CODEX_HOME/config.toml (default
+    # $HOME/.codex/config.toml), and this suite must not depend on (or be
+    # perturbed by) the operator's real Codex config.
+    env.pop("CODEX_HOME", None)
     env["HOME"] = str(fake_home)
     return env
 
@@ -115,6 +129,8 @@ def _resolve_and_invoke(
     *,
     llm_effort: str | None,
     env_effort: str | None,
+    prompt_files: str | None = None,
+    stack_in_system_prompt: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Resolve reasoning-effort via the REAL resolve_role_effort() (fed by a
     real kanban.cfg and an optional real env var), then feed the resolved
@@ -131,7 +147,9 @@ def _resolve_and_invoke(
     fake_home = tmp_path / "home"
     fake_home.mkdir(exist_ok=True)
 
-    cfg = _write_cfg(tmp_path, llm_effort=llm_effort)
+    cfg = _write_cfg(
+        tmp_path, llm_effort=llm_effort, prompt_files=prompt_files, stack_in_system_prompt=stack_in_system_prompt
+    )
     log_file = tmp_path / "wake.log"
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir(exist_ok=True)
@@ -184,6 +202,7 @@ selected_model=""
 model_source="test model source"
 task_id="TASK-EFFORT-CONTRACT-TEST"
 task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
 SUBAGENT="coder"
 LOG_FILE={str(log_file)!r}
 
@@ -209,29 +228,66 @@ def _read_argv(tmp_path: pathlib.Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# [providers] stack_in_system_prompt: the Codex provider ignores it.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prompt_files", ["false", None], ids=["argv_delivery", "prompt_files"])
+def test_stack_in_system_prompt_true_dispatches_exactly_as_false(
+    tmp_path: pathlib.Path,
+    prompt_files: str | None,
+) -> None:
+    """The codex argv and stdin with [providers] stack_in_system_prompt true
+    equal the ones the key false produces, and the dispatch itself logs
+    nothing about the key (its one ignore line is the preflight's)."""
+    seen: dict[str, tuple[list[str], str, str]] = {}
+    for value in ("false", "true"):
+        run_dir = tmp_path / value
+        run_dir.mkdir()
+        result = _resolve_and_invoke(
+            run_dir, llm_effort=None, env_effort=None, prompt_files=prompt_files, stack_in_system_prompt=value
+        )
+        assert result.returncode == 0, f"harness failed:\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+        stdin = (run_dir / "argv.txt.stdin").read_text(encoding="utf-8")
+        seen[value] = (_read_argv(run_dir), stdin, (run_dir / "wake.log").read_text(encoding="utf-8"))
+
+    baseline = _BASELINE_ABSENT_EFFORT_ARGV if prompt_files == "false" else _BASELINE_ABSENT_EFFORT_ARGV_PROMPT_FILES
+    assert seen["true"][0] == seen["false"][0] == baseline, seen
+    assert seen["true"][1] == seen["false"][1], seen
+    # The tmp path carries this test's own name, so look for the ignore line's wording.
+    assert "ignored by the codex provider" not in seen["true"][2], seen["true"][2]
+
+
+# ---------------------------------------------------------------------------
 # State 1 of 3: absent -> no -c model_reasoning_effort override;
 # byte-identical to baseline.
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("prompt_files", ["false", None], ids=["argv_delivery", "prompt_files"])
 def test_absent_effort_state_matches_pre_change_baseline_command(
     tmp_path: pathlib.Path,
+    prompt_files: str | None,
 ) -> None:
     """With neither [providers] llm_effort nor PGAI_CODER_EFFORT set,
     resolve_role_effort resolves nothing, no -c model_reasoning_effort
     override is appended, and the assembled command is byte-identical to
-    the pre-effort baseline."""
-    result = _resolve_and_invoke(tmp_path, llm_effort=None, env_effort=None)
+    the pre-effort baseline -- with [providers] prompt_files false, the
+    prompt last in argv and stdin empty; with it on, `-` in its place and the
+    prompt on stdin."""
+    result = _resolve_and_invoke(tmp_path, llm_effort=None, env_effort=None, prompt_files=prompt_files)
 
     assert result.returncode == 0, f"harness failed:\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
     assert "RESOLVE_EXIT=0" in result.stdout
     assert "RESOLVED_EFFORT=[]" in result.stdout
 
     argv = _read_argv(tmp_path)
-    assert argv == _BASELINE_ABSENT_EFFORT_ARGV, (
-        f"Absent-effort command diverged from the pre-change baseline.\n"
-        f"Expected: {_BASELINE_ABSENT_EFFORT_ARGV}\nGot: {argv}"
+    baseline = _BASELINE_ABSENT_EFFORT_ARGV if prompt_files == "false" else _BASELINE_ABSENT_EFFORT_ARGV_PROMPT_FILES
+    assert argv == baseline, (
+        f"Absent-effort command diverged from the pre-change baseline.\n" f"Expected: {baseline}\nGot: {argv}"
     )
+    stdin = (tmp_path / "argv.txt.stdin").read_text(encoding="utf-8")
+    assert stdin == ("" if prompt_files == "false" else "test prompt")
 
     tokens_json = tmp_path / "artifacts" / "tokens.json"
     assert tokens_json.exists()

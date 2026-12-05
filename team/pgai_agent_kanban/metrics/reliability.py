@@ -24,12 +24,17 @@ Inputs (files only — no subprocess, no git):
       shipped when its rollup says ``"outcome": "shipped"`` and carries a
       parseable ``closed_at``; it is placed in time by ``closed_at``. A
       rollup that does not parse, or lacks either field, is not counted.
+  <project>/tasks/<ID>/status.md, <kanban_root>/archive/<project>/tasks/<ID>/
+      read by the refresh alone, to find the open task blocks whose task
+      has finished (see "Refresh" below).
 
 Rules:
 
   - A block whose cause is "operator" (an operator-raised HALT interval)
-    is left out of both streaks. It stays in the ledger, where it drives
-    the per-RC blocked minutes.
+    is left out of both streaks, and so is an OVERWATCH repair HALT's
+    block (reason_code "overwatch_repair", REASON_OVERWATCH_REPAIR): that
+    HALT holds the project only while a repair runs. Both stay in the
+    ledger, where they drive the per-RC blocked minutes.
   - The last block of a class is the qualifying block resolved most
     recently. A block still open is a current block: it is the last block,
     and the streak reads rcs 0, hours 0 (status "open").
@@ -89,9 +94,17 @@ two-space indent, sorted keys, trailing newline; every timestamp is UTC
 
 Refresh: write_reliability() rewrites the file whole (atomic replace).
 blocked_ledger calls refresh_for_ledger() after every successful append,
-and release_finalize.sh runs ``refresh`` once at RC close; both are
+and release_close.sh runs ``refresh`` once at RC close; both are
 best-effort — a failed refresh never changes a ledger write's result or a
 release's outcome, it only leaves the previous file in place.
+
+Before computing, write_reliability() (the ``refresh`` command) closes
+every open ``task:<ID>`` block whose task is DONE or WONT-DO, archived, or
+has no folder at all (close_finished_task_blocks()): a block-end, class
+any, timed at the task status.md's last write ("now" for a missing
+folder), with reason_code the state in lower case, "archived" or
+"task_folder_missing". A finished task therefore never holds a streak
+open. refresh_for_ledger() and ``show`` never write the ledger.
 
 Usage (CLI):
     python3 -m pgai_agent_kanban.metrics.reliability refresh --project NAME [--kanban-root DIR] [--now TS]
@@ -131,6 +144,7 @@ from pgai_agent_kanban.metrics.blocked_ledger import (  # noqa: E402
     LedgerError,
     NO_RC_VERSION,
     block_intervals,
+    close_blocks,
     parse_records,
 )
 
@@ -149,6 +163,23 @@ STATUS_NO_BLOCK = "no block on record"
 
 _TASK_SOURCE_PREFIX = "task:"
 _SHIPPED = "shipped"
+
+#: reason_code the wake's HALT boundary stamp (wake_blocked_ledger.sh)
+#: records for a HALT written by an OVERWATCH repair ("# halt-writer:
+#: overwatch-repair"). Matched case-insensitively.
+REASON_OVERWATCH_REPAIR = "overwatch_repair"
+
+#: reason_code of the block-end a refresh writes for an open task block
+#: whose task folder has moved to the project's archive (only finished
+#: tasks are archived). A live finished task's block-end carries its state
+#: in lower case ("done", "wont-do") instead.
+REASON_TASK_ARCHIVED = "archived"
+#: reason_code of the block-end a refresh writes for an open task block
+#: whose task folder is neither live nor archived.
+REASON_TASK_FOLDER_MISSING = "task_folder_missing"
+
+_TASKS_DIRNAME = "tasks"
+_STATUS_FILENAME = "status.md"
 
 _Timestamp = str | datetime.datetime | None
 
@@ -263,6 +294,14 @@ def hours_between(since: datetime.datetime, now: datetime.datetime) -> float:
 # ---------------------------------------------------------------------------
 
 
+def counts_toward_streaks(block: dict) -> bool:
+    """Whether a block_intervals() entry can be a streak's last block: not
+    an operator's block, and not an OVERWATCH repair HALT's."""
+    if block["cause"] == CAUSE_OPERATOR:
+        return False
+    return str(block.get("reason_code") or "").strip().lower() != REASON_OVERWATCH_REPAIR
+
+
 def _block_detail(block: dict) -> dict:
     """The schema's <block> object for one block_intervals() entry."""
     source = block["source"]
@@ -355,7 +394,7 @@ def compute_reliability(
     stamps = [try_parse_iso(str(r["timestamp"])) for r in records]
     first_record_at = min(stamps) if stamps else None
 
-    counted = [b for b in block_intervals(ledger_path) if b["cause"] != CAUSE_OPERATOR]
+    counted = [b for b in block_intervals(ledger_path) if counts_toward_streaks(b)]
     human = [b for b in counted if b["class"] == CLASS_HUMAN]
     rcs = shipped_rcs(os.path.join(metrics_dir, RC_ROLLUP_DIRNAME))
 
@@ -389,6 +428,98 @@ def reliability(
 
 
 # ---------------------------------------------------------------------------
+# Closing the blocks of finished tasks
+# ---------------------------------------------------------------------------
+
+
+def _modified_at(path: pathlib.Path) -> datetime.datetime | None:
+    """*path*'s modification time as an aware UTC datetime, or None."""
+    try:
+        return datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.UTC)
+    except OSError:
+        return None
+
+
+def _finished_task_end(
+    kanban_root: str, project: str, tasks_dir: pathlib.Path, task_id: str, now: datetime.datetime
+) -> tuple[datetime.datetime, str] | None:
+    """``(ended_at, reason_code)`` for an open block of *task_id* whose task
+    has finished or gone, or None while the task may still need it.
+
+    A live task folder decides: its ``## State`` DONE or WONT-DO ends the
+    block at the time status.md was last written; any other state, or a
+    status.md that cannot be read, keeps it open. With no live folder, a
+    folder in the project's archive ends it at its status.md's last write
+    (REASON_TASK_ARCHIVED); no folder at all ends it now
+    (REASON_TASK_FOLDER_MISSING)."""
+    from pgai_agent_kanban.archive.lookup import find_archived
+    from pgai_agent_kanban.task_status import TERMINAL_STATES, read_state
+
+    live = tasks_dir / task_id
+    if os.path.lexists(live):
+        status = live / _STATUS_FILENAME
+        state = read_state(status)
+        if state not in TERMINAL_STATES:
+            return None
+        return _modified_at(status) or now, state.lower()
+    try:
+        archived = find_archived(kanban_root, project, task_id)
+    except Exception:  # noqa: BLE001 - an unreadable archive reads as no archive
+        archived = None
+    if archived is not None:
+        return _modified_at(archived / _STATUS_FILENAME) or _modified_at(archived) or now, REASON_TASK_ARCHIVED
+    return now, REASON_TASK_FOLDER_MISSING
+
+
+def close_finished_task_blocks(
+    project: str,
+    *,
+    kanban_root: str | os.PathLike | None = None,
+    now: _Timestamp = None,
+) -> int:
+    """Close every open ``task:<ID>`` block on *project*'s ledger whose task
+    is DONE, WONT-DO, archived or gone, so a finished task never holds a
+    streak open. Returns the number of block-ends written.
+
+    Each block-end is class any, timed by :func:`_finished_task_end`
+    (clamped between the block's start and *now*) and carries the reason
+    code named there. A task still live and not terminal keeps its block,
+    whatever its state; so does every block when the project has no
+    ``tasks/`` directory, since there task presence cannot be judged. Other
+    sources (HALT blocks) are never touched. The write is one atomic append
+    that does not refresh reliability.json itself (write_reliability()
+    rewrites it next). Raises LedgerError when the ledger is malformed or
+    the append fails."""
+    from pgai_agent_kanban.archive.lookup import CATEGORY_TASKS, classify_item_id
+
+    root = _resolve_root(kanban_root)
+    now_dt = _as_datetime(now)
+    project_dir = pathlib.Path(root) / "projects" / project
+    tasks_dir = project_dir / _TASKS_DIRNAME
+    if not tasks_dir.is_dir():
+        return 0
+    ledger_path = str(project_dir / METRICS_DIRNAME / LEDGER_FILENAME)
+    closures = []
+    for block in block_intervals(ledger_path):
+        source = block["source"]
+        if block["end"] is not None or not source.startswith(_TASK_SOURCE_PREFIX):
+            continue
+        parsed = classify_item_id(source[len(_TASK_SOURCE_PREFIX) :])
+        if parsed is None or parsed.category != CATEGORY_TASKS:
+            continue
+        finished = _finished_task_end(root, project, tasks_dir, parsed.canonical, now_dt)
+        if finished is None:
+            continue
+        ended_at, reason_code = finished
+        started_at = try_parse_iso(block["start"]) or now_dt
+        ended_at = min(max(ended_at, started_at), max(now_dt, started_at))
+        closures.append((block["version"], source, format_iso(ended_at), reason_code))
+    if not closures:
+        return 0
+    return close_blocks(ledger_path, closures, refresh_reliability=False)
+
+
+# ---------------------------------------------------------------------------
 # Writing
 # ---------------------------------------------------------------------------
 
@@ -412,12 +543,24 @@ def write_reliability(
     kanban_root: str | os.PathLike | None = None,
     now: _Timestamp = None,
 ) -> str:
-    """Compute both streaks for *project* and rewrite its
-    metrics/reliability.json whole. Returns the path written. Raises
-    LedgerError (malformed ledger) or ReliabilityError (write failed); on
-    either the previous file is left as it was."""
+    """Close the open blocks of finished tasks
+    (:func:`close_finished_task_blocks`), then compute both streaks for
+    *project* and rewrite its metrics/reliability.json whole. Returns the
+    path written. Raises LedgerError (malformed ledger) or ReliabilityError
+    (write failed); on either the previous file is left as it was. A close
+    that fails on its own is one stderr warning; the streaks are still
+    computed from the ledger as it stands."""
     root = _resolve_root(kanban_root)
     path = reliability_path_for_project(root, project)
+    try:
+        close_finished_task_blocks(project, kanban_root=root, now=now)
+    except LedgerError as exc:
+        detail = " ".join(exc.message.split())
+        print(
+            f"[reliability] WARNING: open blocks of finished tasks in project {project} were not closed "
+            f"({exc.error}: {detail}); computing the streaks from the ledger as it stands.",
+            file=sys.stderr,
+        )
     document = compute_reliability(project, metrics_dir_for_project(root, project), now=now)
     _write_document(path, document)
     return path

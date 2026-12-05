@@ -55,8 +55,10 @@
 #   create-project.sh --project <name> --dry-run                # preview, no writes
 #
 # Path fields (--dev-tree / --dev-tree-path, --git-repo / --git-repo-url):
-#   When supplied, the value is written verbatim into project.cfg (only a
-#   non-empty check is applied — no further validation). When --dev-tree
+#   When supplied, the value is written verbatim into project.cfg. A value
+#   holding a control character (a newline included) is refused, and so is a
+#   --dev-tree that is not an absolute path or has a '..' segment; nothing is
+#   written then. When --dev-tree
 #   names a path that does not currently exist on this host, the script WARNs
 #   (naming the path) but still writes the value and exits 0 — projects are
 #   often registered before their dev tree is cloned. When either flag is
@@ -71,11 +73,13 @@
 #   max_major=0             (operator gate; raise explicitly when ready)
 #   dev_tree_path=          (empty unless --dev-tree/--dev-tree-path given)
 #   git_repo_url=           (empty unless --git-repo/--git-repo-url given)
+#   verify_project=true     (OVERWATCH checks the README until it passes)
 #
 # Typical operator workflow:
 #   1. create-project.sh --project <name> [--workflow-type ...] [--max-minor ...]
 #   2. $EDITOR projects/<name>/project.cfg   (set dev_tree_path, git_repo_url)
 #   3. $EDITOR projects/<name>/README.md     (fill in the project's runners, lints and contracts)
+#      What each field controls and what to write: <kanban root>/docs/OPERATIONS.md, "The project README"
 #   4. Drop requirements docs in projects/<name>/requirements/
 #   5. Chain runs immediately; adjust ceilings as needed:
 #      set-version-ceiling.sh --project <name> --minor N  # raise or lower per project
@@ -96,9 +100,10 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
 # --- Resolve kanban root ---
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run install.sh" >&2
     exit 3

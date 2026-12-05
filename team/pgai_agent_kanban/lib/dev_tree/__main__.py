@@ -10,7 +10,9 @@ chain are implemented once, in :func:`pgai_agent_kanban.lib.dev_tree.global_dev_
         Prints ``PGAI_DEV_TREE_PATH``, else ``kanban.cfg [paths]
         dev_tree_path``, else nothing, with no trailing newline, and exits 0.
         The kanban.cfg read is FILE when given, else ``kanban.cfg`` under
-        ``PGAI_AGENT_KANBAN_ROOT_PATH`` (default ``~/pgai_agent_kanban``).
+        ``PGAI_AGENT_KANBAN_ROOT_PATH``; with neither, and
+        ``PGAI_DEV_TREE_PATH`` unset, the shared env.py error is printed on
+        stderr and the exit status is 1.
 
 ``--help`` prints the usage and exits 0; a usage error exits 2.
 """
@@ -18,6 +20,7 @@ chain are implemented once, in :func:`pgai_agent_kanban.lib.dev_tree.global_dev_
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 from collections.abc import Sequence
@@ -55,7 +58,7 @@ def _cli_parser() -> argparse.ArgumentParser:
     p_global.add_argument(
         "--kanban-cfg",
         metavar="FILE",
-        help="kanban.cfg to read (default: kanban.cfg under PGAI_AGENT_KANBAN_ROOT_PATH, else ~/pgai_agent_kanban)",
+        help="kanban.cfg to read (default: kanban.cfg under PGAI_AGENT_KANBAN_ROOT_PATH; no fallback root)",
     )
     return parser
 
@@ -63,7 +66,16 @@ def _cli_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Command-line entry: print the requested value; return the exit status to use."""
     args = _cli_parser().parse_args(argv)
-    sys.stdout.write(global_dev_tree(resolve_kanban_root_or_default(), kanban_cfg=args.kanban_cfg))
+    if args.kanban_cfg is not None or os.environ.get("PGAI_DEV_TREE_PATH", "").strip():
+        # The kanban root is not read: the named file or the variable answers.
+        kanban_root = pathlib.Path(args.kanban_cfg or ".").parent
+    else:
+        try:
+            kanban_root = resolve_kanban_root_or_default()
+        except RuntimeError as exc:
+            sys.stderr.write(f"pgai_agent_kanban.lib.dev_tree: {exc}; pass --kanban-cfg FILE\n")
+            return 1
+    sys.stdout.write(global_dev_tree(kanban_root, kanban_cfg=args.kanban_cfg))
     return 0
 
 

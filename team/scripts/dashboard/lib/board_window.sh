@@ -105,6 +105,8 @@
 #       workbench — for the size it has now (see RESIZE below);
 #       board-reflow.sh runs it from the window's layout hook. Prints
 #       nothing: a degraded layout's NOTICE goes to @pgai_board_notice only.
+#       Sets DASHBOARD_BOARD_REFLOW_SIZE to the WIDTHxHEIGHT it laid the
+#       window out for, or "" when it left the window as it was.
 #
 #   dashboard_install_board_reflow_hook <window> <reflow_script>
 #       Sets <window>'s own window-layout-changed hook to run
@@ -224,7 +226,11 @@
 #     (_dashboard_board_resize_panes), so the columns get the SIZING widths
 #     for the new width — the degraded layout included, its NOTICE recorded
 #     in @pgai_board_notice. A window built without a workbench only gets
-#     this last step.
+#     this last step. The reflow addresses each pane by the pane id it read
+#     once any break or join had settled the pane order, not by index.
+# board-reflow.sh runs the reflows of one window one at a time, under a
+# per-window lock, and lays the window out again when its size moved while
+# a reflow ran, so a burst of resizes ends with the layout for the last size.
 # The hook runs only when the window's size differs from @pgai_board_size,
 # which the reflow records first, so the layout changes the reflow itself
 # makes never re-run it. A zoomed window is left alone (resize-pane would
@@ -240,6 +246,12 @@
 # Source guard: safe to source multiple times.
 [[ -n "${_PGAI_DASHBOARD_BOARD_WINDOW_SH_LOADED:-}" ]] && return 0
 _PGAI_DASHBOARD_BOARD_WINDOW_SH_LOADED=1
+
+# dashboard_tmux_quote quotes the reflow hook's command for tmux.
+if ! declare -F dashboard_tmux_quote >/dev/null 2>&1; then
+    # shellcheck source=../../lib/dashboard_constants.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../lib/dashboard_constants.sh"
+fi
 
 # The narrowest any board column is sized, and the narrowest the workbench
 # decision lets a column beside the workbench be.
@@ -451,11 +463,16 @@ _dashboard_board_window_size() {
 # ---------------------------------------------------------------------------
 # _dashboard_board_resize_panes <target> <win_w> <win_h> <shell_h>
 #     <workbench_w> <column_set> <shell_pane> <workbench_pane> <legend_pane>
+#     [<pane_ids>]
 # The resize pass (SIZING in the header) — the one sizing both the builder
 # and dashboard_reflow_board_window run: gives every pane of the board
 # window <target> its absolute size. <win_w>/<win_h> are the floored window
 # dimensions; <workbench_w> 0 sizes the board at the full width.
 # <shell_pane> and <workbench_pane> are pane indices, empty for none.
+# <pane_ids>, when given, is the window's pane ids in pane-index order
+# (space-separated): each pane is then resized by its id rather than by
+# "<target>.<index>", so the resizes reach the panes the indices named when
+# the ids were read, wherever a later break or join moves them.
 # Sets DASHBOARD_BOARD_LAYOUT_NOTICE to the degraded-layout NOTICE line, or
 # "" when every column keeps the floor, and records the same text on the
 # window as @pgai_board_notice.
@@ -463,6 +480,8 @@ _dashboard_board_window_size() {
 _dashboard_board_resize_panes() {
     local target="$1" win_w="$2" win_h="$3" shell_h="$4" workbench_w="$5"
     local column_set="$6" shell_pane="$7" workbench_pane="$8" legend_pane="$9"
+    local -a pane_ids=()
+    read -r -a pane_ids <<< "${10:-}"
     local legend_h=1 board_w="$win_w" content_h i count
 
     if [[ "$workbench_w" -gt 0 ]]; then
@@ -486,16 +505,35 @@ _dashboard_board_resize_panes() {
     # The workbench goes first: fixing its width fixes the board region's,
     # which the column resizes below then divide up.
     if [[ -n "$workbench_pane" ]]; then
-        tmux resize-pane -t "${target}.${workbench_pane}" \
+        tmux resize-pane -t "$(_dashboard_board_pane_ref "$target" "$workbench_pane" "${pane_ids[@]}")" \
             -x "$workbench_w" -y "$(( win_h - legend_h - 1 ))"
     fi
     for i in "${!_DBW_COLUMN_WIDTHS[@]}"; do
-        tmux resize-pane -t "${target}.${i}" -x "${_DBW_COLUMN_WIDTHS[$i]}" -y "$content_h"
+        tmux resize-pane -t "$(_dashboard_board_pane_ref "$target" "$i" "${pane_ids[@]}")" \
+            -x "${_DBW_COLUMN_WIDTHS[$i]}" -y "$content_h"
     done
     if [[ -n "$shell_pane" ]]; then
-        tmux resize-pane -t "${target}.${shell_pane}" -x "$board_w" -y "$shell_h"
+        tmux resize-pane -t "$(_dashboard_board_pane_ref "$target" "$shell_pane" "${pane_ids[@]}")" \
+            -x "$board_w" -y "$shell_h"
     fi
-    tmux resize-pane -t "${target}.${legend_pane}" -x "$win_w" -y "$legend_h"
+    tmux resize-pane -t "$(_dashboard_board_pane_ref "$target" "$legend_pane" "${pane_ids[@]}")" \
+        -x "$win_w" -y "$legend_h"
+}
+
+# ---------------------------------------------------------------------------
+# _dashboard_board_pane_ref <target> <index> [<pane_id> ...]
+# Echo the tmux target for pane <index> of <target>: the <index>-th of the
+# given pane ids when there are any, else "<target>.<index>".
+# ---------------------------------------------------------------------------
+_dashboard_board_pane_ref() {
+    local target="$1" index="$2"
+    shift 2
+    if [[ $# -gt 0 ]]; then
+        local -a ids=("$@")
+        printf '%s\n' "${ids[$index]}"
+    else
+        printf '%s\n' "${target}.${index}"
+    fi
 }
 
 dashboard_build_board_window() {
@@ -654,6 +692,7 @@ _dashboard_board_rejoin_workbench() {
 dashboard_reflow_board_window() {
     local target="${1:?dashboard_reflow_board_window: window required}"
     local state
+    DASHBOARD_BOARD_REFLOW_SIZE=""
     state="$(tmux display-message -p -t "$target" \
         '#{session_id}|#{window_id}|#{window_width}|#{window_height}|#{window_zoomed_flag}|#{window_panes}|#{@pgai_board_column_set}|#{@pgai_board_shell_pct}|#{@pgai_board_shell_min_rows}|#{@pgai_board_workbench_pct}|#{@pgai_board_workbench_min_cols}|#{@pgai_board_workbench_pane}' \
         2>/dev/null)" || return 0
@@ -707,14 +746,26 @@ dashboard_reflow_board_window() {
     fi
 
     local workbench_w=0 workbench_pane="" legend_pane=$(( built_panes - 1 ))
+    local layout_panes="$built_panes"
     if [[ "$in_window" -eq 1 ]]; then
         workbench_w="$wanted_w"
         workbench_pane="$(( anchor_index + 1 ))"
         legend_pane="$built_panes"
+        layout_panes=$(( built_panes + 1 ))
     fi
+    # The panes are resized by id, read once the break or join above has
+    # settled the window's pane order; a window whose pane count is no
+    # longer the layout's (a pane split or closed meanwhile) is left alone.
+    local pane_ids
+    pane_ids="$(tmux list-panes -t "$window_id" -F '#{pane_id}' 2>/dev/null)" || return 0
+    pane_ids="$(printf '%s' "$pane_ids" | tr '\n' ' ')"
+    local -a listed=()
+    read -r -a listed <<< "$pane_ids"
+    [[ "${#listed[@]}" -eq "$layout_panes" ]] || return 0
     _dashboard_board_resize_panes "$window_id" "$_DBW_WIN_W" "$_DBW_WIN_H" "$_DBW_SHELL_H" \
-        "$workbench_w" "$column_set" "$shell_pane" "$workbench_pane" "$legend_pane" \
+        "$workbench_w" "$column_set" "$shell_pane" "$workbench_pane" "$legend_pane" "$pane_ids" \
         2>/dev/null || return 0
+    DASHBOARD_BOARD_REFLOW_SIZE="${win_w}x${win_h}"
 }
 
 # ---------------------------------------------------------------------------
@@ -728,7 +779,13 @@ dashboard_install_board_reflow_hook() {
     local reflow_script="${2:?dashboard_install_board_reflow_hook: reflow_script required}"
     local window_id
     window_id="$(tmux display-message -p -t "$target" '#{window_id}')" || return 1
+    # The reflow command is shell-quoted (printf %q), then tmux-quoted once
+    # for run-shell and once more for if-shell, which parses its command
+    # again when it runs (dashboard_tmux_quote), so a path holding a space
+    # reaches the shell whole.
+    local run_shell
+    run_shell="run-shell -b $(dashboard_tmux_quote "$(printf '%q --window %q' "$reflow_script" "$window_id")")"
     # shellcheck disable=SC2016  # '#{...}' is a tmux format, not a shell expansion
     tmux set-hook -w -t "$window_id" window-layout-changed \
-        "if-shell -F -t '${window_id}' '#{&&:#{?window_zoomed_flag,0,1},#{!=:#{window_width}x#{window_height},#{@pgai_board_size}}}' \"run-shell -b '${reflow_script} --window ${window_id}'\""
+        "if-shell -F -t '${window_id}' '#{&&:#{?window_zoomed_flag,0,1},#{!=:#{window_width}x#{window_height},#{@pgai_board_size}}}' $(dashboard_tmux_quote "$run_shell")"
 }

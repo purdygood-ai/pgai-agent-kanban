@@ -3,8 +3,9 @@
 #
 # Wake governance-composer stage: turns the dispatched role's read-order
 # manifest into the governance-stack sentence every wake prompt embeds
-# after "read the governance stack: ". The resolver (read_order.sh) knows
-# the manifest format; this file knows the prose. One of the single-concern
+# after "read the governance stack: ", and into the matching list of stack
+# files. The resolver (read_order.sh) knows the manifest format; this file
+# knows the prose. One of the single-concern
 # lib stages of the shared wake pipeline, sourced by wake_driver_invoke.sh
 # itself (self-located, so the composer is defined whether the invoke stage
 # is loaded through wake_driver.sh or sourced on its own by a test), and
@@ -17,9 +18,11 @@
 # -------------------
 #   _wd_build_governance_line <subagent> <role> <team_root> <project_readme_line>
 #       Writes the composed sentence into the caller's own
-#       `_wd_governance_line` variable (bash dynamic scoping; never echoed).
-#       Full contract in the function header below and in
-#       docs/read-order-manifests.md ("The composer contract").
+#       `_wd_governance_line` variable and the stack files, in reading
+#       order, into the caller's own `_wd_governance_stack_files` array
+#       (bash dynamic scoping; never echoed). Full contract in the function
+#       header below and in docs/read-order-manifests.md ("The composer
+#       contract").
 #
 # Dependencies (must already be defined by the caller before this function
 # runs)
@@ -36,7 +39,7 @@
 # Resolves <subagent>'s read-order manifest (<team_root>/read-order/
 # <subagent>.txt via read_order_resolve_role) and joins the resulting files,
 # in manifest order, into the prose fragment _wd_build_task_prompt's heredoc
-# (wake_driver_invoke.sh) embeds after "read the governance stack: ". Writes
+# (wake_driver_prompt.sh) embeds after "read the governance stack: ". Writes
 # the result into the caller's own `_wd_governance_line` local (bash dynamic
 # scoping — this function declares no local of that name itself, matching
 # the caller-writes contract documented at the top of wake_driver_invoke.sh
@@ -44,6 +47,15 @@
 # capturing this function's stdout via command substitution, and the log()
 # call in the fallback branch below tees to stdout — capturing that call's
 # output would silently splice the log line into the governance sentence.
+#
+# Also writes the caller's own `_wd_governance_stack_files` array (declare
+# it with `local -a` first; same scoping rule): the files the sentence
+# names, in the same order -- the resolved manifest files, or the fallback
+# list below -- then, when <project_readme_line> is non-empty, the project
+# README's absolute path, taken from the text after "project README at" in
+# that line (a relative path is made absolute against $PWD). With an empty
+# <project_readme_line> the array holds the manifest (or fallback) files
+# only. The array never changes the sentence.
 #
 # <project_readme_line> is appended after the last manifest entry (the role
 # file), so the project layer is read after the role layer — it is resolved
@@ -104,7 +116,14 @@ _wd_build_governance_line() {
   # The project layer (projects/<name>/README.md) is read after the role
   # file: kanban-wide law, then the role, then the project, then the task
   # (OVERVIEW.md, "How to read the kanban's instruction stack").
+  _wd_governance_stack_files=("${_wd_governance_files[@]}")
   if [[ -n "$_wd_gov_readme_line" ]]; then
     _wd_governance_line="${_wd_governance_line}${_wd_gov_readme_line/# and your project README at/, then your project README at}"
+    # The caller passes prose (" and your project README at <path>"); the
+    # array wants the path alone.
+    local _wd_gov_readme_path="${_wd_gov_readme_line#*project README at}"
+    _wd_gov_readme_path="${_wd_gov_readme_path#"${_wd_gov_readme_path%%[![:space:]]*}"}"
+    [[ "$_wd_gov_readme_path" == /* ]] || _wd_gov_readme_path="${PWD}/${_wd_gov_readme_path}"
+    _wd_governance_stack_files+=("$_wd_gov_readme_path")
   fi
 }

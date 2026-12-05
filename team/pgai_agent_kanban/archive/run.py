@@ -80,7 +80,8 @@ whole run: the release finalize's archive step passes it. With it, a
 repo lock held by this process or one of its ancestors is that chain's
 own hold, and the archive run, a restore and the legacy migration all
 work under it instead of exiting 3. A lock held by any other process
-still exits 3 and moves nothing. ``scripts/archive.sh`` and
+still exits 3 and moves nothing -- the caller's own chain included, when
+the caller was started outside that chain's process tree. ``scripts/archive.sh`` and
 ``POST /operations/archive`` do not pass it.
 
 Archiving is quality-class work: none of these is raised as an exception.

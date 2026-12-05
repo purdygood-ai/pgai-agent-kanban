@@ -66,6 +66,7 @@ import shutil
 import signal
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 
 import pytest
@@ -74,6 +75,7 @@ from pgai_agent_kanban.cm.bundle_family import compute_family_key
 from pgai_agent_kanban.overwatch.ledger import ledger_path_for_project, parse_entries
 from tests.integration.helpers import run_entrypoint
 from tests.fixtures.binary_guard import require_binary
+from tests.fixtures.process_progress import reap_processes_carrying_env
 
 
 @pytest.fixture(autouse=True)
@@ -722,6 +724,12 @@ class TestCounterKeyingWakeDriven:
 # ---------------------------------------------------------------------------
 
 
+# Environment variable whose test-unique value marks every process the
+# ledger-atomicity test's resolution stage starts, the verb scripts it runs
+# in their own process groups included, so teardown can stop exactly those.
+_PROCESS_MARK = "OVERWATCH_WAKE_FIXTURE_TEST_MARK"
+
+
 def _write_hanging_cancel_rc_stub(kanban_root: pathlib.Path, marker_path: pathlib.Path) -> None:
     """Replace scripts/cm/cancel-rc.sh with a stub that touches *marker_path*
     (proving execute_drill's first action — the cancel-rc.sh invocation —
@@ -729,7 +737,12 @@ def _write_hanging_cancel_rc_stub(kanban_root: pathlib.Path, marker_path: pathli
     returned per resolution_stage.py's decide-and-log ordering) and then
     blocks indefinitely. The test polls for the marker rather than guessing
     a sleep duration, so the kill point is deterministic regardless of host
-    speed."""
+    speed.
+
+    The stage runs each verb script in a process group of its own, so
+    killing the stage's group does not reach the stub or its sleep; the test
+    marks the stage's environment with _PROCESS_MARK and reaps every process
+    carrying it once it is done with them."""
     stub = kanban_root / "scripts" / "cm" / "cancel-rc.sh"
     stub.write_text(
         "#!/usr/bin/env bash\n" f"touch {marker_path}\n" "sleep 3600\n",
@@ -751,6 +764,8 @@ class TestLedgerAtomicityWakeDriven:
         # process, launched in its own session so it can be killed cleanly.
         env = dict(os.environ)
         env["PYTHONPATH"] = str(fx.kanban_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        mark = uuid.uuid4().hex
+        env[_PROCESS_MARK] = mark
         proc = subprocess.Popen(
             [
                 "python3",
@@ -780,6 +795,11 @@ class TestLedgerAtomicityWakeDriven:
             # so killing here always lands after the ledger write.
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         finally:
+            # Stop everything the stage started, pass or fail: the stage
+            # itself when the kill above never ran, and the stub and its
+            # sleep, which its own-group verb launch keeps out of the killed
+            # group.
+            reap_processes_carrying_env(_PROCESS_MARK, mark)
             proc.wait(timeout=10)
 
         # Invariant after the kill: the ledger entry is present, with its

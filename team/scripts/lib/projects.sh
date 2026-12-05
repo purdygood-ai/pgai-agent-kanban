@@ -100,6 +100,9 @@
 #   projects_cfg_active                     — like projects_cfg_list but excludes halted projects
 #                                             (those with a per-project HALT file). Requires
 #                                             lib/project_paths.sh sourced first.
+#   projects_cfg_registry_read              — hold an INI registry's parse in this shell; list, has,
+#                                             field and enabled answer from it while the file is
+#                                             unchanged ("The registry copy", below)
 #   projects_cfg_has <name>                 — return 0 if registered, 1 otherwise
 #   projects_cfg_registration <name>        — echo <name>'s INI section or colon-legacy line verbatim
 #   projects_cfg_add <name> [priority]      — register a project; idempotent
@@ -137,14 +140,22 @@
 #   - KANBAN_ROOT or PGAI_AGENT_KANBAN_ROOT_PATH must be set.
 
 # Source the color/priority helpers from the sibling file.
-# __dir resolves to the directory of THIS file regardless of how it is sourced.
-__projects_sh_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# __dir resolves to the directory of THIS file regardless of how it is sourced:
+# BASH_SOURCE[0] by parameter expansion finds the path helpers
+# (path_builtins.sh), which then give that directory as an absolute path.
+__projects_sh_dir="${BASH_SOURCE[0]%/*}"
+[[ "${__projects_sh_dir}" == "${BASH_SOURCE[0]}" ]] && __projects_sh_dir="."
+# shellcheck source=./path_builtins.sh
+source "${__projects_sh_dir}/path_builtins.sh"
+path_abs_dir_into __projects_sh_dir "${BASH_SOURCE[0]}"
 # shellcheck source=./projects_cfg.sh
 source "${__projects_sh_dir}/projects_cfg.sh"
 # shellcheck source=./temp.sh
 if ! declare -F pgai_temp_dir >/dev/null 2>&1; then
     source "${__projects_sh_dir}/temp.sh"
 fi
+# This file's directory, kept for the root-unset refusal's lazy emitter load.
+_PROJECTS_SH_LIB_DIR="${__projects_sh_dir}"
 unset __projects_sh_dir
 
 # ---------------------------------------------------------------------------
@@ -174,8 +185,58 @@ _projects_cfg_emit_deprecation_warning() {
 # ---------------------------------------------------------------------------
 projects_cfg_path() {
     local root
-    root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}}"
-    echo "${root}/projects.cfg"
+    _projects_cfg_path_into root || return 1
+    echo "$root"
+}
+
+# ---------------------------------------------------------------------------
+# _projects_cfg_path_into <var> — set <var> to what projects_cfg_path prints,
+# with builtins only (no subshell). Returns 1, setting nothing, when no kanban
+# root is set (projects_kanban_root_into names the unset variables).
+# ---------------------------------------------------------------------------
+_projects_cfg_path_into() {
+    local _pcp_root
+    projects_kanban_root_into _pcp_root || return 1
+    printf -v "$1" '%s' "${_pcp_root}/projects.cfg"
+}
+
+# ---------------------------------------------------------------------------
+# projects_kanban_root_into <var> [label] — set <var> to the kanban root the
+# caller resolved: KANBAN_ROOT, else PGAI_AGENT_KANBAN_ROOT_PATH. Builtins
+# only (no subshell). With neither set there is no fallback path: it prints
+# the dual-channel error (projects.kanban_root_unset, its message prefixed
+# with [label], default projects.sh) on stderr and returns 1, setting nothing.
+#
+# Example:
+#   local root; projects_kanban_root_into root my-script || return 1
+# ---------------------------------------------------------------------------
+projects_kanban_root_into() {
+    if [[ -n "${KANBAN_ROOT:-}" ]]; then
+        printf -v "$1" '%s' "$KANBAN_ROOT"
+        return 0
+    fi
+    if [[ -n "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
+        printf -v "$1" '%s' "$PGAI_AGENT_KANBAN_ROOT_PATH"
+        return 0
+    fi
+    # The install this library lives in (<root>/scripts/lib), named in the remedy.
+    local _pkr_label="${2:-projects.sh}" _pkr_install="${_PROJECTS_SH_LIB_DIR%/*}"
+    _pkr_install="${_pkr_install%/*}"
+    if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+        # shellcheck source=./error_contract.sh
+        source "${_PROJECTS_SH_LIB_DIR}/error_contract.sh" 2>/dev/null || true
+    fi
+    # BLOCK-WORTHY: with no kanban root named there is no projects.cfg to read
+    # or write, and guessing a path would act on another install's registry.
+    if declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+        pgai_emit_error_contract "projects.kanban_root_unset" \
+            "${_pkr_label}: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset, so there is no kanban root to work in; no default path is assumed." \
+            "export PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "${_pkr_install}")  # the kanban this library is installed in; then re-run the command"
+    else
+        echo "${_pkr_label}: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset; export PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "${_pkr_install}") and re-run" >&2
+    fi
+    # CENSUS-ANCHOR: projects-kanban-root-unset-01
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -184,7 +245,7 @@ projects_cfg_path() {
 # ---------------------------------------------------------------------------
 projects_cfg_ensure() {
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
     if [[ ! -f "$cfg" ]]; then
         mkdir -p "$(dirname "$cfg")"
         cat > "$cfg" <<'EOF'
@@ -224,6 +285,30 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# _projects_cfg_first_data_line_format_into <var> <path>
+# Internal helper for projects_cfg_format. Set <var> to what its awk program
+# prints for the readable file <path>: "ini" when the first line that is
+# neither a comment (optional whitespace, then '#' or ';') nor blank starts
+# with '[' after optional whitespace, "colon-legacy" for any other such
+# line, "no-data" when there is none. A last line without a newline is still
+# a line. Builtins only: no subshell, no program.
+# ---------------------------------------------------------------------------
+_projects_cfg_first_data_line_format_into() {
+    local _pcf_line _pcf_format="no-data"
+    local _pcf_skip='^[[:space:]]*([#;]|$)' _pcf_ini='^[[:space:]]*\['
+    while IFS= read -r _pcf_line || [[ -n "$_pcf_line" ]]; do
+        [[ "$_pcf_line" =~ $_pcf_skip ]] && continue
+        if [[ "$_pcf_line" =~ $_pcf_ini ]]; then
+            _pcf_format="ini"
+        else
+            _pcf_format="colon-legacy"
+        fi
+        break
+    done < "$2"
+    printf -v "$1" '%s' "$_pcf_format"
+}
+
+# ---------------------------------------------------------------------------
 # projects_cfg_format <path>
 # Echo 'ini' if the file's first non-comment, non-blank line starts with '['
 # (after optional whitespace). Echo 'colon-legacy' otherwise. A comment line
@@ -239,7 +324,9 @@ EOF
 # first create-project.sh invocation on an empty registry from being written
 # in colon-legacy format.
 #
-# This function does NOT parse the file beyond format detection.
+# This function does NOT parse the file beyond format detection. A readable
+# file is scanned with the read builtin, by the same line rules as the awk
+# program kept for an unreadable one, so the answer starts no program.
 # ---------------------------------------------------------------------------
 projects_cfg_format() {
     local path="${1:-}"
@@ -255,7 +342,10 @@ projects_cfg_format() {
     fi
 
     local fmt
-    fmt="$(awk '
+    if [[ -r "$path" ]]; then
+        _projects_cfg_first_data_line_format_into fmt "$path"
+    else
+        fmt="$(awk '
         /^[[:space:]]*[#;]/ { next }
         /^[[:space:]]*$/ { next }
         {
@@ -273,6 +363,7 @@ projects_cfg_format() {
             if (!found) print "no-data"
         }
     ' "$path")"
+    fi
 
     # When the file has only comments/blanks (no data lines), check whether the
     # canonical INI sentinel comment is present ("# Format: INI-style ...").
@@ -380,9 +471,19 @@ _projects_cfg_parse_ini() {
         local _val="${_line#*=}"
         # Strip leading/trailing whitespace from key
         _key="${_key%"${_key##*[![:space:]]}"}"
-        # Strip leading/trailing whitespace from value
+        # Strip leading/trailing whitespace from value, then a trailing
+        # inline comment (whitespace, then '#' or ';') -- project_value's
+        # rule (lib/projects_cfg.sh), so a value that begins with '#' stays
+        # unless it is '#' or ';' then whitespace then text ("# note"), a
+        # comment with no value before it.
         _val="${_val#"${_val%%[![:space:]]*}"}"
         _val="${_val%"${_val##*[![:space:]]}"}"
+        if [[ "$_val" =~ [[:blank:]]+[#\;].*$ ]]; then
+            _val="${_val:0:${#_val}-${#BASH_REMATCH[0]}}"
+        fi
+        if [[ "$_val" =~ ^[#\;][[:blank:]]+[^[:blank:]] ]]; then
+            _val=""
+        fi
 
         case "$_key" in
             priority)
@@ -491,7 +592,7 @@ declare -gA projects_description 2>/dev/null || true
 
 _projects_cfg_load() {
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
 
     # Re-parse only when the file path changes or hasn't been loaded yet.
     # This ensures callers within the same process share one parse.
@@ -668,6 +769,216 @@ _projects_cfg_list_order() {
 }
 
 # ---------------------------------------------------------------------------
+# _projects_cfg_list_names
+# Internal filter for projects_cfg_list. Prints the third tab-separated field
+# of every "<line>\t<priority>\t<name>" row it reads, one per line -- what
+# awk -F'\t' '{ print $3 }' prints, an empty line for a row with fewer
+# fields -- with builtins only.
+# ---------------------------------------------------------------------------
+_projects_cfg_list_names() {
+    local row rest
+    while IFS= read -r row || [[ -n "$row" ]]; do
+        rest="${row#*$'\t'}"
+        if [[ "$rest" == "$row" ]]; then
+            printf '\n'
+            continue
+        fi
+        if [[ "$rest" != *$'\t'* ]]; then
+            printf '\n'
+            continue
+        fi
+        rest="${rest#*$'\t'}"
+        printf '%s\n' "${rest%%$'\t'*}"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# The registry copy
+# ---------------------------------------------------------------------------
+# projects_cfg_list, projects_cfg_has, projects_cfg_field and
+# projects_cfg_enabled answer an INI projects.cfg from one parse of it held
+# in this shell's variables, so a run that asks the registry many questions
+# starts one awk per version of the file rather than one per question.
+#
+# The copy is checked against the file on every question: the file is read
+# again with the read builtin (no subshell, no program) and compared with
+# the text the copy was parsed from. An unchanged file is answered from the
+# copy; a changed one -- an operator's edit between two questions, a
+# registry verb's write -- is parsed again first, so every answer is the
+# one reading the file afresh would give. The copy is keyed by the path
+# projects_cfg_path prints, so a run that moves KANBAN_ROOT reads the other
+# file.
+#
+# The copy lives in this shell. A subshell ($( ), a pipeline element, a
+# process substitution) answers from the copy it inherited, and a parse it
+# makes is lost when it ends -- read the registry in the parent first
+# (projects_cfg_registry_read) when a subshell asks the first question.
+#
+# A colon-legacy or comment-only registry, an unreadable file and a
+# question the copy cannot answer as the file readers do (a name outside
+# PROJECTS_CFG_NAME_RE, a field name other than lowercase letters and
+# underscores) are read from the file by the per-question readers, as
+# before.
+#
+#   _PROJECTS_CFG_REG_PATH    path of the parse held ("" when none)
+#   _PROJECTS_CFG_REG_TEXT    the file's text at that parse
+#   _PROJECTS_CFG_REG_KEPT    1 when the text was read whole (a file holding
+#                             a NUL byte is parsed on every question)
+#   _PROJECTS_CFG_REG_ROWS    "<line>\t<priority>\t<name>" per registered
+#                             name, file order -- projects_cfg_list's rows
+#   _PROJECTS_CFG_REG_HAS[name]           set for each registered name
+#   _PROJECTS_CFG_REG_FIELDS[name/key]    the key's value from the last
+#                                         section of <name> that sets it
+# Declared, never assigned, here: sourcing again keeps the copy.
+declare -g _PROJECTS_CFG_REG_PATH _PROJECTS_CFG_REG_TEXT _PROJECTS_CFG_REG_KEPT _PROJECTS_CFG_REG_ROWS
+declare -gA _PROJECTS_CFG_REG_HAS 2>/dev/null || true
+declare -gA _PROJECTS_CFG_REG_FIELDS 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# projects_cfg_registry_read — make this shell's registry copy match the
+# projects.cfg projects_cfg_path names, parsing the file with one awk
+# program only when the copy does not already hold its current text.
+#
+# Status 0 when the copy now holds an INI registry's parse, 1 when there is
+# none to hold: no kanban root is set, the file is missing, unreadable,
+# colon-legacy or holds no data line, or awk failed. Prints nothing (the
+# reader asked next names an unset root). Call it before the first
+# registry question of a run whose later questions are asked in subshells.
+#
+# The parse is the line rules every INI reader here shares: '#' lines and
+# blank lines are skipped; a header project_header accepts
+# (PROJECTS_CFG_AWK_HEADER, lib/projects_cfg.sh) opens that project's
+# section, the first one fixing its registration position; any other
+# section ends it; and a key=value line whose key is lowercase letters and
+# underscores sets that key for the open project, a later one overwriting
+# an earlier, its value read by project_value (whitespace and a trailing
+# inline comment removed) -- the reading of _projects_cfg_ini_value
+# (lib/projects_cfg.sh) and pgai_agent_kanban.lib.ini.projects_registry.
+# ---------------------------------------------------------------------------
+projects_cfg_registry_read() {
+    local _prr_cfg _prr_text="" _prr_whole=1 _prr_format _prr_records
+    if ! _projects_cfg_path_into _prr_cfg 2>/dev/null; then
+        _PROJECTS_CFG_REG_PATH=""
+        return 1
+    fi
+    if [[ ! -f "$_prr_cfg" || ! -r "$_prr_cfg" ]]; then
+        _PROJECTS_CFG_REG_PATH=""
+        return 1
+    fi
+    # read stops at a NUL byte, or at the end of the file with status 1.
+    if IFS= read -r -d '' _prr_text < "$_prr_cfg" 2>/dev/null; then
+        _prr_whole=0
+    fi
+    if [[ "$_prr_whole" == 1 && "${_PROJECTS_CFG_REG_KEPT:-}" == 1
+        && "${_PROJECTS_CFG_REG_PATH:-}" == "$_prr_cfg" && "${_PROJECTS_CFG_REG_TEXT-}" == "$_prr_text" ]]; then
+        return 0
+    fi
+
+    _PROJECTS_CFG_REG_PATH=""
+    _PROJECTS_CFG_REG_HAS=()
+    _PROJECTS_CFG_REG_FIELDS=()
+    _PROJECTS_CFG_REG_ROWS=""
+    _projects_cfg_first_data_line_format_into _prr_format "$_prr_cfg"
+    [[ "$_prr_format" == "ini" ]] || return 1
+
+    # One record per key line ("K", name, key, value) in file order, then one
+    # per registered name ("P", name, row) in registration order, then "E";
+    # one field per line. The exec keeps the command substitution to one
+    # process: its own fork becomes awk.
+    _prr_records=$(exec awk "${PROJECTS_CFG_AWK_HEADER}"'
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        (hdr = project_header($0)) != "" {
+            cur = hdr
+            # A repeated section adds no second entry: the name keeps its
+            # first position, and its priority is the last one set.
+            if (!(cur in section_line)) {
+                section_line[cur] = NR
+                section_order[++n_sections] = cur
+            }
+            next
+        }
+        # Any other section -- a [project:...] one with a rejected name, or
+        # one of another kind such as [defaults] -- is no project: its keys
+        # belong to none.
+        /^[[:space:]]*\[/ { cur = ""; next }
+        /^[a-z_]+[[:space:]]*=/ && cur != "" {
+            eq = index($0, "=")
+            key = substr($0, 1, eq - 1)
+            val = substr($0, eq + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+            val = project_value(val)
+            if (key == "priority") prio[cur] = val
+            print "K"; print cur; print key; print val
+            next
+        }
+        END {
+            for (i = 1; i <= n_sections; i++) {
+                nm = section_order[i]
+                # Only a plain integer is a priority; an absent or
+                # non-integer value (priority=abc) reads as 999 and sorts
+                # last -- as ini.projects_registry reads it. (printf %d
+                # alone would turn "abc" into 0, first.)
+                p = (prio[nm] ~ /^[+-]?[0-9]+$/ ? prio[nm] : 999)
+                print "P"; print nm
+                printf "%010d\t%d\t%s\n", section_line[nm], p, nm
+            }
+            print "E"
+        }
+    ' "$_prr_cfg") || return 1
+
+    local -a _prr_lines
+    mapfile -t _prr_lines <<<"$_prr_records"
+    local -i _prr_i=0 _prr_n="${#_prr_lines[@]}"
+    while ((_prr_i < _prr_n)); do
+        case "${_prr_lines[_prr_i]}" in
+            K)
+                _PROJECTS_CFG_REG_FIELDS["${_prr_lines[_prr_i + 1]-}/${_prr_lines[_prr_i + 2]-}"]="${_prr_lines[_prr_i + 3]-}"
+                _prr_i+=4
+                ;;
+            P)
+                _PROJECTS_CFG_REG_HAS["${_prr_lines[_prr_i + 1]-}"]=1
+                _PROJECTS_CFG_REG_ROWS+="${_prr_lines[_prr_i + 2]-}"$'\n'
+                _prr_i+=3
+                ;;
+            E)
+                _PROJECTS_CFG_REG_PATH="$_prr_cfg"
+                _PROJECTS_CFG_REG_TEXT="$_prr_text"
+                _PROJECTS_CFG_REG_KEPT="$_prr_whole"
+                return 0
+                ;;
+            *) break ;;
+        esac
+    done
+    # Output cut short: hold nothing.
+    _PROJECTS_CFG_REG_HAS=()
+    _PROJECTS_CFG_REG_FIELDS=()
+    _PROJECTS_CFG_REG_ROWS=""
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _projects_cfg_registry_field_into <var> <name> <field>
+# Answer projects_cfg_field's INI question from the registry copy: set <var>
+# to the value and return 0 when some section of <name> sets <field>; set
+# <var> to "" and return 2 when <name> is registered but no section sets
+# it, 1 when <name> is not registered -- _projects_cfg_ini_value's statuses.
+# Return 3, <var> untouched, when the copy cannot answer (see "The registry
+# copy" above): the caller reads the file instead.
+# ---------------------------------------------------------------------------
+_projects_cfg_registry_field_into() {
+    [[ "$2" =~ $PROJECTS_CFG_NAME_RE && "$3" =~ ^[a-z_]+$ ]] || return 3
+    projects_cfg_registry_read || return 3
+    if [[ -n "${_PROJECTS_CFG_REG_FIELDS["$2/$3"]+x}" ]]; then
+        printf -v "$1" '%s' "${_PROJECTS_CFG_REG_FIELDS["$2/$3"]}"
+        return 0
+    fi
+    printf -v "$1" '%s' ""
+    [[ -n "${_PROJECTS_CFG_REG_HAS["$2"]+x}" ]] && return 2
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # projects_cfg_list [--registration-order] — echo project names in priority
 # order, one per line. Skips comments and blank lines.
 #
@@ -698,74 +1009,30 @@ projects_cfg_list() {
     [[ "${1:-}" == "--registration-order" ]] && order="registration"
 
     local cfg
-    cfg="$(projects_cfg_path)"
-
-    local fmt
-    fmt="$(projects_cfg_format "$cfg")"
+    cfg="$(projects_cfg_path)" || return 1
 
     local names=""
-    if [[ -f "$cfg" ]]; then
-        if [[ "$fmt" == "ini" ]]; then
-            # INI format: parse sections in order, emit sorted by priority.
-            # Use awk to collect (line_number, priority, name) then sort.
-            names="$(awk "${PROJECTS_CFG_AWK_HEADER}"'
-                /^[[:space:]]*#/ { next }
-                /^[[:space:]]*$/ { next }
-                (hdr = project_header($0)) != "" {
-                    cur = hdr
-                    # A repeated section adds no second entry: the name
-                    # keeps its first position, and its priority is the
-                    # last one any of its sections sets.
-                    if (!(cur in section_line)) {
-                        section_line[cur] = NR
-                        section_order[++n_sections] = cur
-                    }
-                    next
-                }
-                # Any other section -- a [project:...] one with a rejected
-                # name, or one of another kind such as [defaults] -- is no
-                # project: its keys belong to none.
-                /^[[:space:]]*\[/ { cur = ""; next }
-                /^[a-z_]+[[:space:]]*=/ && cur != "" {
-                    eq = index($0, "=")
-                    key = substr($0, 1, eq - 1)
-                    val = substr($0, eq + 1)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
-                    if (key == "priority") {
-                        prio[cur] = val
-                    }
-                    next
-                }
-                END {
-                    for (i = 1; i <= n_sections; i++) {
-                            nm = section_order[i]
-                        # Only a plain integer is a priority; an absent or
-                        # non-integer value (priority=abc) reads as 999 and
-                        # sorts last -- as ini.projects_registry reads it.
-                        # (printf %d alone would turn "abc" into 0, first.)
-                        p  = (prio[nm] ~ /^[+-]?[0-9]+$/ ? prio[nm] : 999)
-                        printf "%010d\t%d\t%s\n", section_line[nm], p, nm
-                    }
-                }
-            ' "$cfg" | _projects_cfg_list_order "$order" | awk -F'\t' '{ print $3 }')"
-        else
-            # Colon-legacy format: existing sort logic (no deprecation warning here;
-            # the warning is emitted by _projects_cfg_emit_deprecation_warning via
-            # projects_cfg_has and other functions that parse the file directly).
-            names="$(awk -F: '
-                /^[[:space:]]*#/ { next }
-                /^[[:space:]]*$/ { next }
-                NF >= 2 {
-                    name = $1
-                    prio = $2
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", prio)
-                    if (prio !~ /^[+-]?[0-9]+$/) prio = 999
-                    printf "%010d\t%d\t%s\n", NR, prio, name
-                }
-            ' "$cfg" | _projects_cfg_list_order "$order" | awk -F'\t' '{ print $3 }')"
-        fi
+    if projects_cfg_registry_read; then
+        # INI format: the registry copy's rows, sorted by priority.
+        names="$(printf '%s' "$_PROJECTS_CFG_REG_ROWS" | _projects_cfg_list_order "$order" | _projects_cfg_list_names)"
+    elif [[ -f "$cfg" && "$(projects_cfg_format "$cfg")" != "ini" ]]; then
+        # Colon-legacy format: existing sort logic (no deprecation warning here;
+        # the warning is emitted by _projects_cfg_emit_deprecation_warning via
+        # projects_cfg_has and other functions that parse the file directly).
+        # An INI registry the copy holds nothing for (no data line, or awk
+        # failed) lists no project.
+        names="$(awk -F: '
+            /^[[:space:]]*#/ { next }
+            /^[[:space:]]*$/ { next }
+            NF >= 2 {
+                name = $1
+                prio = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", prio)
+                if (prio !~ /^[+-]?[0-9]+$/) prio = 999
+                printf "%010d\t%d\t%s\n", NR, prio, name
+            }
+        ' "$cfg" | _projects_cfg_list_order "$order" | _projects_cfg_list_names)"
     fi
 
     if [[ -z "$names" ]]; then
@@ -793,7 +1060,7 @@ projects_cfg_list() {
 # ---------------------------------------------------------------------------
 projects_cfg_unaccepted_names() {
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 0
     [[ -f "$cfg" && -r "$cfg" ]] || return 0
     [[ "$(projects_cfg_format "$cfg")" == "ini" ]] || return 0
     awk "${PROJECTS_CFG_AWK_HEADER}"'
@@ -830,7 +1097,7 @@ projects_cfg_active() {
 
 # ---------------------------------------------------------------------------
 # projects_cfg_enabled <name> — return 0 when <name> is enabled, 1 when
-# projects.cfg sets enabled=false for it.
+# projects.cfg disables it.
 #
 # The one answer the wake loop, PM discovery, the OVERWATCH sweep and the
 # overwatch wake skip a project on; `why` (pgai_agent_kanban/ops/
@@ -838,11 +1105,12 @@ projects_cfg_active() {
 # pgai_agent_kanban.lib.ini.project_enabled -- a change to the rule here
 # needs the same change there.
 #
-# Only the value false disables (any case, surrounding whitespace ignored).
-# An absent key, an empty value, true, an unregistered project and a
-# colon-legacy registry (which has no enabled field) all read as enabled.
-# Any other value reads as enabled and prints one warning per process on
-# stderr naming the value and the fix. Read-only listings
+# The value is read with its inline comment removed (enabled = false  #
+# parked reads as false) and compared in any case. An absent key, an empty
+# value, true, an unregistered project and a colon-legacy registry (which
+# has no enabled field) all read as enabled; false disables. Any other
+# value disables too -- the operator edited it meaning to change it -- and
+# prints one warning per process on stderr naming the value and the fix. Read-only listings
 # (projects_cfg_list and every dashboard built on it) still list a
 # disabled project; only the loops that do work skip it.
 # ---------------------------------------------------------------------------
@@ -852,9 +1120,17 @@ projects_cfg_enabled() {
     local name="${1:-}"
     [[ -z "$name" ]] && return 0
 
-    local raw
-    raw="$(projects_cfg_field "$name" enabled 2>/dev/null)" || return 0
-    # projects_cfg_field strips surrounding whitespace; compare lowercased.
+    # The registry copy answers in this shell; a question it cannot answer
+    # goes to projects_cfg_field, which reads the file.
+    local raw rc=0
+    _projects_cfg_registry_field_into raw "$name" enabled || rc=$?
+    case "$rc" in
+        0) ;;
+        1 | 2) return 0 ;;
+        *) raw="$(projects_cfg_field "$name" enabled 2>/dev/null)" || return 0 ;;
+    esac
+    # The value comes whitespace-trimmed with its inline comment removed
+    # (project_value); compare lowercased.
     case "${raw,,}" in
         false) return 1 ;;
         ""|true) return 0 ;;
@@ -863,9 +1139,9 @@ projects_cfg_enabled() {
     warn_key="$(projects_cfg_path)|${name}|${raw}"
     if [[ -z "${_PROJECTS_CFG_ENABLED_WARNED[$warn_key]:-}" ]]; then
         _PROJECTS_CFG_ENABLED_WARNED[$warn_key]=1
-        echo "[projects.cfg] WARNING: enabled for '${name}' is '${raw}' (only true or false are recognised); treating the project as enabled -- set enabled=false to pause it or enabled=true to silence this warning" >&2
+        echo "[projects.cfg] WARNING: enabled for '${name}' is '${raw}' (only true or false are recognised); treating the project as disabled -- set enabled=true to run it or enabled=false to keep it paused and silence this warning" >&2
     fi
-    return 0
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -888,8 +1164,14 @@ projects_cfg_has() {
     local name="$1"
     [[ -z "$name" ]] && return 1
 
+    # A name the project-name rule accepts is answered by the registry copy.
+    if [[ "$name" =~ $PROJECTS_CFG_NAME_RE ]] && projects_cfg_registry_read; then
+        [[ -n "${_PROJECTS_CFG_REG_HAS["$name"]+x}" ]] && return 0
+        return 1
+    fi
+
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
     [[ -f "$cfg" ]] || return 1
 
     local fmt
@@ -929,7 +1211,7 @@ projects_cfg_registration() {
     [[ -z "$name" ]] && return 1
 
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
     [[ -f "$cfg" ]] || return 1
 
     if [[ "$(projects_cfg_format "$cfg")" == "ini" ]]; then
@@ -966,7 +1248,7 @@ projects_cfg_priority() {
     [[ -z "$name" ]] && return 1
 
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
     [[ -f "$cfg" ]] || return 1
 
     local fmt
@@ -1015,7 +1297,7 @@ projects_cfg_max_rows() {
     fi
 
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
 
     local fmt
     fmt="$(projects_cfg_format "$cfg")"
@@ -1083,8 +1365,16 @@ projects_cfg_field() {
         return 1
     fi
 
+    # The registry copy answers an INI registry's question when it can.
+    local result rc=0
+    _projects_cfg_registry_field_into result "$name" "$field" || rc=$?
+    case "$rc" in
+        0) echo "$result"; return 0 ;;
+        1 | 2) return 1 ;;
+    esac
+
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
 
     local fmt
     fmt="$(projects_cfg_format "$cfg")"
@@ -1092,7 +1382,6 @@ projects_cfg_field() {
     if [[ "$fmt" == "ini" ]]; then
         [[ -f "$cfg" ]] || return 1
 
-        local result
         result="$(_projects_cfg_ini_value "$cfg" "$name" "$field")" || return 1
         echo "$result"
         return 0
@@ -1141,9 +1430,9 @@ projects_cfg_add() {
         return 1
     fi
 
-    projects_cfg_ensure
+    projects_cfg_ensure || return 1
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
 
     local fmt
     fmt="$(projects_cfg_format "$cfg")"
@@ -1209,13 +1498,13 @@ projects_cfg_add() {
     if [[ -z "$priority" ]]; then
         local max_prio
         if [[ "$fmt" == "ini" ]]; then
-            max_prio="$(awk '
+            max_prio="$(awk "${PROJECTS_CFG_AWK_HEADER}"'
                 /^[a-z_]+[[:space:]]*=/ {
                     eq = index($0, "=")
                     key = substr($0, 1, eq - 1)
                     val = substr($0, eq + 1)
                     gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+                    val = project_value(val)
                     if (key == "priority" && val ~ /^[0-9]+$/ && val+0 > max+0) max = val
                 }
                 END { print (max == "" ? 0 : max) }
@@ -1270,7 +1559,7 @@ projects_cfg_remove() {
     fi
 
     local cfg
-    cfg="$(projects_cfg_path)"
+    cfg="$(projects_cfg_path)" || return 1
     [[ -f "$cfg" ]] || return 0
 
     if ! projects_cfg_has "$name"; then
@@ -1284,19 +1573,29 @@ projects_cfg_remove() {
     tmp="$(pgai_mktemp projects_tmp)"
 
     if [[ "$fmt" == "ini" ]]; then
-        # Remove the entire [project:NAME] section (header + all key=value lines
-        # until the next section or end of file).
+        # Remove the [project:NAME] section from its header through its last
+        # key line, with the blank lines directly after it. From the first
+        # comment line after the last key line on, the lines stay, so a
+        # comment directly above the next section survives
+        # (pgai_agent_kanban.ops.projects _Registry.remove does the same).
         awk -v n="$name" "${PROJECTS_CFG_AWK_HEADER}"'
             (hdr = project_header($0)) != "" {
+                printf "%s", tail; tail = ""
                 cur = hdr
                 if (cur == n) { skip = 1; next }
                 skip = 0; print; next
             }
             /^[[:space:]]*\[/ {
+                printf "%s", tail; tail = ""
                 skip = 0; print; next
             }
-            skip { next }
+            skip {
+                if ($0 ~ /^[[:space:]]*#/ || ($0 ~ /^[[:space:]]*$/ && tail != "")) tail = tail $0 "\n"
+                else if ($0 !~ /^[[:space:]]*$/) tail = ""
+                next
+            }
             { print }
+            END { printf "%s", tail }
         ' "$cfg" > "$tmp"
     else
         # Colon-legacy: remove the matching line
@@ -1390,7 +1689,10 @@ projects_resolve_release_hook_path() {
 
     # Locate project.cfg for this project.
     local _krp_kanban_root
-    _krp_kanban_root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}}"
+    projects_kanban_root_into _krp_kanban_root projects_resolve_release_hook_path || {
+        echo ""
+        return 1
+    }
     local project_root cfg_file
     project_root="$(KANBAN_ROOT="$_krp_kanban_root" \
         pp_project_root "$name" 2>/dev/null)" || {

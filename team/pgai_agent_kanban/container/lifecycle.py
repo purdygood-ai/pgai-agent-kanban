@@ -16,6 +16,10 @@ answers the questions those scripts ask, from text the scripts hand it:
   ``<kanban root>/logs/pseudocron.log``.
 * **Host-crontab wake lines** — the non-comment crontab lines that invoke
   a kanban wake script (``crontab -l`` output).
+* **Temp root** — the kanban's temp root (resolved by
+  :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`) and whether
+  the container mounts it, read from the inspect output's ``Mounts`` list.
+  One that is not mounted lives on the container's own writable layer.
 * **Agent sessions** — the agent dispatches still running in the
   container, with role and task ID.
 * **Wake drivers** — the wake scripts (``wake-batch.sh``, ``wake.sh``,
@@ -58,6 +62,15 @@ process that merely mentions a wake script further along its command line
 the process table alone says whether one still runs. An OVERWATCH sweep is
 recognised the same way, by ``overwatch-sweep.sh`` in that position.
 
+Root-anchored matching
+----------------------
+Given the kanban root, the scheduler, wake drivers and sweeps are found by
+the root-anchored script path (``<root>/scripts/pseudocron.py``) in each
+process line's whole argument string, so a root path holding a space is
+recognised, and an absolute path under another root is not counted. A
+relative script path (``scripts/wake-batch.sh``, as pseudocron's jobs run
+it) still counts.
+
 Command line
 ------------
 ``python3 -m pgai_agent_kanban.container.lifecycle VERB [options]``; each
@@ -76,8 +89,10 @@ Verbs:
                     ``--exit-code`` / ``--stderr-file`` carry the engine's
                     status so a "no such container" failure reads as absent
                     and any other failure exits 1.  0 running, 3 otherwise.
-  scheduler         pseudocron processes in a ``ps -eo pid=,args=`` table.
-                    0 when at least one runs, 3 when none.
+  scheduler         pseudocron processes in a ``ps -eo pid=,args=`` table;
+                    with a kanban root (``--kanban-root`` or the
+                    environment) only that root's ``scripts/pseudocron.py``
+                    counts.  0 when at least one runs, 3 when none.
   heartbeat         last heartbeat in ``logs/pseudocron.log``;
                     ``--since`` ignores heartbeats before a start time.
                     0 when one is found, 3 when none.
@@ -91,8 +106,8 @@ Verbs:
                     the container is busy (at least one of any kind runs),
                     3 when it is idle.
   status            the whole status block (or ``--format json``) from the
-                    inspect output, the ``ps`` table, the crontab and the
-                    heartbeat log.  0 when the container runs with a live
+                    inspect output, the ``ps`` table, the crontab, the
+                    heartbeat log and the resolved temp root.  0 when the container runs with a live
                     scheduler, 3 otherwise, 1 when the state query failed.
 
 Run ``... lifecycle VERB --help`` for each verb's options.
@@ -122,6 +137,7 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
+from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
 from pgai_agent_kanban.lib.timeutil import format_iso, try_parse_iso  # noqa: E402
 from pgai_agent_kanban.ops.locks import (  # noqa: E402
     format_age_seconds,
@@ -134,11 +150,13 @@ __all__ = [
     "ContainerQueryError",
     "ContainerState",
     "Heartbeat",
+    "Mount",
     "Process",
     "STATE_ABSENT",
     "STATE_RUNNING",
     "STATE_STOPPED",
     "StatusReport",
+    "TempRoot",
     "OVERWATCH_SWEEP_SCRIPTS",
     "OverwatchSweep",
     "WAKE_DRIVER_SCRIPTS",
@@ -157,6 +175,7 @@ __all__ = [
     "render_status_text",
     "scheduler_processes",
     "task_liveness_dir",
+    "temp_root_mount",
     "wake_driver_processes",
 ]
 
@@ -200,6 +219,17 @@ class ContainerQueryError(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
+class Mount:
+    """One entry of a container's ``Mounts`` list: where it shows inside the
+    container (``destination``), what it mounts (``source``, empty when the
+    engine reports none) and its kind (``bind``, ``volume``, ``tmpfs`` ...)."""
+
+    destination: str
+    source: str = ""
+    type: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
 class ContainerState:
     """One container's state as the engine reports it.
 
@@ -207,6 +237,8 @@ class ContainerState:
     engine did not report them; ``uptime_seconds`` is set only while the
     container runs. ``engine_status`` is the engine's own status word
     (``running``, ``exited``, ``created`` ...), empty when absent.
+    ``mounts`` is the container's ``Mounts`` list (empty when absent); it is
+    reported through :class:`TempRoot`, not by :meth:`to_dict`.
     """
 
     name: str
@@ -215,6 +247,7 @@ class ContainerState:
     started_at: datetime.datetime | None = None
     uptime_seconds: int | None = None
     engine_status: str = ""
+    mounts: tuple[Mount, ...] = ()
 
     @property
     def running(self) -> bool:
@@ -310,6 +343,42 @@ class OverwatchSweep(WakeDriver):
 
 
 @dataclasses.dataclass(frozen=True)
+class TempRoot:
+    """The kanban's temp root and whether the container mounts it.
+
+    ``mounted`` is True when a container mount sits at ``path`` or at a
+    directory above it (the temp root is then on the mounted filesystem),
+    False when the container exists and none does (the temp root is on the
+    container's own writable layer), and None when there is no container
+    to ask. ``mount_*`` describe the mount found, None when there is none.
+    """
+
+    path: str
+    mounted: bool | None
+    mount_type: str | None = None
+    mount_source: str | None = None
+    mount_destination: str | None = None
+
+    def to_dict(self) -> dict:
+        """Return the temp root as a dict with keys ``path``, ``mounted`` (True,
+        False, or None when unknown), ``mount_type``, ``mount_source`` and
+        ``mount_destination``."""
+        return dataclasses.asdict(self)
+
+    def describe(self) -> str:
+        """The value of the plain block's ``temp root`` line."""
+        if self.mounted is None:
+            return f"{self.path} (mount unknown: no container)"
+        if not self.mounted:
+            return f"{self.path} (not mounted: on the container's own layer)"
+        if self.mount_destination and _canonical(self.mount_destination) not in _path_forms(self.path):
+            return f"{self.path} (mounted, under the mount at {self.mount_destination})"
+        if self.mount_source and _canonical(self.mount_source) not in _path_forms(self.path):
+            return f"{self.path} (mounted from {self.mount_source})"
+        return f"{self.path} (mounted)"
+
+
+@dataclasses.dataclass(frozen=True)
 class StatusReport:
     """Everything ``container-status.sh`` shows, in one value.
 
@@ -325,6 +394,7 @@ class StatusReport:
     sessions: tuple[AgentSession, ...]
     crontab_wake_lines: tuple[str, ...]
     errors: tuple[str, ...]
+    temp_root: TempRoot | None = None
 
     @property
     def scheduler_running(self) -> bool:
@@ -343,7 +413,9 @@ class StatusReport:
         (``running``, ``pids``), ``heartbeat`` (``Heartbeat.to_dict``),
         ``agent_sessions`` (a list of ``AgentSession.to_dict``), ``host_crontab``
         (``wake_lines_present``, ``wake_line_count`` -- the lines themselves are
-        never included), ``errors`` and ``exit_code``.
+        never included), ``temp_root`` (``TempRoot.to_dict``: the resolved temp
+        root's ``path`` and whether the container mounts it; None when the
+        report was built without one), ``errors`` and ``exit_code``.
         """
         return {
             "container": self.container.to_dict(),
@@ -359,6 +431,7 @@ class StatusReport:
                 "wake_lines_present": bool(self.crontab_wake_lines),
                 "wake_line_count": len(self.crontab_wake_lines),
             },
+            "temp_root": self.temp_root.to_dict() if self.temp_root else None,
             "errors": list(self.errors),
             "exit_code": self.exit_code,
         }
@@ -437,6 +510,8 @@ def parse_container_state(
     any of those runs no scheduler. ``State.Running`` stands in when
     ``State.Status`` is missing. The image is ``Config.Image`` (the name the
     container was run with), else podman's ``ImageName``, else ``Image``.
+    The mounts are the ``Mounts`` list's entries that name a
+    ``Destination``; any other entry is skipped.
 
     Raises :class:`ContainerQueryError` when the output is not inspect JSON.
     """
@@ -482,6 +557,79 @@ def parse_container_state(
         started_at=started_at,
         uptime_seconds=uptime,
         engine_status=status,
+        mounts=_parse_mounts(obj.get("Mounts")),
+    )
+
+
+def _parse_mounts(value: object) -> tuple[Mount, ...]:
+    """The ``Mounts`` entries of one inspect object that name a destination."""
+    if not isinstance(value, list):
+        return ()
+    mounts = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        destination = str(entry.get("Destination") or "").strip()
+        if destination:
+            mounts.append(
+                Mount(
+                    destination=destination,
+                    source=str(entry.get("Source") or "").strip(),
+                    type=str(entry.get("Type") or "").strip(),
+                )
+            )
+    return tuple(mounts)
+
+
+# ---------------------------------------------------------------------------
+# Temp root
+# ---------------------------------------------------------------------------
+
+
+def _canonical(path: str) -> str:
+    """*path* made absolute and normalised, without following symlinks."""
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _path_forms(path: str) -> tuple[str, ...]:
+    """*path* as spelled and with symlinks resolved, each canonical: the
+    launcher mounts the resolved form, an operator may spell either."""
+    return tuple(dict.fromkeys((_canonical(path), os.path.realpath(path))))
+
+
+def temp_root_mount(path: str, container: ContainerState) -> TempRoot:
+    """Whether *container* mounts the temp root at *path*.
+
+    An absent container answers None (unknown). Otherwise the mount whose
+    destination is *path* -- as spelled or with symlinks resolved -- wins,
+    else the deepest mount whose destination is a directory above it; with
+    neither the temp root is not mounted. A mount at ``/`` never counts.
+    """
+    if container.state == STATE_ABSENT:
+        return TempRoot(path=path, mounted=None)
+    forms = _path_forms(path)
+    best: Mount | None = None
+    best_depth = -1
+    for mount in container.mounts:
+        dest = _canonical(mount.destination)
+        if dest == os.sep:
+            continue
+        if dest in forms:
+            depth = len(dest) + 1  # an exact match outranks every parent
+        elif any(form.startswith(dest + os.sep) for form in forms):
+            depth = len(dest)
+        else:
+            continue
+        if depth > best_depth:
+            best, best_depth = mount, depth
+    if best is None:
+        return TempRoot(path=path, mounted=False)
+    return TempRoot(
+        path=path,
+        mounted=True,
+        mount_type=best.type or None,
+        mount_source=best.source or None,
+        mount_destination=best.destination,
     )
 
 
@@ -510,28 +658,102 @@ def _basename(token: str) -> str:
     return token.rsplit("/", 1)[-1]
 
 
-def scheduler_processes(processes: Iterable[Process]) -> list[Process]:
+def _is_python(program: str) -> bool:
+    return program.startswith("python")
+
+
+def _is_shell(program: str) -> bool:
+    return program in _DRIVER_SHELLS
+
+
+def _root_forms(kanban_root: os.PathLike | str) -> tuple[str, ...]:
+    """The spellings of *kanban_root* a process line may carry: as given
+    and resolved through symlinks, each without a trailing slash."""
+    given = os.path.normpath(os.fspath(kanban_root))
+    forms = [given]
+    resolved = os.path.realpath(given)
+    if resolved != given:
+        forms.append(resolved)
+    return tuple(f.rstrip("/") for f in forms)
+
+
+def _anchored_script(args: str, scripts: Iterable[str], runner, kanban_root: os.PathLike | str) -> str:
+    """The script in *scripts* a command line runs from ``<root>/scripts/``,
+    or ``""``.
+
+    The root-anchored path is found in the whole argument string, so a root
+    holding a space matches: the line runs it when the path is its program,
+    or follows a *runner* program and its options, and ends at whitespace
+    or the end of the line.
+    """
+    for root in _root_forms(kanban_root):
+        for name in scripts:
+            path = f"{root}/scripts/{name}"
+            start = args.find(path)
+            while start >= 0:
+                end = start + len(path)
+                prefix = args[:start]
+                ends_cleanly = end == len(args) or args[end].isspace()
+                if ends_cleanly and (not prefix or prefix[-1].isspace()):
+                    tokens = prefix.split()
+                    if not tokens:
+                        return name
+                    if runner(_basename(tokens[0])) and all(t.startswith("-") for t in tokens[1:]):
+                        return name
+                start = args.find(path, start + 1)
+    return ""
+
+
+def _script_run(
+    args: str,
+    scripts: Iterable[str],
+    runner,
+    kanban_root: os.PathLike | str | None = None,
+) -> str:
+    """The script in *scripts* a command line runs, or ``""``.
+
+    A line runs a script when its program is the script, or a *runner*
+    program (a Python interpreter, a shell) whose first non-option argument
+    is. Without *kanban_root* any path to the script counts. With it, an
+    absolute path counts only under ``<kanban_root>/scripts/`` -- matched
+    against the whole line, so a root holding a space is recognised and
+    another root's copy is not -- and a relative path counts as before.
+    """
+    scripts = frozenset(scripts)
+    if kanban_root is not None:
+        anchored = _anchored_script(args, scripts, runner, kanban_root)
+        if anchored:
+            return anchored
+    tokens = args.split()
+    if not tokens:
+        return ""
+    script = tokens[0]
+    if _basename(script) not in scripts:
+        if not runner(_basename(tokens[0])):
+            return ""
+        script = next((t for t in tokens[1:] if not t.startswith("-")), "")
+        if _basename(script) not in scripts:
+            return ""
+    if kanban_root is not None and script.startswith("/"):
+        return ""
+    return _basename(script)
+
+
+def scheduler_processes(
+    processes: Iterable[Process],
+    kanban_root: os.PathLike | str | None = None,
+) -> list[Process]:
     """The pseudocron scheduler processes in a process table.
 
     A scheduler is a process whose program is ``pseudocron.py`` itself or a
     Python interpreter running it. The tmux server and the ``sh -c`` wrapper
     that started it also mention ``pseudocron.py`` in their arguments and
     are not counted, so one scheduler reads as one and two read as two.
+    With *kanban_root*, only that root's ``scripts/pseudocron.py`` (or a
+    relative path) counts, whatever the root path holds (see
+    :func:`_script_run`).
     """
-    found = []
-    for proc in processes:
-        tokens = proc.args.split()
-        if not tokens:
-            continue
-        program = _basename(tokens[0])
-        if program == "pseudocron.py":
-            found.append(proc)
-            continue
-        if program.startswith("python") and len(tokens) > 1:
-            script = next((t for t in tokens[1:] if not t.startswith("-")), "")
-            if _basename(script) == "pseudocron.py":
-                found.append(proc)
-    return found
+    return [p for p in processes if _script_run(p.args, ("pseudocron.py",), _is_python, kanban_root)]
 
 
 # ---------------------------------------------------------------------------
@@ -736,46 +958,48 @@ def list_agent_sessions(
     return sorted(sessions, key=lambda s: s.task_id)
 
 
-def _driver_script(args: str, scripts: frozenset = WAKE_DRIVER_SCRIPTS) -> str:
+def _driver_script(
+    args: str,
+    scripts: frozenset = WAKE_DRIVER_SCRIPTS,
+    kanban_root: os.PathLike | str | None = None,
+) -> str:
     """The script in *scripts* a command line runs, or ``""`` when it runs none."""
-    tokens = args.split()
-    if not tokens:
-        return ""
-    program = _basename(tokens[0])
-    if program in scripts:
-        return program
-    if program in _DRIVER_SHELLS:
-        script = next((t for t in tokens[1:] if not t.startswith("-")), "")
-        if _basename(script) in scripts:
-            return _basename(script)
-    return ""
+    return _script_run(args, scripts, _is_shell, kanban_root)
 
 
-def wake_driver_processes(processes: Iterable[Process]) -> list[WakeDriver]:
+def wake_driver_processes(
+    processes: Iterable[Process],
+    kanban_root: os.PathLike | str | None = None,
+) -> list[WakeDriver]:
     """The wake drivers in a process table, ordered by pid.
 
     Each process running a wake script counts once, so a ``wake-batch.sh``
     and the ``wake.sh`` it started read as two (see the module docstring
-    for what counts as running one).
+    for what counts as running one). With *kanban_root*, a script started by
+    absolute path counts only under that root, a space in it included.
     """
     found = []
     for proc in processes:
-        script = _driver_script(proc.args)
+        script = _driver_script(proc.args, WAKE_DRIVER_SCRIPTS, kanban_root)
         if script:
             found.append(WakeDriver(pid=proc.pid, script=script))
     return sorted(found, key=lambda d: d.pid)
 
 
-def overwatch_sweep_processes(processes: Iterable[Process]) -> list[OverwatchSweep]:
+def overwatch_sweep_processes(
+    processes: Iterable[Process],
+    kanban_root: os.PathLike | str | None = None,
+) -> list[OverwatchSweep]:
     """The OVERWATCH sweeps in a process table, ordered by pid.
 
     A process runs a sweep when its program, or the first non-option
     argument of a ``bash``/``sh``/``dash`` program, is ``overwatch-sweep.sh``
-    -- the same reading :func:`wake_driver_processes` applies to wake scripts.
+    -- the same reading :func:`wake_driver_processes` applies to wake scripts,
+    *kanban_root* included.
     """
     found = []
     for proc in processes:
-        script = _driver_script(proc.args, OVERWATCH_SWEEP_SCRIPTS)
+        script = _driver_script(proc.args, OVERWATCH_SWEEP_SCRIPTS, kanban_root)
         if script:
             found.append(OverwatchSweep(pid=proc.pid, script=script))
     return sorted(found, key=lambda d: d.pid)
@@ -793,6 +1017,8 @@ def build_status_report(
     kanban_root: os.PathLike | str | None = None,
     crontab_text: str = "",
     now: datetime.datetime | None = None,
+    scheduler_root: os.PathLike | str | None = None,
+    temp_root: str | None = None,
 ) -> StatusReport:
     """Assemble the status of the kanban container.
 
@@ -800,11 +1026,15 @@ def build_status_report(
     container runs (a stopped container runs no scheduler and no session).
     The heartbeat is read from *kanban_root*'s pseudocron log, so it is
     reported even when the container is down (the age shows how long ago
-    the board last beat).
+    the board last beat). With *scheduler_root*, only a scheduler running
+    that root's ``scripts/pseudocron.py`` counts (:func:`scheduler_processes`).
+    *temp_root* is the temp root to report (:func:`temp_root_mount`); None
+    resolves it with :func:`resolve_temp_root` for *kanban_root*. The temp
+    root is information: it adds no error line and never changes the exit code.
     """
     now = now or _utc_now()
     live = list(processes) if container.running else []
-    schedulers = tuple(p.pid for p in scheduler_processes(live))
+    schedulers = tuple(p.pid for p in scheduler_processes(live, scheduler_root))
     sessions: tuple[AgentSession, ...] = ()
     heartbeat = Heartbeat(last_fired_at=None, age_seconds=None)
     if kanban_root is not None:
@@ -830,6 +1060,7 @@ def build_status_report(
         sessions=sessions,
         crontab_wake_lines=wake_lines,
         errors=tuple(errors),
+        temp_root=temp_root_mount(temp_root or resolve_temp_root(kanban_root), container),
     )
 
 
@@ -843,6 +1074,8 @@ def render_status_text(report: StatusReport) -> str:
     lines = [f"{_label('container')}{c.name or '-'} ({c.state})"]
     lines.append(f"{_label('image')}{c.image or '-'}")
     lines.append(f"{_label('uptime')}{_format_age(c.uptime_seconds) or '-'}")
+    if report.temp_root is not None:
+        lines.append(f"{_label('temp root')}{report.temp_root.describe()}")
     if report.scheduler_running:
         pids = ", ".join(str(p) for p in report.scheduler_pids)
         lines.append(f"{_label('scheduler')}running (pid {pids})")
@@ -979,6 +1212,15 @@ def _parser() -> argparse.ArgumentParser:
         description="Print whether a pseudocron scheduler runs and its pids. Exit 0 when at least one runs, 3 when none.",
     )
     _add_common(p, input_help="file holding the container's 'ps -eo pid=,args=' output")
+    p.add_argument(
+        "--kanban-root",
+        metavar="PATH",
+        default=None,
+        help=(
+            "kanban root whose scripts/pseudocron.py counts, a path with spaces included; another root's "
+            "does not (default: $PGAI_AGENT_KANBAN_ROOT_PATH; with neither, any pseudocron.py counts)"
+        ),
+    )
 
     p = sub.add_parser(
         "heartbeat",
@@ -1043,7 +1285,10 @@ def _parser() -> argparse.ArgumentParser:
         "--kanban-root",
         metavar="PATH",
         default=None,
-        help="kanban root for the heartbeat log and agent sessions (default: $PGAI_AGENT_KANBAN_ROOT_PATH)",
+        help=(
+            "kanban root for the heartbeat log, the agent sessions and the temp root, whose kanban.cfg "
+            "[paths] it reads unless PGAI_AGENT_KANBAN_TEMP_DIR is set (default: $PGAI_AGENT_KANBAN_ROOT_PATH)"
+        ),
     )
     return parser
 
@@ -1074,7 +1319,8 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return EXIT_YES if state.running else EXIT_NO
 
     if args.command == "scheduler":
-        pids = [p.pid for p in scheduler_processes(parse_process_table(_read_input(args.input)))]
+        root = _kanban_root_arg(args.kanban_root)
+        pids = [p.pid for p in scheduler_processes(parse_process_table(_read_input(args.input)), root)]
         data = {"scheduler": bool(pids), "pids": pids}
         _emit(args.format, data, _kv(data))
         return EXIT_YES if pids else EXIT_NO
@@ -1104,8 +1350,8 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error("sessions needs --kanban-root (or PGAI_AGENT_KANBAN_ROOT_PATH set)")
         processes = parse_process_table(_read_input(args.input))
         sessions = list_agent_sessions(root, processes)
-        drivers = wake_driver_processes(processes)
-        sweeps = overwatch_sweep_processes(processes)
+        drivers = wake_driver_processes(processes, root)
+        sweeps = overwatch_sweep_processes(processes, root)
         text = [f"role={s.role} task={s.task_id} pid={s.pid} provider={s.provider}" for s in sessions]
         text += [f"driver={d.script} pid={d.pid}" for d in drivers]
         text += [f"sweep={w.script} pid={w.pid}" for w in sweeps]
@@ -1119,12 +1365,14 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "status":
         state = _container_state_from_args(args, now)
+        root = _kanban_root_arg(args.kanban_root)
         report = build_status_report(
             state,
             processes=parse_process_table(_read_optional(args.ps_file)),
-            kanban_root=_kanban_root_arg(args.kanban_root),
+            kanban_root=root,
             crontab_text=_read_optional(args.crontab_file),
             now=now,
+            scheduler_root=root,
         )
         if args.format == "json":
             print(json.dumps(report.to_dict(), indent=2))

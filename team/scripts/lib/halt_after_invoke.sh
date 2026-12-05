@@ -4,7 +4,7 @@
 # Shared scope resolution and CLI invocation for the halt_after Python
 # module, so the wake loop (team/scripts/lib/wake_project.sh,
 # _check_halt_after_for_project) and CM's synchronous ship-time spend
-# (team/scripts/lib/cm/release_finalize.sh, Step 12) share exactly one
+# (team/scripts/lib/cm/release_close.sh, Step 12c) share exactly one
 # implementation of "where does the sentinel live" and "how do we call the
 # evaluator" instead of two that could drift.
 #
@@ -16,6 +16,13 @@
 #       (<project_root>/HALT-AFTER) takes precedence over root scope
 #       (<kanban_root>/HALT-AFTER). Prints nothing and returns 3 when
 #       neither scope has a sentinel.
+#
+#       Before resolving, it removes the rc-gate latch (HALT-AFTER.rc-gate)
+#       at each of the two scopes that has no HALT-AFTER beside it: a latch
+#       belongs to the sentinel it was latched against, so one whose
+#       sentinel was removed must never promote a later arm of the same
+#       token. Each removal is one line on stderr; stdout carries only the
+#       scope root.
 #
 #   pgai_halt_after_run <scope_root> <release_state_root>
 #       Invokes `python3 -m halt_after <scope_root> <release_state_root>`
@@ -49,6 +56,14 @@
 pgai_halt_after_resolve_scope_root() {
   local project_root="$1"
   local kanban_root="$2"
+  local _ha_scope
+  for _ha_scope in "$project_root" "$kanban_root"; do
+    if [[ ! -f "${_ha_scope}/HALT-AFTER" && -f "${_ha_scope}/HALT-AFTER.rc-gate" ]] \
+      && rm -f -- "${_ha_scope}/HALT-AFTER.rc-gate"; then
+      printf 'halt_after: removed the rc-gate latch at %s -- no HALT-AFTER is armed beside it\n' \
+        "${_ha_scope}/HALT-AFTER.rc-gate" >&2
+    fi
+  done
   if [[ -f "${project_root}/HALT-AFTER" ]]; then
     printf '%s' "$project_root"
     return 0

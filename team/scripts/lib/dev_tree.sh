@@ -29,6 +29,9 @@
 #                                    the chain itself is pgai_agent_kanban.lib.dev_tree's, run
 #                                    through this tree's pp_run_ops
 #   require_dev_tree <path> <ctx>  — non-empty + is-directory check; exit 1 on failure
+#   script_dir_is_checkout <script_dir>
+#                                  — 0 when <script_dir> is a checkout's team/scripts
+#                                    (its parent is named "team"), 1 for an install's scripts/
 #   resolve_runner_repo_root <script_dir> [<ctx>]
 #                                  — checkout layout: the runner's own checkout;
 #                                    install layout: PGAI_DEV_TREE_PATH
@@ -45,16 +48,23 @@
 #       grep -rn 'does not exist (resolved from' team/scripts/ | grep -v lib/dev_tree.sh
 #     returns zero matches.
 #
+# This lib's own directory, recorded while BASH_SOURCE[0] still names this
+# file: resolve_global_dev_tree runs the pp_run_ops.sh beside it. The path
+# helpers (path_builtins.sh) are found from BASH_SOURCE[0] by parameter
+# expansion, since they are not defined yet; path_abs_dir_into then makes
+# the directory absolute without searching CDPATH.
+_PGAI_DEV_TREE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_DEV_TREE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_DEV_TREE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PGAI_DEV_TREE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_DEV_TREE_LIB_DIR "${BASH_SOURCE[0]}"
+
 # Bootstrap: load read_ini when the caller has not. No function here reads
 # an INI file itself; callers that source only this lib still get read_ini.
 if ! command -v read_ini >/dev/null 2>&1; then
     # shellcheck source=ini_parser.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/ini_parser.sh"
+    source "${_PGAI_DEV_TREE_LIB_DIR}/ini_parser.sh"
 fi
-
-# This lib's own directory, recorded while BASH_SOURCE[0] still names this
-# file: resolve_global_dev_tree runs the pp_run_ops.sh beside it.
-_PGAI_DEV_TREE_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
 # resolve_global_dev_tree [kanban.cfg]
@@ -64,8 +74,8 @@ _PGAI_DEV_TREE_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
 # order (first non-empty value wins):
 #   1. PGAI_DEV_TREE_PATH (set by the caller or the environment)
 #   2. [paths] dev_tree_path from <kanban.cfg> when given, else from the
-#      kanban.cfg under PGAI_AGENT_KANBAN_ROOT_PATH (or the default
-#      $HOME/pgai_agent_kanban)
+#      kanban.cfg under PGAI_AGENT_KANBAN_ROOT_PATH (no fallback root: with
+#      neither set the resolver's error reaches stderr and nothing is printed)
 #
 # The chain is implemented once, in Python: this runs
 #   pp_run_ops pgai_agent_kanban.lib.dev_tree global [--kanban-cfg <kanban.cfg>]
@@ -158,6 +168,22 @@ require_dev_tree() {
 }
 
 # ---------------------------------------------------------------------------
+# script_dir_is_checkout <script_dir>
+#
+# The one test that tells a checkout from an install: <script_dir> is the
+# scripts/ directory a script runs from, and its parent is named "team" in
+# a checkout (<repo>/team/scripts) and is the kanban root in an install
+# (<root>/scripts -- install.sh flattens team/ onto the root). Returns 0 for
+# a checkout, 1 otherwise; prints nothing and reads nothing on disk.
+# ---------------------------------------------------------------------------
+script_dir_is_checkout() {
+    local _dir="${1:?script_dir_is_checkout: script directory required}"
+    _dir="${_dir%/}"
+    local _parent="${_dir%/*}"
+    [[ "${_parent##*/}" == "team" ]]
+}
+
+# ---------------------------------------------------------------------------
 # resolve_runner_repo_root <script_dir> [<context>]
 #
 # The repository root a runner in <script_dir> operates on. The rule shared
@@ -181,10 +207,11 @@ require_dev_tree() {
 resolve_runner_repo_root() {
     local _script_dir="${1:?resolve_runner_repo_root: script directory required}"
     local _ctx="${2:-kanban.cfg}"
-    local _parent
-    _parent="$(cd "${_script_dir}/.." && pwd)" || return 1
+    local _parent _abs_dir
+    _abs_dir="$(cd "${_script_dir}" && pwd)" || return 1
+    _parent="${_abs_dir%/*}"
 
-    if [[ "$(basename "${_parent}")" == "team" ]]; then
+    if script_dir_is_checkout "${_abs_dir}"; then
         (cd "${_parent}/.." && pwd)
         return
     fi

@@ -90,14 +90,13 @@ class StatusSnapshot:
                         in path order.
         quarantined:    Files quarantined in the project's ``rejected/``.
         ship_posture:   The project's resolved ship posture, ``matrix`` or
-                        ``always``, after the remote-lane guard: a lane that
-                        pushes to origin with ``always`` set but not
-                        confirmed reads ``matrix``.
+                        ``always``, as its one [release] ship_posture key
+                        sets it; absent or unrecognized reads ``matrix``.
         ship_posture_notice:
-                        The warning lines the posture resolver wrote while
-                        resolving (an unrecognized value, or ``always``
-                        falling back to ``matrix`` under the remote-lane
-                        guard), each newline-terminated; ``""`` when it
+                        The warning and note lines the posture resolver
+                        wrote while resolving (an absent or unrecognized
+                        value, or the retired confirm key still present),
+                        each newline-terminated; ``""`` when it
                         resolved without one.
     """
 

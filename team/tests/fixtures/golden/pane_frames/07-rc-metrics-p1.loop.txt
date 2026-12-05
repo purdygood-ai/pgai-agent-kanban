@@ -1,0 +1,9 @@
+[H[2J[3J[1;1H[0;36m[1m=== RC Metrics: project-a ===[0m[K
+[K
+  [2m(no releases yet)[0m[K
+[K
+[0;36m[1m=== RC Metrics: project-b ===[0m[K
+[K
+  [2m(no releases yet)[0m[K
+[K
+[J

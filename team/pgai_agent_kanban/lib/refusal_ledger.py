@@ -58,7 +58,8 @@ directory + fsync + os.replace):
 
   - write_latest(ledger_path, record) — replaces the ledger's entire
     content with exactly this one record. A second call with a different
-    record REPLACES the first; the file never grows.
+    record REPLACES the first; the file never grows. A call repeating the
+    current record in every field but its timestamp writes nothing.
   - read_latest(ledger_path) — the one reader every consumer should call.
     Returns the current record as a dict, or None when the project has
     never recorded a refusal. Raises RefusalLedgerError when the file has
@@ -149,7 +150,7 @@ import os
 import pathlib
 import re
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 # Run by file path (``python3 .../refusal_ledger.py``) or loaded from a file
 # outside its package, this module has no parent package and the interpreter
@@ -314,11 +315,38 @@ def write_latest(ledger_path: str, record: RefusalRecord) -> None:
     file — and never overwrites a prior record with a merge; the whole
     file's content is always exactly the header plus this one record.
 
+    A *record* that repeats the ledger's current record in every field but
+    its timestamp writes nothing: the refusal still standing keeps the time
+    it was first recorded, and neither the ledger nor its project folder is
+    touched.
+
     Raises RefusalLedgerError when *record* has any blank/missing field.
     """
     _validate_record(record)
-    new_content = _ledger_header(ledger_path) + "\n" + format_record(record) + "\n"
-    _write_ledger_file(ledger_path, new_content)
+    if _repeats_current_record(ledger_path, record):
+        return
+    _write_ledger_file(ledger_path, _ledger_text(ledger_path, record))
+
+
+def _ledger_text(ledger_path: str, record: RefusalRecord) -> str:
+    """The whole ledger file holding exactly *record*."""
+    return _ledger_header(ledger_path) + "\n" + format_record(record) + "\n"
+
+
+def _repeats_current_record(ledger_path: str, record: RefusalRecord) -> bool:
+    """True when the ledger at *ledger_path* already holds *record* in every
+    field but its timestamp: the file's bytes equal *record* rendered with
+    the current record's timestamp. A missing, unreadable or malformed
+    ledger is never a repeat, so the write goes ahead."""
+    try:
+        current = read_latest(ledger_path)
+        if not current:
+            return False
+        with open(ledger_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, ValueError, RefusalLedgerError):
+        return False
+    return text == _ledger_text(ledger_path, replace(record, timestamp=current["timestamp"]))
 
 
 def _parse_block(text: str) -> dict:

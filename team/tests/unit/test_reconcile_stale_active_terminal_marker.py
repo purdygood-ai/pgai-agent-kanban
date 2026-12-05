@@ -42,6 +42,15 @@ Fixtures exercised:
   (H) reconcile_terminal_worktrees, given this agent's BACKLOG, corrects a
       DONE task's [A] marker to [x] in the same pass that tears down its
       worktree, and leaves a task absent from this agent's queue alone.
+  (I) A BLOCKED task under [A] with no liveness record, or a WAITING task
+      under [A] whose record names a dead pid, keeps the agent's state,
+      Blockers, Needs Human and Block Record, its worktree and feature
+      branch, and its zero-progress count; only the marker becomes [B] or
+      [W], with one log line naming the correction.
+  (J) A [B], [W] or [ ] entry whose ## State the status writer set to DONE
+      or WONT-DO is corrected to [x] by the sweeps; ## State is unchanged.
+  (K) Entries whose marker already renders their state ([B] BLOCKED, [x]
+      DONE, [x] WONT-DO) are not rewritten.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -57,6 +66,7 @@ import textwrap
 import pytest
 
 from tests.fixtures.log_stub import make_log_stub_fragment
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 # ---------------------------------------------------------------------------
 # Paths (relative to team/, which is the CWD when run via run-unit-tests.sh)
@@ -206,7 +216,8 @@ def _script_header(
         "task_liveness_record",
         "task_liveness_verdict",
         "task_liveness_is_alive",
-        "_sweep_correct_terminal_marker",
+        "_sweep_queue_marker",
+        "_sweep_correct_marker",
         "task_finalize_record_path",
         "task_finalize_record_present",
         "_sweep_gate_unfinalized_done",
@@ -609,3 +620,185 @@ def test_terminal_worktree_sweep_corrects_marker_in_same_pass(tmp_path: pathlib.
     ), f"a task absent from this agent's queue must not be reported as corrected\n{log_text}"
     # Housekeeping still happens after a successful teardown.
     assert not _record_path(tmp_path, own_task).exists()
+
+
+# ---------------------------------------------------------------------------
+# A failing [A] queue scan is logged and the wake goes on.
+# ---------------------------------------------------------------------------
+
+
+def test_failing_stale_active_scan_warns_and_the_wake_goes_on(tmp_path: pathlib.Path) -> None:
+    task_id = "CODER-20260101-049-stale-scan-fails"
+    tasks_root = tmp_path / "tasks"
+    status_file = _build_status_file(tasks_root, task_id, "WORKING")
+    backlog_file = _build_backlog_file(tmp_path, [("A", task_id)])
+    log_file = tmp_path / "wake.log"
+    before_queue = _read(backlog_file)
+
+    header = _script_header(tmp_path, log_file, backlog_file, tasks_root)
+    script = header + textwrap.dedent("""\
+        pp_run_ops() {
+          if [[ "$1" == pgai_agent_kanban.ops && "$2" == scan_queue ]]; then
+            echo "scan_queue: cannot read the queue" >&2
+            return 3
+          fi
+          return 1
+        }
+        reconcile_stale_active
+        echo WAKE_CONTINUED
+    """)
+    result = _run(script, tmp_path)
+
+    assert (
+        result.returncode == 0 and "WAKE_CONTINUED" in result.stdout
+    ), f"stdout={result.stdout}\nstderr={result.stderr}"
+    log_text = _read(log_file)
+    assert f"WARNING: stale-active scan of {backlog_file} failed (exit 3" in log_text, log_text
+    assert _read(backlog_file) == before_queue
+    assert _field(_read(status_file), "State") == "WORKING"
+
+
+# ---------------------------------------------------------------------------
+# (I) BLOCKED + [A] + NO record -> marker [B], and WAITING + [A] + DEAD pid
+#     -> marker [W]; everything the agent wrote, its worktree and its branch
+#     are kept; no zero-progress cycle.
+# ---------------------------------------------------------------------------
+
+
+def _git_ok(dev_tree: pathlib.Path, *args: str) -> bool:
+    return subprocess.run(["git", "-C", str(dev_tree), *args], capture_output=True, timeout=30).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("state", "marker", "liveness"),
+    [pytest.param("BLOCKED", "B", "", id="blocked-no-record"),
+     pytest.param("WAITING", "W", f'task_liveness_record "$TASK" claude {_DEAD_PID} dispatch', id="waiting-dead-pid")],
+)
+def test_agent_parked_task_under_active_marker_keeps_its_state_and_gets_its_marker(
+    tmp_path: pathlib.Path, state: str, marker: str, liveness: str
+) -> None:
+    task_id = "CODER-20261114-001-sample"
+    rc_branch = "rc/v1.0.0"
+    tasks_root = tmp_path / "tasks"
+    dev_tree = tmp_path / "dev_tree"
+    _init_dev_tree(dev_tree, rc_branch)
+    status_file = _build_status_file(tasks_root, task_id, state)
+    text = _read(status_file)
+    text = text.replace("## Blockers\nnone", "## Blockers\nwhich API version?")
+    text = text.replace("## Needs Human\nno", "## Needs Human\nyes")
+    text += "\n## Block Record\nreason_code: agent_unclassified\nowner_role: CODER\n"
+    text += "\n## Zero Progress\ncount: 1\n"
+    status_file.write_text(text, encoding="utf-8")
+    backlog_file = _build_backlog_file(tmp_path, [("A", task_id)])
+    log_file = tmp_path / "wake.log"
+    assert not _record_path(tmp_path, task_id).exists(), "fixture precondition: no liveness record yet"
+
+    header = _script_header(tmp_path, log_file, backlog_file, tasks_root, dev_tree=dev_tree)
+    script = header + textwrap.dedent(f"""\
+        TASK="{task_id}"
+        create_task_worktree "{task_id}" "{rc_branch}" "feature/{task_id}" "{dev_tree}" >/dev/null
+        {liveness}
+        reconcile_stale_active
+    """)
+    result = _run(script, tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+    status_text = _read(status_file)
+    for heading in ("State", "Blockers", "Needs Human", "Block Record", "Summary"):
+        assert _field(status_text, heading) == _field(text, heading), f"## {heading} must be kept\n{status_text}"
+    assert _zp_count(status_text) == "1", f"no zero-progress cycle may be charged\n{status_text}"
+    queue_text = _read(backlog_file)
+    assert _marker_for_task(queue_text, task_id) == marker, f"marker must render {state} as [{marker}]\n{queue_text}"
+    _assert_state_and_marker_agree(status_text, queue_text, task_id)
+
+    assert any(
+        task_id in p for p in _registered_worktree_paths(dev_tree)
+    ), "the worktree must be left for the operator to inspect"
+    assert _git_ok(dev_tree, "rev-parse", "--verify", f"refs/heads/feature/{task_id}"), "the branch must be kept"
+
+    named = [line for line in _read(log_file).splitlines() if task_id in line]
+    assert len(named) == 1, f"exactly one log line names the task\n{named}"
+    assert re.search(rf"stale-active: {re.escape(task_id)} is {state} .*\[A\] -> \[{marker}\]", named[0]), named[0]
+
+
+# ---------------------------------------------------------------------------
+# (J) A terminal state written by the status writer under [B], [W] or [ ]
+#     is corrected to [x] by the sweeps.
+# ---------------------------------------------------------------------------
+
+
+_TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
+@pytest.mark.parametrize("terminal_state", ["WONT-DO", "DONE"])
+@pytest.mark.parametrize(
+    ("marker", "prior_state"),
+    [pytest.param("B", "BLOCKED", id="blocked"), pytest.param("W", "WAITING", id="waiting"),
+     pytest.param(" ", "BACKLOG", id="pending")],
+)
+def test_status_writer_terminal_state_under_other_marker_is_corrected_to_x(
+    tmp_path: pathlib.Path, marker: str, prior_state: str, terminal_state: str
+) -> None:
+    task_id = "TESTER-20261114-001-verify"
+    project = "sample"
+    tasks_root = tmp_path / "projects" / project / "tasks"
+    status_file = _build_status_file(tasks_root, task_id, prior_state)
+    backlog_file = _build_backlog_file(tmp_path, [(marker, task_id)])
+    log_file = tmp_path / "wake.log"
+
+    wrote = subprocess.run(
+        ["bash", str(_TEAM_DIR / "scripts" / "task-status.sh"), "--project", project, "--key", task_id,
+         "--state", terminal_state, "--needs-human", "no"],
+        capture_output=True, text=True, timeout=60, cwd=str(tmp_path),
+        env=build_scrubbed_env(home_dir=tmp_path / "home", extra_env={
+            "KANBAN_ROOT": str(tmp_path), "PGAI_AGENT_KANBAN_ROOT_PATH": str(tmp_path),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "kanban_temp")}),
+    )
+    assert wrote.returncode == 0, f"stdout={wrote.stdout}\nstderr={wrote.stderr}"
+    assert _field(_read(status_file), "State") == terminal_state
+    assert _marker_for_task(_read(backlog_file), task_id) == marker, "the status writer leaves the marker alone"
+
+    header = _script_header(
+        tmp_path, log_file, backlog_file, tasks_root, extra_functions=["recheck_blocked_tasks", "recheck_waiting_tasks"]
+    )
+    result = _run(header + "reconcile_stale_active\nrecheck_blocked_tasks\nrecheck_waiting_tasks\n", tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+    status_text = _read(status_file)
+    queue_text = _read(backlog_file)
+    assert _field(status_text, "State") == terminal_state, f"## State must not move\n{status_text}"
+    assert _marker_for_task(queue_text, task_id) == "x", f"marker must be corrected to [x]\n{queue_text}"
+    # A DONE meets the completion gate first (its own log line); exactly one
+    # line names the correction.
+    named = [line for line in _read(log_file).splitlines() if task_id in line and "corrected marker" in line]
+    assert len(named) == 1, f"exactly one log line names the correction\n{_read(log_file)}"
+    assert f"is {terminal_state} in status.md; corrected marker [{marker}] -> [x]" in named[0], named[0]
+
+
+# ---------------------------------------------------------------------------
+# (K) A marker that already renders its task's state is never rewritten.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("marker", "state"),
+    [pytest.param("B", "BLOCKED", id="blocked"), pytest.param("x", "DONE", id="done"),
+     pytest.param("x", "WONT-DO", id="wont-do")],
+)
+def test_marker_that_already_renders_state_is_not_rewritten(tmp_path: pathlib.Path, marker: str, state: str) -> None:
+    task_id = "CODER-20260101-050-marker-already-agrees"
+    tasks_root = tmp_path / "tasks"
+    status_file = _build_status_file(tasks_root, task_id, state)
+    backlog_file = _build_backlog_file(tmp_path, [(marker, task_id)])
+    log_file = tmp_path / "wake.log"
+    before_status = _read(status_file)
+    before_queue = _read(backlog_file)
+
+    header = _script_header(tmp_path, log_file, backlog_file, tasks_root)
+    result = _run(header + "reconcile_stale_active\n", tmp_path)
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+    assert _read(status_file) == before_status, "status.md must be untouched"
+    assert _read(backlog_file) == before_queue, "the queue must be untouched"
+    log_text = _read(log_file) if log_file.exists() else ""
+    assert task_id not in log_text, f"nothing may be reported for an agreeing entry\n{log_text}"

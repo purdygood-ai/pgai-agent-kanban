@@ -29,6 +29,9 @@ Coverage:
     failed files a bug naming the failing test's file and test id (not the
     "no structured detail" text), keyed on the failing-test set: a repeat
     run cites it, the CLI reports the test on its tests= line.
+  - The Reproduction step of a failing-pair, a no-pairs and a failing-test
+    bug runs deep-verify.sh with ``--image all`` after a bare ``--``, the
+    form it hands to the hook.
   - Captured output where no pair built, every pair was narrate-skipped and
     one non-build cold test failed files a bug naming the failing test,
     and the report does not claim the builds were recorded as built.
@@ -39,9 +42,18 @@ Coverage:
     test set matches it; closed bugs (done, wont-do, duplicate) matching
     by pair set or slug never suppress a filing.
 
-Every assertion is against the pure file_or_cite_bug() / extract_failing_
-pairs() functions operating on a tmp_path bugs/ directory -- no subprocess,
-no container engine. tmp_path is redirected under
+  - Each failed hook check files one medium, open bug naming the check, its
+    reason, the hook's path and source tier, the hook arguments, the commit
+    and the log path (the run's log folder when the fail line gave none);
+    a live bug for the same check is cited, a done one is not; two checks
+    file two bugs and neither suppresses the other; a live cold-build pair
+    or test-set bug is neither cited nor modified; the report carries no
+    ``deep-verify.sh ... --image`` form and puts hook arguments after
+    ``--``. The CLI check mode and the bash adapter print outcome, bug_id,
+    bug_path and check.
+
+Every assertion but the bash adapter's is against the pure functions
+operating on a tmp_path bugs/ directory -- no container engine. tmp_path is redirected under
 $PGAI_AGENT_KANBAN_TEMP_DIR by team/tests/conftest.py's pytest_configure, so
 every fixture directory this file creates already satisfies the framework's
 temp-file hygiene rule without any extra plumbing here.
@@ -53,15 +65,20 @@ Test Authoring Guidelines, anti-pattern 6).
 from __future__ import annotations
 
 import pathlib
+import re
+import subprocess
 
 import pytest
 
 from pgai_agent_kanban.deep_verify.bug_filer import (
+    CheckFilingResult,
     FilingResult,
     file_or_cite_bug,
+    file_or_cite_check,
     main,
 )
 from pgai_agent_kanban.deep_verify.classify import FailingPair, extract_failing_pairs
+from pgai_agent_kanban.deep_verify.hook_result import FailedCheck
 from pgai_agent_kanban.lib.bug_filing import find_existing_bug
 from tests.fixtures.deep_verify_lane_output import (
     ENGINE_UNAVAILABLE_FAILING_TEST_FILE,
@@ -73,7 +90,11 @@ from tests.fixtures.deep_verify_lane_output import (
     NON_BUILD_TEST_ID,
     NON_BUILD_TEST_NODEID,
 )
-from tests.fixtures.hand_filed_bug import CLOSED_STATUSES, write_hand_filed_bug
+from tests.fixtures.hand_filed_bug import CLOSED_STATUSES, LIVE_STATUSES, write_hand_filed_bug
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.two_project import PROJECT_A, build_two_project_root
+
+_BUG_FILER_SH = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib" / "deep_verify_bug_filer.sh"
 
 _DOCKERFILE_FAILURE_OUTPUT = (
     "E       Failed: docker build of docker/claude-code/Dockerfile failed "
@@ -327,6 +348,30 @@ def test_filing_result_is_a_dataclass_with_the_documented_fields() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The reproduction step gives a command deep-verify.sh accepts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "output_text",
+    [_DOCKERFILE_FAILURE_OUTPUT, _UNSTRUCTURED_FAILURE_OUTPUT, NON_BUILD_TEST_FAILURE_OUTPUT],
+    ids=["failing-pair", "no-pairs", "failing-test"],
+)
+def test_reproduction_puts_the_hook_image_option_after_a_bare_separator(
+    tmp_path: pathlib.Path, output_text: str
+) -> None:
+    bugs_dir = tmp_path / "bugs"
+    file_or_cite_bug(str(bugs_dir), project="demo", version="v2.9.12", commit="abc1234", output_text=output_text)
+
+    content = next(bugs_dir.glob("BUG-*.md")).read_text(encoding="utf-8")
+    reproduction = re.search(r"^## Reproduction\s*\n(.*?)(?=^## |\Z)", content, re.M | re.S)
+    assert reproduction, f"the filed bug has a Reproduction section:\n{content}"
+    text = reproduction.group(1)
+    assert "`PGAI_CONTAINER_TIER=1 team/scripts/deep-verify.sh --project demo -- --image all`" in text
+    assert "--project demo --image all" not in content
+
+
+# ---------------------------------------------------------------------------
 # A non-build cold test failing while every image built
 # ---------------------------------------------------------------------------
 
@@ -533,3 +578,234 @@ def test_closed_bugs_matching_by_pair_or_slug_do_not_suppress_a_fresh_filing(
     assert result.outcome == "filed"
     assert result.bug_id not in ("BUG-9304", "BUG-9305")
     assert len(list(bugs_dir.glob("BUG-*.md"))) == 3
+
+
+# ---------------------------------------------------------------------------
+# file_or_cite_check() -- one bug per failed hook check
+# ---------------------------------------------------------------------------
+
+_HOOK = "/srv/kanban/projects/demo/hooks/deep-verify.sh"
+_LOG_DIR = "/srv/kanban/projects/demo/logs/deep-verify-20261203T120000Z"
+
+
+def _file_check(bugs_dir: pathlib.Path, name: str, **overrides) -> CheckFilingResult:
+    kwargs = dict(
+        project="demo",
+        version="v3.1.0",
+        commit="abc1234",
+        check=FailedCheck(name=name, reason=f"{name} printed the wrong output", log_path=""),
+        hook=_HOOK,
+        hook_source="kanban-side",
+        hook_args=["--image", "all", "two words"],
+        log_dir=_LOG_DIR,
+    )
+    kwargs.update(overrides)
+    return file_or_cite_check(str(bugs_dir), **kwargs)
+
+
+def _set_status(path: pathlib.Path, status: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    path.write_text(re.sub(r"## Status\n\S+", f"## Status\n{status}", text, count=1), encoding="utf-8")
+
+
+def test_a_failed_check_files_one_medium_open_bug_naming_everything_about_the_run(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+
+    result = _file_check(bugs_dir, "alpha")
+
+    assert result.outcome == "filed"
+    assert result.check == "alpha"
+    assert sorted(bugs_dir.glob("BUG-*.md")) == [pathlib.Path(result.bug_path)]
+    content = pathlib.Path(result.bug_path).read_text(encoding="utf-8")
+    assert "**Severity:** medium" in content
+    assert "## Status\nopen\n" in content
+    assert "**Filed By:** deep-verify (autonomous)" in content
+    assert "## Deep-Verify Check\n`alpha`\n" in content
+    assert "alpha printed the wrong output" in content
+    assert f"- Hook: {_HOOK}\n- Hook Source: kanban-side" in content
+    assert "--image all 'two words'" in content
+    assert "abc1234" in content and "v3.1.0" in content
+    assert f"- Log: {_LOG_DIR}" in content
+
+
+def test_a_fail_line_log_path_is_named_instead_of_the_run_log_folder(tmp_path: pathlib.Path) -> None:
+    check = FailedCheck(name="alpha", reason="boom", log_path="/srv/logs/alpha.log")
+
+    result = _file_check(tmp_path / "bugs", "alpha", check=check)
+
+    content = pathlib.Path(result.bug_path).read_text(encoding="utf-8")
+    assert "- Log: /srv/logs/alpha.log" in content
+    assert _LOG_DIR not in content
+
+
+@pytest.mark.parametrize("status", LIVE_STATUSES)
+def test_a_live_bug_for_the_same_check_is_cited_and_nothing_is_filed(tmp_path: pathlib.Path, status: str) -> None:
+    bugs_dir = tmp_path / "bugs"
+    first = _file_check(bugs_dir, "alpha")
+    _set_status(pathlib.Path(first.bug_path), status)
+    before = pathlib.Path(first.bug_path).read_text(encoding="utf-8")
+
+    second = _file_check(bugs_dir, "alpha", commit="def5678", version="v3.1.1")
+
+    assert second.outcome == "duplicate"
+    assert second.bug_id == first.bug_id
+    assert second.bug_path is None
+    assert len(list(bugs_dir.glob("BUG-*.md"))) == 1
+    assert pathlib.Path(first.bug_path).read_text(encoding="utf-8") == before
+
+
+def test_a_done_bug_for_the_same_check_does_not_suppress_a_new_filing(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+    first = _file_check(bugs_dir, "alpha")
+    _set_status(pathlib.Path(first.bug_path), "done")
+
+    second = _file_check(bugs_dir, "alpha", commit="def5678")
+
+    assert second.outcome == "filed"
+    assert second.bug_id != first.bug_id
+    assert len(list(bugs_dir.glob("BUG-*.md"))) == 2
+
+
+def test_two_failed_checks_file_two_bugs_and_neither_suppresses_the_other(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+
+    beta = _file_check(bugs_dir, "beta")
+    alpha = _file_check(bugs_dir, "alpha")
+
+    assert (alpha.outcome, beta.outcome) == ("filed", "filed")
+    assert alpha.bug_id != beta.bug_id
+    assert "## Deep-Verify Check\n`alpha`" in pathlib.Path(alpha.bug_path).read_text(encoding="utf-8")
+    assert "## Deep-Verify Check\n`beta`" in pathlib.Path(beta.bug_path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("live, filed", [("alpha", "alpha-2"), ("alpha-2", "alpha"), ("alpha", "alpha-again")])
+def test_check_names_differing_by_a_trailing_counter_or_refile_word_are_different_checks(
+    tmp_path: pathlib.Path, live: str, filed: str
+) -> None:
+    bugs_dir = tmp_path / "bugs"
+    _file_check(bugs_dir, live)
+
+    assert _file_check(bugs_dir, filed).outcome == "filed"
+
+
+def test_a_check_name_the_section_reader_would_unwrap_still_dedups(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+    first = _file_check(bugs_dir, "__init__")
+
+    second = _file_check(bugs_dir, "__init__")
+
+    assert (first.outcome, second.outcome) == ("filed", "duplicate")
+    assert second.bug_id == first.bug_id
+
+
+def test_live_cold_build_pair_and_test_set_bugs_are_neither_cited_nor_modified(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+    bugs_dir.mkdir()
+    pair_bug = _write_bug(bugs_dir, "BUG-9401", pairs=("docker/claude-code",))
+    tests_bug = bugs_dir / "BUG-9402-cold-test-image-smoke-failure.md"
+    tests_bug.write_text(
+        pair_bug.read_text(encoding="utf-8")
+        .replace("BUG-9401-cold-build-claude-code-failure", "BUG-9402-cold-test-image-smoke-failure")
+        .replace("## Deep-Verify Pairs\ndocker/claude-code", f"## Deep-Verify Tests\n{NON_BUILD_TEST_NODEID}"),
+        encoding="utf-8",
+    )
+    before = {path: path.read_text(encoding="utf-8") for path in (pair_bug, tests_bug)}
+
+    results = [
+        _file_check(bugs_dir, "cold-build/docker/claude-code"),
+        _file_check(bugs_dir, f"cold-test/{NON_BUILD_TEST_NODEID}"),
+        _file_check(bugs_dir, "docker/claude-code"),
+    ]
+
+    assert [r.outcome for r in results] == ["filed", "filed", "filed"]
+    assert not {r.bug_id for r in results} & {"BUG-9401", "BUG-9402"}
+    assert {path: path.read_text(encoding="utf-8") for path in before} == before
+
+
+def test_a_check_bug_does_not_suppress_a_cold_build_pair_filing(tmp_path: pathlib.Path) -> None:
+    bugs_dir = tmp_path / "bugs"
+    _file_check(bugs_dir, "cold-build/docker/claude-code")
+
+    result = file_or_cite_bug(
+        str(bugs_dir), project="demo", version="v3.1.0", commit="abc1234", output_text=_DOCKERFILE_FAILURE_OUTPUT
+    )
+
+    assert result.outcome == "filed"
+
+
+def test_the_filed_check_bug_puts_hook_arguments_after_a_bare_double_dash(tmp_path: pathlib.Path) -> None:
+    result = _file_check(tmp_path / "bugs", "alpha")
+
+    content = pathlib.Path(result.bug_path).read_text(encoding="utf-8")
+    command_lines = [line for line in content.splitlines() if "deep-verify.sh" in line and "hooks/" not in line]
+    assert command_lines, "the report prints a reproduction command"
+    for line in command_lines:
+        assert not re.search(r"deep-verify\.sh(?:(?! -- ).)*--image", line), line
+        assert "scripts/deep-verify.sh --project demo -- --image all 'two words'" in line
+
+
+def test_a_check_with_no_hook_arguments_prints_the_command_without_a_double_dash(tmp_path: pathlib.Path) -> None:
+    result = _file_check(tmp_path / "bugs", "alpha", hook_args=[])
+
+    content = pathlib.Path(result.bug_path).read_text(encoding="utf-8")
+    assert "`scripts/deep-verify.sh --project demo` against commit" in content
+
+
+def test_check_cli_files_then_cites_and_prints_four_key_value_lines(tmp_path: pathlib.Path, capsys) -> None:
+    bugs_dir = tmp_path / "bugs"
+    argv = [
+        "check",
+        str(bugs_dir),
+        "demo",
+        "v3.1.0",
+        "abc1234",
+        "--check=alpha",
+        "--reason=-1 is not a version",
+        "--log-path=",
+        f"--log-dir={_LOG_DIR}",
+        f"--hook={_HOOK}",
+        "--hook-source=cfg",
+        "--hook-arg=--image",
+        "--hook-arg=all",
+    ]
+
+    assert main(argv) == 0
+    first = capsys.readouterr().out.splitlines()
+    assert main(argv) == 0
+    second = capsys.readouterr().out.splitlines()
+
+    bug = next(bugs_dir.glob("BUG-*.md"))
+    assert first == ["outcome=filed", f"bug_id={bug.name[:8]}", f"bug_path={bug}", "check=alpha"]
+    assert second == ["outcome=duplicate", f"bug_id={bug.name[:8]}", "bug_path=", "check=alpha"]
+    content = bug.read_text(encoding="utf-8")
+    assert "-1 is not a version" in content
+    assert "- Hook Source: cfg" in content
+    assert "-- --image all" in content
+
+
+def test_bash_adapter_files_a_check_into_the_project_bugs_folder(tmp_path: pathlib.Path) -> None:
+    root = build_two_project_root(tmp_path)
+    env = build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)})
+    script = (
+        'source "$1"; shift; deep_verify_bug_filer_file_check "$@"'
+    )
+    args = [PROJECT_A, "v3.1.0", "abc1234", _HOOK, "in-repo", _LOG_DIR, "alpha", "boom", "", "one", "two words"]
+
+    run = subprocess.run(
+        ["bash", "-c", script, "adapter", str(_BUG_FILER_SH), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert run.returncode == 0, run.stderr
+    fields = dict(line.split("=", 1) for line in run.stdout.splitlines())
+    assert fields["outcome"] == "filed"
+    assert fields["check"] == "alpha"
+    bug = pathlib.Path(fields["bug_path"])
+    assert bug.parent == root / "projects" / PROJECT_A / "bugs"
+    assert fields["bug_id"] == bug.name[:8]
+    content = bug.read_text(encoding="utf-8")
+    assert "-- one 'two words'" in content
+    assert "- Hook Source: in-repo" in content

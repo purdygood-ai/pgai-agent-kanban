@@ -361,6 +361,7 @@ def test_generator_on_dev_tree_layout_uses_team_workflows(
 
     # Remove the env var so fallback resolution kicks in.
     monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
 
     # Change CWD to inside the fake repo.
     monkeypatch.chdir(fake_repo)

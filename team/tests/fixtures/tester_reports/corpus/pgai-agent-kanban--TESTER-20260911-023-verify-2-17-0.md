@@ -168,7 +168,7 @@ STUB-ENGINE-ARGS: run --rm -it -v <home>:<home> -v <root>:<root> -e HOME=<home> 
   `shell-env` bootstrap populates; no flag and no ad-hoc export needed.
 - **Default tag matches the documented build tag** — `pgai-agent-kanban-debian:latest`
   in `_DEFAULT_IMAGE_TAG`, in the usage text, and in the `docker build -t ...`
-  command at `docs/docker.md:161`. The stale `pgai-agent-kanban-rocky:latest`
+  command at `docs/docker.md:161`. The stale `pgai-agent-kanban-rocky9:latest`
   string appears nowhere in the tree (grepped, zero hits), satisfying the
   ticket's explicit no-residue criterion.
 - **`--rm` disposability** — present in the assembled invocation above, and

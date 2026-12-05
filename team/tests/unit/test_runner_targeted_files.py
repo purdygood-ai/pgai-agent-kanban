@@ -86,6 +86,7 @@ _QUALITY_PY_SCRIPTS = [
     "lint_engine_size_dupe.py",
     "lint_env_bootstrap.py",
     "lint_help_presence.py",
+    "lint_temp_names.py",
     "lint_hygiene.py",
     "lint_python_import_completeness.py",
     "lint_dashboard_network_git_gate.py",

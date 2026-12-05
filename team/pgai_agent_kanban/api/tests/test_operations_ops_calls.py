@@ -13,6 +13,7 @@ Routes and the function each calls (the manifest's ``impl`` column):
   POST /operations/defer          ops.write.defer
   POST /operations/undefer        ops.write.undefer
   POST /operations/set-version-ceiling  ops.write.set_version_ceiling
+  POST /operations/set-integration-tests  ops.write.set_integration_tests
   POST /operations/switch-provider      ops.write.switch_provider
   POST /operations/intake         ops.write.deposit_intake
   POST /operations/close          ops.write.close_item
@@ -31,8 +32,9 @@ What is proven here:
      normalised), so the envelope a caller reads is unchanged.
   3. An ``OpsError`` raised by the real function, for one refusal per verb
      family (halt family, intake, the status family, reset), reaches the
-     caller as the same seven-key dual-channel envelope at HTTP 500 the shell
-     path produced, with the CLI's exit code and stderr.
+     caller as the same seven-key dual-channel envelope the shell path
+     produced, with the CLI's exit code and stderr, at the HTTP status
+     ``adapter.http_status_for`` maps it to.
   4. ``adapter.ops_call`` maps every ``OpsError`` subtype to the exit code
      the ops CLI uses, captures what the call prints, honours an exit-code
      override, and lets a non-``OpsError`` exception through.
@@ -236,6 +238,15 @@ def _seed_project_halt(root: pathlib.Path) -> None:
     (root / "projects" / _PROJECT / "HALT").touch()
 
 
+def _seed_chain_halt(root: pathlib.Path) -> None:
+    """A CM chain HALT: an operator halt over it records the operator's stop."""
+    (root / "projects" / _PROJECT / "HALT").write_text(
+        "# HALT created by CM at 2026-01-01T00:00:00Z\n# halt-writer: cm-release\n"
+        "# halt-reason: cm-release.trigger-5.squash-conflict\n",
+        encoding="utf-8",
+    )
+
+
 def _seed_root_halt(root: pathlib.Path) -> None:
     (root / "HALT").touch()
 
@@ -273,10 +284,26 @@ _CALL_CASES = [
     _CallCase(
         "/operations/set-version-ceiling",
         "set_version_ceiling",
-        {"project": _PROJECT, "minor": 5, "show": True},
+        {"project": _PROJECT, "patch": 4, "minor": 5, "show": True},
         None,
         lambda root: (_PROJECT,),
-        {"show": True, "minor": 5, "major": None, "no_minor": False, "no_major": False},
+        {
+            "show": True,
+            "patch": 4,
+            "minor": 5,
+            "major": None,
+            "no_patch": False,
+            "no_minor": False,
+            "no_major": False,
+        },
+    ),
+    _CallCase(
+        "/operations/set-integration-tests",
+        "set_integration_tests",
+        {"project": _PROJECT, "level": "full", "show": True},
+        None,
+        lambda root: (_PROJECT,),
+        {"show": True, "level": "full"},
     ),
     _CallCase(
         "/operations/switch-provider", "switch_provider", {"provider": "claude"}, None, lambda root: ("claude",), {}
@@ -303,7 +330,15 @@ _CALL_CASES = [
         {"project": _PROJECT, "key": _BACKLOG_TASK},
         None,
         lambda root: (_PROJECT, _BACKLOG_TASK),
-        {},
+        {"note": ""},
+    ),
+    _CallCase(
+        "/operations/wontdo",
+        "wontdo_item",
+        {"project": _PROJECT, "key": _BACKLOG_TASK, "note": "superseded"},
+        None,
+        lambda root: (_PROJECT, _BACKLOG_TASK),
+        {"note": "superseded"},
     ),
     _CallCase(
         "/operations/delete",
@@ -358,6 +393,9 @@ def test_route_calls_its_ops_write_function_and_starts_no_process(
         if case.function == "set_version_ceiling":
             cfg = board / "projects" / _PROJECT / "project.cfg"
             return ops_write.CeilingReport(_PROJECT, cfg, ("max_minor=5", "max_major=0 (default)"), True)
+        if case.function == "set_integration_tests":
+            cfg = board / "projects" / _PROJECT / "project.cfg"
+            return ops_write.IntegrationTestsReport(_PROJECT, cfg, ("full",), True)
         if case.function == "switch_provider":
             return ops_write.ProviderSwitch("codex", "claude", "claude", board / "kanban.cfg", True)
         return None
@@ -382,6 +420,8 @@ def test_route_calls_its_ops_write_function_and_starts_no_process(
         assert resp.json()["stdout"] == f"intake: deposited {deposited}\n"
     if case.function == "set_version_ceiling":
         assert resp.json()["stdout"] == "max_minor=5\nmax_major=0 (default)\n"
+    if case.function == "set_integration_tests":
+        assert resp.json()["stdout"] == "full\n"
 
 
 def test_every_converted_route_is_covered_by_a_call_case() -> None:
@@ -420,6 +460,9 @@ _NARRATION_CASES = [
     _NarrationCase("/operations/halt", "halt.sh", {"project": _PROJECT}, lambda root: ["--project", _PROJECT], None),
     _NarrationCase(
         "/operations/halt", "halt.sh", {"project": _PROJECT}, lambda root: ["--project", _PROJECT], _seed_project_halt
+    ),
+    _NarrationCase(
+        "/operations/halt", "halt.sh", {"project": _PROJECT}, lambda root: ["--project", _PROJECT], _seed_chain_halt
     ),
     _NarrationCase(
         "/operations/unhalt",
@@ -675,7 +718,7 @@ def test_ops_error_reaches_the_caller_as_the_shell_paths_dual_channel_envelope(
             "halt-after.sh",
             {"project": _PROJECT, "key": "coder", "until": "v1.2.3"},
             ["--project", _PROJECT, "--key", "coder", "--until", "v1.2.3"],
-            500,
+            409,
             id="halt-after-until-with-role-scope",
         ),
         pytest.param(
@@ -685,6 +728,14 @@ def test_ops_error_reaches_the_caller_as_the_shell_paths_dual_channel_envelope(
             ["--project", _PROJECT, "--until", "1.2"],
             422,
             id="halt-after-malformed-until",
+        ),
+        pytest.param(
+            "/operations/halt-after",
+            "halt-after.sh",
+            {"project": _PROJECT, "key": "rcc"},
+            ["--project", _PROJECT, "--key", "rcc"],
+            422,
+            id="halt-after-unsupported-token",
         ),
         pytest.param(
             "/operations/defer",
@@ -738,6 +789,24 @@ def test_wrapper_level_refusal_matches_the_cli_script(
     assert payload["error"] and payload["message"] and payload["remedy"], payload
 
 
+def test_halt_after_unsupported_token_is_refused_at_422_and_leaves_the_sentinel(
+    client: TestClient, board: pathlib.Path
+) -> None:
+    """An unsupported drain token answers 422 under its own key, with the CLI's
+    exit code 2, and neither creates nor changes HALT-AFTER."""
+    sentinel = board / "projects" / _PROJECT / "HALT-AFTER"
+    resp = client.post("/operations/halt-after", json={"project": _PROJECT, "key": "rcc"})
+    payload = resp.json()
+    assert resp.status_code == 422, payload
+    assert (payload["error"], payload["exit_code"]) == ("halt-after.token_invalid", 2), payload
+    assert not sentinel.exists()
+
+    sentinel.write_bytes(b"pm\n")
+    resp = client.post("/operations/halt-after", json={"project": _PROJECT, "key": "rcc"})
+    assert resp.status_code == 422, resp.json()
+    assert sentinel.read_bytes() == b"pm\n"
+
+
 def _remedy_line(stderr: str) -> str:
     """The value of the ``remedy:`` line of a CLI dual-channel refusal block."""
     line = next(line for line in stderr.splitlines() if line.startswith("remedy:"))
@@ -767,7 +836,7 @@ def test_halt_after_scope_refusal_matches_the_cli_script_on_roots_needing_quotes
         resp = client.post("/operations/halt-after", json={"project": _PROJECT, "key": "coder", "until": "v1.2.3"})
     payload = resp.json()
 
-    assert resp.status_code == 500, payload
+    assert resp.status_code == 409, payload
     assert set(payload) == _ENVELOPE_REFUSAL_KEYS, payload
     assert payload["exit_code"] == cli.returncode
     assert payload["error"] == "halt-after.until_scope_mismatch"
@@ -788,7 +857,7 @@ def test_halt_after_scope_refusal_matches_the_cli_script_on_roots_needing_quotes
         pytest.param(Refused("guard said no"), 2, 409, id="refused"),
         pytest.param(MountPinned("mount in the way"), 4, 500, id="mount-pinned"),
         pytest.param(IoError("disk said no"), 4, 500, id="io-error"),
-        pytest.param(OpsError("target already exists (no clobber): /x"), 3, 500, id="no-clobber"),
+        pytest.param(OpsError("target already exists (no clobber): /x"), 3, 409, id="no-clobber"),
         pytest.param(OpsError("plain failure"), 1, 500, id="ops-error"),
     ],
 )

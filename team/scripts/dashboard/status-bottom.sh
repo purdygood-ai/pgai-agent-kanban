@@ -7,37 +7,58 @@
 # @pgai_status_bottom option, which status-format[2] reads with no fork.
 #
 # Usage:
-#   status-bottom.sh <KANBAN_ROOT> [<PROJECT_NAME>]
+#   status-bottom.sh [--tmux-format] <KANBAN_ROOT> [<PROJECT_NAME>]
 #   status-bottom.sh -h|--help   (print this usage and exit 0)
 #
 #   KANBAN_ROOT    Path to the live kanban install directory.
-#                  Defaults to $PGAI_AGENT_KANBAN_ROOT_PATH or
-#                  $HOME/pgai_agent_kanban.
+#                  Defaults to $PGAI_AGENT_KANBAN_ROOT_PATH, else read from
+#                  this install's shell-env.
 #   PROJECT_NAME   Optional project name override.  When omitted the global
 #                  bar renders install-global info only.
 #                  When supplied (e.g. from a per-project drill window), the
 #                  bar also renders <project>:<version> | workflow:<type> for
 #                  that specific project.
+#   --tmux-format  Print the line for an option tmux expands with #{T:...}
+#                  (status-format "#{T:@pgai_status_bottom}") instead of
+#                  the finished text.  May appear anywhere on the command
+#                  line.  It changes three things and nothing else:
+#                    - the clock is written as its strftime form
+#                      (%a %Y-%m-%dT%H:%M:%S), so tmux fills in the date and
+#                      time when it draws the bar (the tmux server's local
+#                      time);
+#                    - every other % is doubled (%%), so strftime prints it
+#                      as one %;
+#                    - every # that comes from text (a project name, a HALT
+#                      scope or event, a deferral path, a version, the
+#                      workflow type, a glyph) is escaped, a #[ from text
+#                      included, so no text becomes a #() job, a #{} format
+#                      or a #[] style; only this renderer's own #[...]
+#                      style markup stays live.  Once tmux has expanded and
+#                      drawn it, the bar reads exactly as the text does.
+#                  The width budget below is applied to the expanded line,
+#                  so the flag keeps and drops the same segments as the
+#                  plain line.  Without the flag the output is the finished
+#                  text, unchanged.
 #
 # Output (single line, no trailing newline):
 #
 #   Global bar (PROJECT_NAME not supplied):
-#     Normal:   📝 v<version> | 🟢 PM:auto | 📅 <day> <HH:MM>        (rich mode)
-#               v<version> | PM:auto | <day> <HH:MM>                   (NO_COLOR/dumb)
-#     Draining: 📝 v<version> | 🟢 PM:auto | ⚠️ HALT-AFTER GLOBAL <event> | 📅 <day> <HH:MM>
-#     Halted:   📝 v<version> | 🟢 PM:auto | 🛑 HALT GLOBAL | 📅 <day> <HH:MM>
-#     Pending:  📝 v<version> | 🟢 PM:auto | ✋ APPROVAL(n) | 📅 <day> <HH:MM>
-#     Deferring: 📝 v<version> | 🟢 PM:auto | ✋ DEFER <proj> <=low until vX.Y.Z (2 waiting) | 📅 <day> <HH:MM>
+#     Normal:   📝 v<version> | 🟢 PM:auto | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>  (rich mode)
+#               v<version> | PM:auto | <day> <YYYY-MM-DD>T<HH:MM:SS>                (NO_COLOR/dumb)
+#     Draining: 📝 v<version> | 🟢 PM:auto | ⚠️ HALT-AFTER GLOBAL <event> | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
+#     Halted:   📝 v<version> | 🟢 PM:auto | 🛑 HALT GLOBAL | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
+#     Pending:  📝 v<version> | 🟢 PM:auto | ✋ APPROVAL(n) | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
+#     Deferring: 📝 v<version> | 🟢 PM:auto | ✋ DEFER <proj> <=low until vX.Y.Z (2 waiting) | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #               one DEFER segment per deferral scope in force — GLOBAL for a
 #               kanban.cfg or root-campaign deferral, then each project whose
 #               own settings defer its bugs — shown even at (0 waiting)
 #     Simultaneous (a global HALT, a project's own HALT-AFTER, and a
 #     project's own deferral all in force at once — every flag renders,
 #     none suppresses another):
-#               📝 v<version> | 🟢 PM:auto | 🛑 HALT GLOBAL | ⚠️ HALT-AFTER <proj> until vX.Y.Z | ✋ DEFER <proj> <=low (3 waiting) | 📅 <day> <HH:MM>
+#               📝 v<version> | 🟢 PM:auto | 🛑 HALT GLOBAL | ⚠️ HALT-AFTER <proj> until vX.Y.Z | ✋ DEFER <proj> <=low (3 waiting) | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #
 #   Per-project bar (PROJECT_NAME supplied):
-#     Normal:   📝 v<ver> | 📝 <proj>:<ver> | workflow:<type> | 🟢 PM:auto | 📅 <day> <HH:MM>
+#     Normal:   📝 v<ver> | 📝 <proj>:<ver> | workflow:<type> | 🟢 PM:auto | 📅 <day> <YYYY-MM-DD>T<HH:MM:SS>
 #     (NO_COLOR/dumb forms are unchanged from pre-glyph baseline)
 #
 #   Glyphs are rendered in rich mode only; NO_COLOR / TERM=dumb output is
@@ -53,7 +74,8 @@
 #   scope with the same compute_halt_state the shared halt-scope helper
 #   (lib/halt_scope.sh) uses.  This script renders ONE segment per active
 #   scope, in the order it passes the scopes: GLOBAL first, then projects
-#   in the order the projects/*/ glob lists them (alphabetical).  A global HALT and a project's own HALT-AFTER
+#   in the order lib/halt_scope.sh's dashboard_halt_scope_projects lists
+#   them (the registered projects, alphabetical).  A global HALT and a project's own HALT-AFTER
 #   are not mutually exclusive on the board: both render, each naming its
 #   own scope.  The scope word is the SOP vocabulary exactly — "GLOBAL" for
 #   the kanban-root sentinel, or the literal project name for a per-project
@@ -80,6 +102,9 @@
 #     rich form — color mode never drops a segment the rich form would
 #     have shown.
 #   When no halt files exist anywhere, no halt segment is rendered at all.
+#   When the facts call fails (prints no "approvals" line), one
+#   "HALT: unknown" segment renders instead ([HALT: unknown] under
+#   NO_COLOR) and each DEFER segment's count reads "(? waiting)".
 #   When no pending approvals exist the APPROVAL segment is omitted.
 #
 # Width budget / truncation rule (PGAI_DASHBOARD_STATUS_MAX_WIDTH, else
@@ -105,7 +130,7 @@
 #   $KANBAN_ROOT/VERSION                              — deployed version
 #   $KANBAN_ROOT/projects/<PROJECT_NAME>/project.cfg  — workflow_type (falls back to PROJECT.cfg for legacy installs)
 #   $KANBAN_ROOT/HALT, $KANBAN_ROOT/HALT-AFTER        — global halt sentinels
-#   $KANBAN_ROOT/projects/<name>/HALT[AFTER]          — per-project halt sentinels (every project, not just PROJECT_NAME)
+#   $KANBAN_ROOT/projects/<name>/HALT[AFTER]          — per-project halt sentinels (every registered project, not just PROJECT_NAME)
 #   $KANBAN_ROOT/bashrc, env, kanban.cfg              — PGAI_KANBAN_PM_MODE env var
 #
 # Truncation:
@@ -114,8 +139,10 @@
 #   above for the separate whole-line width budget.
 #
 # Exit codes:
-#   0   Always. Missing sources produce fallback values; the script never fails.
-#       -h/--help also exits 0 after printing this usage.
+#   0   Rendered a line: missing sources produce fallback values. -h/--help
+#       also exits 0 after printing this usage.
+#   1   The root prelude (lib/env_bootstrap.sh) refused, e.g. a --kanban-root
+#       with no directory after it; nothing is rendered.
 
 set -uo pipefail
 # -h/--help prints the header comment above and exits 0 before anything
@@ -125,11 +152,24 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # ---------------------------------------------------------------------------
 # Arguments
+# --tmux-format is taken out wherever it appears; the rest stay positional.
 # ---------------------------------------------------------------------------
+_DSB_TMUX_FORMAT=false
+_dsb_args=()
+for _dsb_arg in "$@"; do
+    if [[ "$_dsb_arg" == "--tmux-format" ]]; then
+        _DSB_TMUX_FORMAT=true
+    else
+        _dsb_args+=("$_dsb_arg")
+    fi
+done
+set -- ${_dsb_args[@]+"${_dsb_args[@]}"}
+unset _dsb_arg _dsb_args
+
 KANBAN_ROOT="${1:-${PGAI_AGENT_KANBAN_ROOT_PATH}}"
 PROJECT_NAME="${2:-}"
 # Track whether an explicit project name was provided.  When PROJECT_NAME is
@@ -163,6 +203,11 @@ export PGAI_GIT_LOCAL_ONLY=1
 # never re-derives its precedence here). It also sources pp_run_ops.sh, the
 # cwd-independent package-module runner (pp_run_ops) used below.
 source "${_DSB_SCRIPT_DIR}/lib/defer_scope.sh"
+# Source the shared halt-scope helper for dashboard_halt_scope_projects (the
+# one project list every halt reader builds its scopes from) and
+# dashboard_halt_row_text (the unknown segment's wording).
+# shellcheck source=lib/halt_scope.sh
+source "${_DSB_SCRIPT_DIR}/lib/halt_scope.sh"
 # Source shared version helper (single tier-order decision point)
 # shellcheck source=lib/version.sh
 source "${_DSB_SCRIPT_DIR}/lib/version.sh"
@@ -273,10 +318,112 @@ if [[ -n "${NO_COLOR:-}" ]] || [[ "${TERM:-}" == "dumb" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# --tmux-format escaping.  Every segment is built twice: the finished text
+# (printed without the flag, and the form the width budget measures) and,
+# under --tmux-format only, the form tmux turns back into that text.
+#
+# tmux reads #{T:@option} in three passes, and the escapes answer each:
+#   1. strftime over the whole value          -> a literal % is written %%.
+#   2. format expansion: ## becomes #, a #x is an alias or format, and a
+#      run of two or more # directly before [ is copied unchanged.
+#   3. drawing: ## draws one #, a lone # draws as itself, and before [ an
+#      even run draws half its #s and a literal [, an odd run half of the
+#      rest and then starts a style.
+# So, for a run of k # in text:
+#   - directly before a [ of the text, or before the renderer's own closing
+#     markup:  2k  (kept by pass 2; pass 3 draws k, then the [ or style);
+#   - anywhere else:  4k-2  (pass 2 halves it to 2k-1; pass 3 draws k).
+# A single # therefore always becomes ##.  The renderer's own markup keeps
+# its leading #[ and doubles every other # and every %, so it reaches the
+# drawing pass exactly as the finished text writes it.
+# ---------------------------------------------------------------------------
+_DSB_CLOCK_FORMAT='%a %Y-%m-%dT%H:%M:%S'
+
+# _dsb_hashes <var> <n> -- set <var> to a run of <n> '#'.
+_dsb_hashes() {
+    local _dsb_spaces=""
+    (( $2 > 0 )) && printf -v _dsb_spaces '%*s' "$2" ''
+    printf -v "$1" '%s' "${_dsb_spaces// /#}"
+}
+
+# _dsb_tmux_markup <var> <markup> -- this renderer's own style markup.
+_dsb_tmux_markup() {
+    local _m="${2//%/%%}"
+    _m="${_m//"#"/"##"}"
+    printf -v "$1" '%s' "${_m//"##["/"#["}"
+}
+
+# _dsb_tmux_text <var> <text> [markup] -- text from any field; pass
+# "markup" when the renderer's own closing markup follows it directly.
+_dsb_tmux_text() {
+    local _in="${2//%/%%}" _out="" _run=0 _c="" _h="" _i
+    if [[ "$_in" != *"#"* ]]; then
+        printf -v "$1" '%s' "$_in"
+        return 0
+    fi
+    for (( _i = 0; _i < ${#_in}; _i++ )); do
+        _c="${_in:_i:1}"
+        if [[ "$_c" == "#" ]]; then
+            _run=$(( _run + 1 ))
+            continue
+        fi
+        if (( _run > 0 )); then
+            if [[ "$_c" == "[" ]]; then
+                _dsb_hashes _h $(( 2 * _run ))
+            else
+                _dsb_hashes _h $(( 4 * _run - 2 ))
+            fi
+            _out+="$_h"
+            _run=0
+        fi
+        _out+="$_c"
+    done
+    if (( _run > 0 )); then
+        if [[ "${3:-}" == "markup" ]]; then
+            _dsb_hashes _h $(( 2 * _run ))
+        else
+            _dsb_hashes _h $(( 4 * _run - 2 ))
+        fi
+        _out+="$_h"
+    fi
+    printf -v "$1" '%s' "$_out"
+}
+
+# _dsb_tmux_styled <var> <open-markup> <text> <close-markup> -- the
+# --tmux-format form of "<open><text><close>"; empty without the flag.
+_dsb_tmux_styled() {
+    local _o="" _t="" _x=""
+    if [[ "$_DSB_TMUX_FORMAT" != "true" ]]; then
+        printf -v "$1" '%s' ""
+        return 0
+    fi
+    [[ -n "$2" ]] && _dsb_tmux_markup _o "$2"
+    if [[ -n "$4" ]]; then
+        _dsb_tmux_text _t "$3" markup
+        _dsb_tmux_markup _x "$4"
+    else
+        _dsb_tmux_text _t "$3"
+    fi
+    printf -v "$1" '%s' "${_o}${_t}${_x}"
+}
+
+# _dsb_add_display <text-array> <tmux-array> <open-markup> <text> <close-markup>
+# -- append "<open><text><close>" to <text-array> and its --tmux-format form
+# to <tmux-array>, so the two stay index-aligned.
+_dsb_add_display() {
+    local -n _dsb_text_ref="$1" _dsb_tmux_ref="$2"
+    local _f
+    _dsb_text_ref+=("${3}${4}${5}")
+    _dsb_tmux_styled _f "$3" "$4" "$5"
+    _dsb_tmux_ref+=("$_f")
+}
+
+# ---------------------------------------------------------------------------
 # Facts — one Python call for every file-system fact the flag segments need.
 #
 # Halt scopes, in display order: GLOBAL (the kanban root) first, then either
-# the one explicit project or every projects/*/ directory in glob order.
+# the one explicit project or every project dashboard_halt_scope_projects
+# lists (the registered projects, alphabetically -- lib/halt_scope.sh).
 # Deferral scopes come from dashboard_defer_scopes (the posture resolved in
 # bash, no bug file read); each scope that is "on" is counted by the same
 # call. The call prints DFS_SEP-joined lines:
@@ -288,12 +435,11 @@ _dsb_fact_args=(--halt-scope GLOBAL "$KANBAN_ROOT")
 if [[ -n "${_DSB_EXPLICIT_PROJECT}" ]]; then
     _dsb_fact_args+=(--halt-scope "$PROJECT_NAME" "${KANBAN_ROOT}/projects/${PROJECT_NAME}")
 else
-    for _dsb_proj_dir in "${KANBAN_ROOT}/projects"/*/; do
-        [[ -d "$_dsb_proj_dir" ]] || continue
-        _dsb_proj_dir="${_dsb_proj_dir%/}"
-        _dsb_fact_args+=(--halt-scope "${_dsb_proj_dir##*/}" "$_dsb_proj_dir")
-    done
-    unset _dsb_proj_dir
+    while IFS= read -r _dsb_proj_name; do
+        [[ -z "$_dsb_proj_name" ]] && continue
+        _dsb_fact_args+=(--halt-scope "$_dsb_proj_name" "${KANBAN_ROOT}/projects/${_dsb_proj_name}")
+    done < <(dashboard_halt_scope_projects "$KANBAN_ROOT")
+    unset _dsb_proj_name
 fi
 
 _DSB_DEFER_SCOPES=()
@@ -308,17 +454,25 @@ while IFS= read -r _dsb_scope_line; do
 done < <(dashboard_defer_scopes "$KANBAN_ROOT" "${_DSB_EXPLICIT_PROJECT:+$PROJECT_NAME}")
 unset _dsb_scope_line _dsb_scope_fields
 
+# The call always prints exactly one "approvals" line; without it the facts
+# were not read (the call failed), so the halt state is unknown -- one
+# "HALT: unknown" segment, never a bar with no HALT -- and each deferral
+# scope's waiting count reads "?" rather than 0.
 _DSB_HALT_ROWS=()
 _DSB_APPROVAL_COUNT=0
+_DSB_FACTS_READ=false
 declare -A _DSB_DEFER_COUNTS=()
 while IFS="$DFS_SEP" read -r _dsb_kind _dsb_f1 _dsb_f2 _dsb_f3; do
     case "$_dsb_kind" in
         halt)      _DSB_HALT_ROWS+=("${_dsb_f1}${DFS_SEP}${_dsb_f2}${DFS_SEP}${_dsb_f3}") ;;
-        approvals) _DSB_APPROVAL_COUNT="${_dsb_f1:-0}" ;;
+        approvals) _DSB_APPROVAL_COUNT="${_dsb_f1:-0}"; _DSB_FACTS_READ=true ;;
         defer)     _DSB_DEFER_COUNTS["$_dsb_f1"]="${_dsb_f2:-0}" ;;
     esac
 done < <(pp_run_ops pgai_agent_kanban.dashboard.status_line facts "$KANBAN_ROOT" "${_dsb_fact_args[@]}" 2>/dev/null)
 unset _dsb_kind _dsb_f1 _dsb_f2 _dsb_f3 _dsb_fact_args
+if [[ "$_DSB_FACTS_READ" != "true" ]]; then
+    _DSB_HALT_ROWS=("unknown${DFS_SEP}${DFS_SEP}")
+fi
 
 # ---------------------------------------------------------------------------
 # HALT / HALT-AFTER state — taskbar halt segments.  FULL ENUMERATION: one
@@ -334,6 +488,7 @@ unset _dsb_kind _dsb_f1 _dsb_f2 _dsb_f3 _dsb_fact_args
 # "until vX.Y.Z" describer) rather than as the raw token.
 # ---------------------------------------------------------------------------
 _DSB_HALT_DISPLAYS=()
+_DSB_HALT_TMUX=()
 
 # Save whether an explicit project was supplied ($2) before
 # _DSB_EXPLICIT_PROJECT is cleared below (used to gate the project segment).
@@ -342,6 +497,18 @@ _DSB_HAS_EXPLICIT_PROJECT="${_DSB_EXPLICIT_PROJECT}"
 for _dsb_hs_row in ${_DSB_HALT_ROWS[@]+"${_DSB_HALT_ROWS[@]}"}; do
     IFS="$DFS_SEP" read -r _dsb_hs_state _dsb_hs_scope _dsb_hs_described <<< "$_dsb_hs_row"
     [[ "$_dsb_hs_state" == "normal" ]] && continue
+    if [[ "$_dsb_hs_state" == "unknown" ]]; then
+        # The facts call failed: the halt state was not read.
+        _dsb_hs_text="$(dashboard_halt_row_text unknown "" "")"
+        if [[ "$_DSB_USE_COLOR" == "true" ]]; then
+            USE_COLOR="$_DSB_USE_COLOR"
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "$(dashboard_semantic_tmux_fg halt_active)" \
+                "${GLYPH_HALT_AFTER} ${_dsb_hs_text}" "#[default]"
+        else
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "" "[${_dsb_hs_text}]" ""
+        fi
+        continue
+    fi
     [[ -z "$_dsb_hs_scope" ]] && continue
 
     _dsb_hs_text=""
@@ -362,9 +529,11 @@ for _dsb_hs_row in ${_DSB_HALT_ROWS[@]+"${_DSB_HALT_ROWS[@]}"}; do
         # conventional name.
         USE_COLOR="$_DSB_USE_COLOR"
         if [[ "$_dsb_hs_state" == "halted" ]]; then
-            _DSB_HALT_DISPLAYS+=("$(dashboard_semantic_tmux_fg halt_active)${GLYPH_HALT} ${_dsb_hs_text}#[default]")
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "$(dashboard_semantic_tmux_fg halt_active)" \
+                "${GLYPH_HALT} ${_dsb_hs_text}" "#[default]"
         else
-            _DSB_HALT_DISPLAYS+=("$(dashboard_semantic_tmux_fg halt_draining)${GLYPH_HALT_AFTER} ${_dsb_hs_text}#[default]")
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "$(dashboard_semantic_tmux_fg halt_draining)" \
+                "${GLYPH_HALT_AFTER} ${_dsb_hs_text}" "#[default]"
         fi
     else
         # NO_COLOR / dumb terminal: bracketed text marker — byte-identical
@@ -374,10 +543,10 @@ for _dsb_hs_row in ${_DSB_HALT_ROWS[@]+"${_DSB_HALT_ROWS[@]}"}; do
         # "HALT-AFTER GLOBAL <event>"      → [HALT-AFTER:GLOBAL <event>]
         # "HALT-AFTER <project> <event>"   → [HALT-AFTER:<project> <event>]
         if [[ "$_dsb_hs_state" == "halted" ]]; then
-            _DSB_HALT_DISPLAYS+=("[${_dsb_hs_text}]")
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "" "[${_dsb_hs_text}]" ""
         else
             _dsb_ha_rest="${_dsb_hs_text#HALT-AFTER }"
-            _DSB_HALT_DISPLAYS+=("[HALT-AFTER:${_dsb_ha_rest}]")
+            _dsb_add_display _DSB_HALT_DISPLAYS _DSB_HALT_TMUX "" "[HALT-AFTER:${_dsb_ha_rest}]" ""
             unset _dsb_ha_rest
         fi
     fi
@@ -402,6 +571,7 @@ unset _DSB_USE_COLOR USE_COLOR
 #   "[APPROVAL(n)]"          — n pending (NO_COLOR / dumb terminal mode)
 # ---------------------------------------------------------------------------
 APPROVAL_DISPLAY=""
+APPROVAL_TMUX=""
 _dsb_approval_count="${_DSB_APPROVAL_COUNT:-0}"
 [[ "$_dsb_approval_count" =~ ^[0-9]+$ ]] || _dsb_approval_count=0
 
@@ -414,11 +584,16 @@ fi
 if [[ "$_dsb_approval_count" -ge 1 ]]; then
     if [[ "$_dsb_approval_use_color" == "true" ]]; then
         USE_COLOR="$_dsb_approval_use_color"
-        APPROVAL_DISPLAY="$(dashboard_semantic_tmux_fg approval_pending)${GLYPH_APPROVAL} APPROVAL(${_dsb_approval_count})#[default]"
+        _dsb_approval_open="$(dashboard_semantic_tmux_fg approval_pending)"
+        APPROVAL_DISPLAY="${_dsb_approval_open}${GLYPH_APPROVAL} APPROVAL(${_dsb_approval_count})#[default]"
+        _dsb_tmux_styled APPROVAL_TMUX "$_dsb_approval_open" "${GLYPH_APPROVAL} APPROVAL(${_dsb_approval_count})" \
+            "#[default]"
+        unset _dsb_approval_open
         unset USE_COLOR
     else
         # NO_COLOR / dumb: bracketed text — byte-identical to pre-RC (no glyph).
         APPROVAL_DISPLAY="[APPROVAL(${_dsb_approval_count})]"
+        _dsb_tmux_styled APPROVAL_TMUX "" "$APPROVAL_DISPLAY" ""
     fi
 fi
 unset _dsb_approval_count _dsb_approval_use_color _DSB_APPROVAL_COUNT
@@ -450,6 +625,7 @@ unset _dsb_approval_count _dsb_approval_use_color _DSB_APPROVAL_COUNT
 #       never a silently omitted segment
 # ---------------------------------------------------------------------------
 _DSB_DEFER_DISPLAYS=()
+_DSB_DEFER_TMUX=()
 _dsb_defer_use_color=true
 if [[ -n "${NO_COLOR:-}" ]] || [[ "${TERM:-}" == "dumb" ]]; then
     _dsb_defer_use_color=false
@@ -461,23 +637,25 @@ for _dsb_defer_line in ${_DSB_DEFER_SCOPES[@]+"${_DSB_DEFER_SCOPES[@]}"}; do
         <<< "$_dsb_defer_line"
     _dsb_defer_count=0
     [[ -n "$_dsb_defer_scope" ]] && _dsb_defer_count="${_DSB_DEFER_COUNTS[$_dsb_defer_scope]:-0}"
+    [[ "$_DSB_FACTS_READ" == "true" ]] || _dsb_defer_count="?"
 
     _dsb_defer_text=""
     if [[ "$_dsb_defer_mode" == "malformed" ]]; then
         _dsb_defer_text="DEFER CONFIG UNREADABLE: ${_dsb_defer_errfile}"
         if [[ "$_dsb_defer_use_color" == "true" ]]; then
             USE_COLOR="$_dsb_defer_use_color"
-            _DSB_DEFER_DISPLAYS+=("$(dashboard_semantic_tmux_fg defer_warning)${GLYPH_DEFER_WARNING} ${_dsb_defer_text}#[default]")
+            _dsb_add_display _DSB_DEFER_DISPLAYS _DSB_DEFER_TMUX "$(dashboard_semantic_tmux_fg defer_warning)" \
+                "${GLYPH_DEFER_WARNING} ${_dsb_defer_text}" "#[default]"
             unset USE_COLOR
         else
-            _DSB_DEFER_DISPLAYS+=("$_dsb_defer_text")
+            _dsb_add_display _DSB_DEFER_DISPLAYS _DSB_DEFER_TMUX "" "$_dsb_defer_text" ""
         fi
         continue
     fi
     [[ "$_dsb_defer_mode" == "on" ]] || continue
 
     if [[ -n "$_DSB_HAS_EXPLICIT_PROJECT" ]]; then
-        [[ "${_dsb_defer_count:-0}" -ge 1 ]] || continue
+        [[ "$_dsb_defer_count" == "?" || "${_dsb_defer_count:-0}" -ge 1 ]] || continue
         _dsb_defer_text="BUGS DEFERRED ${_dsb_defer_count} (<=${_dsb_defer_level})"
         [[ -n "$_dsb_defer_until" ]] && _dsb_defer_text="${_dsb_defer_text} until ${_dsb_defer_until}"
     else
@@ -485,18 +663,18 @@ for _dsb_defer_line in ${_DSB_DEFER_SCOPES[@]+"${_DSB_DEFER_SCOPES[@]}"}; do
             "$_dsb_defer_until" "${_dsb_defer_count:-0}" "")"
     fi
     if [[ "$_dsb_defer_use_color" == "true" ]]; then
-        _DSB_DEFER_DISPLAYS+=("${GLYPH_DEFERRED_BUG} ${_dsb_defer_text}")
+        _dsb_add_display _DSB_DEFER_DISPLAYS _DSB_DEFER_TMUX "" "${GLYPH_DEFERRED_BUG} ${_dsb_defer_text}" ""
     else
-        _DSB_DEFER_DISPLAYS+=("$_dsb_defer_text")
+        _dsb_add_display _DSB_DEFER_DISPLAYS _DSB_DEFER_TMUX "" "$_dsb_defer_text" ""
     fi
 done
 unset _dsb_defer_line _dsb_defer_scope _dsb_defer_mode _dsb_defer_count _dsb_defer_level _dsb_defer_until _dsb_defer_errfile
-unset _dsb_defer_use_color _dsb_defer_text _DSB_DEFER_SCOPES _DSB_DEFER_COUNTS
+unset _dsb_defer_use_color _dsb_defer_text _DSB_DEFER_SCOPES _DSB_DEFER_COUNTS _DSB_FACTS_READ
 
 # ---------------------------------------------------------------------------
 # Day + time — ISO 8601 with day-of-week prefix (e.g. Sun 2026-05-10T04:55:23)
 # ---------------------------------------------------------------------------
-DATETIME="$(date '+%a %Y-%m-%dT%H:%M:%S')"
+DATETIME="$(date "+${_DSB_CLOCK_FORMAT}")"
 
 # ---------------------------------------------------------------------------
 # Rich-mode display variants for version, PM mode, and timestamp segments.
@@ -513,14 +691,15 @@ if [[ "$_DSB_RICH" == "true" ]]; then
     else
         _DSB_PM_DISPLAY="${GLYPH_PM_AUTO} PM:auto"
     fi
-    _DSB_DATETIME_DISPLAY="${GLYPH_TIMESTAMP} ${DATETIME}"
+    _DSB_DATETIME_PREFIX="${GLYPH_TIMESTAMP} "
 else
     # NO_COLOR / dumb: plain text — no glyph prefix (regression lock).
     _DSB_FRAMEWORK_DISPLAY="${FRAMEWORK_VERSION}"
     _DSB_PROJECT_VER_PREFIX=""
     _DSB_PM_DISPLAY="PM:${PM_MODE}"
-    _DSB_DATETIME_DISPLAY="${DATETIME}"
+    _DSB_DATETIME_PREFIX=""
 fi
+_DSB_DATETIME_DISPLAY="${_DSB_DATETIME_PREFIX}${DATETIME}"
 unset _DSB_RICH
 
 # ---------------------------------------------------------------------------
@@ -556,12 +735,23 @@ unset _DSB_RICH
 # ---------------------------------------------------------------------------
 _DSB_SEGMENTS=()
 _DSB_SEGMENT_PROTECTED=()
+_DSB_SEGMENTS_TMUX=()
 
 _dsb_push_segment() {
-    # $1 = segment text, $2 = "1" (protected/flag) or "0" (droppable/info)
+    # $1 = segment text, $2 = "1" (protected/flag) or "0" (droppable/info),
+    # $3 = its --tmux-format form when already built (a segment carrying
+    #      the renderer's own markup, or the clock); omitted for plain text,
+    #      which is escaped here.
+    local _f=""
     [[ -z "$1" ]] && return 0
     _DSB_SEGMENTS+=("$1")
     _DSB_SEGMENT_PROTECTED+=("$2")
+    if [[ $# -ge 3 ]]; then
+        _f="$3"
+    else
+        _dsb_tmux_styled _f "" "$1" ""
+    fi
+    _DSB_SEGMENTS_TMUX+=("$_f")
 }
 
 if [[ -n "$_DSB_HAS_EXPLICIT_PROJECT" ]]; then
@@ -578,24 +768,31 @@ else
     _dsb_push_segment "$_DSB_FRAMEWORK_DISPLAY" "0"
     _dsb_push_segment "$_DSB_PM_DISPLAY" "0"
 fi
-for _dsb_hd in "${_DSB_HALT_DISPLAYS[@]}"; do
-    _dsb_push_segment "$_dsb_hd" "1"
+for _dsb_hd in "${!_DSB_HALT_DISPLAYS[@]}"; do
+    _dsb_push_segment "${_DSB_HALT_DISPLAYS[$_dsb_hd]}" "1" "${_DSB_HALT_TMUX[$_dsb_hd]}"
 done
-_dsb_push_segment "$APPROVAL_DISPLAY" "1"
-for _dsb_dd in ${_DSB_DEFER_DISPLAYS[@]+"${_DSB_DEFER_DISPLAYS[@]}"}; do
-    _dsb_push_segment "$_dsb_dd" "1"
+_dsb_push_segment "$APPROVAL_DISPLAY" "1" "$APPROVAL_TMUX"
+for _dsb_dd in "${!_DSB_DEFER_DISPLAYS[@]}"; do
+    _dsb_push_segment "${_DSB_DEFER_DISPLAYS[$_dsb_dd]}" "1" "${_DSB_DEFER_TMUX[$_dsb_dd]}"
 done
-_dsb_push_segment "$_DSB_DATETIME_DISPLAY" "0"
-unset _dsb_hd _dsb_dd _DSB_DEFER_DISPLAYS
+# The clock's --tmux-format form is its strftime form, for tmux to fill in.
+_dsb_tmux_styled _dsb_clock_tmux "" "$_DSB_DATETIME_PREFIX" ""
+_dsb_push_segment "$_DSB_DATETIME_DISPLAY" "0" "${_dsb_clock_tmux}${_DSB_CLOCK_FORMAT}"
+unset _dsb_hd _dsb_dd _dsb_clock_tmux _DSB_DEFER_DISPLAYS _DSB_DEFER_TMUX _DSB_HALT_TMUX APPROVAL_TMUX
 
+# _dsb_assemble [tmux] -- join the segments still in the line with " | ".
+# The width budget always measures the finished text; "tmux" prints the
+# --tmux-format form of those same segments instead.
 _dsb_assemble() {
-    local out="" i
+    local out="" i seg
     for i in "${!_DSB_SEGMENTS[@]}"; do
         [[ -z "${_DSB_SEGMENTS[$i]}" ]] && continue
+        seg="${_DSB_SEGMENTS[$i]}"
+        [[ "${1:-}" == "tmux" ]] && seg="${_DSB_SEGMENTS_TMUX[$i]}"
         if [[ -z "$out" ]]; then
-            out="${_DSB_SEGMENTS[$i]}"
+            out="$seg"
         else
-            out="${out} | ${_DSB_SEGMENTS[$i]}"
+            out="${out} | ${seg}"
         fi
     done
     printf '%s' "$out"
@@ -618,6 +815,7 @@ while [[ "${#_DSB_OUT}" -gt "$_DSB_MAX_WIDTH" ]]; do
 done
 unset _dsb_dropped _dsb_i _DSB_MAX_WIDTH
 
+[[ "$_DSB_TMUX_FORMAT" == "true" ]] && _DSB_OUT="$(_dsb_assemble tmux)"
 printf '%s' "$_DSB_OUT"
 unset _DSB_HAS_EXPLICIT_PROJECT _DSB_FRAMEWORK_DISPLAY _DSB_PROJECT_VER_PREFIX _DSB_PM_DISPLAY _DSB_DATETIME_DISPLAY
-unset _DSB_SEGMENTS _DSB_SEGMENT_PROTECTED _DSB_HALT_DISPLAYS _DSB_OUT
+unset _DSB_SEGMENTS _DSB_SEGMENT_PROTECTED _DSB_SEGMENTS_TMUX _DSB_HALT_DISPLAYS _DSB_OUT _DSB_DATETIME_PREFIX

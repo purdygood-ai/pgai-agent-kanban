@@ -18,7 +18,8 @@
     "expected": "the root returned with the override honoured (pgai_temp_dir; resolve_temp_root)",
     "expected_ignoring_override": "present when override is not null: the root returned with the override ignored (pgai_configured_temp_root; resolve_temp_root(honour_override=False))",
     "note": "optional; why the case exists when the id alone does not say",
-    "cwd_cfg": "optional; {sandbox}/kanban.cfg, the resolvers' working directory, same forms as board_cfg; absent or null = no file"
+    "cwd_cfg": "optional; {sandbox}/kanban.cfg, the resolvers' working directory, same forms as board_cfg; absent or null = no file",
+    "test_temp_parent": "optional; PGAI_TEST_TEMP_PARENT, the test run's scratch root; absent or null = unset. A driver sets it blank (which reads as unset) for a case that leaves it unset, so a value the test run itself exports never reaches the resolvers"
   },
   "cases": [
     {
@@ -361,6 +362,159 @@
       "cwd_cfg": {"tmp_root": "{sandbox}/from-cwd"},
       "expected": "{fallback}",
       "note": "an empty or blank kanban root names no kanban.cfg, so neither resolver reads one relative to the working directory, as pgai_temp_dir with an empty path reads none"
+    },
+    {
+      "id": "test-parent-rebases-kanban-cfg-without-paths",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp",
+      "note": "a fixture kanban root with no [paths] would resolve to the default root; under a test scratch root it resolves below the scratch root instead"
+    },
+    {
+      "id": "test-parent-rebases-tmp-root-slash-tmp",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "/tmp", "tmp_subdir": "pgai_kanban_tmp"},
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "test-parent-rebases-when-no-kanban-cfg-is-readable",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": null,
+      "board_cfg": null,
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "test-parent-rebases-explicit-kanban-root-without-kanban-cfg",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": "{sandbox}/board",
+      "board_cfg": null,
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "test-parent-leaves-a-root-below-the-default-root",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": null,
+      "kanban_root": "{sandbox}/board",
+      "board_cfg": {"tmp_root": "", "tmp_subdir": "pgai_kanban_tmp/temp-root-cases-subdir-only"},
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "/tmp/pgai_kanban_tmp/temp-root-cases-subdir-only",
+      "note": "only the default root itself is rebased, never a path below it, so a scratch root that itself sits inside the default root is not rebased twice"
+    },
+    {
+      "id": "test-parent-trailing-slash-is-dropped",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "/tmp/", "tmp_subdir": "pgai_kanban_tmp/"},
+      "install_cfg": null,
+      "test_temp_parent": "  {sandbox}/scratch/  ",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp",
+      "note": "the variable is whitespace-trimmed and its trailing slash dropped; the default root is recognised in any lexical spelling"
+    },
+    {
+      "id": "test-parent-leaves-a-configured-root-elsewhere",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "{sandbox}/configured", "tmp_subdir": "scratch"},
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/configured/scratch"
+    },
+    {
+      "id": "test-parent-leaves-a-sibling-of-the-default-root",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": {"tmp_root": "{sandbox}/configured", "tmp_subdir": "pgai_kanban_tmp"},
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/configured/pgai_kanban_tmp",
+      "note": "only the default root's own path is rebased, not every root that shares its last name"
+    },
+    {
+      "id": "test-parent-honours-the-override-verbatim",
+      "covers": "test scratch root",
+      "override": "{sandbox}/from-env",
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/from-env",
+      "expected_ignoring_override": "{sandbox}/scratch/pgai_kanban_tmp"
+    },
+    {
+      "id": "test-parent-never-redirects-an-override-naming-the-default-root",
+      "covers": "test scratch root",
+      "override": "{fallback}",
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{fallback}",
+      "expected_ignoring_override": "{sandbox}/scratch/pgai_kanban_tmp",
+      "note": "a tier-1 override is returned verbatim even when it names the default root; catching a literal write there is the runner's live temp check"
+    },
+    {
+      "id": "test-parent-rebases-the-fallback-for-an-override-naming-slash",
+      "covers": "test scratch root",
+      "override": "/",
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "{sandbox}/scratch",
+      "expected": "{sandbox}/scratch/pgai_kanban_tmp",
+      "expected_ignoring_override": "{sandbox}/scratch/pgai_kanban_tmp",
+      "note": "the fallback that replaces an override naming '/' is not the override itself, so it is rebased like any configured answer"
+    },
+    {
+      "id": "test-parent-blank-reads-as-unset",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "   ",
+      "expected": "{fallback}"
+    },
+    {
+      "id": "test-parent-naming-slash-is-ignored",
+      "covers": "test scratch root",
+      "override": null,
+      "root_path": "{sandbox}/board",
+      "kanban_root": null,
+      "board_cfg": "[api]\nport = 8300\n",
+      "install_cfg": null,
+      "test_temp_parent": "/",
+      "expected": "{fallback}",
+      "note": "a scratch root naming the filesystem root is no scratch root; the resolvers answer as if it were unset"
     }
   ]
 }

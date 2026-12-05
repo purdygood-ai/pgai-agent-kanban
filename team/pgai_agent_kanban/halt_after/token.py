@@ -28,6 +28,48 @@ SUPPORTED_TOKENS = frozenset({"rc", "pm", "coder", "writer", "tester", "cm"})
 _RC_VERSIONED_RE = re.compile(r"^rc:[a-zA-Z0-9._+\-]+$")
 
 
+def canonical_token(content: str) -> str | None:
+    """Return *content* as a canonical event token, or ``None`` when it is not one.
+
+    The one definition of the supported token set, without logging:
+    :func:`parse_token` (the wake's reader) and the operator verb that arms
+    a sentinel (``ops.write.halt_after``, which refuses a ``None`` before
+    writing) both call it, so a token is accepted at write time exactly
+    when the reader would accept it.
+
+    Applies ``.strip()`` to *content*; an empty result defaults to
+    ``'rc'``. A versioned rc token (``rc:`` followed by
+    ``[a-zA-Z0-9._+-]+``) is returned with its ``rc:`` prefix lowercased
+    and its suffix as written; any other token is lowercased and returned
+    when it is in ``SUPPORTED_TOKENS``.
+
+    Examples:
+        >>> canonical_token('  RC\\n')
+        'rc'
+        >>> canonical_token('RC:v1.2.3')
+        'rc:v1.2.3'
+        >>> canonical_token('rcc') is None
+        True
+    """
+    stripped = content.strip()
+
+    # Empty file defaults to 'rc' — broadest drain, most intuitive default
+    if not stripped:
+        return "rc"
+
+    # Check for versioned rc token BEFORE lowercasing so the version suffix
+    # retains its original casing (e.g. "v0.40.0" not "v0.40.0" — same here,
+    # but matters if callers use mixed-case tags).
+    # Lower only the "rc:" prefix for the match check.
+    lower_prefix = stripped[:3].lower() if len(stripped) >= 3 else stripped.lower()
+    if lower_prefix == "rc:" and _RC_VERSIONED_RE.match("rc:" + stripped[3:]):
+        # Return canonical form: "rc:" prefix lowercased, suffix as-is
+        return "rc:" + stripped[3:]
+
+    normalised = stripped.lower()
+    return normalised if normalised in SUPPORTED_TOKENS else None
+
+
 def parse_token(content: str) -> "str | None":
     """Parse a HALT-AFTER file's content into a canonical event token.
 
@@ -43,7 +85,8 @@ def parse_token(content: str) -> "str | None":
     lowercased.  For example, ``"rc:v0.40.0"`` → ``"rc:v0.40.0"``.
 
     A ``None`` return must be treated as if the HALT-AFTER file were absent —
-    the caller must NOT silently halt on an invalid token.
+    the caller must NOT silently halt on an invalid token.  The token set
+    itself is :func:`canonical_token`'s; this function adds the warning.
 
     Args:
         content: Raw file content of the HALT-AFTER sentinel file.
@@ -65,29 +108,13 @@ def parse_token(content: str) -> "str | None":
         >>> parse_token('deploy') is None
         True
     """
-    stripped = content.strip()
-
-    # Empty file defaults to 'rc' — broadest drain, most intuitive default
-    if not stripped:
-        return "rc"
-
-    # Check for versioned rc token BEFORE lowercasing so the version suffix
-    # retains its original casing (e.g. "v0.40.0" not "v0.40.0" — same here,
-    # but matters if callers use mixed-case tags).
-    # Lower only the "rc:" prefix for the match check.
-    lower_prefix = stripped[:3].lower() if len(stripped) >= 3 else stripped.lower()
-    if lower_prefix == "rc:" and _RC_VERSIONED_RE.match("rc:" + stripped[3:]):
-        # Return canonical form: "rc:" prefix lowercased, suffix as-is
-        return "rc:" + stripped[3:]
-
-    normalised = stripped.lower()
-
-    if normalised in SUPPORTED_TOKENS:
-        return normalised
+    token = canonical_token(content)
+    if token is not None:
+        return token
 
     logger.warning(
         "HALT-AFTER: invalid token %r (supported: %s, or rc:vX.Y.Z) — treating as absent",
-        normalised,
+        content.strip().lower(),
         ", ".join(sorted(SUPPORTED_TOKENS)),
     )
     return None

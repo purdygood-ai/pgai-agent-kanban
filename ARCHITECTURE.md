@@ -26,7 +26,7 @@ The economics: one host you already run, plus LLM API tokens as the only variabl
 - **Files on disk are the source of truth.** No database. State lives in files; git is the history.
 - **Git history is the safety net.** Agents make reversible decisions; mistakes are cleaned up in the next iteration.
 - **Convention over configuration.** Versioning, branch naming, queue layout, task IDs, sentinel values — conventions enforced by tooling, not knobs.
-- **Single source of truth, fail loud.** Configuration resolves through one validated loader (`config_loader.sh`) with a fixed precedence: environment variable > project config > default. Missing required keys fail loudly rather than silently falling back.
+- **Single source of truth, fail loud.** Each cfg file has one reader per language (below), with a fixed precedence: environment variable > project config > default. Missing required keys fail loudly rather than silently falling back.
 - **No default project — explicit or fail loud.** Every project resolution is explicit: a `--project` argument, `$PGAI_PROJECT_NAME`, or the owning project derived from the item being processed. Aggregation views iterate all registered projects. When no explicit resolution applies, commands exit non-zero with a clear message rather than silently substituting a default — a wrong-but-plausible default can mask a broken resolution path for as long as it happens to satisfy it.
 - **Single-threaded by design.** One RC at a time. One agent of each type at a time per repo (per-agent wake locks). Trades throughput for reliability and zero race conditions.
 - **Single direction of flow.** Bugs → priority items → requirements docs → tasks → tagged releases. New inputs at the front of the pipeline always traverse the same downstream path.
@@ -181,9 +181,15 @@ A pre-squash hook that fails HALTs the release. A pre-tag hook that fails stops 
 
 CODER and WRITER do not mutate a shared dev-tree checkout. Each task runs in its own **git worktree** created off the active RC branch, seeded from the local repository, and torn down under the configured temp root when the task completes.
 
-TESTER is isolated the same way, with one refinement: its worktree is created at the RC head in **detached-HEAD** state. Detached checkout cannot conflict with a branch checked out elsewhere (so no dev-tree parking is needed for TESTER), it matches TESTER's read-only git contract, and everything verification produces — ad-hoc scripts, Python bytecode caches, scratch files — lands in a disposable directory that teardown deletes. For the duration of a TESTER task, `PGAI_DEV_TREE_PATH` is re-exported to point at the worktree (the sanctioned env-over-cfg override) and restored afterward.
+TESTER is isolated the same way, with one refinement: its worktree is created at the RC head in **detached-HEAD** state. Detached checkout cannot conflict with a branch checked out elsewhere (the canonical dev tree is parked only when it is clean and on the task's own source or feature branch — see below), it matches TESTER's read-only git contract, and everything verification produces — ad-hoc scripts, Python bytecode caches, scratch files — lands in a disposable directory that teardown deletes. For the duration of a TESTER task, `PGAI_DEV_TREE_PATH` is re-exported to point at the worktree (the sanctioned env-over-cfg override) and restored afterward.
 
-**Post-task pollution sweep**: the wake layer snapshots the canonical dev tree's `git status --porcelain` state before each agent task and diffs it after. New untracked files are quarantined (moved, never deleted) to `<temp_root>/pollution/<task_id>/` with a logged warning; tracked-file modification during a git-read-only agent's task logs an error. The enforced invariant: only CM's managed release operations change the canonical tree. The sweep is best-effort and never blocks a task — its output is evidence, feeding the training-trace loop that refines role files.
+**Dev-tree parking**: git refuses a task worktree a branch the canonical dev tree has checked out, so before a dispatch the wake parks the dev tree — moves it onto the project's resting branch (`<prefix>main`, or a detached HEAD at the same commit when that branch is missing or is the one to free) — but only when it is clean and on the task's own source or feature branch. It puts the tree back on the branch it found when the dispatch ends, on every exit path including a signal. A dev tree with uncommitted changes, a detached HEAD, or a branch the kanban did not create is left alone: not switched and not swept, with a log line saying why.
+
+**Post-task pollution sweep**: the wake layer snapshots the canonical dev tree's `git status --porcelain` state before each agent task and diffs it after. New untracked files are quarantined — moved to `<temp_root>/pollution/<task_id>/` with a logged warning; tracked-file modification during a git-read-only agent's task logs an error. The first move for a project writes one operator-inbox entry naming the folder. The temp purge keeps `pollution/` at any age while that entry is open; once it is closed, the purge deletes the folder when it is older than a day. The enforced invariant: only CM's managed release operations change the canonical tree. The sweep is best-effort and never blocks a task — its output is evidence, feeding the training-trace loop that refines role files.
+
+**Make the dev tree a clone no one works in.** The kanban checks out branches there: the wake parks and restores it, the sweep moves new files out of it, and CM's release steps still check out branches in it. An operator's own work belongs in a separate clone.
+
+**Code graph**: the `pgai_agent_kanban.codegraph` package indexes a checkout's definitions and the calls, imports and `source` lines that join them. Its cache is one directory per checkout root under `projects/<name>/codegraph/roots/`, holding `graph.sqlite`, with the built roots listed in `roots/index.tsv`. The wake builds or refreshes it for every CODER, WRITER, TESTER and PM dispatch — the task worktree, TESTER's detached worktree, or the dev tree for PM — and `cm/open-rc.sh` refreshes the dev tree's graph when it opens an RC. Agents and operators query it through `scripts/code-graph.sh` and its read-only REST routes; worktree teardown and `cleanup.sh` remove caches whose root is gone. See [docs/OPERATIONS.md](docs/OPERATIONS.md#code-graph), "Code graph".
 
 This solves the "two agents fighting over one working tree" problem without remote pushes: worktrees share the same `.git` but have independent checkouts. All git operations use explicit `git -C "$dev_tree"` targeting so the worktree's location is unambiguous. Branch visibility is local-only — no agent fetches or pushes during a task; CM is the sole origin-toucher.
 
@@ -191,7 +197,7 @@ This solves the "two agents fighting over one working tree" problem without remo
 
 ## Configuration: Single Source of Truth
 
-All configuration resolves through one validated loader, `config_loader.sh`, with a fixed precedence:
+Bash reads `kanban.cfg` through one validated loader, `config_loader.sh`, and `project.cfg` through `project_paths.sh` (`pp_load_config`), both on `read_ini` in `ini_parser.sh`. Python reads `kanban.cfg`, `projects.cfg`, `project.cfg` and `workflow.cfg` through `pgai_agent_kanban.lib.ini`; `pgai_agent_kanban.lib.project_cfg` gives the bash answer for a project key. The precedence is fixed:
 
 ```
 environment variable  >  project config (project.cfg / kanban.cfg)  >  built-in default
@@ -205,7 +211,7 @@ export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-${_dev_tree_path}}"
 
 Required keys that are missing fail loudly. There is no silent fallback to a wrong default. This eliminates a class of bugs where divergent ad-hoc config resolution in different scripts produced inconsistent behavior between the dev tree and the live install.
 
-The loader carries its own Key Registry — the accepted section/key set with each key's status and default. That registry, not this document, is the inventory; the doc-truth lint reconciles every key a document names against it. Which file a given setting belongs in is the placement rule in `HOW_TO.md`.
+`config_loader.sh` carries its own Key Registry — the accepted `kanban.cfg` section/key set with each key's status and default. That registry, not this document, is the inventory; the doc-truth lint reconciles every key a document names against it. Which file a given setting belongs in is the placement rule in `HOW_TO.md`.
 
 ### Temp root resolution
 
@@ -289,11 +295,13 @@ CM is the sole origin-toucher and only via managed scripts (open-rc, release); i
 
 The active LLM provider is a runtime selection, read from `kanban.cfg [providers] active`. Each provider has its own wake script under `scripts/wake/`; the dispatcher runs the active one and the others exit immediately on a stagger tick.
 
-**Current reality.** Two provider wake scripts ship: `wake/claude.sh` and `wake/codex.sh`. Claude is the production provider. The Codex lane is exercised — a managed project has shipped end-to-end on Codex with OAuth — and ships experimental (see [docs/codex-known-issues.md](docs/codex-known-issues.md) for the known rough edges). A Gemini lane is designed for but not shipped: `switch-provider.sh` and the `[providers] active` reader accept `gemini` as a name, but `kanban.cfg` has no model section for it and `scripts/wake/` holds no Gemini script, so selecting it gives the dispatcher nothing to run. `[providers] available` defaults to `claude codex` accordingly.
+**Current reality.** Two provider wake scripts ship: `wake/claude.sh` and `wake/codex.sh`. Claude is the production provider. The Codex lane is exercised — a managed project has shipped end-to-end on Codex with OAuth — and ships experimental (see [docs/codex-known-issues.md](docs/codex-known-issues.md) for the known rough edges). A Gemini lane is designed for but not shipped: `kanban.cfg` has no model section for it and `scripts/wake/` holds no Gemini script, so `switch-provider.sh` refuses `gemini` and the `[providers] active` reader treats it as unrecognized and falls back to `claude`. `[providers] available` defaults to `claude codex` accordingly.
 
 What makes adding a provider a wake-script-plus-pricing-table change rather than a refactor is that nothing above the wake layer is provider-shaped: task IDs, queues, role files, and the task folder are all provider-neutral.
 
-Token capture is provider-aware: each task's `tokens.json` records `provider`, `model`, agent, RC, token counts, and timing, so cost rollups break down per provider when more than one is in use.
+**Every setting maps or says it cannot.** Each `[providers]` setting and each per-role model or effort setting (`[models.<provider>]`, `PGAI_<ROLE>_MODEL`, `llm_effort`, `PGAI_<ROLE>_EFFORT`) states, for every provider, the native option it maps to or that the provider has no equivalent. A provider that cannot honour a setting reports it in the wake log and never ignores it silently: Codex, which has no switch that turns reasoning off, maps `llm_thinking_enabled = false` to the options that keep reasoning content out of the response and says so, and ignores `stack_in_system_prompt` with one log line. Adding a provider means adding its column to the mapping table in [docs/OPERATIONS.md](docs/OPERATIONS.md), "Every setting, on every provider". `scripts/provider-status.sh` shows each provider as a wake sees it: tool, login, model, effort and running sessions.
+
+Token capture is provider-aware: each task's `tokens.json` records `provider`, `model`, agent, RC, token counts, and timing, so cost rollups break down per provider when more than one is in use. The record keeps each provider's own counts; the roll-ups count input as the uncached part for every provider (Codex counts cache reads inside its input).
 
 ---
 
@@ -428,7 +436,7 @@ The same per-RC rollups under `projects/<name>/metrics/rc/` are the source the m
 
 Two interchangeable schedulers drive the continuous mode:
 
-- **System cron** — the default. The installed crontab fires each pipeline agent every two minutes on a sub-minute stagger: PM, CM, and TESTER on even minutes (`--sleep=0/21/42`), CODER and WRITER on odd minutes (`--sleep=0/21`). OVERWATCH gets one line of its own — the hourly deterministic sweep — plus separate cleanup entries; its on-BLOCK nudge fires from the wake chain, not from cron. The annotated template is `team/templates/install/crontab.example`; `install-crontab.sh` installs it.
+- **System cron** — the default. `install-crontab.sh` installs one of three tier templates from `team/templates/install/`: `crontab-small.example`, `crontab-medium.example` or `crontab-large.example`. A default install gets `small`, which fires each pipeline agent every 5 minutes, one agent per minute (PM, CM, TESTER, CODER, WRITER); `medium` fires each every 2 minutes on a sub-minute stagger, and `large` every minute. OVERWATCH gets one line of its own — the hourly deterministic sweep — plus separate cleanup entries; its on-BLOCK nudge fires from the wake chain, not from cron. `team/templates/install/crontab.example` annotates the 2-minute pattern.
 - **Pseudocron** — a self-contained scheduler for hosts without usable cron (containers, restricted environments), installed via `install-pseudocron.sh` with small/medium/large tier templates and parity with the system-cron tiers.
 
 ---

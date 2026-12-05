@@ -3,7 +3,9 @@
 lint_python_import_completeness.py
 ===================================
 Pre-flight lint that scans Python files for third-party imports and reports
-each imported package not declared in requirements.txt or requirements-test.txt.
+each imported package not declared in any of the repository's requirements
+files (requirements.txt, requirements-test.txt,
+requirements-codegraph-languages.txt).
 
 The lint prevents the class of failure where a new import is added to the
 codebase but the corresponding pip package is not added to the requirements
@@ -19,9 +21,17 @@ By default, the lint walks three directory trees relative to the team/ root:
 
 REQUIREMENTS FILES
 ------------------
-The lint reads the union of requirements.txt and requirements-test.txt, both
-located at the repository root (two levels above team/).  The ``-r <file>``
-include directives in requirements-test.txt are resolved automatically.
+The lint reads the union of three files, all located at the repository root
+(two levels above team/):
+
+  requirements.txt                      — runtime dependencies
+  requirements-test.txt                 — test dependencies
+  requirements-codegraph-languages.txt  — the optional code-graph language
+                                          pack, installed by hand
+
+A package declared in any one of them covers its import.  A file that is
+absent contributes nothing.  The ``-r <file>`` include directives in
+requirements-test.txt are resolved automatically.
 
 STDLIB EXCLUSION
 ----------------
@@ -68,8 +78,7 @@ USAGE
                           this script's directory, i.e. team/ when the
                           script lives at team/scripts/).
   --repo-root PATH        Repository root (default: two levels above team/).
-                          Used to locate requirements.txt and
-                          requirements-test.txt.
+                          Used to locate the requirements files.
   --findings-file PATH    Write the findings as a JSON array to PATH
                           (parent directories created; written even when
                           empty).
@@ -148,11 +157,16 @@ _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
 
 # ---------------------------------------------------------------------------
 # Requirements files, relative to the repository root.
+#
+# requirements-codegraph-languages.txt is optional (the code graph's language
+# pack, kept apart for its higher platform floor); an import it declares is
+# as covered as one requirements.txt declares.
 # ---------------------------------------------------------------------------
 
 _REQUIREMENTS_FILES: tuple[str, ...] = (
     "requirements.txt",
     "requirements-test.txt",
+    "requirements-codegraph-languages.txt",
 )
 
 # ---------------------------------------------------------------------------
@@ -656,7 +670,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=(
             "Lint that every third-party Python import across team/scripts/, "
             "team/pgai_agent_kanban/, and team/tests/ is declared in "
-            "requirements.txt or requirements-test.txt.  Quality class: each "
+            "requirements.txt, requirements-test.txt or "
+            "requirements-codegraph-languages.txt.  Quality class: each "
             "uncovered import is a finding, and the lint exits 0 whatever it finds."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -680,8 +695,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PATH",
         default=None,
         help=(
-            "Repository root that contains requirements.txt and "
-            "requirements-test.txt (default: two levels above team/)."
+            "Repository root that contains requirements.txt, "
+            "requirements-test.txt and requirements-codegraph-languages.txt "
+            "(default: two levels above team/)."
         ),
     )
     parser.add_argument(

@@ -35,6 +35,10 @@ Tests cover:
      naming both files, and main() records it as one ``duplicate-function``
      finding and returns 0; a direct command-line run prints it, writes it
      and exits 0.
+  3b. **Underscore-prefixed names are covered**: a private helper
+     defined in two co-sourced files is reported exactly as a public name
+     is; indented, upper-case and ``function``-keyword definitions are not
+     counted.
   4. **Reachability model rejects false positives**: two files that define
      the same function name but are never reachable from a common ancestor
      (never sourced together) are NOT reported -- the generalization from
@@ -189,6 +193,14 @@ def test_size_allow_file_suppresses_violation() -> None:
     """--size-allow-file exempts a manifest entry from the ceiling."""
     violations = _lint.check_engine_sizes(_OVERSIZED_FIXTURE_DIR, allow_files=frozenset({"lib/discovery.sh"}))
     assert not violations, f"Expected the size allow-list to suppress the violation, got: {violations}"
+
+
+@pytest.mark.parametrize("stage", ["lib/wake_batch_precheck.sh", "lib/discovery_hold_ends.sh"])
+def test_manifest_names_the_wake_and_discovery_stages(stage: str) -> None:
+    """Each lib stage the wake and discovery drivers source is in the
+    manifest, so its size is checked."""
+    assert stage in _lint.ENGINE_FILES
+    assert (_REAL_SCRIPTS_DIR / stage).is_file(), f"manifest entry {stage} is missing from {_REAL_SCRIPTS_DIR}"
 
 
 def test_nonexistent_manifest_entry_is_silently_skipped(tmp_path: Path) -> None:
@@ -370,13 +382,15 @@ def test_unreachable_duplicate_is_not_a_false_positive(tmp_path: Path) -> None:
     assert not violations, f"Expected no violation for two never-co-sourced files, got: {violations}"
 
 
-def test_reachable_duplicate_via_third_party_driver_is_flagged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["dup_func", "_dup_func"])
+def test_reachable_duplicate_via_third_party_driver_is_flagged(tmp_path: Path, name: str) -> None:
     """Two stage files sharing a duplicated function name, both sourced by a
     third driver file, are flagged (the general case beyond direct
-    A-sources-B)."""
+    A-sources-B) -- an underscore-prefixed private helper exactly as a
+    public name."""
     scripts_dir = tmp_path / "scripts"
-    _write_sh(scripts_dir / "lib" / "alpha.sh", ["dup_func"])
-    _write_sh(scripts_dir / "lib" / "beta.sh", ["dup_func"])
+    _write_sh(scripts_dir / "lib" / "alpha.sh", [name])
+    _write_sh(scripts_dir / "lib" / "beta.sh", [name])
     _write_sh(
         scripts_dir / "driver.sh",
         [],
@@ -385,8 +399,29 @@ def test_reachable_duplicate_via_third_party_driver_is_flagged(tmp_path: Path) -
 
     violations = _lint.find_duplicate_functions(scripts_dir, allow_files=frozenset())
 
-    assert "dup_func" in violations
-    assert sorted(violations["dup_func"]) == sorted(["lib/alpha.sh", "lib/beta.sh"])
+    assert name in violations, violations
+    assert sorted(violations[name]) == sorted(["lib/alpha.sh", "lib/beta.sh"])
+
+
+@pytest.mark.parametrize("name", ["stage_helper", "_stage_helper"])
+def test_second_definition_in_a_sourced_stage_is_recorded_like_a_public_name(tmp_path: Path, name: str) -> None:
+    """A stage that sources a sibling and defines the sibling's function a
+    second time is recorded as one ``duplicate-function`` finding naming
+    both files, and main() returns 0, whether the name is public or
+    underscore-prefixed."""
+    scripts_dir = tmp_path / "scripts"
+    _write_sh(scripts_dir / "lib" / "prompt.sh", [name])
+    _write_sh(scripts_dir / "lib" / "invoke.sh", [name], source_lines=["prompt.sh"])
+
+    exit_code, findings = run_main(
+        _lint.main,
+        ["--scripts-dir", str(scripts_dir), "--allow-file", "__no_file_allowed__"],
+        tmp_path / "findings.json",
+    )
+
+    assert exit_code == 0, f"Expected exit code 0, got {exit_code}."
+    assert [(f["kind"], f["function"]) for f in findings] == [("duplicate-function", name)], findings
+    assert [Path(f).name for f in findings[0]["files"]] == ["invoke.sh", "prompt.sh"], findings
 
 
 def test_default_allow_list_covers_provider_interface_and_harness() -> None:
@@ -542,6 +577,26 @@ def test_find_functions_skips_comments(tmp_path: Path) -> None:
     names = _lint.find_functions_in_file(fixture)
 
     assert names == ["real_func"]
+
+
+def test_find_functions_reads_underscore_prefixed_and_skips_other_shapes(tmp_path: Path) -> None:
+    """Column-0 ``name()`` definitions count, public or underscore-prefixed;
+    indented, upper-case and ``function``-keyword definitions do not."""
+    fixture = tmp_path / "fixture.sh"
+    fixture.write_text(
+        "#!/usr/bin/env bash\n"
+        "public_func() { :; }\n"
+        "_private_func() { :; }\n"
+        "__double_private() { :; }\n"
+        "  _indented_func() { :; }\n"
+        "Upper_func() { :; }\n"
+        "function keyword_func { :; }\n",
+        encoding="utf-8",
+    )
+
+    names = _lint.find_functions_in_file(fixture)
+
+    assert names == ["public_func", "_private_func", "__double_private"]
 
 
 def test_find_functions_in_missing_file_raises(tmp_path: Path) -> None:

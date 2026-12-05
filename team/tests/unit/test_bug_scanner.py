@@ -573,8 +573,40 @@ def test_resolve_bugs_dir_uses_project_root_env(tmp_path: pathlib.Path, monkeypa
     """resolve_bugs_dir uses PGAI_PROJECT_ROOT env var when no explicit path given."""
     monkeypatch.setenv("PGAI_PROJECT_ROOT", str(tmp_path))
     monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
     result = resolve_bugs_dir(None)
     assert result == str(tmp_path / "bugs")
+
+
+def test_resolve_bugs_dir_uses_kanban_root_env(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With PGAI_PROJECT_ROOT unset, resolve_bugs_dir uses PGAI_AGENT_KANBAN_ROOT_PATH."""
+    monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(tmp_path))
+    assert resolve_bugs_dir(None) == str(tmp_path / "bugs")
+
+
+@pytest.mark.parametrize("root_value", [None, "", "   "], ids=["unset", "empty", "blank"])
+def test_resolve_bugs_dir_without_a_root_refuses_and_never_uses_home(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, root_value: str | None
+) -> None:
+    """With neither root variable set and a scratch HOME holding a decoy install,
+    resolve_bugs_dir(None) raises the shared env.py fail-loud error and returns
+    no path under HOME; an explicit directory is still returned unchanged."""
+    home = tmp_path / "home"
+    (home / "pgai_agent_kanban" / "bugs").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    if root_value is None:
+        monkeypatch.delenv("PGAI_AGENT_KANBAN_ROOT_PATH", raising=False)
+    else:
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", root_value)
+
+    with pytest.raises(RuntimeError, match="PGAI_AGENT_KANBAN_ROOT_PATH not set"):
+        resolve_bugs_dir(None)
+
+    explicit = str(tmp_path / "explicit-bugs")
+    assert resolve_bugs_dir(explicit) == explicit
 
 
 # ---------------------------------------------------------------------------

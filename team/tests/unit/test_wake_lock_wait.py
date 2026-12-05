@@ -31,6 +31,16 @@ Covered:
   9. Starvation guard: three deferrals with a BACKLOG task log the warning
      on the third and flag the role for PM; taking the lock, or deferring
      with no BACKLOG task, resets the count; a threshold of 0 is off.
+ 10. A refused take is named as a refusal with its cause, never as
+     contention: a locks folder this account cannot write (whose inbox
+     entry cannot be written either, and the log says so) and an
+     unreadable lock file (one open inbox entry after two firings). Each
+     remedy, run as printed, lets the next take succeed. Through the real
+     wake entry, a read-only locks folder skips the project with the
+     refusal line on two firings, never retries it as contended, and the
+     firing after chmod 755 runs it. A blank holder's remedy re-runs
+     wake-batch.sh under the root the wake resolved, or, with none set,
+     under the install the stage sits in -- never a home path.
 
 Every path lives under pytest's tmp_path; every subprocess environment is
 built from an explicit set (build_scrubbed_env), never the operator's.
@@ -38,11 +48,16 @@ built from an explicit set (build_scrubbed_env), never the operator's.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
+import sys
 import textwrap
 import time
 
+import pytest
+
+from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.unit.shell_harness import run_bash
 
@@ -144,7 +159,7 @@ def _preamble(
         LOG_FILE=/dev/null
         STOP_FILE="{tmp_path / 'stop'}"
         log() {{ echo "LOG: $*"; }}
-        wake_stop_file_present() {{ [[ -n "${{STOP_FILE:-}}" && -f "$STOP_FILE" ]]; }}
+        wake_stop_file_present() {{ WAKE_STOP_FILE_SEEN="${{STOP_FILE:-}}"; [[ -n "${{STOP_FILE:-}}" && -f "$STOP_FILE" ]]; }}
         FAKE_NOW={now}
         RELEASE_AT="{release}"
         PAUSES=0
@@ -415,6 +430,186 @@ def test_holder_that_is_not_a_wake_chain_still_defers_as_before_while_others_rem
 
 
 # ---------------------------------------------------------------------------
+# Refused takes
+# ---------------------------------------------------------------------------
+
+_AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes past file modes")
+
+
+def _run_unheld(tmp_path, root, body: str = _ACQUIRE):
+    script = _preamble(root, tmp_path, now=_T0, release_at=None, wake_start=_T0) + body
+    return run_bash(tmp_path, script, base_env=_env(tmp_path, root), timeout=120)
+
+
+def _refusal(stderr: str) -> dict:
+    blocks = stderr.split("error:   ")
+    for block in blocks[1:]:
+        contract = parse_error_contract("error:   " + block)
+        if contract and contract["error"] == "wake.repo_lock_refused":
+            return contract
+    raise AssertionError("no wake.repo_lock_refused block on stderr:\n" + stderr)
+
+
+def _open_inbox_ids(root: pathlib.Path, project: str = _PROJECT) -> list[str]:
+    inbox = root / "projects" / project / "operator-inbox.md"
+    if not inbox.exists():
+        return []
+    text = inbox.read_text(encoding="utf-8").split("## Done", 1)[0]
+    return sorted({word.strip("#*: ") for word in text.split() if word.strip("#*: ").startswith("INBOX-")})
+
+
+@_AS_ROOT
+def test_an_unwritable_locks_folder_is_named_as_a_refusal_not_contention(tmp_path):
+    root = _root(tmp_path)
+    locks = root / "locks"
+    locks.chmod(0o555)
+    try:
+        result = _run_unheld(tmp_path, root)
+    finally:
+        locks.chmod(0o755)
+    out = result.stdout
+    assert _field(out, "RC") == "2" and _field(out, "PAUSES") == "0", out + result.stderr
+    assert (
+        f"LOG: project {_PROJECT}: repo lock refused, not contended: the lock folder {locks} cannot be written by"
+    ) in out, out
+    assert "repo lock held by" not in out and "waiting up to" not in out, out
+    contract = _refusal(result.stderr)
+    assert contract["remedy"] == f"chmod u+rwx {locks}", contract
+    # The inbox's own lock lives in the project folder, so the entry is written all the same.
+    assert f"LOG: project {_PROJECT}: operator inbox entry INBOX-0001 is open for the refused repo lock" in out, out
+    assert "inbox.lock_failed" not in out, out
+
+
+@_AS_ROOT
+def test_the_refusal_remedy_run_as_printed_lets_the_next_take_succeed(tmp_path):
+    root = _root(tmp_path)
+    (root / "locks").chmod(0o555)
+    try:
+        refused = _run_unheld(tmp_path, root)
+        remedy = _refusal(refused.stderr)["remedy"]
+        subprocess.run(["bash", "-c", remedy], check=True, timeout=30)
+        result = _run_unheld(tmp_path, root)
+    finally:
+        (root / "locks").chmod(0o755)
+    assert _field(result.stdout, "RC") == "0", result.stdout + result.stderr
+    assert f"op=wake-chain:{_PROJECT}" in result.stdout, result.stdout
+
+
+@_AS_ROOT
+def test_an_unreadable_lock_file_leaves_one_inbox_entry_over_two_firings(tmp_path):
+    root = _root(tmp_path)
+    lock = _lock_file(root)
+    lock.write_text("", encoding="utf-8")
+    lock.chmod(0o000)
+    try:
+        first = _run_unheld(tmp_path, root)
+        second = _run_unheld(tmp_path, root)
+    finally:
+        lock.chmod(0o644)
+    for result in (first, second):
+        out = result.stdout
+        assert _field(out, "RC") == "2", out + result.stderr
+        assert f"repo lock refused, not contended: the lock file {lock} cannot be read by" in out, out
+        assert "repo lock held by" not in out, out
+        assert f"LOG: project {_PROJECT}: operator inbox entry INBOX-0001 is open for the refused repo lock" in out, out
+    assert _open_inbox_ids(root) == ["INBOX-0001"], (root / "projects" / _PROJECT / "operator-inbox.md").read_text()
+    inbox = (root / "projects" / _PROJECT / "operator-inbox.md").read_text(encoding="utf-8")
+    assert f"chmod u+rw {lock}" in inbox, inbox
+
+    lock.chmod(0o000)
+    try:
+        subprocess.run(["bash", "-c", _refusal(second.stderr)["remedy"]], check=True, timeout=30)
+        fixed = _run_unheld(tmp_path, root)
+    finally:
+        if lock.exists():  # a take and release removes it
+            lock.chmod(0o644)
+    assert _field(fixed.stdout, "RC") == "0", fixed.stdout + fixed.stderr
+
+
+@pytest.mark.parametrize("rooted", [True, False], ids=["root-set", "no-root"])
+def test_a_refusal_for_a_blank_holder_names_the_resolved_root_never_a_home_path(tmp_path, rooted):
+    root = _root(tmp_path)
+    home = tmp_path / "home"
+    (home / "pgai_agent_kanban").mkdir(parents=True)
+    extra = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "scratch")}
+    if rooted:
+        extra["KANBAN_ROOT"] = str(root)
+    script = textwrap.dedent(f"""\
+        source scripts/lib/wake_lock_wait.sh
+        AGENT=""
+        _wlw_refusal_cause "{_lock_file(root)}"
+        printf 'CAUSE=%s\\n' "$_WLW_REFUSAL_CAUSE"
+        printf 'REMEDY=%s\\n' "$_WLW_REFUSAL_REMEDY"
+    """)
+    result = run_bash(tmp_path, script, base_env=build_scrubbed_env(home_dir=home, extra_env=extra))
+    assert result.returncode == 0, result.stdout + result.stderr
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if rooted:
+        assert values["REMEDY"] == f"{root}/scripts/wake-batch.sh --agent=coder --sleep=0", values
+    else:
+        assert "neither KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH is set" in values["CAUSE"], values
+        assert values["REMEDY"] == (
+            f"PGAI_AGENT_KANBAN_ROOT_PATH={_TEAM_DIR} {_TEAM_DIR}/scripts/wake-batch.sh --agent=coder --sleep=0"
+        ), values
+    assert str(home) not in values["REMEDY"], values
+    assert list((home / "pgai_agent_kanban").iterdir()) == []
+
+
+@_AS_ROOT
+def test_a_wake_over_a_read_only_locks_folder_skips_the_project_as_refused_until_fixed(tmp_path):
+    from tests.unit.test_dispatch_hold_systemic_blocks import _PROJECT as box_project
+    from tests.unit.test_dispatch_hold_systemic_blocks import _Sandbox
+
+    box = _Sandbox(tmp_path)
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_path_dirs=[box.bin_dir, pathlib.Path(sys.executable).parent],
+        extra_env={
+            "KANBAN_ROOT": str(box.root),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(box.root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "scratch"),
+            "PAUSE_BETWEEN_TASKS": "0",
+        },
+    )
+    (tmp_path / "home").mkdir(exist_ok=True)
+
+    def fire() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(box.root / "scripts" / "wake" / "claude.sh"), "--agent=coder"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+        )
+
+    locks = box.root / "locks"
+    locks.chmod(0o555)
+    try:
+        firings = [fire(), fire()]
+    finally:
+        locks.chmod(0o755)
+    for result in firings:
+        both = result.stdout + result.stderr
+        assert result.returncode == 0, both
+        assert f"project {box_project}: repo lock refused, not contended: the lock folder {locks}" in both, both
+        assert f"project {box_project}: repo lock held by" not in both, both
+        assert "retry pass" not in both, both
+        assert f"project {box_project}: starting (agent=coder" not in both, both
+        assert f"project {box_project}: operator inbox entry INBOX-0001 is open for the refused repo lock" in both, both
+    assert not (locks / "lock-starvation").exists()
+    # Two firings, one open question: it names the locks folder and the command that fixes it.
+    assert _open_inbox_ids(box.root, box_project) == ["INBOX-0001"]
+    question = (box.project / "operator-inbox.md").read_text(encoding="utf-8")
+    assert f"the lock folder {locks} cannot be written by" in question, question
+    assert f"chmod u+rwx {locks}" in question, question
+
+    fixed = fire()
+    assert f"project {box_project}: starting (agent=coder" in fixed.stdout + fixed.stderr, fixed.stdout + fixed.stderr
+    assert "repo lock refused" not in fixed.stdout + fixed.stderr
+
+
+# ---------------------------------------------------------------------------
 # Starvation guard
 # ---------------------------------------------------------------------------
 
@@ -512,3 +707,20 @@ def test_threshold_zero_turns_the_guard_off(tmp_path):
     out = result.stdout
     assert "WARNING" not in out and out.splitlines()[-1] == "NOT-STARVED", out
     assert not (root / "locks" / "lock-starvation" / _PROJECT / "cm.state").exists()
+
+
+def test_a_failing_state_reader_leaves_the_count_and_flags_no_role(tmp_path):
+    fail = "_disc_backlog_task_states() { return 1; }\n"
+    body = (
+        f"for _ in 1 2 3; do wlw_starvation_note_deferral {_PROJECT}; done\n"
+        + fail
+        + f"wlw_role_ready_task {_PROJECT} cm; echo \"READY_RC=$?\"\n"
+        + f"wlw_starvation_note_deferral {_PROJECT}\n{_PM_CHECK}"
+    )
+    result, root = _starvation(tmp_path, body)
+    out = result.stdout
+    assert "READY_RC=2" in out, out
+    assert f"LOG: project {_PROJECT}: WARNING: lock starvation count for cm left as it was" in out, out
+    assert out.splitlines()[-1] == "NOT-STARVED", out
+    state = (root / "locks" / "lock-starvation" / _PROJECT / "cm.state").read_text(encoding="utf-8")
+    assert "deferrals=3\n" in state, state

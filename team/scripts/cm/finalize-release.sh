@@ -46,9 +46,10 @@
 #   4. git push $REMOTE <VERSION>
 #      A push the remote refuses is push lag, not a failure: it is narrated
 #      dual-channel and the script still exits 0. The commits and the tag stay
-#      ahead of the remote in git, where the push-lag check
-#      (scripts/cm/push-watchdog.sh --project <name>) finds and pushes them
-#      once the remote accepts.
+#      ahead of the remote in git. The scheduled push-lag check pushes them
+#      once the remote accepts only for push_to_remote = true; for any other
+#      value (an absent key included) the notice says nothing retries them
+#      and names scripts/cm/push-watchdog.sh --project <name> to run by hand.
 #   5. Optionally create a GitHub release via gh CLI if available and authenticated.
 #      Gated by push_to_remote like Steps 3-4: a GitHub release is a publication,
 #      so with push_to_remote=false gh is never invoked and the step is skipped.
@@ -66,7 +67,10 @@
 #                       from the project's project.cfg dev_tree_path)
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+# BLOCK-WORTHY: the prelude refused and printed its own dual-channel block;
+# without the root it names no release can be finalized against the intended install.
+# CENSUS-ANCHOR: cm-finalize-release-env-bootstrap-01
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Source the temp-root wrapper (Step 2b's polish set-aside patch path) ---
 # Resolved from this script's own location, so it is the copy shipped beside
@@ -111,6 +115,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/version_stamp.sh"
 # --- Source the shared Python invocation helper ---
 # shellcheck source=lib/pp_run_ops.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/pp_run_ops.sh"
+
+# --- Source cm_release_push_lag_retry: how a refused push is retried ---
+# shellcheck source=lib/cm/release_resolve.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/cm/release_resolve.sh"
 
 # --- Source the same-directory atomic replace (Step 2b's CHANGELOG.md) ---
 # shellcheck source=lib/atomic_write.sh
@@ -164,12 +172,14 @@ Project context resolution (highest to lowest precedence):
   3. FAIL — prints error naming both knobs, exits non-zero
 
 A push the remote refuses is push lag, not a failure: it is reported and
-the script still exits 0, leaving the commits and the tag for the push-lag
-check (scripts/cm/push-watchdog.sh --project <name>) to push once the
-remote accepts; the GitHub release is then skipped.
+the script still exits 0, leaving the commits and the tag ahead of the
+remote; the GitHub release is then skipped. The scheduled push-lag check
+pushes them once the remote accepts only for push_to_remote = true; for any
+other value the report says so and names scripts/cm/push-watchdog.sh
+--project <name>, which pushes them when run.
 
 Exit codes:
-  0  Push complete, push lag left for the push-lag check, --help requested,
+  0  Push complete, push lag left ahead of the remote, --help requested,
      or operator aborted at the prompt
   1  Missing VERSION, tag not found locally, or a refused polish commit
 
@@ -507,11 +517,11 @@ else
 fi
 
 if [[ "$PUSH_MAIN_STATUS" == "FAILED" || "$PUSH_TAG_STATUS" == "FAILED" ]]; then
-  # CONVERT: a push the remote refused leaves push lag for the push-lag
-  # check to retry; the release is already complete locally.
+  # CONVERT: a push the remote refused leaves push lag, retried as
+  # cm_release_push_lag_retry says; the release is already complete locally.
   # CENSUS-ANCHOR: cm-finalize-release-push-lag-01
   pgai_emit_error_contract "cm-finalize-release.push-lag" \
-    "${REMOTE} refused the push (${MAIN_BRANCH}: ${PUSH_MAIN_STATUS}, tag ${VERSION}: ${PUSH_TAG_STATUS}); ${VERSION} is complete locally and the push-lag check pushes the rest once ${REMOTE} accepts. The GitHub release is skipped." \
+    "${REMOTE} refused the push (${MAIN_BRANCH}: ${PUSH_MAIN_STATUS}, tag ${VERSION}: ${PUSH_TAG_STATUS}); ${VERSION} is complete locally; $(cm_release_push_lag_retry "$REMOTE"). The GitHub release is skipped." \
     "$(printf '%q' "${KANBAN_ROOT}/scripts/cm/push-watchdog.sh") --project $(printf '%q' "$PROJECT_NAME")" \
     "$PROJECT_NAME"
 fi

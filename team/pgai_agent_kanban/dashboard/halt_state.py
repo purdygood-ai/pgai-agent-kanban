@@ -9,9 +9,9 @@ The core function:
 Returns a ``(state, event)`` pair that describes whether the project is
 running normally, draining toward a halt, or fully halted.  Two display
 pairs build on it: :func:`halt_flag_and_text` (data.sh's per-project
-``HALT_FLAG`` / ``HALT_TEXT``) and :func:`effective_halt_flag_and_text`
-(that pair plus a kanban-wide ``HALT-AFTER``, as the dashboard header
-shows it).
+``HALT_FLAG`` / ``HALT_TEXT``, where a fleet ``HALT`` halts every project)
+and :func:`effective_halt_flag_and_text` (that pair plus a kanban-wide
+``HALT-AFTER``, as the dashboard header shows it).
 
 State values
 ------------
@@ -21,7 +21,9 @@ State values
     are the supported halt_after tokens plus 'rc' and 'pm': rc, pm, coder,
     writer, tester, cm.  An unrecognised token passes through as the raw
     lowercased value rather than raising.  An empty or whitespace-only body
-    yields ``None`` for the event.
+    yields ``None`` for the event.  The file halts whatever its bytes: a body
+    that is not valid UTF-8 is decoded with each undecodable byte replaced
+    by U+FFFD, never raised.
 
 ``'draining'``
     A ``HALT-AFTER`` sentinel file is present and its body parses to a valid
@@ -97,8 +99,9 @@ def compute_halt_state(project_root: Path) -> "tuple[str, str | None]":
 
     Args:
         project_root: Path to the project root directory.  The function
-            never raises if *project_root* does not exist or contains no
-            sentinel files.
+            never raises if *project_root* does not exist, contains no
+            sentinel files, or holds a sentinel that cannot be read or is
+            not valid UTF-8 (undecodable bytes are replaced).
 
     Returns:
         A ``(state, event)`` tuple where *state* is one of ``'halted'``,
@@ -118,7 +121,7 @@ def compute_halt_state(project_root: Path) -> "tuple[str, str | None]":
     # --- HALT takes priority over HALT-AFTER ---
     if halt_path.exists():
         try:
-            body = halt_path.read_text(encoding="utf-8")
+            body = halt_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             body = ""
         normalised = body.strip().lower()
@@ -128,7 +131,7 @@ def compute_halt_state(project_root: Path) -> "tuple[str, str | None]":
     # --- HALT-AFTER: delegate token parsing to the existing helper ---
     if halt_after_path.exists():
         try:
-            content = halt_after_path.read_text(encoding="utf-8")
+            content = halt_after_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             content = ""
         token = parse_token(content)
@@ -139,17 +142,29 @@ def compute_halt_state(project_root: Path) -> "tuple[str, str | None]":
     return ("normal", None)
 
 
+#: The text a fleet HALT over a draining project reads as: the HALT first,
+#: then the project's pending HALT-AFTER.
+_FLEET_HALT_OVER_DRAINING = "HALT, {draining}"
+
+
+def _draining_text(event: str | None) -> str:
+    """``"HALT-AFTER <event>"``, or ``"HALT-AFTER"`` for a token-less drain."""
+    return f"HALT-AFTER {event}" if event else "HALT-AFTER"
+
+
 def halt_flag_and_text(project_root: Path, kanban_root: Path) -> "tuple[str, str]":
     """Return the dashboard's ``(HALT_FLAG, HALT_TEXT)`` pair for a project.
 
     The same pair ``team/scripts/dashboard/data.sh`` publishes, from
-    :func:`compute_halt_state` on *project_root* with the kanban-wide
-    ``HALT`` sentinel as the fallback:
+    :func:`compute_halt_state` on *project_root* and the kanban-wide
+    ``HALT`` sentinel.  A fleet ``HALT`` stops every project, so it sets the
+    flag whatever the project's own state:
 
-    - halted                 -> ``("yes", "HALT")``
-    - draining with event E  -> ``("no", "HALT-AFTER E")``
-    - normal, but *kanban_root*/HALT exists -> ``("yes", "HALT")``
-    - otherwise              -> ``("no", "")``
+    - project halted                              -> ``("yes", "HALT")``
+    - draining with event E, *kanban_root*/HALT   -> ``("yes", "HALT, HALT-AFTER E")``
+    - draining with event E                       -> ``("no", "HALT-AFTER E")``
+    - normal, but *kanban_root*/HALT exists       -> ``("yes", "HALT")``
+    - otherwise                                   -> ``("no", "")``
 
     Args:
         project_root: The project's root directory; it need not exist (a
@@ -159,14 +174,18 @@ def halt_flag_and_text(project_root: Path, kanban_root: Path) -> "tuple[str, str
 
     Returns:
         ``(flag, text)``: flag ``"yes"`` or ``"no"``; text ``""``,
-        ``"HALT"``, or ``"HALT-AFTER <event>"``.
+        ``"HALT"``, ``"HALT-AFTER <event>"``, or ``"HALT, HALT-AFTER <event>"``.
     """
     state, event = compute_halt_state(project_root)
     if state == "halted":
         return ("yes", "HALT")
+    fleet_halted = (kanban_root / "HALT").is_file()
     if state == "draining":
-        return ("no", f"HALT-AFTER {event}" if event else "HALT-AFTER")
-    if (kanban_root / "HALT").is_file():
+        draining = _draining_text(event)
+        if fleet_halted:
+            return ("yes", _FLEET_HALT_OVER_DRAINING.format(draining=draining))
+        return ("no", draining)
+    if fleet_halted:
         return ("yes", "HALT")
     return ("no", "")
 
@@ -181,6 +200,8 @@ def effective_halt_flag_and_text(project_root: Path, kanban_root: Path) -> "tupl
     last fallback.  Precedence, highest first:
 
     - project ``HALT``                 -> ``("yes", "HALT")``
+    - *kanban_root*/``HALT`` over a project ``HALT-AFTER`` E
+                                       -> ``("yes", "HALT, HALT-AFTER E")``
     - project ``HALT-AFTER`` event E   -> ``("no", "HALT-AFTER E")``
     - *kanban_root*/``HALT``           -> ``("yes", "HALT")``
     - *kanban_root*/``HALT-AFTER`` E   -> ``("no", "HALT-AFTER E")``
@@ -195,14 +216,14 @@ def effective_halt_flag_and_text(project_root: Path, kanban_root: Path) -> "tupl
 
     Returns:
         ``(flag, text)``: flag ``"yes"`` or ``"no"``; text ``""``,
-        ``"HALT"``, or ``"HALT-AFTER <event>"``.
+        ``"HALT"``, ``"HALT-AFTER <event>"``, or ``"HALT, HALT-AFTER <event>"``.
     """
     flag, text = halt_flag_and_text(project_root, kanban_root)
     if flag == "yes" or text:
         return (flag, text)
     state, event = compute_halt_state(kanban_root)
     if state == "draining":
-        return ("no", f"HALT-AFTER {event}" if event else "HALT-AFTER")
+        return ("no", _draining_text(event))
     return ("no", "")
 
 

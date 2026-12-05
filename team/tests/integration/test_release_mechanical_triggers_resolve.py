@@ -26,6 +26,9 @@ under pytest's tmp_path.
     deletes the RC branch the Push Lag Event named, leaving every other
     remote branch -- one a hand-added event item names but that is not the
     project's RC branch for that version included.
+    Its notice promises that retry only for push_to_remote = true; with the
+    key absent (the release still pushes) the check does not push, and the
+    notice says nothing retries it and names push-watchdog.sh.
   - Tag already on the remote (trigger 7): the tag reaches the remote after
     the release's Step 1 fetch (a kanban-side pre-tag hook publishes it, as
     a concurrent run would; a tag already there at Step 1 is fetched and
@@ -33,6 +36,9 @@ under pytest's tmp_path.
     the tag; the release exits 6 with no HALT, no local tag, ai_main at its
     pre-release commit, the RC branch in place and release-state.md
     byte-for-byte unchanged.
+
+Each release runs with and without --detailed-exit: the flag changes only
+the trigger 5 HALT's status (1 becomes 7); exits 5, 6 and 0 keep theirs.
 
 The kanban root is a sandbox: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH
 name it, PGAI_AGENT_KANBAN_TEMP_DIR is inside it, and PGAI_PROJECT_ROOT and
@@ -149,8 +155,11 @@ class _Lane:
     def _build_root(self, push: bool) -> None:
         for sub in ("tmp", "logs", "locks"):
             (self.root / sub).mkdir(parents=True)
+        # ship_posture is set so the only inbox entries are the triggers' own.
+        posture = "matrix" if push else "always"
         (self.root / "kanban.cfg").write_text(
-            "[paths]\n\n[chain]\npm_mode = automatic\n\n[release]\nmax_rc_retries = 3\n", encoding="utf-8"
+            f"[paths]\n\n[chain]\npm_mode = automatic\n\n[release]\nmax_rc_retries = 3\nship_posture = {posture}\n",
+            encoding="utf-8",
         )
         (self.root / "projects.cfg").write_text(f"[project:{_PROJECT}]\npriority=1\nenabled=true\n", encoding="utf-8")
         for sub in ("release-state", "tasks/queues", "overwatch", "bugs", "requirements"):
@@ -291,6 +300,10 @@ class _Lane:
             hook.unlink()
 
 
+# Release arguments without and with --detailed-exit.
+_EXIT_FLAGS = pytest.mark.parametrize("flags", [(), ("--detailed-exit",)], ids=["plain", "detailed_exit"])
+
+
 def _out(result: subprocess.CompletedProcess) -> str:
     return f"exit {result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
@@ -304,7 +317,8 @@ def _inbox_entries(text: str) -> list:
 # ---------------------------------------------------------------------------
 
 
-def test_squash_conflict_cancels_and_rebundles_the_rc_without_a_halt(tmp_path: pathlib.Path) -> None:
+@_EXIT_FLAGS
+def test_squash_conflict_cancels_and_rebundles_the_rc_without_a_halt(tmp_path: pathlib.Path, flags: tuple) -> None:
     lane = _Lane(tmp_path, push=False)
     lane.open_rc_with_work()
     lane.rc_cargo()
@@ -312,7 +326,7 @@ def test_squash_conflict_cancels_and_rebundles_the_rc_without_a_halt(tmp_path: p
     main_before = lane.git("rev-parse", _MAIN)
     rc_tip = lane.git("rev-parse", _RC)
 
-    result = lane.run(_RELEASE, "--project", _PROJECT)
+    result = lane.run(_RELEASE, "--project", _PROJECT, *flags)
 
     assert result.returncode == 5, _out(result)
     assert not (lane.proj / "HALT").exists(), _out(result)
@@ -340,7 +354,8 @@ def test_squash_conflict_cancels_and_rebundles_the_rc_without_a_halt(tmp_path: p
     assert "cm-release.squash-conflict.rebundled" in result.stderr, _out(result)
 
 
-def test_squash_conflict_at_the_retry_ceiling_halts_and_cancels_nothing(tmp_path: pathlib.Path) -> None:
+@_EXIT_FLAGS
+def test_squash_conflict_at_the_retry_ceiling_halts_and_cancels_nothing(tmp_path: pathlib.Path, flags: tuple) -> None:
     lane = _Lane(tmp_path, push=False)
     lane.open_rc_with_work()
     lane.rc_cargo()
@@ -351,9 +366,9 @@ def test_squash_conflict_at_the_retry_ceiling_halts_and_cancels_nothing(tmp_path
     record.write_text(json.dumps(data), encoding="utf-8")
     main_before = lane.git("rev-parse", _MAIN)
 
-    result = lane.run(_RELEASE, "--project", _PROJECT)
+    result = lane.run(_RELEASE, "--project", _PROJECT, *flags)
 
-    assert result.returncode == 1, _out(result)
+    assert result.returncode == (7 if flags else 1), _out(result)
     halt = (lane.proj / "HALT").read_text(encoding="utf-8")
     assert "cm-release.trigger-5.squash-conflict" in halt
     assert "config.txt" in halt and "shared.txt" in halt
@@ -375,14 +390,15 @@ def test_squash_conflict_at_the_retry_ceiling_halts_and_cancels_nothing(tmp_path
 # ---------------------------------------------------------------------------
 
 
-def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path: pathlib.Path) -> None:
+@_EXIT_FLAGS
+def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path: pathlib.Path, flags: tuple) -> None:
     lane = _Lane(tmp_path, push=True)
     lane.open_rc_with_work()
     lane.git("push", "-q", "origin", _RC)
     remote_main_before = lane.remote_heads()[_MAIN]
     lane.reject_pushes(True)
 
-    result = lane.run(_RELEASE, "--project", _PROJECT)
+    result = lane.run(_RELEASE, "--project", _PROJECT, *flags)
 
     assert result.returncode == 0, _out(result)
     assert not (lane.proj / "HALT").exists(), _out(result)
@@ -429,12 +445,43 @@ def test_push_failure_ships_locally_and_the_push_lag_check_pushes_later(tmp_path
     ), _out(pushed)
 
 
+@pytest.mark.parametrize("push_key", ["true", "absent"])
+def test_refused_push_states_the_retry_the_push_lag_check_makes(tmp_path: pathlib.Path, push_key: str) -> None:
+    lane = _Lane(tmp_path, push=True)
+    if push_key == "absent":
+        cfg = lane.proj / "project.cfg"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("push_to_remote = true\n", ""), encoding="utf-8")
+    lane.open_rc_with_work()
+    lane.git("push", "-q", "origin", _RC)
+    lane.reject_pushes(True)
+
+    result = lane.run(_RELEASE, "--project", _PROJECT)
+
+    assert result.returncode == 0, _out(result)
+    assert "cm-release.trigger-6.push-lag" in result.stderr, _out(result)
+    watchdog = f"{lane.root}/scripts/cm/push-watchdog.sh --project {_PROJECT}"
+    lane.reject_pushes(False)
+    lag = lane.run(_CHECK_PUSH_LAG, "--dry-run", extra_env={"OVERWATCH_PROJECT": _PROJECT})
+    assert lag.returncode == 0, _out(lag)
+    if push_key == "true":
+        assert f"No HALT was written: the push-lag check pushes {_MAIN} and the tag once origin accepts." in (
+            result.stderr
+        ), _out(result)
+        assert f"unpushed tag: {_TAG}" in lag.stderr, _out(lag)
+    else:
+        assert f"the push-lag check pushes {_MAIN}" not in result.stdout + result.stderr, _out(result)
+        assert "No HALT was written: nothing retries the push automatically" in result.stderr, _out(result)
+        assert f"once origin accepts, run {watchdog}." in result.stderr, _out(result)
+        assert "push_to_remote=unset (not true)" in lag.stderr and "skipping push" in lag.stderr, _out(lag)
+
+
 # ---------------------------------------------------------------------------
 # Trigger 7: the release tag is already on the remote
 # ---------------------------------------------------------------------------
 
 
-def test_tag_already_on_the_remote_writes_an_inbox_entry_and_changes_nothing(tmp_path: pathlib.Path) -> None:
+@_EXIT_FLAGS
+def test_tag_already_on_the_remote_writes_an_inbox_entry_and_changes_nothing(tmp_path: pathlib.Path, flags: tuple) -> None:
     lane = _Lane(tmp_path, push=True)
     lane.open_rc_with_work()
     lane.git("push", "-q", "origin", _RC)
@@ -450,7 +497,7 @@ def test_tag_already_on_the_remote_writes_an_inbox_entry_and_changes_nothing(tmp
     rc_before = lane.git("rev-parse", _RC)
     state_before = lane.release_state()
 
-    result = lane.run(_RELEASE, "--project", _PROJECT)
+    result = lane.run(_RELEASE, "--project", _PROJECT, *flags)
 
     assert result.returncode == 6, _out(result)
     assert not (lane.proj / "HALT").exists(), _out(result)

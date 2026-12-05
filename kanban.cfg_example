@@ -8,9 +8,12 @@
 #
 # Format: standard INI. Comments start with # or ; — both are ignored.
 # Values don't need quotes. Parsed by team/scripts/lib/ini_parser.sh::read_ini.
-# An inline comment after a value ("max_runtime_seconds = 300 # five min")
-# is stripped, and so is the carriage return of a CRLF-saved file. A value
-# that itself begins with # or ; (a "#" status glyph, say) is kept.
+# An inline comment -- whitespace, then # or ;, to the end of the line -- is
+# stripped from a value, and what is left, when it is # or ; then whitespace
+# then text ("pm = # note"), is a comment too and reads as empty. A value
+# that begins with # or ; not followed by whitespace ("#378ADD", or a lone
+# "#" status glyph) is kept. The carriage return of a CRLF-saved file is
+# stripped too.
 #
 # Most keys shown below are set to their current default ("Default: X"):
 # edit any line to override; lines you remove or comment out fall back to
@@ -31,6 +34,12 @@
 #                   See secrets_example.
 #   shell-env       Shell environment (PATH, venv activation). Optional.
 #                   See shell-env_example.
+#
+# A file outside the kanban root can beat this one: ~/.config/pgai-kanban.cfg,
+# when it exists, is sourced as bash by every wake and most operator scripts
+# before this file is read, and a variable it sets wins over the matching key
+# here (PGAI_KANBAN_PM_MODE over [chain] pm_mode, for one). A wake that
+# sources it names it in its log.
 
 
 # ---------------------------------------------------------------------------
@@ -53,8 +62,9 @@ max_rows_per_project = 8
 
 # Global fallback for the per-project "items shown per column" cap. The
 # corresponding per-project override lives in projects.cfg [project:NAME].
-# When the queue is longer than this, the last visible row reads
-# "... and N more".
+# Whenever a column shows fewer of a project's items than it has, cut by
+# this cap or by the column's height, the last visible row reads
+# "... and N more", N being the items not shown.
 # Default: 20
 max_rows = 20
 
@@ -70,16 +80,18 @@ max_rows = 20
 # Default: ■
 dashboard_status_glyph = ■
 
-# Staleness bound (seconds) for the per-tick render snapshot cache shared by
-# twin dashboard views (team/scripts/dashboard/lib/snapshot.sh) — e.g. the
+# Staleness bound (seconds) for the render snapshot cache shared by twin
+# dashboard views (team/scripts/dashboard/lib/snapshot.sh) — e.g. the
 # operator window's aggregated board columns and the visibility window's
 # per-column panes, or a drill-N pane and the overview's per-project loop
 # scanning the same project. A pane never renders a cached snapshot older
-# than this bound; past it, the pane falls back to a direct render (narrated
-# to stderr) and refreshes the cache for the next reader. Overridable per
-# invocation with PGAI_DASHBOARD_SNAPSHOT_TTL_SECONDS.
-# Default: 5
-snapshot_ttl_seconds = 5
+# than this bound, nor one built before a change to its inputs or before
+# the pane's previous render; past it, the pane falls back to a direct
+# render (narrated to stderr) and refreshes the cache for the next reader.
+# A value that is not a positive integer reads as the default. Overridable
+# per invocation with PGAI_DASHBOARD_SNAPSHOT_TTL_SECONDS.
+# Default: 30
+snapshot_ttl_seconds = 30
 
 # Per-agent read bound (line count) for the schedule window's event band
 # (team/scripts/dashboard/event-band.sh). Each agent's cron-<agent>.log is
@@ -188,6 +200,36 @@ status_max_width = 320
 # Default: 20
 arm_timeout_seconds = 20
 
+# Whether a visible pane skips a render when nothing it shows has changed
+# since its last render. false renders every pane on every tick, and also
+# restores the previous status bar (re-derived and set on every tick, its
+# clock in the text) and main-window gathering (each of the main window's
+# header, queues and progress panes gathers its own data).
+# PGAI_DASHBOARD_REDRAW_ON_CHANGE, when set, wins over this value.
+# Values: true | false
+# Default: true
+redraw_on_change = true
+
+# Whole seconds after which a pane whose output also moves with time (a
+# countdown, an elapsed figure) renders even though no input changed.
+# PGAI_DASHBOARD_SLOW_REFRESH_SECONDS, when set, wins over this value.
+# Default: 30
+slow_refresh_seconds = 30
+
+# Whole seconds after which every pane renders, changed or not.
+# PGAI_DASHBOARD_FULL_REPAINT_SECONDS, when set, wins over this value.
+# Default: 60
+full_repaint_seconds = 60
+
+# Size cap, in bytes, of each pane debug log and status-bottom.log under
+# <kanban root>/logs/dashboard/logs/. A loop checks its log at most once a
+# minute; a log over the cap is copied to <name>.log.1 (replacing an older
+# copy, so one is kept) and truncated in place. A value that is not a whole
+# number of at least 1 falls back to the default.
+# PGAI_DASHBOARD_PANE_DEBUG_LOG_MAX_BYTES, when set, wins over this value.
+# Default: 1048576
+pane_debug_log_max_bytes = 1048576
+
 
 # ---------------------------------------------------------------------------
 # [discovery] — intake discovery (priority/ and bugs/ files)
@@ -217,6 +259,8 @@ reject_threshold = 3
 #              backlog is empty.
 #   manual:    autonomous scan disabled; PM only processes tickets already
 #              in pm_backlog.md.
+# PGAI_KANBAN_PM_MODE, when set (including by ~/.config/pgai-kanban.cfg),
+# wins over this value.
 # Default: automatic
 pm_mode = automatic
 
@@ -255,19 +299,25 @@ tmp_subdir = pgai_kanban_tmp
 # framework temp root above) is configured per-project in project.cfg via the
 # `temp_dir` key, not here. See project.cfg_example [project] temp_dir.
 
-# Worktree base directory: the parent directory under which ALL task worktrees
-# are created. The full path for a task is <worktree_base>/<task_id>.
+# Worktree base directory: the parent directory task worktrees are created
+# under, one folder per project.
 #
 # Resolution order (highest precedence first):
-#   1. PGAI_WORKTREE_BASE env var — direct override.
+#   1. PGAI_WORKTREE_BASE env var — override.
 #   2. This key (worktree_base) — config-driven override.
-#   3. Default: ${tmp_root}/${tmp_subdir}/worktrees
-#      (i.e. the "worktrees" subdirectory under the framework temp root).
+#      Under either override a task's worktree is
+#      <worktree_base>/<project>/<task_id>, so two projects with a task of
+#      the same id get two worktrees.
+#   3. Default: ${tmp_root}/${tmp_subdir}/projects/<project>/worktrees/<task_id>
+#      (the project's own subtree of the framework temp root).
+#
+# A worktree an earlier version made at <worktree_base>/<task_id> is still
+# found for teardown and by reset.sh.
 #
 # Override when you want worktrees on a separate volume (e.g. a faster disk,
 # a larger partition, or outside /tmp). Must be an absolute path.
 # If left empty or absent, the framework uses the default above.
-# Default: (empty — use ${tmp_root}/${tmp_subdir}/worktrees)
+# Default: (empty — use ${tmp_root}/${tmp_subdir}/projects/<project>/worktrees)
 # worktree_base =
 
 
@@ -280,15 +330,21 @@ tmp_subdir = pgai_kanban_tmp
 # Active provider — which provider's wake script does work each firing.
 # The wake scripts read this on every firing and fast-exit if they are
 # not the active one. To switch, edit this value OR run:
-#   scripts/switch-provider.sh <provider>
+#   scripts/switch-provider.sh --provider NAME
 # Valid: claude, codex
 # Default: claude
 active = claude
 
-# Providers whose role files install.sh deploys to ~/.<provider>/agents/.
+# Providers install.sh and upgrade.sh walk when deploying the agent
+# definitions under subagents/ (to $CLAUDE_CONFIG_DIR/agents/ for claude,
+# ~/.<provider>/agents/ otherwise) and the shipped skills. A listed provider
+# gets nothing unless its --add-<provider>-agents / --add-<provider>-skills
+# flag is passed, and a flag deploys its provider even when this list does
+# not name it, with a notice. The role files under roles/ are shared by every
+# provider and are not deployed per provider.
 # Providers whose CLI binary is not on PATH are skipped with a log line —
 # install.sh never errors out for a missing CLI.
-# Valid values: claude, codex (space or comma separated).
+# Valid values: claude, codex (whitespace separated).
 # Default: claude codex
 available = claude codex
 
@@ -309,12 +365,47 @@ ai_auth_mode = oauth
 # llm_thinking_enabled — controls the provider's extended-thinking
 # (reasoning) feature on agent invocations. Some older HTTP proxies
 # reject responses carrying thinking blocks, failing every agent
-# call; set false on such deployments to pass the provider's
-# thinking-disable flag. Read by the Claude provider only today.
-# Accepted: true|false; any other value fails every Claude-lane agent call,
-# naming this key.
+# call; set false on such deployments. What false does per provider:
+#   claude: passes --thinking disabled on every dispatch.
+#   codex:  has no switch that turns reasoning off, so passes the options
+#           that keep reasoning content out of the response,
+#           -c model_reasoning_summary=none -c hide_agent_reasoning=true,
+#           on every dispatch and model preflight, and the wake log says
+#           so in one line.
+# true (or absent) leaves both providers' commands unchanged.
+# Accepted: true|false; any other value is checked once at config load:
+# one WARNING naming this key, one operator inbox entry, and the default
+# true is used.
 # Default: true
 llm_thinking_enabled = true
+
+# prompt_files — controls how the wake delivers each dispatch prompt.
+# true: the prompt is written as files in the task's logs/ folder, which
+# the role agent reads itself. false restores delivery of the prompt in
+# argv, with no prompt files and no session ids file. Set false if
+# dispatches misbehave after an upgrade.
+# Accepted: true|false; an empty value reads as true. Any other value logs
+# one WARNING per wake batch naming this key and the value, and the default
+# true is used.
+# Default: true
+prompt_files = true
+
+# stack_in_system_prompt — controls how the role agent receives its
+# governance stack (the governance files, role file and project README the
+# dispatch prompt names). false: the agent reads those files itself with
+# tool calls. true: the Claude provider puts them in the role agent's system
+# prompt, and every subagent it starts gets them too; the Codex provider
+# ignores the key and logs one line per wake batch saying so.
+# Run scripts/canary-subagent-prompt.sh before turning it on, and again
+# after every claude update; with the key true, a batch whose canary memo
+# is missing, failed or for another CLI version logs one WARNING and
+# dispatches anyway. A CLI that refuses the flag is retried once without it,
+# and the rest of that wake batch runs as with false.
+# Accepted: true|false; an empty value reads as false. Any other value logs
+# one WARNING per wake batch naming this key and the value, and the default
+# false is used.
+# Default: false
+stack_in_system_prompt = false
 
 # llm_effort — global reasoning-effort level passed to the provider CLI on
 # every role invocation. Resolved exactly like the per-role model override
@@ -372,10 +463,13 @@ docker_exe = docker
 # Default: pgai-kanban
 container_name = pgai-kanban
 
-# Image scripts/container-up.sh runs. The script never builds or pulls it:
-# create it first with docker/build.sh <flavor>, which tags
-# pgai-kanban:<flavor> and pgai-kanban:latest. The script's --image-tag
-# flag overrides this value for that run.
+# Image scripts/container-up.sh and scripts/container-shell.sh run. Neither
+# pulls it, and neither builds it unless asked: create it first with
+# scripts/container-build.sh <flavor>, which tags pgai-kanban:<flavor>, or
+# start with scripts/container-up.sh --build, which builds a missing
+# pgai-kanban image first (pgai-kanban:latest from the first declared
+# flavor); a missing image's refusal gives that command as its remedy. Each
+# script's --image-tag flag overrides this value for that run.
 # Default: pgai-kanban:latest
 image = pgai-kanban:latest
 
@@ -386,6 +480,22 @@ image = pgai-kanban:latest
 # Default: 1800 (30 minutes)
 container_stop_timeout_seconds = 1800
 
+# Prompt (PS1) of a shell on a terminal inside the kanban container: the
+# shell the image's entrypoint starts and the one scripts/container-shell.sh
+# opens when it attaches. It is set after your own start-up files run
+# (~/.bash_profile, ~/.bashrc), so it is shown whatever PS1 they set. Unset or
+# empty: the default below, the container's name (container_name above) in
+# blue and the current directory in purple, e.g. [pgai-kanban scripts]$ .
+# none keeps the prompt your own start-up files set. Any other value is the
+# PS1, with bash prompt escapes; one pair of surrounding quotes is removed,
+# so a value can end in a space. A value holding # must be quoted
+# ("\u@\h:\w # "): unquoted, a blank then # starts a comment. The image
+# also exports PGAI_KANBAN_CONTAINER=1 to every process in the container, for
+# your own start-up files to test.
+# Default: the prompt below, written out for the default container_name
+#   "[\[\e[34m\]pgai-kanban\[\e[0m\] \[\e[35m\]\W\[\e[0m\]]\$ "
+# shell_prompt =
+
 
 # ---------------------------------------------------------------------------
 # [wake] — wake-script tunables (loaded into env vars at wake startup)
@@ -395,7 +505,8 @@ container_stop_timeout_seconds = 1800
 # then consumed by the existing wake-loop code paths.
 [wake]
 
-# Every integer key in this section (all but stop_on_blocked and stop_file)
+# Every integer key in this section (all but stop_on_blocked, stop_file and
+# fetch_every_pass)
 # must be decimal digits only. A unit suffix, sign, or trailing text — or an
 # environment override such as MAX_TASK_SECONDS=90m — refuses at load time
 # with error key config_loader.wake.not_an_integer rather than reaching the
@@ -448,11 +559,17 @@ stop_on_blocked = false
 #            before the end-of-iteration contention retry pass, and
 #            between attempts while a wake waits for the repo lock
 #            (lock_wait_seconds below).
-#   Removal: yours alone. No wake ever deletes or renames the file; while
-#            it exists every new batch exits at its first boundary without
-#            dispatching. Remove it (rm) to let dispatch resume.
+#   Removal: yours alone. No wake ever deletes or renames the file, and the
+#            temp purge (cleanup.sh) keeps it wherever under the temp root
+#            it sits; while it exists every new batch exits at its first
+#            boundary without dispatching. Remove it (rm) to let dispatch
+#            resume.
 # Lighter than a HALT flag, which stops a wake before task selection.
-# Default: <framework temp root>/wakeup/stop  (under PGAI_AGENT_KANBAN_TEMP_DIR)
+# Default: <kanban root>/STOP. With neither this key nor the STOP_FILE
+#          environment variable set, the old place <framework temp
+#          root>/wakeup/stop also stops dispatch, and the log line naming
+#          it adds "old location; move it to <kanban root>/STOP". A value
+#          set here, or in STOP_FILE, is the only path read.
 # stop_file =
 
 # Maximum tasks the PM agent will generate from a single requirements doc.
@@ -484,13 +601,21 @@ pm_max_tasks = 15
 # of its own allowance: it returns to BACKLOG with Needs Human: no and no
 # Block Record, to run again with a full budget, so it neither spends
 # OVERWATCH's per_task_timeout requeue nor counts toward a block storm.
+# Those requeues are bounded: a budget stop with no new commit on the
+# task's feature branch since its previous budget stop counts as a
+# zero-progress cycle (zero_progress_cap below), so once that cap is spent
+# the task is BLOCKED with Needs Human: yes and a zero_progress Block Record
+# naming the budget stops (budget_stops=<n>).  A stop after new commits
+# resets the count.  This is the bound that holds when this value is 0 or
+# sits above max_project_seconds or max_runtime_seconds.
 # Only a kill at this value itself is BLOCKED as a per-task timeout.
 # The watchdog compares wall-clock time against
 # an absolute deadline taken at launch, and its fire line names the real
 # elapsed seconds against the limit.
 #
 # Set to 0 to disable this per-task bound alone; the remaining project and
-# batch budgets still cap every task.
+# batch budgets still cap every task, and repeated budget stops without new
+# commits still end BLOCKED as above.
 # While the timeout's watchdog polls a running task it also refreshes the
 # held repo lock's mtime, and this value is an addend of the stale-lock
 # age floor — see the [locks] section below for both.
@@ -549,6 +674,24 @@ max_project_seconds = 14400
 # Default: 30
 kill_grace_seconds = 30
 
+# Seconds a provider session may keep running after its task's state became
+# DONE or WONT-DO.  While it waits on the provider, the wake watches the
+# task's ## State; once it is terminal and the session has still not exited
+# this many seconds later, the wake stops the provider's process group the
+# way the per-task timeout does (SIGTERM, then SIGKILL after
+# kill_grace_seconds), logs one line naming the task, the state and the
+# seconds waited, records the call's usage, and finalizes the task in the
+# state the agent wrote.  The stop is not a failure: no retry, no
+# zero-progress count, no BLOCKED.  Until then why.sh and GET /verdicts
+# report the lane RUNNING, naming the task, how long ago it finished and when
+# the wake will stop its session.  Applies while the per-task watchdog is
+# armed (max_task_seconds or a remaining project/batch budget above 0).
+# 0 turns the rule off: the wake waits for the session as long as the
+# per-task limit allows.
+# Override at invocation: DONE_LINGER_SECONDS=<N> wake-batch.sh ...
+# Default: 120
+done_linger_seconds = 120
+
 # Single ceiling for the durable ## Transient Retry status.md record.
 # When a task is left in WORKING after a transient provider error
 # (5xx, overloaded, rate-limit, 429, 503, 529), wake_common.sh's
@@ -591,10 +734,12 @@ usage_limit_pause_seconds = 3600
 # retries of a specific, log-detected transient provider error, this counts
 # consecutive cycles where a task was found (or left) in WORKING with NO
 # forward motion at all: an orphaned task whose prior agent process died
-# with no live process to resume it (reconcile_stale_active), or an agent
+# with no live process to resume it (reconcile_stale_active), an agent
 # that exited without ever moving the task out of WORKING and without a
 # transient signature in its log (handle_working_after_exit's non-transient
-# fallback). While the count is below this cap the wake reconciler keeps
+# fallback), or a watchdog stop at the remaining project or batch budget
+# with no new commit since the task's previous such stop (see
+# max_task_seconds above). While the count is below this cap the wake reconciler keeps
 # resetting the task to BACKLOG for another attempt; once the count reaches
 # this cap the task is left BLOCKED with Needs Human=yes instead — a task
 # that has learned nothing in N consecutive attempts is not healed by
@@ -666,6 +811,8 @@ systemic_block_reasons = invalid_effort_config,workflow_type_unparseable,plugin_
 #              waits only for what the first attempt left unused.
 # 0 makes every acquisition a single attempt. Whole seconds, decimal digits
 # only.
+# Also read by cm/open-rc.sh run by hand: it waits this long for a repo
+# lock another process holds, then refuses (cm-open-rc.repo-lock-busy).
 # Override at invocation: LOCK_WAIT_SECONDS=<N> wake-batch.sh ...
 # Default: 120
 lock_wait_seconds = 120
@@ -706,6 +853,48 @@ model_preflight_ttl_seconds = 3600
 # Override at invocation: MODEL_PREFLIGHT_TIMEOUT_SECONDS=<N> wake-batch.sh ...
 # Default: 60
 model_preflight_timeout_seconds = 60
+
+# Idle skip: how long, in minutes, a firing may skip a project whose inputs
+# have not changed. A pass that dispatched nothing and found nothing to do
+# writes an idle stamp for its role and project; until the stamp expires,
+# a firing that finds no input of that project changed since (among them
+# its queues, task folders, requirements, bugs, priority entries, HALT
+# files, release-state.md and project.cfg, this file, projects.cfg, and the
+# dev tree's tags and branch heads) starts no batch for it. Once this many minutes
+# have passed, the next firing runs a full pass whatever changed. The stamp
+# expires sooner when the pass held an item back on a clock: when its
+# [discovery] settle_seconds window ends, or when the oldest deferred bug
+# passes [release] deferred_max_age_days; a pass that cannot tell when such
+# a hold-back ends writes no stamp. A project
+# with a HALT file is likewise skipped once its halt marker is current.
+# 0 turns the idle skip and the halt marker off: no stamp or marker is
+# written or read, and every firing starts every batch, as in the previous
+# release.
+# Whole minutes, decimal digits only.
+# Override at invocation: IDLE_FULL_PASS_MINUTES=<N> wake-batch.sh ...
+# Default: 10
+idle_full_pass_minutes = 10
+
+# Upper bound, in seconds, on each remote contact the wake's own passes
+# make: the git fetch before a release version is minted and the
+# ls-remote calls of discovery's guards. A contact still running after this
+# many seconds is given up, logged once, and treated as a failed contact;
+# the pass ends and the repo lock is released as on any pass end. A CM
+# dispatch's own git commands are not bounded by it.
+# Whole seconds, decimal digits only; 0 = no bound.
+# Override at invocation: REMOTE_TIMEOUT_SECONDS=<N> wake-batch.sh ...
+# Default: 30
+remote_timeout_seconds = 30
+
+# When the wake's own passes run git fetch.
+#   false: only when discovery is about to mint a release version.
+#   true:  on every PM pass, as in the previous release (each fetch still
+#          bounded by remote_timeout_seconds).
+# true or false only; any other value refuses at load time with error key
+# config_loader.wake.not_a_boolean.
+# Override at invocation: FETCH_EVERY_PASS=true wake-batch.sh ...
+# Default: false
+fetch_every_pass = false
 
 
 # ---------------------------------------------------------------------------
@@ -768,11 +957,13 @@ po =
 # ---------------------------------------------------------------------------
 [cleanup]
 
-# cleanup.sh reads the four keys below on every run. An environment
-# variable set in the calling shell wins over the value here:
+# cleanup.sh reads the first five keys below on every run, and
+# cleanup_logs.sh (daily) the last three. An environment variable set in
+# the calling shell wins over the value here:
 # PGAI_CLEANUP_RETENTION_DAYS, PGAI_CLEANUP_TRIVIAL_LOG_BYTES,
-# PGAI_CLEANUP_TRIVIAL_LOG_HOURS and PGAI_CLEANUP_TASK_RETENTION_DAYS
-# respectively.
+# PGAI_CLEANUP_TRIVIAL_LOG_HOURS, PGAI_CLEANUP_TASK_RETENTION_DAYS,
+# PGAI_CLEANUP_SCRATCH_MAX_DAYS, PGAI_CLEANUP_CRON_LOG_MAX_BYTES,
+# PGAI_CLEANUP_CRON_LOG_KEEP and PGAI_CLEANUP_BATCH_LOG_KEEP respectively.
 
 # Days to keep wake log files before cleanup.sh deletes them (Step 1), and
 # briefs before it moves them to the briefs archive (Step 5). Task folders
@@ -804,6 +995,37 @@ trivial_log_hours = 6
 # PGAI_CLEANUP_TASK_RETENTION_DAYS, when set, wins over this value.
 # Default: 7
 task_retention_days = 7
+
+# Days after which cleanup.sh's temp purge (Step 6 and --temp-only) removes
+# agent scratch: an entry of a project's temp subtree
+# (<temp root>/projects/<name>) that the temp name list does not hold. Age
+# is the time since the newest change to the entry or anything under it.
+# 0 keeps agent scratch at any age. PGAI_CLEANUP_SCRATCH_MAX_DAYS, when
+# set, wins over this value.
+# Default: 7
+scratch_max_days = 7
+
+# Size in bytes above which cleanup_logs.sh rotates a cron log
+# (logs/cron-*.log): the log is renamed to .1 and older copies shift up
+# (.1 to .2, and so on). It is only renamed, never copied, truncated or
+# compressed, so the next cron firing (>>) opens a new file and the
+# dashboard panes (tail -F) follow it by name. logs/pseudocron.log is
+# bounded by the same size and keep values, but the running scheduler keeps
+# it open, so it is copied to .1 and emptied in place instead. No root and
+# no logrotate are needed. 0 turns rotation off.
+# Default: 52428800
+cron_log_max_bytes = 52428800
+
+# Rotated copies kept per cron log (.1 is the newest); an older one is
+# deleted. At least 1.
+# Default: 4
+cron_log_keep = 4
+
+# Most wake batch logs kept in logs/agents/: cleanup_logs.sh deletes all but
+# this many newest (by modification time), in addition to the age and
+# trivial-size purges above. 0 turns the cap off.
+# Default: 20000
+batch_log_keep = 20000
 
 
 # ---------------------------------------------------------------------------
@@ -849,9 +1071,9 @@ task_retention_days = 7
 # CODER budget: 76KB — re-baselined against an assembled total of
 # 71143 bytes (previous 69632-byte budget was 1511 bytes over; see
 # headroom policy above).
-# Shipped value: 77824. No in-code default (absent = role reported
+# Shipped value: 86016. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_coder = 81920
+budget_bytes_coder = 86016
 
 # TESTER budget: 124KB — re-baselined against an assembled total of
 # 120131 bytes, measured after the SOP-core.md growth; the stack sat 1347
@@ -859,9 +1081,9 @@ budget_bytes_coder = 81920
 # deliberately under the headroom policy above rather than trimmed.
 # TESTER carries the largest role file in the catalog (verification
 # procedures), so its budget stays the largest of the seven.
-# Shipped value: 126976. No in-code default (absent = role reported
+# Shipped value: 135168. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_tester = 126976
+budget_bytes_tester = 135168
 
 # PO budget: 80KB — re-baselined against an assembled total of 74342
 # bytes (previous 73728-byte budget was 614 bytes over after SOP-core.md
@@ -874,9 +1096,9 @@ budget_bytes_po = 81920
 # PM budget: 96KB — re-baselined against an assembled total of 90780
 # bytes (previous 90112-byte budget was 668 bytes over; see headroom
 # policy above).
-# Shipped value: 98304. No in-code default (absent = role reported
+# Shipped value: 102400. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_pm = 98304
+budget_bytes_pm = 102400
 
 # WRITER budget: 84KB — re-baselined against an assembled total
 # of 79448 bytes (previous 77824-byte budget was 1624 bytes over; see
@@ -893,18 +1115,18 @@ budget_bytes_writer = 86016
 # CM's role file is the release-operations procedure (branch/tag/ship
 # mechanics), the most procedurally dense of the six pipeline roles
 # after TESTER, so it keeps the largest margin of the non-TESTER roles.
-# Shipped value: 114688. No in-code default (absent = role reported
+# Shipped value: 118784. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_cm = 114688
+budget_bytes_cm = 118784
 
 # OVERWATCH budget: 96KB — re-baselined against an assembled total of
 # 92036 bytes (previous 90112-byte budget was 1924 bytes over; see
 # headroom policy above). OVERWATCH sits outside the six-agent pipeline
 # but is included in every read-order manifest and byte budget for
 # catalog completeness.
-# Shipped value: 98304. No in-code default (absent = role reported
+# Shipped value: 102400. No in-code default (absent = role reported
 # unbudgeted; the lint never fails).
-budget_bytes_overwatch = 98304
+budget_bytes_overwatch = 102400
 
 
 # ---------------------------------------------------------------------------
@@ -916,7 +1138,7 @@ budget_bytes_overwatch = 98304
 # deferred_max_count, bundle_mixing, ride_along_max), the DEEP-VERIFY
 # cadence and window (deep_verify, deep_verify_offhours_window),
 # OVERWATCH's autonomous-resolution switch (overwatch_resolve), the ship
-# posture (ship_posture, ship_posture_confirm_remote) and the
+# posture (ship_posture) and the
 # container-tier image selection (container_images). Every key here
 # except container_images can be overridden by a project's own project.cfg
 # [release] section — see project.cfg_example.
@@ -952,9 +1174,10 @@ max_rc_retries = 3
 # section may override any of the four — see project.cfg_example.
 
 # deferred_bugs: master switch — whether bugs are deferred at all.
-# false = every bug opens its own RC immediately, as if deferral did not
-# exist. true = bugs at or below deferred_bug_level wait instead of
-# triggering a release.
+# false = no bug waits: every eligible open bug is bundled into the next
+# bugfix RC (discovery bundles them into one requirements file), as if
+# deferral did not exist. true = bugs at or below deferred_bug_level wait
+# instead of triggering a release.
 # Accepted: true|false. Default: false
 deferred_bugs = false
 
@@ -1106,50 +1329,45 @@ deep_verify_freshness_window_days = 7
 # per-project override. A project opts back into stopping on these triggers
 # with ship_posture = matrix in its own project.cfg.
 #
-# Absent or blank here and in the project's project.cfg resolves to always.
-# A push_to_remote = true lane still needs ship_posture_confirm_remote = true
-# (below) for always to take effect; without it the lane resolves to matrix
-# — silently when always is only the built-in default, with one warning
-# line when a cfg file sets it.
-#
-# An unrecognized value (a typo such as 'alwasy') resolves to matrix and
-# prints one warning line naming the file and the value. It is never a
-# refusal: the caller carries on under matrix.
-# Accepted: matrix|always. Default: always (absent/blank -> always)
+# This is the one posture key: the value set here or in a project's
+# project.cfg takes effect as written, whether or not the project pushes
+# to a remote. It has no built-in value. Absent or blank here and in the
+# project's project.cfg, or an unrecognized value (a typo such as
+# 'alwasy'), resolves to matrix, prints one warning line naming the file
+# and the accepted values, and leaves one operator inbox entry for the
+# project saying which file to edit. It is never a refusal: the caller
+# carries on under matrix.
+# Accepted: matrix|always. Default: No in-code default (absent/blank ->
+# matrix and one operator inbox entry)
 ship_posture = always
 
-# ship_posture_confirm_remote: the remote-lane guard on ship_posture. On a
-# project whose project.cfg [project] push_to_remote is true (the default),
-# ship_posture = always takes effect only when this key is also exactly
-# true; anything else (absent, blank, false, a typo) resolves the posture
-# to matrix, so a lane that publishes to origin never slips into always by
-# accident. One warning line is printed when a cfg file set always, none
-# when always is only the built-in default. On a push_to_remote = false lane
-# this key is not consulted. Read through the same project.cfg-then-
-# kanban.cfg chain as ship_posture — setting it here confirms always for
-# every remote lane that inherits it, so prefer the per-project override.
-# Example (remote lane opting in): true
-# Accepted: true|false. Default: false (absent/blank -> false)
-# ship_posture_confirm_remote = false
-
 # container_images: the default image selection for the operator-only
-# container-tier harnesses (deep-verify.sh, cold-build-now.sh,
-# run-cold-build-tests.sh, run-three-host-matrix.sh,
+# container-tier harnesses (the kanban's own deep-verify hook,
+# harness/deep-verify-hook.sh, which deep-verify.sh and cold-build-now.sh
+# run; run-cold-build-tests.sh, run-three-host-matrix.sh,
 # harness/strangers-path-check.sh) when they are run without --image.
-# Names come from team/config/container-images.txt (debian, rocky9),
-# separated by commas or spaces, or "all" for every declared image. A
-# name the manifest does not declare is refused when a harness runs.
+# Two kinds of name, separated by commas or spaces: a flavor declared in
+# team/config/container-images.txt (debian, rocky9, claude-abliterated),
+# or any other docker/<flavor> directory holding a Dockerfile, which is
+# built only when named here or with --image. "all" selects every
+# declared image and never an undeclared one. A name that is
+# neither is refused when a harness runs. An older deep-verify record that
+# names only undeclared flavors does not satisfy
+# deep-verify-freshness-check.sh; a hook run's record names no images.
 # Absent or empty: a harness run without --image lists the available
-# images and builds nothing. Scheduled deep-verify runs (--scheduled) pass
-# no --image, so they build only what this key selects. A REST
-# POST /operations/deep-verify or /operations/cold-build-now call selects
-# its own images with the optional body field "image" (a list of names, or
-# "all"), passed as --image; this key is the fallback when that field is
-# omitted. Read from kanban.cfg only (not project.cfg). The harnesses
-# still require operator authorization (PGAI_CONTAINER_TIER=1 or
+# images and builds nothing; the hook reports that as the partial line
+# "DEEP-VERIFY-PARTIAL no image selected". A scheduled deep-verify run
+# passes the hook only project.cfg [hooks] deep_verify_scheduled_args, so
+# without an --image there it builds what this key selects. A REST
+# POST /operations/cold-build-now call selects its own images with the
+# optional body field "image" (a list of names, or "all"), and
+# POST /operations/deep-verify with "args" (["--image", "all"], say); both
+# reach the hook as --image after a bare --, and this key is the fallback
+# when neither names one. Read from kanban.cfg only (not project.cfg). The
+# harnesses still require operator authorization (PGAI_CONTAINER_TIER=1 or
 # --operator-approved; for the REST routes, PGAI_CONTAINER_TIER=1 in the
-# API server's environment); neither this key nor the "image" field
-# grants it.
+# API server's environment); neither this key nor a request field grants
+# it.
 # Example: container_images = all
 # Default: empty (no default selection)
 container_images =
@@ -1167,6 +1385,20 @@ container_images =
 # The default is defined once, in team/pgai_agent_kanban/lib/hook_timeout.py.
 # Accepted: a positive whole number of seconds. Default: 900
 hook_timeout_seconds = 900
+
+# scripted_cm: whether the wake marks a CM task as a scripted operation, the
+# release step the wake runs by script rather than by the CM agent. A
+# scripted operation is a CM task whose ## Constraints names cm_operation
+# open-rc or release and whose ## Workflow Type is release or absent;
+# cancel-rc, open-doc, finalize and CM tasks of other workflow types are
+# never marked. While a HALT-AFTER file is present at project scope or at
+# the kanban root, no task is marked and the CM agent is dispatched as
+# usual. Kanban-wide only: read from kanban.cfg alone, so a scripted_cm line
+# in a project's project.cfg has no effect. Absent or empty reads as false;
+# any other value than true or false logs one warning per wake batch and
+# reads as false.
+# Accepted: true|false. Default: false
+# scripted_cm = false
 
 
 # ---------------------------------------------------------------------------
@@ -1352,9 +1584,10 @@ runaway_rc_cycles_per_day = 2
 # within seven days, counted from each task's ## Block Record, which the
 # detector's observe step reads each time the decision wake runs. Nothing
 # reports a block as it happens, so two blocks of one task written between
-# two of those reads count once. A block that follows an OVERWATCH
-# triage requeue (the Block Record's requeues rose since the task's
-# previous block) is a retry on a requeue ladder and is not counted; once
+# two of those reads count once. A block that follows a requeue (an
+# OVERWATCH triage requeue or reset-to-backlog, or a transient-error retry:
+# the Block Record's requeues rose since the task's previous block) is a
+# retry on a requeue ladder and is not counted; once
 # [overwatch] requeue_budget is spent, every block counts. The 4th counted
 # block trips the default: the block that ends a 3-requeue ladder reaches
 # its row's decision, and a task that keeps blocking after that trips on
@@ -1370,7 +1603,7 @@ runaway_inbox_entries_per_day = 20
 
 # halt_after_auto_resume: whether a HALT written by a HALT-AFTER promotion,
 # once its drain has completed, may be cleared by OVERWATCH and replaced by
-# an inbox entry saying the project stopped as armed and how to resume.
+# an inbox entry saying the project stopped as armed and the chain resumed.
 # false keeps today's behaviour: the operator clears it with unhalt.sh.
 # Resolved by resolve_halt_after_auto_resume() in
 # team/pgai_agent_kanban/overwatch/runaway.py (project.cfg first, then
@@ -1432,22 +1665,158 @@ archive_count = 55
 
 
 # ---------------------------------------------------------------------------
-# [api] — operator REST API settings (localhost-only)
+# [codegraph] — when a project's code graph may be offered
 # ---------------------------------------------------------------------------
-# The API service exposes the operator command surface as a localhost-only
-# REST API.  It binds to a loopback address only — access from remote hosts
-# is by SSH tunnel or SOCKS proxy.  The service is NOT a cron citizen; the
+# The code graph indexes a checkout's definitions and their call, import and
+# source relationships. Each build counts, per source language, the files an
+# extractor read and the files none could, and decides the graph's state:
+# available (every source language read), partial (some files not read;
+# their symbols answer "not indexed"), or unavailable (nothing is built and
+# nothing is answered from the graph). A graph is unavailable when enabled
+# is false, when no file of the project's main language (the source
+# language with the most code lines) is read, or when the share of source
+# files read is below min_coverage_pct. Documentation and data files
+# (Markdown, JSON, YAML, INI, text, HTML) are not source and are not
+# counted.
+#
+# enabled and min_coverage_pct are read by resolve_settings() (team/
+# pgai_agent_kanban/codegraph/census.py), which checks a project's own
+# project.cfg [codegraph] first and falls back to these kanban-wide
+# defaults — see project.cfg_example for the per-project override. Absent
+# or blank in both resolves to the default. A value the key does not accept is refused
+# dual-channel naming the file, and the graph is unavailable for that
+# project until it is fixed; a wake or a release never stops over it.
+# map_budget_lines, pack_budget_lines and doc_list_budget_lines are read
+# the same way, by resolve_budgets(); a bad budget only warns and uses the
+# default.
+# doc_links, doc_paths and doc_exclude are read the same way, by
+# resolve_doc_links(); a bad doc-link value only warns and uses the default.
+[codegraph]
+
+# enabled: whether the code graph may be offered. auto and true both apply
+# the state rules above; false makes the graph unavailable. Case is ignored.
+# Accepted: auto|true|false. Default: auto
+enabled = auto
+
+# min_coverage_pct: the least share of source files, in percent, the graph
+# must read to be offered; below it the graph is unavailable. 0 turns the
+# floor off; 100 makes any unread source file unavailable. A fraction
+# (75.5) and a trailing % are accepted.
+# Accepted: a number from 0 to 100. Default: 80
+min_coverage_pct = 80
+
+# map_budget_lines: the most lines of the repo map (the most-referenced
+# symbols, grouped by file) a PM task prompt carries. 0 turns the dispatched
+# map off. Read by resolve_budgets() (team/pgai_agent_kanban/codegraph/
+# census.py), project.cfg first, then this value, then 200. Anything that is
+# not a whole number uses the default, with one warning naming this key and
+# the file; the graph is still offered.
+# Accepted: a non-negative whole number. Default: 200
+map_budget_lines = 200
+
+# pack_budget_lines: the most lines of the context pack (each named symbol's
+# definition, callers, callees and tests) a CODER task prompt carries. 0
+# turns the dispatched pack off. Read by resolve_budgets() (team/
+# pgai_agent_kanban/codegraph/census.py), project.cfg first, then this
+# value, then 150. Anything that is not a whole number uses the default,
+# with one warning naming this key and the file; the graph is still offered.
+# Accepted: a non-negative whole number. Default: 150
+pack_budget_lines = 150
+
+# doc_list_budget_lines: the most lines of the doc list (the docs that
+# mention what the release candidate changed) a WRITER or TESTER task prompt
+# carries. 0 turns the dispatched doc list off. Read by resolve_budgets()
+# (team/pgai_agent_kanban/codegraph/census.py), project.cfg first, then this
+# value, then 60. Anything that is not a whole number uses the default, with
+# one warning naming this key and the file; the graph is still offered.
+# Accepted: a non-negative whole number. Default: 60
+doc_list_budget_lines = 60
+
+# doc_links: whether a build reads the project's doc files and records
+# where each one names an indexed definition or file. false skips the doc
+# pass and leaves the doc tables empty; the graph itself is unchanged
+# either way. Case is ignored. Read by resolve_doc_links() (team/
+# pgai_agent_kanban/codegraph/census.py), project.cfg first, then this
+# value, then true. Any other value uses the default, with one warning
+# naming this key and the file; the graph is still offered.
+# Accepted: true|false. Default: true
+doc_links = true
+
+# doc_paths: which files are doc files, as comma-separated shell-style
+# patterns matched against the root-relative path; * matches across /, so
+# *.md names every Markdown file at any depth. Read by resolve_doc_links(),
+# project.cfg first, then this value, then *.md. A value with a blank entry
+# (a doubled or trailing comma) or a pattern with an unclosed [ uses the
+# default, with one warning naming this key and the file.
+# Accepted: comma-separated shell-style patterns. Default: *.md
+doc_paths = *.md
+
+# doc_exclude: files doc_paths names that are not read as docs, as patterns
+# in the same form. Read by resolve_doc_links(), project.cfg first, then
+# this value, then CHANGELOG.md, release-notes/*. Invalid as for doc_paths,
+# with the same warning and the default used.
+# Accepted: comma-separated shell-style patterns.
+# Default: CHANGELOG.md, release-notes/*
+doc_exclude = CHANGELOG.md, release-notes/*
+
+# dispatch_build_seconds: the longest a task dispatch, the RC prebuild
+# cm/open-rc.sh runs, or a code-graph health check's refresh or rebuild
+# repair waits to build or refresh a checkout's graph. Past it the build is
+# stopped, the root's previous graph is kept whole, and the prompt says the
+# graph is unavailable (build exceeded N s); the dispatch still runs. The
+# health check's headroom probe also measures the last cold build against
+# it. kanban.cfg only: a project.cfg value is not read. Anything that is not
+# a positive whole number uses the default, with one warning naming this
+# key. Read by resolve_build_seconds() (team/pgai_agent_kanban/codegraph/
+# dispatch.py).
+# Accepted: a positive whole number of seconds. Default: 60
+dispatch_build_seconds = 60
+
+
+# ---------------------------------------------------------------------------
+# [api] — operator REST API settings
+# ---------------------------------------------------------------------------
+# The API service exposes the operator command surface as a REST API.  By
+# default it binds to a loopback address only — access from remote hosts is
+# by SSH tunnel or SOCKS proxy.  The service is NOT a cron citizen; the
 # operator starts it explicitly with scripts/api-server.sh start.
 #
-# Security note: no authentication or TLS.  The loopback binding
-# is the sole access-control mechanism.  Auth/TLS are planned as future work.
+# Security note: no authentication or TLS.  With the defaults below the
+# loopback binding is the sole access-control mechanism; localhost_only and
+# allowed_origins widen it.  Read at server start; apply a change with
+# scripts/api-server.sh stop, then start.
 [api]
 
 # Host address the API server binds to.
-# MUST be a loopback address (127.0.0.0/8 for IPv4 or ::1 for IPv6).
-# The server refuses to start when this is set to a non-loopback value.
+# While localhost_only is true this MUST be a loopback address (127.0.0.0/8
+# for IPv4 or ::1 for IPv6); the server refuses to start otherwise.
 # Default: 127.0.0.1
 host = 127.0.0.1
+
+# Whether the API is reachable from this machine only.
+#   true  — bind the loopback host above and answer only requests whose
+#           Host header names a loopback host (127.0.0.1, localhost, [::1]).
+#   false — bind every interface (0.0.0.0), or host when it names a
+#           non-loopback address, accept requests addressed to any host
+#           name, and log a warning at start: the API has no
+#           authentication, so anyone who can reach the port can read the
+#           kanban and change its state.
+# Accepted: true | false.  Any other value reads as true, with a warning.
+# Default: true
+localhost_only = true
+
+# Browser origins allowed to call the API cross-origin (CORS).
+#   localhost — any http(s)://localhost or http(s)://127.0.0.1 origin, any
+#               port: with this default, any page served from a localhost
+#               port can call the API, the state-changing routes included.
+#   none      — cross-origin access off: no response carries an
+#               access-control-allow-origin header.
+#   a list    — exact origins, scheme://host[:port], separated by commas or
+#               spaces; the word localhost may be one of them, e.g.
+#               allowed_origins = localhost, http://192.168.1.20:3000
+# An entry that is not an http(s) origin is ignored, with a warning.
+# Accepted: localhost | none | a list of origins.  Default: localhost
+allowed_origins = localhost
 
 # TCP port the API server listens on.
 # Precedence: the PGAI_API_PORT environment variable wins when set to an
@@ -1473,13 +1842,17 @@ shell_out_timeout_seconds = 300
 # [testing] — gated test-suite settings
 # ---------------------------------------------------------------------------
 # Read by the test runners through config_testing_workers,
-# config_testing_coverage and config_testing_pre_merge_affected_cap in
+# config_testing_coverage, config_testing_pre_merge_affected_cap and
+# config_testing_live_temp_check, and by scripts/run-detached.sh through
+# config_testing_detached_wait_seconds, in
 # team/scripts/lib/config_loader.sh. Every key here is kanban-wide: no
 # project.cfg overrides it. A project.cfg's own [testing] section holds
 # different keys, that project's runner commands (project.cfg_example). An
-# unrecognized value refuses loud, naming the accepted set and the sed edit
-# that fixes it; load_config does not read this section, so a typo here
-# stops a test run, never a wake.
+# unrecognized value of workers, coverage or pre_merge_affected_cap refuses
+# loud, naming the accepted set and the sed edit that fixes it; an
+# unrecognized detached_wait_seconds or live_temp_check prints one warning
+# and uses its default. load_config does not read this section, so a typo here stops a
+# test run, never a wake.
 [testing]
 
 # workers: the bounded parallel worker budget — the most pytest-xdist
@@ -1513,6 +1886,27 @@ coverage = false
 # sign, unit or decimal point; leading zeros are dropped). Default when
 # absent or blank: 60
 pre_merge_affected_cap = 60
+
+# detached_wait_seconds: the seconds one scripts/run-detached.sh wait call
+# (or start --wait) waits for its job when no --seconds is given, before it
+# prints the job's state line and returns. The default returns inside a
+# 120-second tool timeout, so a caller needs no timeout of its own; a bound
+# above 110 needs a tool timeout of at least the bound plus 60 seconds.
+# Accepted: a whole number from 1 to 3600 in decimal digits (leading zeros
+# are dropped). Any other value prints one warning line and uses 110.
+# Default when absent or blank: 110
+detached_wait_seconds = 110
+
+# live_temp_check: what scripts/run-unit-tests.sh does when the suite adds
+# an entry to the live temp root (its top level, or projects/) that no
+# wake, dashboard or cron makes. The runner gives pytest its own scratch
+# root, so such an entry is a test writing the live root by literal path;
+# the run names each one by its full path. warn records one quality
+# finding per entry and keeps pytest's exit code; fail also makes the run
+# exit 1; off takes no listing. Accepted: warn|fail|off. Any other value
+# prints one warning line and reads as warn.
+# Default when absent or blank: warn
+live_temp_check = warn
 
 
 # ---------------------------------------------------------------------------

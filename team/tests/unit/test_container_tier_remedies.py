@@ -2,18 +2,20 @@
 test_container_tier_remedies.py
 ===============================
 Every printed remedy or suggested command that names a container-tier
-harness carries the operator authorization (PGAI_CONTAINER_TIER=1) and an
-image selection, so it runs as printed: pasted into an operator's shell
-(not an agent wake) it gets past the operator-only check AND past the
-image-selection listing step, and actually runs the lane.
+run carries the operator authorization (PGAI_CONTAINER_TIER=1) and an image
+selection, so it runs as printed from an operator's shell (not an agent
+wake). For deep-verify.sh the image selection goes after the bare -- that
+hands it to the project's deep-verify hook, which is what reads it; the
+freshness gate's remedy takes those words from the project's
+``[hooks] deep_verify_scheduled_args`` and names none when it is unset.
 
 The deep-verify freshness gate (team/scripts/deep-verify-freshness-check.sh)
-is driven into each of its lane-related refusals; the remedy it prints is
+is driven into each of its run-related refusals; the remedy it prints is
 then run verbatim with ``bash -c``, from an unrelated working directory, in
-an environment built from an explicit minimal set of names. The lane is the
-documented PGAI_DEEP_VERIFY_COLD_LANE_CMD stub and ``docker``/``podman``
-resolve to stubs that log every call, so the run makes zero real engine
-calls.
+an environment built from an explicit minimal set of names. The project's
+hook is a kanban-side stub that records its arguments and passes, and
+``docker``/``podman`` resolve to stubs that log every call, so the run makes
+zero real engine calls.
 """
 
 from __future__ import annotations
@@ -41,10 +43,9 @@ printf '%s %s\\n' "$(basename "$0")" "$*" >> "{log}"
 exit 0
 """
 
-_GREEN_LANE_STUB = """#!/usr/bin/env bash
-echo "lane-ran $*" >> "{record}"
-echo "[cold-build] [docker] [debian] Image built successfully: tag:test"
-echo "Cold-build lane PASSED"
+_RECORDING_HOOK = """#!/usr/bin/env bash
+echo "hook-ran $*" >> "{record}"
+echo "PGAI_CONTAINER_TIER=${{PGAI_CONTAINER_TIER:-}}" >> "{record}"
 exit 0
 """
 
@@ -94,14 +95,18 @@ class _Sandbox:
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         self.engine_log = tmp_path / "engine.log"
-        self.record = tmp_path / "lane.log"
+        self.record = tmp_path / "hook.log"
         for engine in ("docker", "podman"):
             path = self.bin / engine
             path.write_text(_ENGINE_STUB.format(log=self.engine_log), encoding="utf-8")
             path.chmod(0o755)
-        self.lane = tmp_path / "green_lane.sh"
-        self.lane.write_text(_GREEN_LANE_STUB.format(record=self.record), encoding="utf-8")
-        self.lane.chmod(0o755)
+        hook = self.root / "projects" / _PROJECT / "hooks" / "deep-verify.sh"
+        hook.parent.mkdir(parents=True)
+        hook.write_text(_RECORDING_HOOK.format(record=self.record), encoding="utf-8")
+        hook.chmod(0o755)
+        (self.root / "projects" / _PROJECT / "project.cfg").write_text(
+            "[hooks]\ndeep_verify_scheduled_args = --image all\n", encoding="utf-8"
+        )
 
     @property
     def ledger(self) -> pathlib.Path:
@@ -117,7 +122,6 @@ class _Sandbox:
                 "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
                 "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp),
                 "PGAI_DEV_TREE_PATH": str(_REPO_ROOT),
-                "PGAI_DEEP_VERIFY_COLD_LANE_CMD": str(self.lane),
                 "PGAI_DEEP_VERIFY_FRESHNESS_NOW": _NOW,
                 "PGAI_AGENT_WAKE_ACTIVE": "0",
             },
@@ -131,7 +135,7 @@ def _remedy(stderr: str) -> str:
 
 
 @pytest.mark.parametrize("case,error_key,ledger_text", _CASES, ids=[c[0] for c in _CASES])
-def test_freshness_remedy_runs_as_printed_and_reaches_the_lane(
+def test_freshness_remedy_runs_as_printed_and_reaches_the_hook_with_its_image_selection(
     tmp_path: pathlib.Path, case: str, error_key: str, ledger_text: str | None
 ) -> None:
     sandbox = _Sandbox(tmp_path)
@@ -150,7 +154,7 @@ def test_freshness_remedy_runs_as_printed_and_reaches_the_lane(
     assert f"error:   {error_key}" in gate.stderr, gate.stderr
     remedy = _remedy(gate.stderr)
     assert remedy.startswith(f"PGAI_CONTAINER_TIER=1 bash {_SCRIPTS / 'deep-verify.sh'} "), remedy
-    assert f"--project {_PROJECT} --image all" in remedy, remedy
+    assert f"--project {_PROJECT} -- --image all" in remedy, remedy
 
     if case == "ledger-unreadable":
         # The remedy's own trailing comment: run it after removing or
@@ -167,11 +171,27 @@ def test_freshness_remedy_runs_as_printed_and_reaches_the_lane(
     )
     output = run.stdout + run.stderr
     assert run.returncode == 0, output
-    assert "SKIPPED" not in output and "container_tier.operator_only" not in output, output
-    assert "no container image selected" not in output, output
-    assert sandbox.record.read_text(encoding="utf-8").strip() == "lane-ran --image debian --image rocky9"
-    assert "Verdict: built" in sandbox.ledger.read_text(encoding="utf-8")
+    # The hook gets the image selection and the operator authorization.
+    assert sandbox.record.read_text(encoding="utf-8").splitlines() == ["hook-ran --image all", "PGAI_CONTAINER_TIER=1"]
+    assert "Verdict: passed" in sandbox.ledger.read_text(encoding="utf-8")
     assert not sandbox.engine_log.exists(), "a remedy run must make zero real engine calls"
+
+
+def test_freshness_remedy_without_scheduled_args_names_no_hook_arguments(tmp_path: pathlib.Path) -> None:
+    sandbox = _Sandbox(tmp_path)
+    (sandbox.root / "projects" / _PROJECT / "project.cfg").unlink()
+
+    gate = subprocess.run(
+        ["bash", str(_FRESHNESS), "--project", _PROJECT, "--version", _TARGET_VERSION],
+        capture_output=True,
+        text=True,
+        env=sandbox.env(),
+        cwd=str(sandbox.home),
+        timeout=60,
+    )
+
+    assert gate.returncode == 1, gate.stderr
+    assert _remedy(gate.stderr) == f"PGAI_CONTAINER_TIER=1 bash {_SCRIPTS / 'deep-verify.sh'} --project {_PROJECT}"
 
 
 def test_suggested_commands_deep_verify_row_carries_the_authorization_and_an_image() -> None:
@@ -185,7 +205,7 @@ def test_suggested_commands_deep_verify_row_carries_the_authorization_and_an_ima
     rows = [line for line in result.stdout.splitlines() if "deep-verify.sh" in line]
     assert len(rows) == 1, result.stdout
     assert rows[0].startswith("PGAI_CONTAINER_TIER=1 scripts/deep-verify.sh --project "), rows
-    assert "--image all" in rows[0], rows
+    assert "<proj> -- --image all" in rows[0], rows
 
 
 def test_suggested_commands_tells_the_operator_to_run_a_line_in_the_shell() -> None:
@@ -202,7 +222,11 @@ def test_suggested_commands_tells_the_operator_to_run_a_line_in_the_shell() -> N
     assert "pane" not in _SUGGESTED.read_text(encoding="utf-8").lower()
 
 
-_CONTAINER_TIER_COMMAND_RE = re.compile(r"deep-verify\.sh --project|cold-build-now\.sh --project")
+# A deep-verify.sh command is a container-tier command when it hands the hook
+# an image selection or the authorization flag; cold-build-now.sh always is.
+_CONTAINER_TIER_COMMAND_RE = re.compile(
+    r"deep-verify\.sh --project.*(--image|--operator-approved)|cold-build-now\.sh --project"
+)
 
 
 def test_no_printed_container_tier_command_lacks_the_authorization_prefix() -> None:

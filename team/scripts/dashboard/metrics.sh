@@ -3,7 +3,9 @@
 # Renders the Metrics pane for the pgai kanban dashboard.
 #
 # Displays four sections:
-#   Section 1: Today — per-project summary (RCs shipped, wall time, tokens, tasks)
+#   Section 1: Today — per-project summary (RCs shipped, RCs touched, wall time, tokens, tasks)
+#              for the current UTC day, the day the metrics aggregator buckets
+#              tasks by; the header names that day
 #   Section 2: Current RC — per-project open RC progress (tasks done/total, elapsed, blocked minutes, tokens so far)
 #   Section 3: Reliability — per-project Hands-off and Clean streaks
 #              (RCs / hours since the last block, its time and cause), one
@@ -18,7 +20,12 @@
 #              anywhere the section is omitted.
 #
 # Reads from:
-#   projects/<name>/metrics/day/<YYYY-MM-DD>.json  (today block)
+#   projects/<name>/tasks/*/artifacts/tokens.json  (today block, through
+#                                                  metrics_aggregator.py --day
+#                                                  <UTC day> --print, which
+#                                                  writes no file)
+#   projects/<name>/metrics/day/<YYYY-MM-DD>.json  (today block, when the
+#                                                  computed day counts no task)
 #   projects/<name>/metrics/rc/<v>.json             (current RC block)
 #   projects/<name>/release-state.md               (active RC discovery)
 #   projects/<name>/metrics/reliability.json       (reliability block)
@@ -39,8 +46,8 @@
 #   --kanban-root <path>   Override the kanban root directory
 #   --no-color             Disable ANSI color output
 #   --now <iso>            Render as of this ISO-8601 time instead of now
-#                          (the Reliability hours, the Current RC elapsed
-#                          time and the Updated line), e.g.
+#                          (the Today block's UTC day, the Reliability hours,
+#                          the Current RC elapsed time and the Updated line), e.g.
 #                          --now 2026-10-18T12:00:00+00:00
 #   -h, --help             Show this help and exit
 #
@@ -58,6 +65,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -139,7 +147,8 @@ source "${SCRIPT_DIR}/../lib/cm/common.sh"
 source "${SCRIPT_DIR}/../lib/pp_run_ops.sh"
 
 # ---------------------------------------------------------------------------
-# Helper: find the per-day metrics rollup file for a project.
+# Helper: find the per-day metrics rollup file for a project -- the Today
+# block's fallback when _day_record's day counts no task.
 # Reads from projects/<name>/metrics/day/<date>.json
 # ---------------------------------------------------------------------------
 _day_metrics_file() {
@@ -152,6 +161,26 @@ _day_metrics_file() {
     echo "$candidate"
   else
     echo ""
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Helper: today's figures for a project, as one JSON object on stdout:
+# metrics_aggregator.py's day rollup for <date> (a UTC day), computed from the
+# project's tokens.json files with --print, so the pane writes no file.
+# Prints "null" when the aggregator fails or prints no JSON object.
+# ---------------------------------------------------------------------------
+_AGGREGATOR_PY="${SCRIPT_DIR}/../lib/metrics_aggregator.py"
+_day_record() {
+  local project_name="$1"
+  local date_str="$2"
+  local record
+  record="$(python3 "$_AGGREGATOR_PY" --project "$project_name" --day "$date_str" \
+      --kanban-root "$KANBAN_ROOT" --print 2>/dev/null)" || record=""
+  if [[ "$record" == \{*\} ]]; then
+    printf '%s' "$record"
+  else
+    printf 'null'
   fi
 }
 
@@ -174,7 +203,8 @@ _rc_metrics_file() {
 
 # ---------------------------------------------------------------------------
 # Metrics renderer: pgai_agent_kanban.lib.metrics.metrics_pane renders all
-# four sections -- the per-project today block (metrics/day/<date>.json),
+# four sections -- the per-project today block (the day record, else
+# metrics/day/<date>.json),
 # the per-project current-RC block (metrics/rc/<v>.json), the
 # per-project reliability block (metrics/reliability.json, through
 # pgai_agent_kanban.metrics.reliability_view) and the per-project bugs
@@ -185,9 +215,10 @@ _rc_metrics_file() {
 _render_metrics() {
   # Arguments:
   #   $1  use_color        "true" or "false"
-  #   $2  today_date       YYYY-MM-DD
+  #   $2  today_date       YYYY-MM-DD, a UTC day
   #   $3  projects_json    JSON array of project descriptors:
-  #                        [ { "name": "...", "day_file": "...", "rc": "...",
+  #                        [ { "name": "...", "day": {...} | null,
+  #                            "day_file": "...", "rc": "...",
   #                            "rc_file": "...", "opened_at": "...",
   #                            "reliability_file": "...",
   #                            "bugs_dir": "...", "kanban_root": "..." }, ... ]
@@ -199,7 +230,13 @@ _render_metrics() {
 # ---------------------------------------------------------------------------
 # Gather registered projects
 # ---------------------------------------------------------------------------
-TODAY="$(date +%Y-%m-%d)"
+# The Today block's day is the UTC day -- the one metrics_aggregator.py
+# buckets tokens.json timestamps by -- of the render time (--now, else now).
+TODAY=""
+if [[ -n "$RENDER_NOW" ]]; then
+  TODAY="$(date -u -d "$RENDER_NOW" +%Y-%m-%d 2>/dev/null)" || TODAY=""
+fi
+[[ -n "$TODAY" ]] || TODAY="$(date -u +%Y-%m-%d)"
 
 REGISTERED_PROJECTS=()
 while IFS= read -r _p; do
@@ -214,8 +251,9 @@ _build_project_descriptors_json() {
   local first=true
   printf '['
   for _proj in "${REGISTERED_PROJECTS[@]}"; do
-    local _day_file _rc _rc_file _opened_at _proj_root _release_state _reliability_file _bugs_dir
+    local _day _day_file _rc _rc_file _opened_at _proj_root _release_state _reliability_file _bugs_dir
 
+    _day="$(_day_record "$_proj" "$TODAY")"
     _day_file="$(_day_metrics_file "$_proj" "$TODAY")"
     _rc=""
     _rc_file=""
@@ -260,8 +298,10 @@ _build_project_descriptors_json() {
     _safe_bugs_dir="$(printf '%s' "$_bugs_dir" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     _safe_kanban_root="$(printf '%s' "$KANBAN_ROOT" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 
-    printf '{"name":"%s","day_file":"%s","rc":"%s","rc_file":"%s","opened_at":"%s","reliability_file":"%s","bugs_dir":"%s","kanban_root":"%s"}' \
-      "$_safe_name" "$_safe_day_file" "$_safe_rc" "$_safe_rc_file" "$_safe_opened_at" \
+    # _day is the aggregator's own JSON output (an object) or null, so it is
+    # placed as is.
+    printf '{"name":"%s","day":%s,"day_file":"%s","rc":"%s","rc_file":"%s","opened_at":"%s","reliability_file":"%s","bugs_dir":"%s","kanban_root":"%s"}' \
+      "$_safe_name" "$_day" "$_safe_day_file" "$_safe_rc" "$_safe_rc_file" "$_safe_opened_at" \
       "$_safe_reliability_file" "$_safe_bugs_dir" "$_safe_kanban_root"
   done
   printf ']'

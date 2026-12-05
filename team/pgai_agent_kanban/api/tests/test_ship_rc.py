@@ -7,7 +7,12 @@ Acceptance criteria covered:
   2. Missing confirm field → 422; ship_rc does NOT run.
   3. Correct confirm string + dry_run: true → cm.ship.ship_rc called with
      ``dry_run=True``, exit_code 0; without dry_run → called live.
-  4. Regression: all existing 11 endpoints remain reachable (byte-identical check deferred
+  4. The approval gate, through the real cm.ship.ship_rc on a seeded kanban
+     root (git replaced in process): a gate that is BACKLOG or WONT-DO
+     answers 409 with ``error`` ``cm-release.approval-gate-not-done``,
+     ``message`` and ``remedy``; a DONE gate answers 200, and a dry run
+     with a pending gate answers 200.
+  5. Regression: all existing 11 endpoints remain reachable (byte-identical check deferred
      to the fidelity suite; this file asserts the routes exist and the confirm-gate
      does not interfere with other endpoints by checking the router count).
 
@@ -290,8 +295,9 @@ class TestShipRcConfirmGate:
         """POST /operations/ship-rc with correct confirm but no dry_run calls ship_rc live.
 
         ship_rc refusing (no RC branch) propagates as a non-zero exit_code at
-        HTTP 500, its plain stderr text lifted as ``message`` under the
-        route's fallback key with the runnable CLI form as ``remedy``.
+        HTTP 409 -- a typed refusal by design, not a server fault -- its plain
+        stderr text lifted as ``message`` under the route's fallback key with
+        the runnable CLI form as ``remedy``.
         """
         calls = self._replace_ship_rc(monkeypatch, refuse=True)
         resp = api_client.post(
@@ -304,8 +310,8 @@ class TestShipRcConfirmGate:
             },
         )
 
-        assert resp.status_code == 500, (
-            f"Expected HTTP 500 for a refused ship; " f"got {resp.status_code}.\nbody: {resp.text}"
+        assert resp.status_code == 409, (
+            f"Expected HTTP 409 for a refused ship; " f"got {resp.status_code}.\nbody: {resp.text}"
         )
         body = resp.json()
         assert body["exit_code"] == 1, body
@@ -314,3 +320,120 @@ class TestShipRcConfirmGate:
         assert body["remedy"].endswith("team/scripts/ship-rc.sh --project my-project --key v1.5.0"), body["remedy"]
         assert len(calls) == 1, calls
         assert calls[0][3]["dry_run"] is False, calls[0][3]
+
+
+# ---------------------------------------------------------------------------
+# Test class: the approval gate through the real ship_rc
+# ---------------------------------------------------------------------------
+
+_GATE_PROJECT = "ship-gate"
+_GATE_VERSION = "v2.1.0"
+_GATE_ID = f"HUMAN-APPROVE-{_GATE_VERSION}-002"
+_GATE_OPEN_TASK = "CM-20260101-000-open"
+_GATE_CONFIRM = f"ship-rc {_GATE_PROJECT} {_GATE_VERSION}"
+
+
+@pytest.fixture
+def gated_root(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A kanban root with one push_to_remote = false project in the middle of RC _GATE_VERSION.
+
+    git is replaced in process (every call succeeds; the release tag does
+    not exist yet) and every hook phase resolves to "none configured", so
+    the real ship_rc runs end to end without a repository or a remote.
+    """
+    import subprocess as _subprocess
+
+    from pgai_agent_kanban.cm import cancel as cm_cancel
+    from pgai_agent_kanban.cm import ship as cm_ship
+
+    root = tmp_path / "root"
+    proj = root / "projects" / _GATE_PROJECT
+    proj.mkdir(parents=True)
+    (root / "projects.cfg").write_text(f"[project:{_GATE_PROJECT}]\npriority=1\n", encoding="utf-8")
+    (proj / "project.cfg").write_text(
+        f"[project]\nproject_name = {_GATE_PROJECT}\ndev_tree_path = {tmp_path / 'repo'}\n"
+        "branch_prefix = \npush_to_remote = false\n",
+        encoding="utf-8",
+    )
+    (proj / "release-state.md").write_text(
+        f"# Release State\n\n## Active RC\n{_GATE_VERSION}\n\n## RC Opened At\n2026-01-01T00:00:00+00:00\n\n"
+        f"## RC Opened By Task\n{_GATE_OPEN_TASK}\n\n## Last Released\nv2.0.3\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "repo").mkdir()
+    gate = proj / "tasks" / _GATE_ID
+    gate.mkdir(parents=True)
+    (gate / "README.md").write_text(
+        f"# Task\n\n## Task ID\n{_GATE_ID}\n\n## RC Open Task\n{_GATE_OPEN_TASK}\n", encoding="utf-8"
+    )
+
+    def _git(repo, args):
+        args = tuple(args)
+        if args[0] == "rev-parse" and f"refs/tags/{_GATE_VERSION}" in args:
+            return _subprocess.CompletedProcess(args, 1, "", "")
+        return _subprocess.CompletedProcess(args, 0, "", "")
+
+    def _no_hook(release, phase, say_raw, warn_raw):
+        say_raw(f"{phase} hook: none configured\n")
+        return None, True
+
+    monkeypatch.setattr(cm_cancel, "_run_git", _git)
+    monkeypatch.setattr(cm_ship, "_resolve_hook", _no_hook)
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(root))
+    monkeypatch.setenv("KANBAN_ROOT", str(root))
+    return root
+
+
+def _gate_client(root: pathlib.Path) -> TestClient:
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    return TestClient(create_app(cfg=ApiConfig(host="127.0.0.1", port=0, kanban_root=root)))
+
+
+def _set_gate(root: pathlib.Path, state: str) -> None:
+    status = root / "projects" / _GATE_PROJECT / "tasks" / _GATE_ID / "status.md"
+    status.write_text(f"# Status\n\n## State\n{state}\n", encoding="utf-8")
+
+
+class TestShipRcApprovalGate:
+    """The approval gate's refusal is a designed refusal (409), never a server fault."""
+
+    @pytest.mark.parametrize("state", ["BACKLOG", "WONT-DO"])
+    def test_a_gate_not_done_answers_409_with_the_dual_channel_keys(self, gated_root: pathlib.Path, state: str) -> None:
+        _set_gate(gated_root, state)
+        with _gate_client(gated_root) as client:
+            resp = client.post(
+                "/operations/ship-rc",
+                json={"project": _GATE_PROJECT, "key": _GATE_VERSION, "confirm": _GATE_CONFIRM},
+            )
+        assert resp.status_code == 409, f"got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 1, body
+        assert body["error"] == "cm-release.approval-gate-not-done", body
+        assert f"{_GATE_ID}:{state}" in body["message"], body["message"]
+        assert body["remedy"].strip(), body
+
+    def test_a_done_gate_answers_200(self, gated_root: pathlib.Path) -> None:
+        _set_gate(gated_root, "DONE")
+        with _gate_client(gated_root) as client:
+            resp = client.post(
+                "/operations/ship-rc",
+                json={"project": _GATE_PROJECT, "key": _GATE_VERSION, "confirm": _GATE_CONFIRM},
+            )
+        assert resp.status_code == 200, f"got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 0, body
+        assert f"Approval gate DONE: {_GATE_ID}" in body["stdout"], body["stdout"]
+
+    def test_a_dry_run_with_a_pending_gate_answers_200(self, gated_root: pathlib.Path) -> None:
+        _set_gate(gated_root, "BACKLOG")
+        with _gate_client(gated_root) as client:
+            resp = client.post(
+                "/operations/ship-rc",
+                json={"project": _GATE_PROJECT, "key": _GATE_VERSION, "confirm": _GATE_CONFIRM, "dry_run": True},
+            )
+        assert resp.status_code == 200, f"got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 0, body
+        assert f"not DONE ({_GATE_ID}:BACKLOG); a ship would be refused" in body["stdout"], body["stdout"]

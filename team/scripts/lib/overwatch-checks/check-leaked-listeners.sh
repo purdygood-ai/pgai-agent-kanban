@@ -22,8 +22,14 @@
 # process that belongs to no registered project is reported and left alone.
 # Each project's check acts only on its own processes and logs under itself.
 #
+# Not this install's: a listener of this project with no task ID, or whose
+# task has no folder under $KANBAN_ROOT/projects/<name>/tasks/ (another
+# install sharing the temp root and a project name), is listed with a stderr
+# line and left alone.
+#
 # Leak candidate (SIGTERM, logged via overwatch_log_action): a listener of
-# this project whose task is not WORKING, and whose age is at least
+# this project whose task has a folder in this install and is not WORKING,
+# and whose age is at least
 # [overwatch] leaked_listener_min_age_seconds (kanban.cfg; default 3600). A
 # listener inside a WORKING task's worktree or scratch, or younger than the
 # threshold, is skipped with a stderr line. No backup is needed for a
@@ -371,7 +377,7 @@ overwatch_check_leaked_listeners() {
     local min_age
     min_age="$(_cll_min_age_seconds)"
 
-    local handled=0 unattributed=0
+    local handled=0 unattributed=0 foreign=0
     local pid age owner task cwd cmdline state
 
     while IFS=$'\t' read -r pid age owner task cwd cmdline; do
@@ -388,12 +394,18 @@ overwatch_check_leaked_listeners() {
             continue
         fi
 
-        if [[ "${task}" != "-" ]]; then
-            state="$(_cll_task_state "${project_name}" "${task}")"
-            if [[ "${state}" == "WORKING" ]]; then
-                echo "check-leaked-listeners: pid=${pid} (cwd=${cwd}) belongs to WORKING task ${task}; skipping" >&2
-                continue
-            fi
+        # Only a listener whose task has a folder in this install is ours to
+        # stop: another install sharing the temp root and a project name puts
+        # its worktrees under the same path.
+        if [[ "${task}" == "-" || ! -d "${project_root}/tasks/${task}" ]]; then
+            echo "check-leaked-listeners: pid=${pid} (cwd=${cwd}; task=${task}) is not this install's: no task folder under ${project_root}/tasks; left alone" >&2
+            foreign=$(( foreign + 1 ))
+            continue
+        fi
+        state="$(_cll_task_state "${project_name}" "${task}")"
+        if [[ "${state}" == "WORKING" ]]; then
+            echo "check-leaked-listeners: pid=${pid} (cwd=${cwd}) belongs to WORKING task ${task}; skipping" >&2
+            continue
         fi
         if (( age < min_age )); then
             echo "check-leaked-listeners: pid=${pid} (cwd=${cwd}) is ${age}s old, under the ${min_age}s threshold; skipping" >&2
@@ -436,6 +448,9 @@ overwatch_check_leaked_listeners() {
     [[ -n "${own_scan}" ]] && rm -f "${own_scan}"
     if (( unattributed > 0 )); then
         echo "check-leaked-listeners: ${unattributed} listener(s) under ${temp_root} belong to no registered project; left alone" >&2
+    fi
+    if (( foreign > 0 )); then
+        echo "check-leaked-listeners: ${foreign} listener(s) of project ${project_name} are not this install's; left alone" >&2
     fi
     echo "check-leaked-listeners: complete; handled ${handled} leaked listener(s)" >&2
     return 0

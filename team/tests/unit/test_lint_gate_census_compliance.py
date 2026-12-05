@@ -43,6 +43,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # Load lint_gate_census_compliance.py as a module.
 # Path: team/tests/unit/ -> team/ (two levels up) -> team/scripts/
@@ -598,6 +600,11 @@ def test_default_bash_files_includes_documented_loop_bearing_sources() -> None:
         "wake-batch.sh",
         "run-unit-tests.sh",
         "cm/release.sh",
+        "cm/open-rc.sh",
+        "cm/open-doc.sh",
+        "cm/finalize.sh",
+        "cm/push-watchdog.sh",
+        "cm/cancel-rc.sh",
         "lib/discovery.sh",
         "lib/wake_common.sh",
     }
@@ -638,6 +645,36 @@ def test_real_tree_default_scan_reports_zero_findings_for_operator_clis(capsys) 
     out_of_scope_basenames = {"wontdo.sh", "show.sh", "close.sh", "delete.sh"}
     offending = [f for f in data if Path(f["file"]).name in out_of_scope_basenames]
     assert offending == [], f"default scan produced findings for out-of-scope operator-CLI file(s): {offending}"
+
+
+@pytest.mark.parametrize(
+    "cm_script",
+    ["cm/open-rc.sh", "cm/open-doc.sh", "cm/finalize.sh", "cm/push-watchdog.sh", "cm/cancel-rc.sh"],
+)
+def test_real_tree_default_scan_covers_loop_run_cm_script_with_no_finding(capsys, cm_script: str) -> None:
+    """Each CM script the autonomous loop runs is on the default scan
+    (``--verbose`` names it) and draws no finding of any kind: each refusal
+    is anchored and declared, and open-rc.sh's signal traps are skipped as a
+    site type."""
+    result = _lint.main(["--verbose"])
+    assert result == 0
+
+    captured = capsys.readouterr()
+    assert re.search(rf"scanning: .*/{re.escape(cm_script)}$", captured.out, re.MULTILINE), captured.out
+    data = json.loads(captured.out.split("FINDINGS_JSON:", 1)[1].strip())
+    offending = [f for f in data if f["file"].endswith(cm_script)]
+    assert offending == [], f"default scan reported {cm_script} finding(s): {offending}"
+
+
+def test_real_tree_cm_sweep_reports_no_missing_signal(capsys) -> None:
+    """A sweep of the whole cm/ directory reports no unannotated refusal:
+    every CM script there is either on the default scan or carries no
+    unclassified site."""
+    result = _lint.main(["--bash-dirs", str(_SCRIPTS_DIR / "cm")])
+    assert result == 0
+
+    data = json.loads(capsys.readouterr().out.split("FINDINGS_JSON:", 1)[1].strip())
+    assert [f["cause"] for f in data if f["kind"] == "missing_signal"] == []
 
 
 def test_bash_dirs_override_still_scans_a_directory(tmp_path: Path) -> None:
@@ -793,6 +830,63 @@ def test_bash_exit_word_in_printed_help_heredoc_is_not_a_site(tmp_path: Path) ->
 
     findings = _lint._scan_bash_file(bash_dir / "fixture_help_function.sh")
     assert [f.line for f in findings] == [9], "only the exit inside the file-written heredoc is a candidate site"
+
+
+@pytest.mark.parametrize(
+    "trap_line",
+    [
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        "trap 'exit 129' HUP",
+        'trap "exit 130" INT TERM',
+        "trap -- 'exit 143' SIGTERM",
+        "trap 'cleanup_all; exit 130' sigint",
+    ],
+)
+def test_bash_signal_trap_exit_is_not_a_site(tmp_path: Path, trap_line: str) -> None:
+    """A trap whose action exits on an asynchronous signal turns that
+    signal into the shell's 128+N status; it refuses nothing, so it is not
+    a candidate site. The ordinary exit beside it is still reported."""
+    bash_dir = tmp_path / "scripts"
+    bash_dir.mkdir()
+    _write_bash_file(
+        bash_dir,
+        "fixture_signal_trap.sh",
+        f"#!/usr/bin/env bash\n{trap_line}\necho \"ERROR: no input\" >&2\nexit 1\n",
+    )
+
+    findings = _lint._scan_bash_file(bash_dir / "fixture_signal_trap.sh")
+    assert [f.line for f in findings] == [4], "only the ordinary exit is a candidate site"
+
+
+@pytest.mark.parametrize(
+    "trap_line",
+    [
+        "trap 'exit 1' EXIT",
+        "trap 'exit 1' ERR",
+        "trap 'exit 130' INT EXIT",
+        "trap 'exit 130' INT; exit 1",
+    ],
+)
+def test_bash_shell_event_trap_exit_is_still_a_site(tmp_path: Path, trap_line: str) -> None:
+    """A trap on a shell event (EXIT, ERR, ...) exits on the script's own
+    path, and a trap line carrying a second command is scanned whole, so
+    each is still a candidate site."""
+    bash_dir = tmp_path / "scripts"
+    bash_dir.mkdir()
+    _write_bash_file(bash_dir, "fixture_event_trap.sh", f"#!/usr/bin/env bash\n{trap_line}\n")
+
+    findings = _lint._scan_bash_file(bash_dir / "fixture_event_trap.sh")
+    assert [f.line for f in findings] == [2]
+
+
+def test_convert_site_whole_file_skips_signal_trap_exits(tmp_path: Path) -> None:
+    """The CONVERT call-site check reads the same SITE-TYPE scope: a signal
+    trap's exit is not one of a whole-file site's fatal lines."""
+    path = _write_bash_file(tmp_path, "fixture_convert_trap.sh", "#!/usr/bin/env bash\ntrap 'exit 143' TERM\nexit 1\n")
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    assert _lint._site_fatal_lines_whole_file(path, lines, _lint._CensusLocators()) == [3]
 
 
 def test_bash_exit_guarded_by_usage_function_call_is_excluded(tmp_path: Path) -> None:
@@ -2033,6 +2127,64 @@ def test_default_run_reports_a_verification_site_that_lost_its_anchor(tmp_path: 
     assert kinds - {
         "unresolved_locator"
     }, f"only the census-wide locator check saw it ({kinds}); the inline scan did not cover team/verification"
+
+
+# ---------------------------------------------------------------------------
+# Default scan surface: team/scripts/cleanup/*.sh
+# ---------------------------------------------------------------------------
+
+_CLEANUP_SCRIPTS = sorted(p.name for p in (_SCRIPTS_DIR / "cleanup").glob("*.sh"))
+
+# An unannotated refusal placed straight after the shebang, clear of every
+# CENSUS-ANCHOR forward window and every operator-CLI shape.
+_SEEDED_CLEANUP_REFUSAL = (
+    'if [[ -z "${SEEDED_REFUSAL_GUARD:-}" ]]; then\n' '    echo "seeded refusal" >&2\n' "    exit 1\n" "fi\n"
+)
+
+
+@pytest.mark.parametrize("script", _CLEANUP_SCRIPTS)
+def test_default_bash_files_include_every_cleanup_script(script: str) -> None:
+    resolved = {p.resolve() for p in _lint._default_bash_files(_SCRIPTS_DIR)}
+    assert (_SCRIPTS_DIR / "cleanup" / script).resolve() in resolved
+
+
+def test_real_tree_default_scan_covers_the_cleanup_scripts_with_no_finding(capsys) -> None:
+    """Every cleanup script is on the default run (``--verbose`` names it)
+    and draws no finding of any kind."""
+    assert _CLEANUP_SCRIPTS, "fixture setup must find the cleanup scripts"
+    assert _lint.main(["--verbose"]) == 0
+
+    out = capsys.readouterr().out
+    data = json.loads(out.split("FINDINGS_JSON:", 1)[1].strip())
+    for script in _CLEANUP_SCRIPTS:
+        assert re.search(rf"scanning: .*/cleanup/{re.escape(script)}$", out, re.MULTILINE), script
+        assert [f for f in data if f["file"].endswith(f"cleanup/{script}")] == []
+
+
+@pytest.mark.parametrize("script", _CLEANUP_SCRIPTS)
+def test_default_run_reports_an_unannotated_refusal_seeded_into_a_cleanup_script(tmp_path: Path, script: str) -> None:
+    """A bare ``exit 1`` seeded into a copy of a cleanup script is picked up
+    by the default run (no --bash-dirs) and reported as missing_signal, and
+    the lint still exits 0."""
+    import shutil
+
+    repo = tmp_path / "repo"
+    (repo / "team" / "scripts").mkdir(parents=True)
+    shutil.copy(_LINT_SCRIPT, repo / "team" / "scripts" / _LINT_SCRIPT.name)
+    (repo / "docs").mkdir()
+    shutil.copy(_SCRIPTS_DIR.parent.parent / "docs" / "blocking-site-census.md", repo / "docs")
+    shutil.copytree(_SCRIPTS_DIR / "cleanup", repo / "team" / "scripts" / "cleanup")
+
+    target = repo / "team" / "scripts" / "cleanup" / script
+    shebang, rest = target.read_text(encoding="utf-8").split("\n", 1)
+    target.write_text(f"{shebang}\n{_SEEDED_CLEANUP_REFUSAL}{rest}", encoding="utf-8")
+
+    findings = [
+        f
+        for f in _default_run_findings(repo)
+        if f["kind"] == "missing_signal" and f["file"].endswith(f"cleanup/{script}")
+    ]
+    assert [f["line"] for f in findings] == [4], findings
 
 
 # ---------------------------------------------------------------------------

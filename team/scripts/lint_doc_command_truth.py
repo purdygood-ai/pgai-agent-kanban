@@ -145,9 +145,10 @@ Two checks, per unique resolved target
    ``team/scripts/`` (recursive) — this is a real-file existence check
    only, never a fuzzy or prefix match, so a citation naming a renamed or
    never-existing script (``cm-release.sh`` when the real file is
-   ``cm/release.sh``) still reports missing. A verb citation resolves
-   through the manifest's own ``script`` column instead of any of the
-   above.
+   ``cm/release.sh``) still reports missing. An absolute path a shipped
+   container image places resolves to the tree file the image copies it
+   from (see "In-image paths" below). A verb citation resolves through the
+   manifest's own ``script`` column instead of any of the above.
 2. **--help parseability.** For every citation that DID resolve, this lint
    invokes ``<resolved> --help`` exactly once per unique resolved path
    (never once per citation — many citations share one script) and records
@@ -204,6 +205,26 @@ resolution succeeds. A missing exempt list degrades to "nothing exempted"
 with a stderr warning (the same discipline this module already applies to
 a missing operator-verbs-manifest or Key Registry) rather than aborting the
 lint.
+
+In-image paths
+---------------
+A document describing a kanban container names files at the paths the
+image places them (``/entrypoint.sh``), which exist inside the image and
+not at that absolute path on the host or in this tree. Such a citation is
+true about the product, so it is not a missing command: the lint reads every
+``docker/*/Dockerfile`` (``_load_image_paths``) and accepts an absolute
+citation that equals the destination of a ``COPY`` instruction whose single
+source is a file in this tree (the build context is the repository root),
+resolving it to that source file — ``/entrypoint.sh`` resolves to
+``docker/entrypoint.sh`` — so the ``--help`` check and the exempt list
+apply to the source exactly as they would to a citation of it. The
+recognition is narrow: a ``COPY --from=`` (a file from another build
+stage), a multi-source ``COPY``, a directory destination, a relative
+destination, and a ``COPY`` whose source is not a file in this tree place
+nothing the lint accepts, and an absolute citation no ``COPY`` names is
+still a MISSING COMMAND. The image destinations are looked up before the
+in-tree candidates, so the verdict on an absolute citation never depends on
+whether the host running the lint happens to have a file at that path.
 
 Config-key parity (second reconciliation)
 ------------------------------------------
@@ -291,9 +312,14 @@ documented, but its values are never compared with a default. A prose
 sentence of the form `` `key` defaults to `value` `` (the key span may
 lead with its ``[section]``) is a default claim wherever it sits outside a
 fence; its section is the one it names, else the surrounding context,
-else the one registry section that declares the key. A prose key no
-registry section pins down is skipped, never reported unknown, since prose
-states CLI-flag and parameter defaults the same way. A key mentioned only in a commented-out
+else the one registry section that declares the key. A bare key name is
+pinned that last way only when no other config file declares it: a key
+``projects.cfg_example`` names (``projects.cfg``, the project registry,
+has no Key Registry) makes the name ambiguous, so `` `enabled` defaults
+to `true` `` about a projects.cfg entry is never read as a registry
+section's ``enabled``. A prose key no registry section pins down is
+skipped, never reported unknown, since prose states CLI-flag and
+parameter defaults the same way. A key mentioned only in a commented-out
 illustration (` # coder = claude-sonnet-4-6 `) is not a citation — it is
 an example, not a claim about the accepted default. In a raw template that
 commented line still documents the key's existence: a registered key
@@ -391,7 +417,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -729,8 +757,77 @@ def _find_under_scripts_by_basename(basename: str, scripts_dir: Path) -> Path | 
     return matches[0] if matches else None
 
 
-def _resolve_script(candidate: str, repo_root: Path, team_dir: Path) -> Resolution:
+# The shipped container image definitions, relative to the repository root
+# (the build context every one of them is built with).
+_DOCKERFILE_GLOB = "docker/*/Dockerfile"
+
+_COPY_INSTRUCTION_RE = re.compile(r"^\s*COPY\s+(?P<args>.+?)\s*$", re.IGNORECASE)
+
+
+def _copy_source_and_destination(args: str) -> tuple[str, str] | None:
+    """The (source, destination) of one ``COPY`` instruction's arguments, or None.
+
+    None when the copy takes from another build stage (``--from=``), names
+    more or fewer than one source, or cannot be split; option flags such as
+    ``--chmod=755`` are dropped. The JSON-array form is read the same way.
+    """
+    try:
+        words = json.loads(args) if args.startswith("[") else shlex.split(args)
+    except ValueError:  # shlex quoting error or malformed JSON array
+        return None
+    if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+        return None
+    if any(w.startswith("--from") for w in words):
+        return None
+    operands = [w for w in words if not w.startswith("--")]
+    if len(operands) != 2:
+        return None
+    return operands[0], operands[1]
+
+
+def _load_image_paths(repo_root: Path) -> dict[str, Path]:
+    """Map each absolute file path a shipped image places to the tree file it is copied from.
+
+    Read from every ``docker/*/Dockerfile`` under *repo_root*. Only a
+    single-source ``COPY`` whose destination is an absolute file path (not a
+    directory) and whose source is a file in this tree contributes an entry
+    (``COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh`` maps
+    ``/entrypoint.sh`` to ``docker/entrypoint.sh``). A tree with no
+    Dockerfiles maps nothing. See the module docstring, "In-image paths".
+    """
+    image_paths: dict[str, Path] = {}
+    for dockerfile in sorted(repo_root.glob(_DOCKERFILE_GLOB)):
+        try:
+            lines = dockerfile.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            match = _COPY_INSTRUCTION_RE.match(line)
+            if match is None:
+                continue
+            pair = _copy_source_and_destination(match.group("args"))
+            if pair is None:
+                continue
+            source, destination = pair
+            if not destination.startswith("/") or destination.endswith("/"):
+                continue
+            source_path = repo_root / source
+            if source_path.is_file():
+                image_paths.setdefault(posixpath.normpath(destination), source_path)
+    return image_paths
+
+
+def _resolve_script(
+    candidate: str, repo_root: Path, team_dir: Path, image_paths: dict[str, Path] | None = None
+) -> Resolution:
     normalized = _strip_root_var_prefix(candidate)
+    if normalized.startswith("/") and image_paths:
+        # An absolute path a shipped image places resolves to its in-tree
+        # source before any host or tree candidate is tried, so the verdict
+        # never depends on what the host running the lint has at that path.
+        in_image = image_paths.get(posixpath.normpath(normalized))
+        if in_image is not None:
+            return Resolution(resolved_path=in_image, tried=(f"{normalized} (in-image, copied from {in_image})",))
     candidates: list[Path] = [
         repo_root / normalized,
         team_dir / normalized,
@@ -747,6 +844,8 @@ def _resolve_script(candidate: str, repo_root: Path, team_dir: Path) -> Resoluti
         if found is not None:
             return Resolution(resolved_path=found, tried=tuple(tried))
 
+    if normalized.startswith("/"):
+        tried.append(f"a COPY destination in {_DOCKERFILE_GLOB}")
     return Resolution(resolved_path=None, tried=tuple(tried))
 
 
@@ -1623,18 +1722,52 @@ def _format_undocumented_key_finding(entry: RegistryKey, lint_invocation: str) -
     )
 
 
+# Templates for config files no Key Registry speaks for: projects.cfg, the
+# project registry (read by scripts/lib/projects.sh and ops/projects.py).
+# Their keys are never reconciled; their names only stop a bare prose key
+# being pinned to a registry section by elimination.
+_UNREGISTERED_CONFIG_TEMPLATES = ("projects.cfg_example",)
+
+
+def _load_unregistered_config_keys(template_paths: list[Path]) -> frozenset[str]:
+    """Return every key name the given config templates declare.
+
+    A key is any active ``key = value`` line or commented ``# key = value``
+    line, under any section header or none -- projects.cfg's own
+    ``[project:NAME]`` headers are not registry sections. A missing or
+    unreadable template contributes nothing.
+    """
+    keys: set[str] = set()
+    for path in template_paths:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            stripped = line.strip()
+            m = _KEY_INI_KEYVAL_RE.match(stripped) or _KEY_RAW_INI_COMMENTED_RE.match(stripped)
+            if m:
+                keys.add(m.group(1))
+    return frozenset(keys)
+
+
 def _resolve_prose_key_citation(
-    citation: KeyCitation, registry: dict[tuple[str, str], RegistryKey]
+    citation: KeyCitation,
+    registry: dict[tuple[str, str], RegistryKey],
+    unregistered_keys: frozenset[str] = frozenset(),
 ) -> KeyCitation | None:
     """Pin a prose default statement to one registry entry, or return None.
 
     The section the citation carries wins when the registry declares the key
     there; otherwise the key resolves only when exactly one registry section
-    declares it. Anything else -- no such key, or a name several sections
-    share -- is not a checkable claim.
+    declares it and no file in *unregistered_keys* (keys of config files no
+    registry covers) does. Anything else -- no such key, or a name several
+    sections or files share -- is not a checkable claim.
     """
     if (citation.section, citation.key) in registry:
         return citation
+    if citation.key in unregistered_keys:
+        return None
     sections = [sec for (sec, key) in registry if key == citation.key]
     if len(sections) != 1:
         return None
@@ -1648,6 +1781,7 @@ def run_key_parity_check(
     *,
     config_loader_display: str = "team/scripts/lib/config_loader.sh",
     project_key_registry_display: str = "team/scripts/lib/project_paths.sh",
+    unregistered_keys: frozenset[str] = frozenset(),
 ) -> tuple[list[str], int, list[KeyCitation]]:
     """Reconcile every configuration key cited across *scan_set* against
     *registry*.
@@ -1660,6 +1794,10 @@ def run_key_parity_check(
     produced the entry), so a ``CONFIG DEFAULT MISMATCH`` or
     ``UNDOCUMENTED CONFIG KEY`` finding always points at the file that
     actually declares the key.
+
+    *unregistered_keys* are the key names of config files no registry
+    covers (``_load_unregistered_config_keys``); a bare prose key among them
+    is ambiguous and is not pinned to a registry section by elimination.
 
     Returns (findings, citation_count, matched_citations) where
     *matched_citations* is the subset of citations that resolved to a real
@@ -1684,7 +1822,7 @@ def run_key_parity_check(
         if c.commented:
             continue
         if c.prose:
-            resolved = _resolve_prose_key_citation(c, registry)
+            resolved = _resolve_prose_key_citation(c, registry, unregistered_keys)
             if resolved is None:
                 continue
             c = resolved
@@ -2464,6 +2602,7 @@ def main(argv: list[str] | None = None) -> int:
         else team_dir / "config" / "doc-command-truth-help-exempt.txt"
     )
     help_exempt_paths = _load_help_exempt_list(help_exempt_list_path, args.verbose)
+    image_paths = _load_image_paths(repo_root)
 
     scan_set = _load_scan_set(repo_root, docs_root, docs_manifest, args.doc, args.verbose, extra_scan_manifest)
     if not scan_set:
@@ -2512,7 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
                 # classifier's shape but names nothing real or planned).
                 continue
         else:
-            resolution = _resolve_script(c.candidate, repo_root, team_dir)
+            resolution = _resolve_script(c.candidate, repo_root, team_dir, image_paths)
 
         if resolution.resolved_path is None and not resolution.tried:
             # Planned verb: nothing to check, not a finding.
@@ -2619,12 +2758,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     key_scan_set = _resolve_key_parity_scan_set(args, repo_root, docs_root, docs_manifest, scan_set)
+    unregistered_keys = _load_unregistered_config_keys([repo_root / rel for rel in _UNREGISTERED_CONFIG_TEMPLATES])
     key_findings, key_citations_scanned, _matched_key_citations = run_key_parity_check(
         key_scan_set,
         registry,
         lint_invocation,
         config_loader_display=config_loader_display,
         project_key_registry_display=project_key_registry_display,
+        unregistered_keys=unregistered_keys,
     )
     undocumented_key_count = sum(1 for f in key_findings if f.startswith("UNDOCUMENTED CONFIG KEY"))
     print(

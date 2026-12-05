@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # training-logs.sh
-# Merged, color-coded training trace viewer for the dashboard training-logs window.
+# Merged, color-coded task-notes viewer for the dashboard training-logs window.
 #
 # When at least one project has [training] reasoning_trace=true in project.cfg,
-# or has an existing per-project training corpus directory, the pane enumerates
-# every projects/*/logs/training/ tree and renders the newest trace per agent
+# or has an existing per-project task-notes folder, the pane enumerates
+# every projects/*/logs/training/ tree and renders the newest task notes per agent
 # per project, sorted by modification time (most recent first / newest at top).
 #
 # When PGAI_REASONING_TRACE=1 (global override), all projects are treated as
 # active regardless of per-project config.
 #
-# When neither flag is on and no project has a corpus, shows a placeholder and
+# When neither flag is on and no project has a task-notes folder, shows a placeholder and
 # exits.
 #
 # Designed to be run under cadence-loop.sh --interval 30 so the view refreshes automatically.
@@ -35,7 +35,7 @@
 #   --kanban-root <path>   Override the kanban root path
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   PGAI_REASONING_TRACE         — set to 1 to activate trace display globally
 #   NO_COLOR                     — set to 1 to disable color
 
@@ -46,8 +46,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 set -uo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 # Source shared ANSI color primitive (single home for the color-name ->
 # escape-code table -- see team/scripts/lib/script_common.sh).
 # shellcheck source=../lib/script_common.sh
@@ -101,9 +102,9 @@ REASONING_TRACE="${PGAI_REASONING_TRACE:-}"
 # A project is "active" for training display when:
 #   1. PGAI_REASONING_TRACE=1 (global override), OR
 #   2. pp_reasoning_trace <project> returns 'true', OR
-#   3. The project's per-project training corpus directory already exists
+#   3. The project's per-project task-notes folder already exists
 #      (i.e., traces were written before the flag was configured).
-# Projects with no flag and no corpus are silently skipped.
+# Projects with no flag and no task-notes folder are silently skipped.
 
 declare -a ACTIVE_PROJECTS=()
 declare -A PROJECT_TRAINING_ROOT=()

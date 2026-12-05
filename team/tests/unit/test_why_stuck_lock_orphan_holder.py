@@ -14,7 +14,11 @@ Covered:
     holds gets a STUCK-LOCK remedy with ``--force`` and a cause naming the
     orphan;
   - the same dead-pid record with a free flock keeps the remedy without
-    ``--force``.
+    ``--force``;
+  - why.sh --project --details: the lock lines of a dead-pid record whose
+    flock is held say it is held by a process this host cannot see, name the
+    recorded holder and task and the container-shell.sh command, and never
+    call it stale or dead; with the flock free the same record reads dead.
 
 The orphan is a child process of this test that opens the lock file and
 holds an exclusive flock on it until the test closes its stdin. why.sh runs
@@ -84,14 +88,14 @@ def _sandbox(tmp_path: pathlib.Path) -> pathlib.Path:
     return root
 
 
-def _write_dead_holder_lock(root: pathlib.Path) -> pathlib.Path:
+def _write_dead_holder_lock(root: pathlib.Path, *, mtime: int = _STALE_MTIME, extra: str = "") -> pathlib.Path:
     lock = root / "locks" / "repo-wake-demo.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text(
-        f"holder=coder\npid={_DEAD_PID}\nop=wake-chain:demo\ntask=CODER-20260910-001-demo\n",
+        f"holder=coder\npid={_DEAD_PID}\nop=wake-chain:demo\ntask=CODER-20260910-001-demo\n{extra}",
         encoding="utf-8",
     )
-    os.utime(lock, (_STALE_MTIME, _STALE_MTIME))
+    os.utime(lock, (mtime, mtime))
     return lock
 
 
@@ -109,9 +113,9 @@ def _env(root: pathlib.Path) -> dict[str, str]:
     return env
 
 
-def _why(root: pathlib.Path) -> subprocess.CompletedProcess:
+def _why(root: pathlib.Path, *flags: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["bash", str(_WHY_SH), "--project", "demo"],
+        ["bash", str(_WHY_SH), "--project", "demo", *flags],
         capture_output=True,
         text=True,
         env=_env(root),
@@ -159,6 +163,9 @@ def test_dead_holder_with_orphan_flock_gets_force_in_remedy(tmp_path: pathlib.Pa
     remedy = line.split("remedy:", 1)[1]
     assert f"{_release_locks(root)} --release repo-wake-demo --force" in remedy, remedy
     assert "still holds its flock" in line.split("remedy:", 1)[0], line
+    cause = line.split("remedy:", 1)[0]
+    assert "held by a process this host cannot see" in cause, line
+    assert f"{root}/scripts/container-shell.sh" in cause, line
 
 
 def test_dead_holder_with_free_flock_keeps_remedy_without_force(tmp_path: pathlib.Path) -> None:
@@ -172,3 +179,42 @@ def test_dead_holder_with_free_flock_keeps_remedy_without_force(tmp_path: pathli
     assert f"{_release_locks(root)} --release repo-wake-demo" in line
     assert "--force" not in line
     assert "still holds its flock" not in line
+
+
+# ---------------------------------------------------------------------------
+# The --details lock lines
+# ---------------------------------------------------------------------------
+
+
+def _lock_section(stdout: str) -> str:
+    """The ``== locks ==`` section of why.sh --details output."""
+    section = stdout.split("== locks ==", 1)[1]
+    return section.split("\n== ", 1)[0]
+
+
+def test_details_call_a_held_flock_with_an_unseen_pid_held_elsewhere(tmp_path: pathlib.Path) -> None:
+    root = _sandbox(tmp_path)
+    lock = _write_dead_holder_lock(root, mtime=_NOW, extra="acquired_at=2033-05-18T03:00:00Z\n")
+
+    with _flock_holder(lock):
+        result = _why(root, "--details")
+
+    locks = _lock_section(result.stdout).replace(str(root), "<ROOT>")
+    assert "  held verdict: live (held by a process this host cannot see)\n" in locks, result.stdout
+    note = next(line for line in locks.splitlines() if line.startswith("  note: "))
+    assert "held by a process this host cannot see (another pid namespace, such as the kanban container)" in note
+    assert "recorded holder coder, task CODER-20260910-001-demo" in note, note
+    assert "<ROOT>/scripts/container-shell.sh" in note, note
+    lock_lines = [line for line in locks.splitlines() if not line.startswith("  stale-age threshold:")]
+    assert not any("stale" in line or "dead" in line for line in lock_lines), locks
+
+
+def test_details_still_call_a_dead_pid_with_a_free_flock_dead(tmp_path: pathlib.Path) -> None:
+    root = _sandbox(tmp_path)
+    _write_dead_holder_lock(root, mtime=_NOW, extra="acquired_at=2033-05-18T03:00:00Z\n")
+
+    result = _why(root, "--details")
+
+    locks = _lock_section(result.stdout)
+    assert f"  held verdict: dead (pid {_DEAD_PID} not running)\n" in locks, result.stdout
+    assert "cannot see" not in locks, locks

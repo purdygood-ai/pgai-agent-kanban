@@ -9,14 +9,17 @@ Covered:
     [release] max_rc_retries) state a "Shipped value:", never a bare
     "Default:" the code does not apply.
   - The comments that name a consequence an operator needs: max_project_seconds
-    defaults to max_runtime_seconds, an invalid llm_thinking_enabled fails,
-    [paths] dev_tree_path is the last-resort dev tree after project.cfg and
+    defaults to max_runtime_seconds, an invalid llm_thinking_enabled warns
+    once at config load and reads as true, the operator stop_file survives
+    the temp purge, [paths] dev_tree_path is the last-resort dev tree after project.cfg and
     PGAI_DEV_TREE_PATH, and the ai_auth_mode block has no orphaned line.
-  - [release] ship_posture ships as always and its comment states
-    "Default: always"; the commented ship_posture_confirm_remote line shows
-    its default (false).
+  - [release] ship_posture ships as always, its comment states it has no
+    in-code default, and the retired ship_posture_confirm_remote appears
+    nowhere in the template.
   - No line carries a release-version tag.
   - [release] carries a commented deep_verify_offhours_window at its default.
+  - [docker] carries shell_prompt commented, with the default prompt
+    team/scripts/lib/container_prompt.sh sets written out.
   - [models.claude] / [models.codex] ship a provider default with every
     per-role key empty, and the comments give the resolution order and a
     per-role example.
@@ -41,6 +44,7 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent  # team/
 _REPO_ROOT = _TEAM_DIR.parent
 _TEMPLATE = _REPO_ROOT / "kanban.cfg_example"
 _CONFIG_LOADER = _TEAM_DIR / "scripts" / "lib" / "config_loader.sh"
+_CONTAINER_PROMPT = _TEAM_DIR / "scripts" / "lib" / "container_prompt.sh"
 
 _ROLES = ("pm", "coder", "writer", "tester", "cm", "po")
 _PROVIDER_DEFAULTS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6.1-sol"}
@@ -128,11 +132,25 @@ def test_max_project_seconds_default_names_max_runtime_seconds() -> None:
     assert default_lines and "max_runtime_seconds" in default_lines[-1], default_lines
 
 
-def test_llm_thinking_enabled_comment_states_an_invalid_value_fails() -> None:
+def test_llm_thinking_enabled_comment_states_an_invalid_value_reads_as_the_default() -> None:
     index, _ = _find_key("providers", "llm_thinking_enabled", commented=False)
-    text = " ".join(_comment_block_above(index))
-    assert re.search(r"any other value fails", text), text
-    assert "Claude provider only" in text, text
+    text = " ".join(line.lstrip("#").strip() for line in _comment_block_above(index))
+    assert re.search(r"any other value is checked once at config load", text), text
+    assert "operator inbox entry" in text and "default true is used" in text, text
+
+
+def test_llm_thinking_enabled_comment_states_what_each_provider_does_with_false() -> None:
+    index, _ = _find_key("providers", "llm_thinking_enabled", commented=False)
+    text = " ".join(line.lstrip("#").strip() for line in _comment_block_above(index))
+    assert "claude: passes --thinking disabled" in text, text
+    assert "-c model_reasoning_summary=none -c hide_agent_reasoning=true" in text, text
+    assert re.search(r"codex:\s+has no switch that turns reasoning off", text), text
+
+
+def test_stop_file_comment_states_the_temp_purge_keeps_it() -> None:
+    index, _ = _find_key("wake", "stop_file", commented=True)
+    text = " ".join(line.lstrip("#").strip() for line in _comment_block_above(index))
+    assert "the temp purge (cleanup.sh) keeps it wherever under the temp root" in text, text
 
 
 def test_dev_tree_path_comment_names_its_fallback_role() -> None:
@@ -156,19 +174,18 @@ def test_ai_auth_mode_comment_block_has_no_orphaned_continuation_line() -> None:
     assert any("Accepted: oauth|apikey" in line for line in block), block
 
 
-def test_ship_posture_ships_always_and_states_always_as_its_default() -> None:
+def test_ship_posture_ships_always_and_states_it_has_no_in_code_default() -> None:
     index, value = _find_key("release", "ship_posture", commented=False)
     assert value == "always"
     block = _comment_block_above(index)
     default_lines = [line for line in block if re.match(r"^#\s*.*\bDefault:", line)]
-    assert default_lines and "Default: always" in default_lines[-1], block
+    assert default_lines and "Default: No in-code default" in default_lines[-1], block
     text = " ".join(block)
-    assert "ship_posture = matrix" in text and "ship_posture_confirm_remote" in text, text
+    assert "ship_posture = matrix" in text and "operator inbox entry" in text, text
 
 
-def test_ship_posture_confirm_remote_example_line_shows_its_default() -> None:
-    _, value = _find_key("release", "ship_posture_confirm_remote", commented=True)
-    assert value == "false"
+def test_template_does_not_carry_the_retired_ship_posture_confirm_key() -> None:
+    assert not [line for line in _template_lines() if "ship_posture_confirm_remote" in line]
 
 
 def test_no_line_carries_a_release_version_tag() -> None:
@@ -184,6 +201,37 @@ def test_release_section_carries_a_commented_offhours_window_at_its_default() ->
     assert value == "03:00-03:59"
     text = " ".join(_comment_block_above(index))
     assert "project.cfg" in text and "03:00-03:59" in text, text
+
+
+def test_docker_section_carries_a_commented_shell_prompt_with_its_default_written_out(
+    tmp_path: pathlib.Path,
+) -> None:
+    """[docker] carries shell_prompt commented and empty; the default its
+    comment writes out, set in a kanban.cfg, gives the prompt
+    container_prompt.sh sets when the key is absent."""
+    index, shown = _find_key("docker", "shell_prompt", commented=True)
+    assert shown == "", shown
+    block = _comment_block_above(index)
+    text = " ".join(block)
+    assert "none" in text and "PGAI_KANBAN_CONTAINER" in text, text
+    value = block[-1].lstrip("#").strip()
+    assert value.startswith('"[') and value.endswith('$ "'), block
+    prompts = []
+    for cfg_text in ("[docker]\n", f"[docker]\nshell_prompt = {value}\n"):
+        root = tmp_path / f"root{len(prompts)}"
+        root.mkdir()
+        (root / "kanban.cfg").write_text(cfg_text, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1" && container_prompt_ps1 "$2" "user> "', "_", str(_CONTAINER_PROMPT), str(root)],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)},
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        prompts.append(result.stdout)
+    assert prompts[0] == prompts[1], prompts
+    assert "pgai-kanban" in prompts[0], prompts
 
 
 def test_release_deep_verify_comment_states_the_kanban_wide_precedence() -> None:

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime
 import pathlib
+import re
 
 import pytest
 
@@ -174,6 +175,13 @@ def test_the_two_bundle_loop_is_broken(tmp_path) -> None:
     assert list(inbox.list_open(ctx, _COVERAGE_PROJECT)) == []
 
     # Bundle two ticketing the bug with the answer materializes, asking nothing.
+    # Bundle one's release has shipped by then: its tasks are DONE, so bundle
+    # two's open-rc and release tasks are fresh rather than colliding with them.
+    for name in first_tasks:
+        status = project_root / "tasks" / name / "status.md"
+        status.write_text(
+            re.sub(r"## State\n\S+", "## State\nDONE", status.read_text(encoding="utf-8")), encoding="utf-8"
+        )
     ticket = _coverage_plan(first, "Fix BUG-9971 with three retries, as the operator answered.")
     ticket["tasks"][0]["slug"] = "uploader-retry-answered"
     planned = _coverage_materialize(root, project_root, _run_dir(tmp_path, "bundle-two-ticket"), ticket)

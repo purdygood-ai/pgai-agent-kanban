@@ -1,16 +1,23 @@
 """
 test_runner_quarantine_marker.py
 ================================
-Behavioural tests for the ``quarantine`` pytest marker and the gated
-runners' marker selection (run-unit-tests.sh and run-integration-tests.sh).
+Behavioural tests for the ``quarantine`` and ``slow`` pytest markers and
+the gated runners' marker selection (run-unit-tests.sh and
+run-integration-tests.sh).
 
-WHAT THE MARKER PROMISES
+WHAT THE MARKERS PROMISE
 ------------------------
-- ``quarantine`` is a registered marker in team/pyproject.toml, so
-  ``--strict-markers`` accepts it;
-- every default run of either runner deselects quarantined tests
-  (``-m "not quarantine"``), and a ``--files`` targeted run honours the same
-  exclusion;
+- ``quarantine`` and ``slow`` are registered markers in team/pyproject.toml,
+  so ``--strict-markers`` accepts them;
+- the shared helper prints ``not quarantine and not slow`` by default,
+  ``not quarantine`` for ``--full`` and ``quarantine`` for ``--quarantined``;
+- every default run of either runner deselects quarantined and slow-tier
+  tests (``-m "not quarantine and not slow"``), and a ``--files`` targeted
+  run honours the same exclusion;
+- run-integration-tests.sh ``--full`` runs the slow tier too (alone or with
+  ``--files``), refuses ``--quarantined`` beside it dual-channel, and
+  ``--count`` prints one whole number with no gate, lint or test run and
+  nothing written;
 - ``--quarantined`` runs exactly the quarantined tests and nothing else,
   alone or combined with ``--files``;
 - a targeted run whose named files hold only quarantined tests exits 0 with
@@ -79,8 +86,23 @@ _ALL_QUARANTINED_SOURCE = (
     "    assert True\n"
 )
 
+_SLOW_FILE = "test_slow_tier.py"
+_SLOW_SOURCE = (
+    "import pytest\n"
+    "\n"
+    "def test_plain_case_beside_the_slow_tier():\n"
+    "    assert True\n"
+    "\n"
+    "@pytest.mark.slow\n"
+    "def test_slow_case_runs_only_with_full():\n"
+    "    assert True\n"
+)
+
 _PLAIN = "test_plain_case_runs_by_default"
 _QUARANTINED = ["test_quarantined_case_in_mixed_file", "test_quarantined_case_in_quarantined_module"]
+_BESIDE_SLOW = "test_plain_case_beside_the_slow_tier"
+_SLOW = "test_slow_case_runs_only_with_full"
+_INTEGRATION = "run-integration-tests.sh"
 
 
 def _build_marker_fixture(tmp_path: pathlib.Path, runner_name: str) -> pathlib.Path:
@@ -97,6 +119,18 @@ def _build_marker_fixture(tmp_path: pathlib.Path, runner_name: str) -> pathlib.P
     (test_dir / _MIXED_FILE).write_text(_MIXED_SOURCE, encoding="utf-8")
     (test_dir / _ALL_QUARANTINED_FILE).write_text(_ALL_QUARANTINED_SOURCE, encoding="utf-8")
     return team
+
+
+def _build_tier_fixture(tmp_path: pathlib.Path, runner_name: str) -> pathlib.Path:
+    """The marker fixture plus a file holding one plain and one slow test."""
+    team = _build_marker_fixture(tmp_path, runner_name)
+    test_dir = team / _RUNNER_CONFIG[runner_name]["test_dir"]
+    (test_dir / _SLOW_FILE).write_text(_SLOW_SOURCE, encoding="utf-8")
+    return team
+
+
+def _snapshot(root: pathlib.Path) -> dict[pathlib.Path, bytes]:
+    return {path: path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
 
 
 def _rel(runner_name: str, filename: str) -> str:
@@ -124,9 +158,18 @@ def _replay_line(stdout: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_quarantine_marker_is_registered_so_strict_markers_accepts_it(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize(
+    ("marker", "source", "selected"),
+    [
+        pytest.param("quarantine", _MIXED_SOURCE, "test_quarantined_case_in_mixed_file", id="quarantine"),
+        pytest.param("slow", _SLOW_SOURCE, _SLOW, id="slow"),
+    ],
+)
+def test_marker_is_registered_so_strict_markers_accepts_it(
+    marker: str, source: str, selected: str, tmp_path: pathlib.Path
+) -> None:
     shutil.copy2(_PYPROJECT, tmp_path / "pyproject.toml")
-    (tmp_path / _MIXED_FILE).write_text(_MIXED_SOURCE, encoding="utf-8")
+    (tmp_path / _MIXED_FILE).write_text(source, encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
     # Built from an explicit base: a PYTEST_ADDOPTS inherited from the
@@ -145,7 +188,7 @@ def test_quarantine_marker_is_registered_so_strict_markers_accepts_it(tmp_path: 
             "--collect-only",
             "-q",
             "-m",
-            "quarantine",
+            marker,
             _MIXED_FILE,
         ],
         capture_output=True,
@@ -156,11 +199,40 @@ def test_quarantine_marker_is_registered_so_strict_markers_accepts_it(tmp_path: 
     )
 
     assert result.returncode == 0, (
-        "pytest --strict-markers refused the quarantine marker: it must be "
+        f"pytest --strict-markers refused the {marker} marker: it must be "
         "registered under [tool.pytest.ini_options] markers in team/pyproject.toml\n" + _describe(result)
     )
-    assert f"{_MIXED_FILE}::test_quarantined_case_in_mixed_file" in result.stdout, _describe(result)
-    assert _PLAIN not in result.stdout, _describe(result)
+    assert f"{_MIXED_FILE}::{selected}" in result.stdout, _describe(result)
+    assert result.stdout.count(f"{_MIXED_FILE}::") == 1, _describe(result)
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param([], "not quarantine and not slow", id="default"),
+        pytest.param(["false", "false"], "not quarantine and not slow", id="neither"),
+        pytest.param(["false", "true"], "not quarantine", id="full"),
+        pytest.param(["true"], "quarantine", id="quarantined"),
+        pytest.param(["true", "false"], "quarantine", id="quarantined-not-full"),
+    ],
+)
+def test_helper_prints_the_marker_expression_for_each_selection(args: list[str], expected: str) -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; shift; gated_runner_quarantine_marker_expression "$@"',
+            "_",
+            str(_TEAM_DIR / "scripts" / "lib" / "gated_runner_lint.sh"),
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(_TEAM_DIR)},
+    )
+    assert result.returncode == 0, _describe(result)
+    assert result.stdout == expected, _describe(result)
 
 
 def _quarantine_marks_missing_a_reason(path: pathlib.Path) -> list[str]:
@@ -231,7 +303,7 @@ def test_default_run_deselects_every_quarantined_test(runner_name: str, tmp_path
         "test_named_passes",
     }, f"a default run must run every unmarked test and no quarantined one; ran {sorted(passed)}\n" + _describe(result)
     assert "2 deselected" in result.stdout, _describe(result)
-    assert 'Marker selection: -m "not quarantine"' in result.stdout, _describe(result)
+    assert 'Marker selection: -m "not quarantine and not slow"' in result.stdout, _describe(result)
 
 
 @pytest.mark.parametrize("runner_name", _RUNNER_NAMES)
@@ -357,4 +429,107 @@ def test_help_documents_quarantined_flag(runner_name: str, tmp_path: pathlib.Pat
 
     assert result.returncode == 0, _describe(result)
     assert "--quarantined" in result.stdout, _describe(result)
-    assert '-m "not quarantine"' in result.stdout, _describe(result)
+    assert '-m "not quarantine and not slow"' in result.stdout, _describe(result)
+
+
+def test_integration_help_documents_full_and_count(tmp_path: pathlib.Path) -> None:
+    team = _build_fixture(tmp_path, _INTEGRATION)
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, _INTEGRATION, "--help")
+
+    assert result.returncode == 0, _describe(result)
+    for text in ("--full", "--count", '-m "not quarantine"'):
+        assert text in result.stdout, _describe(result)
+
+
+# ---------------------------------------------------------------------------
+# The slow tier: default deselection, --full, --count
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("runner_name", _RUNNER_NAMES)
+def test_default_run_deselects_the_slow_tier(runner_name: str, tmp_path: pathlib.Path) -> None:
+    team = _build_tier_fixture(tmp_path, runner_name)
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, runner_name, "--verbose")
+
+    assert result.returncode == 0, _describe(result)
+    assert _passed_names(result.stdout) == {_PLAIN, "test_named_passes", _BESIDE_SLOW}, _describe(result)
+    assert "3 deselected" in result.stdout, _describe(result)
+
+
+def test_full_run_includes_the_slow_tier_and_still_excludes_quarantined_tests(tmp_path: pathlib.Path) -> None:
+    team = _build_tier_fixture(tmp_path, _INTEGRATION)
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, _INTEGRATION, "--full", "--verbose")
+
+    assert result.returncode == 0, _describe(result)
+    assert _passed_names(result.stdout) == {_PLAIN, "test_named_passes", _BESIDE_SLOW, _SLOW}, _describe(result)
+    assert 'Marker selection: -m "not quarantine" (slow tier included' in result.stdout, _describe(result)
+
+
+def test_targeted_full_run_runs_the_named_files_slow_tests(tmp_path: pathlib.Path) -> None:
+    team = _build_tier_fixture(tmp_path, _INTEGRATION)
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, _INTEGRATION, "--files", _rel(_INTEGRATION, _SLOW_FILE), "--full", "--verbose")
+
+    assert result.returncode == 0, _describe(result)
+    assert _passed_names(result.stdout) == {_BESIDE_SLOW, _SLOW}, _describe(result)
+
+
+def test_full_with_quarantined_is_a_dual_channel_usage_error(tmp_path: pathlib.Path) -> None:
+    team = _build_tier_fixture(tmp_path, _INTEGRATION)
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, _INTEGRATION, "--full", "--quarantined")
+
+    assert result.returncode == 1, _describe(result)
+    assert "error:   run-integration-tests.full-with-quarantined" in result.stderr, _describe(result)
+    assert "message: --full cannot be combined with --quarantined" in result.stderr, _describe(result)
+    assert "--full" in result.stderr.split("remedy:", 1)[1], _describe(result)
+    assert "Replay this exact run:" not in result.stdout, _describe(result)
+    assert sandbox.gates_run() == [], _describe(result)
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param([], 3, id="default"),
+        pytest.param(["--full"], 4, id="full"),
+        pytest.param(["--quarantined"], 2, id="quarantined"),
+        pytest.param(["--files", _rel(_INTEGRATION, _SLOW_FILE)], 1, id="files"),
+        pytest.param(["--files", _rel(_INTEGRATION, _SLOW_FILE), "--full"], 2, id="files-full"),
+    ],
+)
+def test_count_prints_one_number_and_runs_and_writes_nothing(
+    args: list[str], expected: int, tmp_path: pathlib.Path
+) -> None:
+    team = _build_tier_fixture(tmp_path, _INTEGRATION)
+    sandbox = _Sandbox(tmp_path)
+    seeded = sandbox.temp_dir / "lint" / "findings-integration.json"
+    seeded.parent.mkdir(parents=True)
+    seeded.write_text('{"seed": 1}\n', encoding="utf-8")
+    before = _snapshot(sandbox.temp_dir)
+
+    result = sandbox.run(team, _INTEGRATION, "--count", *args)
+
+    assert result.returncode == 0, _describe(result)
+    assert result.stdout == f"{expected}\n", _describe(result)
+    assert sandbox.gates_run() == [], "--count must run no gate and no lint\n" + _describe(result)
+    assert _snapshot(sandbox.temp_dir) == before, "--count must write and remove nothing\n" + _describe(result)
+
+
+def test_count_that_cannot_collect_prints_nothing_on_stdout_and_exits_non_zero(tmp_path: pathlib.Path) -> None:
+    team = _build_tier_fixture(tmp_path, _INTEGRATION)
+    (team / "tests" / "integration" / "test_broken.py").write_text("import not_a_module_anywhere\n", encoding="utf-8")
+    sandbox = _Sandbox(tmp_path)
+
+    result = sandbox.run(team, _INTEGRATION, "--count")
+
+    assert result.returncode != 0, _describe(result)
+    assert result.stdout == "", _describe(result)
+    assert "--count printed no count" in result.stderr, _describe(result)

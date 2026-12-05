@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# deep-verify hook for "acme", an imaginary project whose make install puts a
+# command-line tool, acme, under PREFIX. Runs in the commit under test.
+set -u
+logs="${PGAI_DEEP_VERIFY_LOG_DIR:-$(mktemp -d)}"
+src="$logs/src" prefix="$logs/prefix" status=0
+fail() { echo "DEEP-VERIFY-FAIL $1 :: $2 :: $3"; status=1; }
+
+# 1. A clean install of the committed tree into a scratch folder.
+if ! { mkdir -p "$src" && git archive HEAD | tar -x -C "$src" &&
+    make -C "$src" install PREFIX="$prefix"; } >"$logs/install.log" 2>&1; then
+    fail clean-install "make install into a scratch folder failed" "$logs/install.log"
+    exit 1
+fi
+
+# 2. The installed tool reports its version.
+"$prefix/bin/acme" --version >"$logs/version.log" 2>&1 ||
+    fail version "acme --version exited non-zero" "$logs/version.log"
+
+# 3. One sample run matches its saved output.
+"$prefix/bin/acme" convert samples/input.txt >"$logs/sample.out" 2>&1
+diff -u samples/expected.txt "$logs/sample.out" >"$logs/sample.diff" ||
+    fail sample-run "output differs from samples/expected.txt" "$logs/sample.diff"
+
+exit "$status"

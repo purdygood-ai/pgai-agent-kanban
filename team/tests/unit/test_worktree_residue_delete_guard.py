@@ -35,6 +35,12 @@ Fixtures exercised:
   (F) The file carries no rm -rf that is not gated on the predicate: every
       non-comment rm -rf line in worktree.sh sits inside an
       `if pgai_worktree_path_strictly_inside ...; then` block.
+  (G) Under an override base each project's worktrees sit in their own
+      <base>/<project> folder: two projects with a task of the same id get
+      two worktrees, and the residue removal of one never reaches the other.
+  (H) A worktree an earlier version made at <base>/<task id> is found and
+      torn down by teardown_task_worktree for the dev tree that registers
+      it, and left alone for another project's dev tree.
 
 Naming: function names describe behavior under test, never a bug ID or
 task ID (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -286,3 +292,72 @@ def test_every_recursive_delete_in_worktree_lib_is_gated_on_the_predicate() -> N
         assert not re.search(
             r'==\s*"\$\{?_?\w*(root|base)\w*\}?/"\*', window
         ), f"worktree.sh:{i + 1}: a string-prefix comparison sits beside the delete; the canonicalised predicate is the only guard"
+
+
+# ---------------------------------------------------------------------------
+# (G) and (H): the override base is separated per project
+# ---------------------------------------------------------------------------
+
+
+def _project_script(tmp_path: pathlib.Path, base: pathlib.Path, project: str, body: str) -> str:
+    return _script_header(tmp_path, base) + f'export PP_project_name="{project}"\n' + textwrap.dedent(body)
+
+
+def test_two_projects_with_the_same_task_id_get_two_worktrees_under_an_override_base(tmp_path):
+    git = _git_path()
+    base = tmp_path / "shared-base"
+    task_id = "CODER-20260101-001-probe"
+    paths = {}
+    for project in ("alpha", "beta"):
+        dev_tree = tmp_path / f"dev-{project}"
+        _init_dev_tree(git, dev_tree)
+        result = _run(_project_script(tmp_path, base, project, _create_call(task_id, dev_tree)), tmp_path)
+        assert "RC=[0]" in result.stdout, result.stdout + result.stderr
+        assert "orphaned residue" not in result.stderr, result.stderr
+        paths[project] = base / project / task_id
+
+    for project, path in paths.items():
+        assert (path / "README.md").is_file(), f"{project}'s worktree is missing at {path}"
+    listed = subprocess.run(
+        [git, "-C", str(tmp_path / "dev-alpha"), "worktree", "list", "--porcelain"], capture_output=True, text=True
+    ).stdout
+    assert f"worktree {paths['alpha']}" in listed and str(paths["beta"]) not in listed
+
+
+def test_a_worktree_under_the_old_layout_is_torn_down_only_for_the_dev_tree_that_registers_it(tmp_path):
+    git = _git_path()
+    base = tmp_path / "shared-base"
+    task_id = "TESTER-20260101-001-probe"
+    own, other = tmp_path / "dev-own", tmp_path / "dev-other"
+    for dev_tree in (own, other):
+        _init_dev_tree(git, dev_tree)
+    legacy = base / task_id
+    added = subprocess.run(
+        [git, "-C", str(own), "worktree", "add", "-q", "-b", f"feature/{task_id}", str(legacy), _RC_BRANCH],
+        capture_output=True,
+        text=True,
+    )
+    assert added.returncode == 0, added.stderr
+    probe = f"""\
+        printf 'FOUND=[%s]\\n' "$(pgai_worktree_existing_path "{task_id}" "{other}")"
+        teardown_task_worktree "{task_id}" "{other}"
+        printf 'OTHER_RC=[%s]\\n' "$?"
+    """
+
+    result = _run(_project_script(tmp_path, base, "beta", probe), tmp_path)
+
+    assert f"FOUND=[{base / 'beta' / task_id}]" in result.stdout, result.stdout + result.stderr
+    assert "OTHER_RC=[0]" in result.stdout and legacy.is_dir(), "another project's legacy worktree was touched"
+
+    teardown = f"""\
+        printf 'FOUND=[%s]\\n' "$(pgai_worktree_existing_path "{task_id}" "{own}")"
+        teardown_task_worktree "{task_id}" "{own}"
+        printf 'OWN_RC=[%s]\\n' "$?"
+    """
+    result = _run(_project_script(tmp_path, base, "alpha", teardown), tmp_path)
+
+    assert f"FOUND=[{legacy}]" in result.stdout, result.stdout + result.stderr
+    assert "OWN_RC=[0]" in result.stdout, result.stdout + result.stderr
+    assert not legacy.exists(), "the legacy worktree was not torn down"
+    listed = subprocess.run([git, "-C", str(own), "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    assert str(legacy) not in listed.stdout

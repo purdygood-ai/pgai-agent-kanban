@@ -1,13 +1,15 @@
 """
 ledger.py — the append-only per-project deep-verify record.
 
-Every run of team/scripts/deep-verify.sh (on demand today; scheduled and
-pre-release triggers join it in later tickets) writes exactly one record
-here: the timestamp, the project, the tree state exercised (version and
-commit), the verdict, and the per-pair engine/flavor detail behind it. This
-is the ledger that answers "when did this project last build its images
-cold, and did it work?" from this file alone, without re-running the
-thirteen-minute lane.
+Every run of team/scripts/deep-verify.sh that runs something writes exactly
+one record here: the timestamp, the project, the tree state exercised
+(version and commit), the verdict, and what the run was. A hook run records
+the hook's path and source tier, the hook arguments, the failed check
+names, each partial reason and each note line; a cold-build lane run (the
+older record shape, which still parses and reads back as written) records
+the images it covered and the per-pair engine/flavor detail. This is the
+ledger that answers "when did this project last deep-verify, and what did
+it find?" from this file alone, without re-running anything.
 
 Record path convention: <kanban_root>/projects/<project_name>/
 deep-verify-ledger.md -- a project-scoped kanban process-state file,
@@ -16,20 +18,26 @@ the dev tree or the shipped repository ("Temporary File Hygiene" in
 team/roles/CODER.md: verification provenance is kanban state,
 not source).
 
-Verdict vocabulary (exactly three values; see team/SOP-core.md "Gates
-and Refusals" -- "Unusable build blocks; an unavailable build
-environment does not" and
-pgai_agent_kanban.deep_verify.classify for the classifier that derives
-these from a cold-build lane run):
+Verdict vocabulary (VALID_VERDICTS): the four hook-run verdicts of
+pgai_agent_kanban.deep_verify.hook_result (passed, failed, partial,
+timed-out) and the three cold-build lane verdicts of
+pgai_agent_kanban.deep_verify.classify (built, failed-to-build,
+could-not-attempt). Both are imported, never repeated here; a record's
+verdict word reads back exactly as it was written.
 
-  built              -- the artefact built.
-  failed-to-build    -- the artefact failed to build (a tree defect).
-  could-not-attempt  -- the build could not be attempted (an environment
-                         gap: no engine, unreachable registry, missing
-                         toolchain) -- nothing was learned about whether
-                         the images build. An exit-1 record can still name
-                         a failing engine-free cold test whose bug the run
-                         filed.
+Record shape (markdown; one block per run):
+
+  ## Deep-Verify Run: <timestamp> — <project> — <version>
+  - Commit: <sha>
+  - Verdict: <verdict>
+  - Hook: <absolute path>                     (hook runs)
+  - Hook Source: cfg|kanban-side|in-repo      (hook runs)
+  - Hook Arguments: ["one", "two words"]      (hook runs; a JSON list)
+  - Failed Check: <name>                      (one per failed check)
+  - Partial: <reason>                         (one per partial reason)
+  - Note: <text>                              (one per note line)
+  - Images: <a,b>                             (cold-build runs that name them)
+  - Detail: <text>                            (cold-build runs; any run with detail)
 
 Two operations, both atomic (pgai_agent_kanban.lib.atomic_write: temp file
 in the same directory + fsync + os.replace):
@@ -54,16 +62,28 @@ Read path -- the one reader every other consumer calls, never re-derived:
     one function so "which project state means what" never has a second
     implementation to drift out of sync with this one.
 
+Every parsed record dict carries every RECORD_KEYS key: a field the record
+does not state reads None, a list field (hook_args, failed_checks,
+partial_reasons, notes) reads [].
+
 Usage (CLI):
-    python3 ledger.py append <ledger_path> <project> <version> <commit> <verdict> <detail>
+    python3 ledger.py append <ledger_path> <project> <version> <commit> <verdict> <detail> [--images a,b]
+    python3 ledger.py append-hook-run <ledger_path> <project> <version> <commit>
+        --hook PATH --hook-source SOURCE --result RESULT_JSON [--hook-arg=ARG ...]
     python3 ledger.py latest <ledger_path>
     python3 ledger.py latest-fields <ledger_path>
     python3 ledger.py list <ledger_path>
 
+``append-hook-run`` takes the verdict, failed checks, partial reasons and
+notes from the JSON hook_result.py ``--json`` wrote; pass each hook argument
+as ``--hook-arg=VALUE`` (the ``=`` form, so a value that starts with ``-``
+is still a value).
+
 ``latest-fields`` prints latest_record_fields(): the most recent record as
-``key=value`` lines a bash loop reads (``found=true`` then the six fields,
-or ``found=false``); a malformed ledger prints
-``deep_verify_ledger: <reason>`` on stderr and exits 1.
+``key=value`` lines a bash loop reads (``found=true`` then one line per
+LATEST_FIELD_KEYS entry, list fields as JSON lists, or ``found=false``); a
+malformed ledger prints ``deep_verify_ledger: <reason>`` on stderr and
+exits 1.
 
 Usage (import):
     from pgai_agent_kanban.deep_verify.ledger import (
@@ -74,8 +94,12 @@ Usage (import):
         project="pgai-agent-kanban",
         version="v1.2.3",
         commit="0123abc",
-        verdict="built",
-        detail="docker/claude-code: built; podman/claude-code: built",
+        verdict="failed",
+        hook="/srv/kanban/projects/pgai-agent-kanban/hooks/deep-verify.sh",
+        hook_source="kanban-side",
+        hook_args=["--image", "all"],
+        failed_checks=["cold-build/docker/debian"],
+        notes=["docker/debian: failed at step: RUN npm ci"],
     )
     append_record(ledger_path, record)
     ...
@@ -89,7 +113,8 @@ import os
 import pathlib
 import re
 import sys
-from dataclasses import dataclass, fields
+import shlex
+from dataclasses import dataclass, field, fields
 
 # Run by file path (``python3 .../ledger.py``) or loaded from a file outside
 # its package, this module has no parent package and the interpreter puts only
@@ -121,13 +146,13 @@ class LedgerError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Verdict vocabulary (see pgai_agent_kanban.deep_verify.classify for the
-# single source of the three literal strings -- imported, never redefined).
+# Verdict vocabulary: the hook-run verdicts and the cold-build lane verdicts,
+# each imported from the module that decides it -- never redefined here.
 # ---------------------------------------------------------------------------
-try:  # pragma: no cover - trivial import wiring
-    from pgai_agent_kanban.deep_verify.classify import VALID_VERDICTS
-except ImportError:  # pragma: no cover - defensive fallback, same values
-    VALID_VERDICTS = ("built", "failed-to-build", "could-not-attempt")
+from pgai_agent_kanban.deep_verify.classify import VALID_VERDICTS as COLD_BUILD_VERDICTS  # noqa: E402
+from pgai_agent_kanban.deep_verify.hook_result import HOOK_VERDICTS, HookResult  # noqa: E402
+
+VALID_VERDICTS = HOOK_VERDICTS + COLD_BUILD_VERDICTS
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +165,47 @@ _RECORD_HEADER_RE = re.compile(
 _COMMIT_RE = re.compile(r"^-\s*Commit:\s*(?P<value>.*)$")
 _VERDICT_RE = re.compile(r"^-\s*Verdict:\s*(?P<value>.*)$")
 _DETAIL_RE = re.compile(r"^-\s*Detail:\s*(?P<value>.*)$")
+_IMAGES_RE = re.compile(r"^-\s*Images:\s*(?P<value>.*)$")
+_HOOK_RE = re.compile(r"^-\s*Hook:\s*(?P<value>.*)$")
+_HOOK_SOURCE_RE = re.compile(r"^-\s*Hook[\s_-]+Source:\s*(?P<value>.*)$", re.IGNORECASE)
+_HOOK_ARGS_RE = re.compile(r"^-\s*Hook[\s_-]+Arguments:\s*(?P<value>.*)$", re.IGNORECASE)
+_FAILED_CHECK_RE = re.compile(r"^-\s*Failed[\s_-]+Check:\s*(?P<value>.*)$", re.IGNORECASE)
+_PARTIAL_RE = re.compile(r"^-\s*Partial:\s*(?P<value>.*)$")
+_NOTE_RE = re.compile(r"^-\s*Note:\s*(?P<value>.*)$")
+
+# One-value lines and the record key each fills, tried in this order.
+_SCALAR_LINES = (
+    (_COMMIT_RE, "commit"),
+    (_VERDICT_RE, "verdict"),
+    (_DETAIL_RE, "detail"),
+    (_IMAGES_RE, "images"),
+    (_HOOK_RE, "hook"),
+    (_HOOK_SOURCE_RE, "hook_source"),
+)
+# Repeated lines and the list key each appends to, in file order.
+_LIST_LINES = (
+    (_FAILED_CHECK_RE, "failed_checks"),
+    (_PARTIAL_RE, "partial_reasons"),
+    (_NOTE_RE, "notes"),
+)
+
+#: Every key a parsed record dict carries, in record order.
+RECORD_KEYS = (
+    "timestamp",
+    "project",
+    "version",
+    "commit",
+    "verdict",
+    "detail",
+    "images",
+    "hook",
+    "hook_source",
+    "hook_args",
+    "failed_checks",
+    "partial_reasons",
+    "notes",
+)
+_LIST_KEYS = ("hook_args", "failed_checks", "partial_reasons", "notes")
 
 
 @dataclass
@@ -147,9 +213,17 @@ class DeepVerifyRecord:
     """One deep-verify run's outcome.
 
     Required fields: timestamp (ISO 8601 UTC), project, version, commit,
-    verdict (one of VALID_VERDICTS), detail (the per-pair engine/flavor
-    detail behind the verdict -- the failing pair and step, the unavailable
-    resource, or the pairs that built).
+    verdict (one of VALID_VERDICTS).
+
+    A hook run sets hook (the hook's absolute path), hook_source (the tier
+    it resolved from: cfg, kanban-side or in-repo), hook_args (the
+    arguments it was given, in order), failed_checks (the failed check
+    names), partial_reasons and notes (the run's partial and note lines).
+
+    A cold-build lane run sets detail (the per-pair engine/flavor detail
+    behind the verdict) and images (the image flavors the run selected,
+    comma-separated, ``debian,rocky9``; empty when not known, and then no
+    ``- Images:`` line is written).
     """
 
     timestamp: str
@@ -158,28 +232,107 @@ class DeepVerifyRecord:
     commit: str
     verdict: str
     detail: str = ""
+    images: str = ""
+    hook: str = ""
+    hook_source: str = ""
+    hook_args: list[str] = field(default_factory=list)
+    failed_checks: list[str] = field(default_factory=list)
+    partial_reasons: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> DeepVerifyRecord:
-        """Build a record from a plain dict (parsed JSON, say), ignoring unknown keys."""
-        return from_known_fields(cls, data)
+        """Build a record from a plain dict (parsed JSON or a parsed ledger
+        record, say), ignoring unknown keys; a None list field reads empty."""
+        known = {key: value for key, value in data.items() if not (key in _LIST_KEYS and value is None)}
+        return from_known_fields(cls, known)
+
+    @classmethod
+    def from_hook_result(
+        cls,
+        result: HookResult,
+        *,
+        timestamp: str,
+        project: str,
+        version: str,
+        commit: str,
+        hook: str,
+        hook_source: str,
+        hook_args: list[str],
+    ) -> DeepVerifyRecord:
+        """Build the record of one hook run from its classified *result*."""
+        return cls(
+            timestamp=timestamp,
+            project=project,
+            version=version,
+            commit=commit,
+            verdict=result.verdict,
+            hook=hook,
+            hook_source=hook_source,
+            hook_args=list(hook_args),
+            failed_checks=result.failed_check_names,
+            partial_reasons=list(result.partial_reasons),
+            notes=list(result.notes),
+        )
 
     def to_dict(self) -> dict:
-        """Return the record as a dict keyed by field name: timestamp, project, version, commit, verdict, detail."""
+        """Return the record as a dict keyed by field name, in RECORD_KEYS order."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
+
+
+def format_hook_args(hook_args: list[str]) -> str:
+    """Render *hook_args* as the one-line JSON list a ``- Hook Arguments:``
+    line holds; an argument with spaces, quotes or a newline survives whole."""
+    return json.dumps([str(arg) for arg in hook_args], ensure_ascii=False)
+
+
+def parse_hook_args(value: str) -> list[str]:
+    """Read a ``- Hook Arguments:`` value back into a list.
+
+    The written form is a JSON list. A hand-edited value that is not one is
+    read as shell words (``one 'two words'``), and one that does not split
+    that way either is kept as a single argument.
+    """
+    value = value.strip()
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        return [str(arg) for arg in parsed]
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return [value]
 
 
 def format_record(record: DeepVerifyRecord) -> str:
     """Render *record* as a self-contained markdown block (no leading/
-    trailing blank lines -- the caller controls spacing between records)."""
-    return "\n".join(
-        [
-            f"## Deep-Verify Run: {record.timestamp} — {record.project} — " f"{record.version}",
-            f"- Commit: {lf_to_spaces(record.commit)}",
-            f"- Verdict: {lf_to_spaces(record.verdict)}",
-            f"- Detail: {lf_to_spaces(record.detail)}",
-        ]
-    )
+    trailing blank lines -- the caller controls spacing between records).
+
+    The hook lines are written only for a record that names its hook, the
+    ``- Images:`` line only when *record* names its images, and the
+    ``- Detail:`` line for every record that has detail or names no hook
+    (the cold-build record shape always carries it)."""
+    lines = [
+        f"## Deep-Verify Run: {record.timestamp} — {record.project} — " f"{record.version}",
+        f"- Commit: {lf_to_spaces(record.commit)}",
+        f"- Verdict: {lf_to_spaces(record.verdict)}",
+    ]
+    if record.hook:
+        lines.append(f"- Hook: {lf_to_spaces(record.hook)}")
+        lines.append(f"- Hook Source: {lf_to_spaces(record.hook_source)}")
+        lines.append(f"- Hook Arguments: {format_hook_args(record.hook_args or [])}")
+    lines.extend(f"- Failed Check: {lf_to_spaces(name)}" for name in record.failed_checks or [])
+    lines.extend(f"- Partial: {lf_to_spaces(reason)}" for reason in record.partial_reasons or [])
+    lines.extend(f"- Note: {lf_to_spaces(note)}" for note in record.notes or [])
+    if record.images:
+        lines.append(f"- Images: {lf_to_spaces(record.images)}")
+    if record.detail or not record.hook:
+        lines.append(f"- Detail: {lf_to_spaces(record.detail)}")
+    return "\n".join(lines)
 
 
 def _ledger_header(ledger_path: str) -> str:
@@ -193,10 +346,9 @@ def _ledger_header(ledger_path: str) -> str:
         f"{title}\n\n"
         "Append-only. One record per deep-verify run (on demand, scheduled, "
         "or pre-release). Records are written atomically, immediately after "
-        "the run completes. Verdict is one of exactly three values: "
-        "`built`, `failed-to-build`, `could-not-attempt` -- see "
-        "team/SOP-core.md 'Gates and Refusals' -- 'Unusable build blocks; "
-        "an unavailable build environment does not'. Read the most "
+        "the run completes. A hook run's verdict is `passed`, `failed`, "
+        "`partial` or `timed-out`; an older cold-build record's verdict is "
+        "`built`, `failed-to-build` or `could-not-attempt`. Read the most "
         "recent record with "
         "pgai_agent_kanban.deep_verify.ledger.latest_record() rather than "
         "re-deriving freshness from this file's raw text.\n"
@@ -225,13 +377,19 @@ def append_record(ledger_path: str, record: DeepVerifyRecord) -> None:
     atomic: a temp file is written in the same directory and renamed over
     the target, so the ledger is never observed half-written.
 
-    Raises LedgerError when record.verdict is not one of VALID_VERDICTS --
+    Raises LedgerError when record.verdict is not one of VALID_VERDICTS, or
+    when a record naming a hook carries a verdict outside HOOK_VERDICTS --
     refusing here is cheaper than a downstream reader silently trusting a
     made-up verdict string.
     """
     if record.verdict not in VALID_VERDICTS:
         raise LedgerError(
             f"deep_verify.ledger: refusing to write verdict {record.verdict!r} -- " f"must be one of {VALID_VERDICTS}"
+        )
+    if record.hook and record.verdict not in HOOK_VERDICTS:
+        raise LedgerError(
+            f"deep_verify.ledger: refusing to write verdict {record.verdict!r} for a hook run -- "
+            f"a hook run's verdict must be one of {HOOK_VERDICTS}"
         )
 
     existing = ""
@@ -269,24 +427,26 @@ def _split_record_blocks(text: str) -> list:
 def _parse_block(block_text: str) -> dict:
     lines = block_text.splitlines()
     header_match = _RECORD_HEADER_RE.match(lines[0]) if lines else None
-    result = {
-        "timestamp": header_match.group("timestamp") if header_match else None,
-        "project": header_match.group("project") if header_match else None,
-        "version": header_match.group("version") if header_match else None,
-        "commit": None,
-        "verdict": None,
-        "detail": None,
-    }
+    result: dict = {key: ([] if key in _LIST_KEYS else None) for key in RECORD_KEYS}
+    if header_match:
+        result.update(header_match.groupdict())
     for line in lines[1:]:
-        commit_match = _COMMIT_RE.match(line)
-        verdict_match = _VERDICT_RE.match(line)
-        detail_match = _DETAIL_RE.match(line)
-        if commit_match:
-            result["commit"] = commit_match.group("value").strip()
-        elif verdict_match:
-            result["verdict"] = verdict_match.group("value").strip()
-        elif detail_match:
-            result["detail"] = detail_match.group("value").strip()
+        line = line.rstrip()
+        args_match = _HOOK_ARGS_RE.match(line)
+        if args_match:
+            result["hook_args"] = parse_hook_args(args_match.group("value"))
+            continue
+        for pattern, key in _LIST_LINES:
+            match = pattern.match(line)
+            if match:
+                result[key].append(match.group("value").strip())
+                break
+        else:
+            for pattern, key in _SCALAR_LINES:
+                match = pattern.match(line)
+                if match:
+                    result[key] = match.group("value").strip()
+                    break
     return result
 
 
@@ -333,7 +493,7 @@ def latest_record(ledger_path: str) -> dict | None:
       - the ledger has content that does not parse at all (propagated from
         parse_records()), or
       - the most recent record is missing its timestamp/header, or its
-        Verdict value is not one of the three canonical verdicts (absent,
+        Verdict value is in neither vocabulary of VALID_VERDICTS (absent,
         typo'd, or hand-edited into something else) -- a malformed most-
         recent record refuses rather than silently answering "never run"
         (which would let a promotion proceed on stale silence) or handing
@@ -360,7 +520,7 @@ def latest_record(ledger_path: str) -> dict | None:
 
 
 #: The fields latest_record_fields() prints after ``found=true``, in order.
-LATEST_FIELD_KEYS = ("timestamp", "project", "version", "commit", "verdict", "detail")
+LATEST_FIELD_KEYS = RECORD_KEYS
 
 
 def latest_record_fields(ledger_path: str) -> list:
@@ -368,16 +528,22 @@ def latest_record_fields(ledger_path: str) -> list:
 
     ``["found=false"]`` when the project has never been deep-verified;
     otherwise ``found=true`` followed by one line per LATEST_FIELD_KEYS
-    entry (an absent field reads empty, a newline inside a value reads as a
-    space). Raises LedgerError as latest_record() does.
+    entry: an absent field reads empty, a newline inside a value reads as a
+    space, and a list field (hook_args, failed_checks, partial_reasons,
+    notes) reads as a one-line JSON list. Raises LedgerError as
+    latest_record() does.
     """
     record = latest_record(ledger_path)
     if record is None:
         return ["found=false"]
     lines = ["found=true"]
     for key in LATEST_FIELD_KEYS:
-        value = record.get(key) or ""
-        lines.append(f"{key}={str(value).replace(chr(10), ' ')}")
+        value = record.get(key)
+        if key in _LIST_KEYS:
+            text = format_hook_args(value or [])
+        else:
+            text = str(value or "").replace(chr(10), " ")
+        lines.append(f"{key}={text}")
     return lines
 
 
@@ -397,22 +563,39 @@ def ledger_path_for_project(kanban_root: str, project_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
+def _read_hook_result(result_path: str) -> HookResult:
+    """Load the JSON hook_result.py ``--json`` wrote; a missing or
+    unreadable file is a LedgerError naming it."""
+    try:
+        with open(result_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise LedgerError(f"deep_verify.ledger: could not read the hook result {result_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise LedgerError(f"deep_verify.ledger: the hook result {result_path} is not a JSON object")
+    return HookResult.from_dict(data)
+
+
+def main(argv: list | None = None) -> int:
     """Run the deep-verify ledger CLI.
 
-    ``append LEDGER PROJECT VERSION COMMIT VERDICT DETAIL`` writes a record and
-    prints ``{"written": true}``; ``latest LEDGER`` prints the newest record as
+    ``append LEDGER PROJECT VERSION COMMIT VERDICT DETAIL [--images A,B]`` writes
+    a cold-build record and ``append-hook-run LEDGER PROJECT VERSION COMMIT --hook PATH
+    --hook-source SOURCE --result RESULT_JSON [--hook-arg=ARG ...]`` a hook-run record;
+    both print ``{"written": true}``. ``latest LEDGER`` prints the newest record as
     JSON (``{"found": false}`` when there is none); ``latest-fields LEDGER``
     prints it as ``key=value`` lines; ``list LEDGER`` prints every record as a
-    JSON array. Exit codes: 0 done; 1 a ledger error (a malformed ledger or a
-    verdict outside the vocabulary, named on stderr); 2 usage error (argparse).
+    JSON array. Exit codes: 0 done; 1 a ledger error (a malformed ledger, an
+    unreadable hook result or a verdict outside the vocabulary, named on stderr);
+    2 usage error (argparse).
     """
     import argparse
 
     parser = argparse.ArgumentParser(
         description=(
             "Append or read the append-only per-project deep-verify ledger. "
-            "'append' writes a new record. 'latest' prints the most recent "
+            "'append' writes a cold-build record and 'append-hook-run' a hook-run record. "
+            "'latest' prints the most recent "
             'record as JSON, or {"found": false} when the project has '
             "never been deep-verified. 'list' prints every record as a JSON "
             "array."
@@ -420,7 +603,7 @@ def main() -> int:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    p_append = subparsers.add_parser("append", help="Append a new record.")
+    p_append = subparsers.add_parser("append", help="Append a new cold-build record.")
     p_append.add_argument(
         "ledger_path",
         help="path to the project's deep-verify-ledger.md (created on first write)",
@@ -433,6 +616,36 @@ def main() -> int:
         help="the run's verdict: built, failed-to-build or could-not-attempt",
     )
     p_append.add_argument("detail", help="the per-pair engine/flavor detail behind the verdict")
+    p_append.add_argument(
+        "--images",
+        default="",
+        help="the image flavors the run covered, comma-separated, e.g. debian,rocky9",
+    )
+
+    p_hook = subparsers.add_parser("append-hook-run", help="Append a new hook-run record.")
+    p_hook.add_argument(
+        "ledger_path",
+        help="path to the project's deep-verify-ledger.md (created on first write)",
+    )
+    p_hook.add_argument("project", help="the project name the run verified")
+    p_hook.add_argument("version", help="the release version exercised, e.g. v1.2.3")
+    p_hook.add_argument("commit", help="the commit SHA exercised")
+    p_hook.add_argument("--hook", required=True, help="the hook's absolute path")
+    p_hook.add_argument(
+        "--hook-source", required=True, help="the tier the hook resolved from: cfg, kanban-side or in-repo"
+    )
+    p_hook.add_argument(
+        "--result",
+        required=True,
+        help="the JSON hook_result.py --json wrote: verdict, failed checks, partial reasons and notes",
+    )
+    p_hook.add_argument(
+        "--hook-arg",
+        dest="hook_args",
+        action="append",
+        default=[],
+        help="one hook argument, repeatable, in order; give it as --hook-arg=VALUE",
+    )
 
     p_latest = subparsers.add_parser("latest", help="Print the most recent record as JSON.")
     p_latest.add_argument("ledger_path", help="path to the project's deep-verify-ledger.md")
@@ -445,7 +658,7 @@ def main() -> int:
     p_list = subparsers.add_parser("list", help="Print all records as JSON.")
     p_list.add_argument("ledger_path", help="path to the project's deep-verify-ledger.md")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.command == "latest-fields":
         try:
@@ -465,6 +678,26 @@ def main() -> int:
                 commit=args.commit,
                 verdict=args.verdict,
                 detail=args.detail,
+                images=args.images,
+            )
+            append_record(args.ledger_path, record)
+            sys.stdout.write(json.dumps({"written": True}) + "\n")
+        elif args.command == "append-hook-run":
+            result = _read_hook_result(args.result)
+            if result.verdict not in HOOK_VERDICTS:
+                raise LedgerError(
+                    f"deep_verify.ledger: the hook result {args.result} has verdict {result.verdict!r}, "
+                    f"not one of {HOOK_VERDICTS}"
+                )
+            record = DeepVerifyRecord.from_hook_result(
+                result,
+                timestamp=utc_now_iso(),
+                project=args.project,
+                version=args.version,
+                commit=args.commit,
+                hook=args.hook,
+                hook_source=args.hook_source,
+                hook_args=args.hook_args,
             )
             append_record(args.ledger_path, record)
             sys.stdout.write(json.dumps({"written": True}) + "\n")

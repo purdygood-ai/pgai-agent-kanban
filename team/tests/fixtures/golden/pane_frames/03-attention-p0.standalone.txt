@@ -1,0 +1,61 @@
+[47;30m [[0;32mPM:auto[47;30m] [[0;32mHALT:off[47;30m] [0m
+
+[0;31m[1m⚠ BLOCKED TASKS[0m
+────────────────────────────────────────────────────────────────────
+
+▶ [0;31m[1mCODER-20260101-004-golden-blocked[0m
+  Blocked since: [2m<TIME> (<ELAPSED> ago)[0m
+
+
+  [2m(no blocked tasks — system running normally)[0m
+
+
+[0;33m[1m⟳ TRANSIENT / RETRYABLE[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no transient API errors pending retry)[0m
+
+
+  [2m(no transient API errors pending retry)[0m
+
+
+[0;33m[1m⏰ STALE WORKING TASKS[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no stale WORKING tasks — all active tasks within 5400s threshold)[0m
+
+
+  [2m(no stale WORKING tasks — all active tasks within 5400s threshold)[0m
+
+
+[0;33m[1m⚠ QUARANTINE ALERTS[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no quarantine alerts)[0m
+
+
+[0;33m[1m⚠ STALE REQUIREMENTS[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no stale requirements)[0m
+
+
+[0;33m[1m❓ NEEDS OPERATOR[0m
+────────────────────────────────────────────────────────────────────
+
+  [0;33m[1mproject-a[0m: 1 needs-operator
+    Newest: [2m(no open inbox question)[0m
+    [2mAnswer: scripts/inbox.sh --project project-a list[0m
+
+
+[0;31m[1m✋ PENDING APPROVALS[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no pending approvals)[0m
+
+
+[0;33m[1m🛡 OVERWATCH[0m
+────────────────────────────────────────────────────────────────────
+
+  [2m(no recent OVERWATCH activity)[0m
+

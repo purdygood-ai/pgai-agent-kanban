@@ -39,7 +39,7 @@ stderr and exits 1 unless noted)
    version being unwound. ``force=True`` bypasses this last comparison and
    nothing else.
 8. Every state input the plan reads -- task READMEs, queue files, the
-   requirements file, plan markers, the tasks directory -- that exists can
+   requirements file, the tasks directory -- that exists can
    be read; one that cannot refuses dual-channel
    (``unwind_rc.state_unreadable``) before anything is changed, rather than
    reading as empty and being skipped.
@@ -59,9 +59,12 @@ a. Backup: ``tasks/queues/``, ``requirements/``, ``priority/``,
    changes. A failed copy stops the unwind (exit 2).
 c. Git: check out ``<prefix>main``, delete ``<prefix>rc/<version>`` locally
    (``git branch -D``) and -- for a project that pushes -- on the project's
-   remote (``git push <remote> --delete``) when it exists there, then delete local
-   ``feature/CLAUDE-<task id>`` branches of the RC's tasks. A failing
-   checkout or branch delete stops the unwind (exit 2).
+   remote (``git push <remote> --delete``) when it exists there, then
+   force-delete (``git branch -D``, local only) each RC task's feature
+   branch: ``<prefix>feature/<task id>``, and the legacy unprefixed
+   ``feature/CLAUDE-<task id>`` shape. A failing checkout or RC branch
+   delete stops the unwind (exit 2); a task branch that cannot be deleted is
+   a warning.
 d. Every task folder naming the version gets ``## State`` WONT-DO and a
    ``## Cancellation Note (<timestamp>)`` section, through
    :mod:`pgai_agent_kanban.task_status`; a folder that already carries a
@@ -77,8 +80,6 @@ f. The version's requirements file is renamed
    bundle is closed, so it never holds discovery's bundling slot. A file
    already superseded by an earlier run is closed the same way; a file with
    no ``## Status`` is left alone with a warning.
-g. ``tasks/queues/plans/.materialized.*`` files naming the version are
-   removed.
 h. / i. Every PRIORITY / BUG item listed under the requirements file's
    ``## Bundled Items`` gets its backlog line set back from ``[x]`` to
    ``[ ]`` and the value line of its own ``## Status`` set to ``open``
@@ -131,6 +132,15 @@ A project that does not push (``no-push`` or ``unresolved``) contacts no
 remote at all -- no ``ls-remote`` in the plan or in step c, and no remote
 branch delete -- in a dry run and a confirmed run alike. Every local step is
 the same for all three answers.
+
+A project that pushes, run under a ``PGAI_AGENT_ROLE`` other than ``cm``,
+contacts no remote either: once the checks pass, one line,
+``[unwind-rc] PGAI_AGENT_ROLE=<role> —
+skipping git ls-remote and git push --delete on <remote> (only the cm role
+touches the remote; its answer is treated as unknown).``; the plan lists
+``[skipped — PGAI_AGENT_ROLE=<role>]`` and step c prints
+``[PGAI_AGENT_ROLE=<role>] skipping <remote> push for <name>: ...``. Under
+``cm``, or with no role set, the remote is asked as above.
 
 Output
 ------
@@ -229,7 +239,11 @@ _QUEUE_NAMES = ("coder", "cm", "pm", "tester", "writer", "bug", "priority")
 # [W], [A] or [B] marker anywhere.
 _OPEN_QUEUE_LINE_RE = re.compile(r"^\[ \]|\[W\]|\[A\]|\[B\]")
 _CANCELLATION_NOTE_RE = re.compile(r"^## Cancellation Note", re.M)
-_ORPHAN_BRANCH_PREFIX = "feature/CLAUDE-"
+# Task branches step c deletes: the project's naming, <prefix>feature/<task id>,
+# and the legacy unprefixed shape, feature/<task id> for a CLAUDE- task id.
+_TASK_BRANCH_FORMAT = "{prefix}feature/{task}"
+_LEGACY_TASK_BRANCH_FORMAT = "feature/{task}"
+_LEGACY_TASK_ID_PREFIX = "CLAUDE-"
 _BUNDLED_ITEMS_HEADING = "Bundled Items"
 # The ## Status a superseded requirements file is closed to.
 _SUPERSEDED_STATUS = "wont-do"
@@ -389,6 +403,21 @@ def _origin_skip_reason(ctx: OpsContext, project: str, say: Callable[..., None],
     return _ORIGIN_SKIP_REASONS.get(decision.decision, decision.decision)
 
 
+def _role_skip_reason(say: Callable[..., None], remote: str) -> str:
+    """``""`` when this process may ask *remote*, else narrate the skip and return ``PGAI_AGENT_ROLE=<role>``.
+
+    Taken for a project that pushes, once the checks have passed and just
+    before the inventory, so a refused unwind prints no skip line. Under a
+    ``PGAI_AGENT_ROLE`` other than cm the plan's remote check and step c's
+    delete are both skipped (:func:`pgai_agent_kanban.cm.cancel.role_remote_skip_line`).
+    """
+    line = _cancel.role_remote_skip_line(f"git ls-remote and git push --delete on {remote}")
+    if not line:
+        return ""
+    say(f"{_SITE_TAG} {line}")
+    return f"PGAI_AGENT_ROLE={os.environ.get('PGAI_AGENT_ROLE', '')}"
+
+
 def _temp_root(ctx: OpsContext) -> str:
     """The framework temp root for *ctx*'s kanban root, created if missing.
 
@@ -432,6 +461,7 @@ def _local_branch_exists(repo: str, branch: str) -> bool:
 
 
 def _remote_branch_exists(repo: str, remote: str, branch: str) -> bool:
+    """Ask *remote* for *branch*; callers reach this only when ``_origin_skip_reason`` returned ``""``."""
     return _git(repo, "ls-remote", "--exit-code", "--heads", remote, branch).returncode == 0
 
 
@@ -449,7 +479,6 @@ class _Inventory:
     queue_files: list[pathlib.Path]
     queue_entries: list[str]
     requirements_file: str
-    plan_markers: list[str]
     rc_local: bool
     rc_remote: bool
     # Why the remote was not checked ("" when it was): see _origin_skip_reason.
@@ -611,13 +640,6 @@ def _inventory(
                 requirements_file = candidate
                 break
 
-    plan_markers: list[str] = []
-    plans_dir = tasks_dir / "queues" / "plans"
-    if plans_dir.is_dir():
-        for marker in sorted(glob.glob(str(plans_dir / ".materialized.*"))):
-            if os.path.isfile(marker) and pattern.search(_read_state_text(marker)):
-                plan_markers.append(marker)
-
     requirements_text = _read_state_text(requirements_file) if requirements_file else ""
     discovery_dir = ctx.project_root(project) / ".discovery-state"
     rc_json = ctx.project_root(project) / "release-state" / f"{version}.json"
@@ -627,7 +649,6 @@ def _inventory(
         queue_files=queue_files,
         queue_entries=queue_entries,
         requirements_file=requirements_file,
-        plan_markers=plan_markers,
         rc_local=_local_branch_exists(repo, rc_branch),
         rc_remote=False if origin_skip else _remote_branch_exists(repo, remote, rc_branch),
         origin_skip=origin_skip,
@@ -786,6 +807,8 @@ def unwind_rc(
             f"  Requested: {version}\n\n"
         )
 
+    if not origin_skip:
+        origin_skip = _role_skip_reason(say, remote)
     try:
         inv = _inventory(ctx, name, version, repo_root, rc_branch, origin_skip, remote)
     except _UnreadableState as exc:
@@ -825,11 +848,10 @@ def unwind_rc(
         say()
 
     backup_dir = _step_backup(say, ctx, name, version, tmp_root, inv)
-    _step_git(say, warn, name, repo_root, main_branch, rc_branch, inv)
+    _step_git(say, warn, name, repo_root, main_branch, rc_branch, inv, prefix)
     cancelled = _step_tasks(say, warn_raw, ctx, name, version, ts, inv)
     _step_queues(say, inv)
     superseded = _step_requirements(say_raw, warn_raw, ctx, name, version, ts, inv)
-    _step_plan_markers(say, inv)
     _step_reopen_bundled(say, warn, ctx, name, superseded, "PRIORITY", "h", "Priority", "priority")
     _step_reopen_bundled(say, warn, ctx, name, superseded, "BUG", "i", "Bug", "bug")
     _step_release_state(say, release_state)
@@ -1006,15 +1028,6 @@ def _print_plan(say: Callable[..., None], inv: _Inventory, **kw) -> None:
         say(f"     No requirements file matching {version} found.")
     say()
 
-    say("  g. PM plan markers -> removed")
-    if inv.plan_markers:
-        say(f"     {len(inv.plan_markers)} marker(s) will be removed:")
-        for marker in inv.plan_markers:
-            say(f"     - {os.path.basename(marker)}")
-    else:
-        say(f"     No .materialized.* markers referencing {version} found.")
-    say()
-
     for letter, label, ids in (("h", "PRIORITY", inv.priority_to_flip), ("i", "BUG", inv.bugs_to_flip)):
         title = "Priority" if label == "PRIORITY" else "Bug"
         say(f"  {letter}. {title} backlog -> flip [x] back to [ ]")
@@ -1121,8 +1134,13 @@ def _step_git(
     main_branch: str,
     rc_branch: str,
     inv: _Inventory,
+    prefix: str,
 ) -> None:
     """Step c: leave the RC branch, delete it locally and on the remote, delete orphan task branches.
+
+    An orphan task branch is a local branch named for one of the RC's tasks
+    (``inv.tasks_all``) under ``_task_branch_names``; it is force-deleted
+    locally and no remote is contacted for it.
 
     The remote (``inv.remote``) is checked and its RC branch deleted only for a project that
     pushes (``inv.origin_skip`` empty); otherwise one skip line is printed
@@ -1174,13 +1192,14 @@ def _step_git(
         say(f"  Remote branch {remote}/{rc_branch} not found — skipping.")
 
     say()
-    say(f"  Checking for orphan {_ORPHAN_BRANCH_PREFIX}* branches ...")
-    cancelled = set(inv.tasks_all)
+    pattern = _task_branch_pattern(prefix)
+    say(f"  Checking for orphan task branches ({pattern}) ...")
+    wanted = _task_branch_names(prefix, inv.tasks_all)
     orphans: list[str] = []
     listing = _git(repo, "branch")
     for line in _terminated_lines(listing.stdout if listing.returncode == 0 else ""):
-        branch = line.removeprefix("  ").removeprefix(" ").removeprefix("* ")
-        if branch.startswith(_ORPHAN_BRANCH_PREFIX) and branch[len("feature/") :] in cancelled:
+        branch = line.removeprefix("  ").removeprefix(" ").removeprefix("* ").removeprefix("+ ")
+        if branch in wanted:
             orphans.append(branch)
     if orphans:
         say(f"  WARNING: Found {len(orphans)} orphan feature branch(es) from cancelled tasks:")
@@ -1193,8 +1212,35 @@ def _step_git(
             else:
                 say(f"    -> WARNING: could not delete {branch} — may already be gone or checked out.")
     else:
-        say(f"  No orphan {_ORPHAN_BRANCH_PREFIX}* branches found.")
+        say(f"  No orphan task branches ({pattern}) found.")
     say()
+
+
+def _task_branch_pattern(prefix: str) -> str:
+    """The task-branch names step c matches, as narrated.
+
+    ``<prefix>feature/<task id>``, plus the legacy ``feature/CLAUDE-<task id>``
+    when a prefix is set (with no prefix the first already covers it).
+    """
+    current = _TASK_BRANCH_FORMAT.format(prefix=prefix, task="<task id>")
+    if not prefix:
+        return current
+    legacy = _LEGACY_TASK_BRANCH_FORMAT.format(task=f"{_LEGACY_TASK_ID_PREFIX}<task id>")
+    return f"{current} or legacy {legacy}"
+
+
+def _task_branch_names(prefix: str, tasks: list[str]) -> set[str]:
+    """Every local branch name that belongs to one of *tasks*.
+
+    Each task's branch under the project's naming (``<prefix>feature/<task id>``,
+    as the wake and ops layers create it) plus, for a ``CLAUDE-`` task id, the
+    legacy unprefixed ``feature/<task id>``.
+    """
+    names = {_TASK_BRANCH_FORMAT.format(prefix=prefix, task=task) for task in tasks}
+    names.update(
+        _LEGACY_TASK_BRANCH_FORMAT.format(task=task) for task in tasks if task.startswith(_LEGACY_TASK_ID_PREFIX)
+    )
+    return names
 
 
 def say_text(say: Callable[..., None], text: str) -> None:
@@ -1371,25 +1417,6 @@ def _close_superseded(warn_raw: Writer, path: str) -> bool:
         warn_raw(f"  WARNING: could not set ## Status to {_SUPERSEDED_STATUS} in {path}\n")
         return False
     return True
-
-
-def _step_plan_markers(say: Callable[..., None], inv: _Inventory) -> None:
-    """Step g: remove the PM plan markers naming the version."""
-    say("--- Step g: PM plan markers ---")
-    removed = 0
-    for marker in inv.plan_markers:
-        if not os.path.isfile(marker):
-            continue
-        try:
-            os.remove(marker)
-        except OSError as exc:
-            raise UnwindRcError(
-                "unwind_rc.write_failed", f"ERROR: failed to remove {marker}\n", exit_code=EXIT_PARTIAL
-            ) from exc
-        say(f"  removed: {os.path.basename(marker)}")
-        removed += 1
-    say(f"  Step g summary: {removed} marker(s) removed.")
-    say()
 
 
 def bundled_items(requirements_text: str, kind: str) -> list[str]:

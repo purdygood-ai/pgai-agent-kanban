@@ -24,6 +24,18 @@ or be the one always-on status surface in window 0
 (pgai_agent_kanban.dashboard.window_census.pane_hidden_declaration_findings).
 A pane with no declaration, or any other declaration, is reported.
 
+It checks the redraw class the same way: every census pane needs a redraw
+value fit for its kind (window_census.pane_redraw_findings -- one of
+"change", "change+slow", "periodic" on a refresh pane, "-" on a stream or
+shell pane), and every non-stream cadence-loop.sh call site in create.sh
+must pass --redraw equal to its census pane's value. A call site is mapped
+to census panes by its pane target (window name, then pane index when it
+is a literal number) and narrowed by the renderer script and --label the
+census P record names; a call site, or a cadence-loop.sh *_CMD assignment
+no call site sends, that maps to no census pane must pass --redraw
+periodic. A --stream call site passes no --redraw (or periodic, which
+cadence-loop.sh also accepts there).
+
 A pane meeting neither is a BARE RENDERER INVOCATION: create.sh types it
 once at pane creation, it prints its output and returns, and the pane's
 shell falls through to an interactive prompt underneath -- a shell prompt
@@ -45,10 +57,11 @@ Usage:
     python3 lint_pane_refresh_cadence.py [--create-sh PATH] [--census PATH]
 
 Exit codes:
-    0   every pane command is loop-wrapped or explicitly registered, and
-        every census pane declares what it does while hidden.
-    1   one or more bare renderer invocations or census declaration
-        findings (CONVERT -- see the refusal site below for the
+    0   every pane command is loop-wrapped or explicitly registered, every
+        census pane declares what it does while hidden and a redraw class,
+        and every create.sh call site's --redraw matches the census.
+    1   one or more bare renderer invocations, census declaration or
+        redraw findings (CONVERT -- see the refusal site below for the
         classification rationale).
     2   usage error, or create.sh or the census could not be read/parsed.
 """
@@ -75,8 +88,12 @@ if _team_str not in sys.path:
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.dashboard.window_census import (  # noqa: E402
     CensusFormatError,
+    Pane,
     default_census_path,
+    load_census,
+    load_pane_cadence,
     pane_hidden_declaration_findings,
+    pane_redraw_findings,
 )
 
 _DEFAULT_CREATE_SH = _TEAM_DIR / "scripts" / "dashboard" / "create.sh"
@@ -115,6 +132,22 @@ _BARE_VAR_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 # comment line between these two markers.
 _ALLOWLIST_BEGIN = "# CENSUS-EXEMPT-PANES:BEGIN"
 _ALLOWLIST_END = "# CENSUS-EXEMPT-PANES:END"
+
+
+# The cadence-loop.sh options of a pane command: everything between the
+# script name and the `--` that ends them (the renderer follows it).
+_LOOP_OPTIONS_RE = re.compile(r"cadence-loop\.sh\s+(.*?)(?:\s--(?:\s|$)|$)")
+_REDRAW_OPTION_RE = re.compile(r"--redraw\s+(\S+)")
+_LABEL_OPTION_RE = re.compile(r"--label\s+(\S+)")
+# `dashboard_dispatch_board_panes "<window>" ...` -- the windows the board
+# dispatcher's `${board_win}` pane targets stand for.
+_BOARD_DISPATCH_RE = re.compile(r'^\s*dashboard_dispatch_board_panes\s+"([^"$]+)"', re.MULTILINE)
+_BOARD_WINDOW_VAR = "${board_win}"
+_VAR_REF_RE = re.compile(r"\$\{[^}]*\}")
+# The census's placeholder for a run-time number in a window name ("drill-N").
+_CENSUS_NAME_PLACEHOLDER = "N"
+# The class a cadence-loop.sh call site that maps to no census pane takes.
+_UNMAPPED_REDRAW = "periodic"
 
 
 class PaneRefreshLintError(Exception):
@@ -203,6 +236,150 @@ def find_violations(create_sh_text: str) -> list[tuple[str, str]]:
     return violations
 
 
+def _loop_options(command: str) -> str | None:
+    """Return the cadence-loop.sh options of *command* (the text between the
+    script name and its `--`), or None when it runs no cadence loop."""
+    m = _LOOP_OPTIONS_RE.search(command)
+    return m.group(1) if m else None
+
+
+def _expand_vars(text: str, assignments: dict[str, str]) -> str:
+    """Return *text* with each ``${VAR}`` create.sh assigns replaced by its
+    value, a few levels deep (``${_vis_render_script}`` names the column
+    renderer); a reference create.sh does not assign is left as written."""
+    for _ in range(4):
+        expanded = _VAR_REF_RE.sub(lambda m: assignments.get(m.group(0)[2:-1], m.group(0)), text)
+        if expanded == text:
+            break
+        text = expanded
+    return text
+
+
+def _window_names(window_part: str, create_sh_text: str, assignments: dict[str, str]) -> set[str]:
+    """Return the census window names a pane target's window part stands for.
+
+    A literal part is its own name. The board dispatcher's ``${board_win}``
+    stands for every window create.sh passes dashboard_dispatch_board_panes.
+    A ``${VAR}`` assigned once in create.sh (``_DRILL_WIN="drill-${...}"``)
+    reads as its value with each remaining variable reference replaced by the
+    census placeholder ``N``. Anything else stands for no window."""
+    if "$" not in window_part:
+        return {window_part}
+    if window_part == _BOARD_WINDOW_VAR:
+        return set(_BOARD_DISPATCH_RE.findall(create_sh_text))
+    m = _BARE_VAR_REF_RE.match(window_part)
+    if m and m.group(1) in assignments:
+        return {_VAR_REF_RE.sub(_CENSUS_NAME_PLACEHOLDER, assignments[m.group(1)])}
+    return set()
+
+
+def _renderer_matches(pane: Pane, command: str) -> bool:
+    """True when *command* runs the renderer script the census pane names,
+    with the same --label when both carry one."""
+    script = pane.script.strip()
+    words = command.split()
+    if not any(word == script or word.endswith("/" + script) for word in words):
+        return False
+    census_label = _LABEL_OPTION_RE.search(pane.standalone_cmd)
+    command_label = _LABEL_OPTION_RE.search(command)
+    if census_label and command_label:
+        return census_label.group(1) == command_label.group(1)
+    return True
+
+
+def _census_panes_for(
+    pane_target: str, command: str, create_sh_text: str, assignments: dict[str, str], panes_by_window: dict
+) -> list[Pane]:
+    """Return the census panes a create.sh call site sends *command* to."""
+    window_part, _, pane_part = pane_target.rpartition(".")
+    if not window_part:
+        window_part, pane_part = pane_target, "0"
+    candidates: list[Pane] = []
+    for name in sorted(_window_names(window_part, create_sh_text, assignments)):
+        candidates.extend(panes_by_window.get(name, []))
+    if pane_part.isdigit():
+        candidates = [p for p in candidates if p.pane_seq == int(pane_part)]
+    expanded = _expand_vars(command, assignments)
+    return [p for p in candidates if _renderer_matches(p, expanded)]
+
+
+def find_redraw_mismatches(create_sh_text: str, census_path: pathlib.Path) -> list[str]:
+    """Return one message per create.sh cadence-loop.sh call site whose
+    --redraw is missing or differs from its census pane's redraw value.
+
+    A non-stream call site must pass ``--redraw`` equal to the redraw value
+    of the census panes it maps to (all of them, when a shared dispatcher
+    sends one command to several windows); one that maps to no census pane,
+    and a cadence-loop.sh ``*_CMD`` assignment no call site sends, must pass
+    ``--redraw periodic``. A ``--stream`` call site passes no ``--redraw``
+    other than ``periodic``. A census pane with no C record or no redraw
+    value is left to the census findings, which already name it."""
+    assignments = dict(_ASSIGNMENT_RE.findall(create_sh_text))
+    cadences = load_pane_cadence(census_path)
+    panes_by_window: dict[str, list[Pane]] = {}
+    for window in load_census(census_path):
+        panes_by_window.setdefault(window.name, []).extend(window.panes)
+
+    findings: list[str] = []
+    sent_vars: set[str] = set()
+    for pane_target, raw_cmd_arg in _SEND_KEYS_RE.findall(create_sh_text):
+        var_ref = _BARE_VAR_REF_RE.match(raw_cmd_arg)
+        if var_ref:
+            sent_vars.add(var_ref.group(1))
+        command = _resolve_command(raw_cmd_arg, assignments)
+        options = _loop_options(command)
+        if options is None:
+            continue
+        redraw_m = _REDRAW_OPTION_RE.search(options)
+        redraw = redraw_m.group(1) if redraw_m else None
+        label = f"create.sh pane {pane_target!r} ({raw_cmd_arg})"
+        if re.search(r"(?:^|\s)--stream(?:\s|$)", options):
+            if redraw not in (None, _UNMAPPED_REDRAW):
+                findings.append(
+                    f"{label} is a --stream pane but passes --redraw {redraw}; a stream renders once, "
+                    f"so remove the --redraw option"
+                )
+            continue
+        census_panes = _census_panes_for(pane_target, command, create_sh_text, assignments, panes_by_window)
+        if not census_panes:
+            expected = {_UNMAPPED_REDRAW}
+            source = "maps to no census pane, so it takes"
+        else:
+            declared = [cadences.get((p.tmux_index, p.variant, p.pane_seq)) for p in census_panes]
+            expected = {record.redraw for record in declared if record is not None and record.redraw}
+            if not expected:
+                continue
+            names = ", ".join(f"({p.tmux_index}, {p.variant}, {p.pane_seq})" for p in census_panes)
+            source = f"maps to census pane(s) {names}, which declare"
+        if len(expected) > 1:
+            findings.append(
+                f"{label} {source} different redraw values {sorted(expected)}; one command cannot "
+                f"carry both -- give those census panes one class or send them different commands"
+            )
+            continue
+        want = next(iter(expected))
+        if redraw is None:
+            findings.append(f"{label} passes no --redraw; it {source} {want!r}: add --redraw {want}")
+        elif redraw != want:
+            findings.append(f"{label} passes --redraw {redraw}; it {source} {want!r}: pass --redraw {want}")
+
+    for var_name, value in assignments.items():
+        if var_name in sent_vars:
+            continue
+        options = _loop_options(value)
+        if options is None or re.search(r"(?:^|\s)--stream(?:\s|$)", options):
+            continue
+        redraw_m = _REDRAW_OPTION_RE.search(options)
+        redraw = redraw_m.group(1) if redraw_m else None
+        if redraw != _UNMAPPED_REDRAW:
+            shown = f"--redraw {redraw}" if redraw else "no --redraw"
+            findings.append(
+                f"create.sh {var_name} is sent to no pane, so it maps to no census pane and takes "
+                f"{_UNMAPPED_REDRAW!r}, but passes {shown}: pass --redraw {_UNMAPPED_REDRAW}"
+            )
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -214,7 +391,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=(
             "Verify every dashboard pane's first command is either "
             "cadence-loop.sh-wrapped or explicitly registered as "
-            "one-shot-static in create.sh."
+            "one-shot-static in create.sh, every census pane declares its "
+            "hidden behaviour and redraw class, and every create.sh "
+            "cadence-loop.sh call site passes the census pane's --redraw."
         ),
     )
     parser.add_argument("--create-sh", metavar="PATH", help="create.sh path.")
@@ -225,8 +404,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Run the pane refresh-cadence lint over create.sh and the window census.
 
-    Exit codes: 0 every pane command is loop-wrapped or registered and every
-    census pane declares its hidden behaviour; 1 one or more findings
+    Exit codes: 0 every pane command is loop-wrapped or registered, every
+    census pane declares its hidden behaviour and redraw class, and every
+    create.sh call site's --redraw matches the census; 1 one or more findings
     (printed); 2 create.sh or the census could not be read or parsed, or a
     usage error.
     """
@@ -247,20 +427,25 @@ def main(argv: list[str] | None = None) -> int:
 
     census_path = pathlib.Path(args.census) if args.census else default_census_path()
     try:
-        census_findings = pane_hidden_declaration_findings(census_path)
+        census_findings = pane_hidden_declaration_findings(census_path) + pane_redraw_findings(census_path)
+        redraw_findings = find_redraw_mismatches(text, census_path)
     except (OSError, CensusFormatError) as exc:
         print(f"lint_pane_refresh_cadence: cannot check the census {census_path}: {exc}", file=sys.stderr)
         return 2
 
-    if not violations and not census_findings:
+    if not violations and not census_findings and not redraw_findings:
         print(
             "lint_pane_refresh_cadence: OK -- every pane is loop-wrapped or registered, "
-            "and every census pane declares what it does while hidden."
+            "every census pane declares what it does while hidden and a redraw class, "
+            "and every create.sh call site's --redraw matches the census."
         )
         return 0
 
     for finding in census_findings:
         print(f"lint_pane_refresh_cadence: CENSUS -- {finding}", file=sys.stderr)
+
+    for finding in redraw_findings:
+        print(f"lint_pane_refresh_cadence: REDRAW -- {finding}", file=sys.stderr)
 
     for pane_target, resolved_cmd in violations:
         print(
@@ -288,10 +473,17 @@ def main(argv: list[str] | None = None) -> int:
             + (": " + "; ".join(f"{p!r}" for p, _ in violations) if violations else "")
             + f"; {len(census_findings)} census pane declaration finding(s)"
             + (": " + "; ".join(census_findings) if census_findings else "")
+            + f"; {len(redraw_findings)} create.sh --redraw finding(s)"
+            + (": " + "; ".join(redraw_findings) if redraw_findings else "")
         ),
         "for a census finding, give the pane a C record directly after its P "
-        "record in team/config/dashboard_windows.census declaring 'pause' "
-        "(see that file's header); for a bare renderer, "
+        "record in team/config/dashboard_windows.census declaring 'pause' and "
+        "a redraw class (see that file's header); for a --redraw finding, pass "
+        "the census pane's class to cadence-loop.sh in "
+        "team/scripts/dashboard/create.sh, ahead of the '--' that ends its "
+        "options (for example '--interval 10 --redraw change+slow --'), "
+        "or --redraw periodic where the command maps to no census pane; "
+        "for a bare renderer, "
         "wrap the pane's command through cadence-loop.sh (see the "
         "SCHED_STATUS_CMD / SCHED_EVENT_CMD variables in "
         "team/scripts/dashboard/create.sh for the pattern), or, if the "

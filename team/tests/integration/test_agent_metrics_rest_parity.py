@@ -39,6 +39,19 @@ the REST-only ``rc_count`` field to the hand count.
 The CLI is read only through the row and footer shapes its renderer
 documents (``team/scripts/lib/agent_metrics.py``, "RENDERED BLOCK").
 
+The ``code_graph`` array is held to the module's own rows: over a board with
+three registered projects -- a built dev-tree cache, an unavailable build and
+a project never built -- and rollups carrying ``codegraph_queries``, the REST
+body's ``code_graph`` equals ``code_graph_rows()`` for the same span (the
+default newest 10, ``all=true`` and ``last=3``), and each row's query total
+and ``queries_by_role`` equal the hand sums over that span's shipped seeds,
+its ``docs`` the state the project's graph recorded. Over the same board with a
+healthy, a degraded and an unchecked project, the ``CODE GRAPH`` block
+``agent-metrics.sh`` prints shows each project's health as the REST row's
+``health`` carries it, and for each span the docs and queries rows under the
+built project print the REST row's ``docs`` figures and ``queries_by_role``
+totals, while the unavailable and never-built projects print one line each.
+
 Integration test contract (team/tests/integration/conftest.py): no
 integration point is mocked. The REST server is a real uvicorn subprocess;
 the CLI call is a real ``bash agent-metrics.sh`` subprocess; only the RC
@@ -51,16 +64,21 @@ never bug IDs, task IDs, or scaffolding labels.
 
 from __future__ import annotations
 
+import datetime
+import itertools
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from decimal import ROUND_HALF_UP, Decimal
 
+from pgai_agent_kanban.codegraph import builder
+from pgai_agent_kanban.lib.agent_metrics import RcSpan, code_graph_rows
 from tests.fixtures.api_server import api_server_fixture
 from tests.fixtures.golden_board import PROJECT_NAME, build_synthetic_board
 from tests.fixtures.golden_comparator import assert_json_parity
@@ -562,3 +580,226 @@ def test_last_span_selects_the_same_rows_and_values_on_cli_and_rest(
         "window",
         expect,
     )
+
+
+# ---------------------------------------------------------------------------
+# The code_graph rows
+# ---------------------------------------------------------------------------
+
+_CODEGRAPH_FIXTURES = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "codegraph"
+
+
+def _graph_project(board_root: pathlib.Path, name: str, fixture: str) -> None:
+    """Point *name*'s [project] dev_tree_path at a fresh copy of the code-graph *fixture*."""
+    tree = board_root.parent / "trees" / name
+    shutil.copytree(_CODEGRAPH_FIXTURES / fixture, tree)
+    project_dir = board_root / "projects" / name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    with (project_dir / "project.cfg").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[project]\ndev_tree_path = {tree}\n")
+
+
+def _graph_board(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """(board root, golden project dir) of a board registering three graph projects: the golden project
+    built, ``off`` whose build was unavailable, and ``fresh`` never built."""
+    board_root = tmp_path / "board"
+    project_dir = build_synthetic_board(board_root)
+    with (board_root / "projects.cfg").open("a", encoding="utf-8") as fh:
+        fh.write("\n[project:off]\npriority = 2\nenabled = true\n\n[project:fresh]\npriority = 3\nenabled = true\n")
+    for name, fixture in ((PROJECT_NAME, "pybash"), ("off", "main_uncovered"), ("fresh", "pybash")):
+        _graph_project(board_root, name, fixture)
+    assert builder.cold_build(PROJECT_NAME, kanban_root=board_root).built
+    assert not builder.cold_build("off", kanban_root=board_root).built
+    return board_root, project_dir
+
+
+def test_code_graph_rows_match_the_module_for_the_same_span(tmp_path: pathlib.Path, monkeypatch) -> None:
+    """``GET /agent-metrics`` returns ``code_graph`` rows equal to
+    ``code_graph_rows()`` for the same span -- one per registered project,
+    built, unavailable and not built alike, docs and queries_by_role included --
+    and each row's query total and per-role totals are the hand sums over that
+    span's shipped rollups of that project alone."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    board_root, project_dir = _graph_board(tmp_path)
+
+    # Twelve shipped rollups carrying 1..12 queries -- one by pm, the rest by coder -- and a cancelled one
+    # carrying many.
+    rc_dir = project_dir / "metrics" / "rc"
+    rc_dir.mkdir(parents=True, exist_ok=True)
+    for minor in range(1, 13):
+        block = {"total": minor, "by_subcommand": {"where": minor}, "by_agent": {"pm": 1, "coder": minor - 1}}
+        payload = json.dumps({"outcome": "shipped", "codegraph_queries": block})
+        (rc_dir / f"v0.{minor}.0.json").write_text(payload, encoding="utf-8")
+    cancelled = {"total": 500, "by_subcommand": {"where": 500}, "by_agent": {"tester": 500}}
+    payload = json.dumps({"outcome": "cancelled", "codegraph_queries": cancelled})
+    (rc_dir / "v0.13.0.json").write_text(payload, encoding="utf-8")
+
+    pairs = (({}, RcSpan.last(_WINDOW), range(3, 13)), ({"all": "true"}, RcSpan.all_shipped(), range(1, 13)))
+    pairs += (({"last": "3"}, RcSpan.last(3), range(10, 13)),)
+    with api_server_fixture(_server_logs(tmp_path), kanban_root=board_root) as handle:
+        bodies = [(_rest_body(handle.port, params), span, minors) for params, span, minors in pairs]
+
+    none_by_role = {"pm": 0, "coder": 0, "writer": 0, "tester": 0}
+    for body, span, minors in bodies:
+        expected = code_graph_rows(board_root, span)
+        assert_json_parity(body["code_graph"], expected)
+        assert [row["project"] for row in body["code_graph"]] == [PROJECT_NAME, "off", "fresh"]
+        assert [row["state"] for row in body["code_graph"]] == ["available", "unavailable", "not built"]
+        assert [row["codegraph_queries"] for row in body["code_graph"]] == [sum(minors), 0, 0]
+        by_role = {"pm": len(minors), "coder": sum(minors) - len(minors), "writer": 0, "tester": 0}
+        assert [row["queries_by_role"] for row in body["code_graph"]] == [by_role, none_by_role, none_by_role]
+        assert [row["docs"]["state"] for row in body["code_graph"]] == ["indexed", "not indexed", "not indexed"]
+
+
+def _store_health(board_root: pathlib.Path, project: str, verdict: str, reason: str = "") -> None:
+    """Write *project*'s health record, checked 2h20m ago, in the shape the health module stores."""
+    checked_at = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=2, minutes=20)).isoformat()
+    record = {"project": project, "root": "", "verdict": verdict, "failing_probe": None, "reason": reason}
+    record.update(probes=[], repairs=[], repair_allowed=True, cold_build_seconds=None, box_seconds=60)
+    record.update(orphans_swept=0, checked_at=checked_at)
+    path = board_root / "projects" / project / "codegraph" / "health.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def _pane_sections(stdout: str) -> dict[str, list[str]]:
+    """The CODE GRAPH block's projects by name: each project's first line and the indented lines under it."""
+    lines = stdout.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("=== CODE GRAPH ("))
+    sections: dict[str, list[str]] = {}
+    for line in lines[start + 1 :]:
+        if line and not line.startswith(" "):
+            sections[line.split()[0]] = [line]
+        elif line and sections:
+            sections[list(sections)[-1]].append(line)
+    return sections
+
+
+def _labelled_row(section: list[str], label: str) -> list[str] | None:
+    """The value lines of *section*'s row labelled *label* (what follows the label column), None when absent."""
+    lead, pad = f"  {label:<10}", " " * 12
+    for i, line in enumerate(section):
+        if line.startswith(lead):
+            rest = itertools.takewhile(lambda following: following.startswith(pad), section[i + 1 :])
+            return [line[len(lead) :] for line in (line, *rest)]
+    return None
+
+
+def _pane_health(stdout: str) -> dict[str, str | None]:
+    """Each CODE GRAPH project's health as printed: a stacked project's health row, a one-line project's text
+    after `` · health ``, None for a one-line project that prints none."""
+    health: dict[str, str | None] = {}
+    for project, section in _pane_sections(stdout).items():
+        row = _labelled_row(section, "health")
+        text = " ".join(" ".join(section).split())
+        if row is not None:
+            health[project] = " ".join(row)
+        else:
+            health[project] = text.split(" · health ", 1)[1] if " · health " in text else None
+    return health
+
+
+def test_the_pane_and_the_rest_rows_show_the_same_health_for_healthy_degraded_and_unchecked(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """For a healthy, a degraded and an unchecked project, the CODE GRAPH
+    block of the real ``agent-metrics.sh`` and the ``code_graph`` rows of
+    ``GET /agent-metrics`` show one health value per project, read from each
+    project's health record: ``healthy <age> ago`` (printed ``healthy, checked
+    <age> ago``), ``degraded (<reason>)`` and ``not checked`` (which a
+    one-line project leaves out) -- no reason cut."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    board_root, _project_dir = _graph_board(tmp_path)
+    _store_health(board_root, PROJECT_NAME, "healthy")
+    _store_health(board_root, "fresh", "degraded", "built: no code graph has been built")
+
+    with api_server_fixture(_server_logs(tmp_path), kanban_root=board_root) as handle:
+        body = _rest_body(handle.port, {})
+    result = subprocess.run(
+        ["bash", str(board_root / "scripts" / "dashboard" / "agent-metrics.sh"), "--kanban-root", str(board_root)],
+        capture_output=True,
+        text=True,
+        env=_cli_env(board_root),
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+    rest = {row["project"]: row["health"] for row in body["code_graph"]}
+    assert rest == {
+        PROJECT_NAME: "healthy 2h ago",
+        "off": "not checked",
+        "fresh": "degraded (built: no code graph has been built)",
+    }
+    pane = _pane_health(result.stdout)
+    assert list(pane) == list(rest)
+    # The built project's health row names the age as the check's; the unavailable project's one line leaves
+    # out a health that says nothing, and the never-built one's carries its degraded reason whole, uncut.
+    assert pane == {
+        PROJECT_NAME: "healthy, checked 2h ago",
+        "off": None,
+        "fresh": rest["fresh"],
+    }, result.stdout
+    assert "…" not in result.stdout.split("=== CODE GRAPH (", 1)[1], result.stdout
+
+
+def test_the_pane_docs_and_queries_rows_print_the_rest_rows_docs_and_queries_by_role_for_each_span(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """For the default newest 10, ``--all`` / ``all=true`` and ``--last 3`` /
+    ``last=3``, the docs and queries rows ``agent-metrics.sh`` prints under the
+    built project carry the doc figures and the per-role query totals of the
+    REST row for the same span, both equal to the hand sums over that span's
+    shipped seeds; the unavailable and never-built projects print one line."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    board_root, project_dir = _graph_board(tmp_path)
+
+    # Twelve shipped rollups whose per-agent split reaches the thousands, and a cancelled one carrying more.
+    rc_dir = project_dir / "metrics" / "rc"
+    rc_dir.mkdir(parents=True, exist_ok=True)
+    for minor in range(1, 13):
+        by_agent = {"pm": minor, "coder": 25 * minor, "writer": 2, "tester": minor, "cm": 7}
+        block = {"total": sum(by_agent.values()), "by_subcommand": {"where": sum(by_agent.values())}}
+        payload = json.dumps({"outcome": "shipped", "codegraph_queries": {**block, "by_agent": by_agent}})
+        (rc_dir / f"v0.{minor}.0.json").write_text(payload, encoding="utf-8")
+    cancelled = {"total": 5_000, "by_subcommand": {"where": 5_000}, "by_agent": {"coder": 5_000}}
+    payload = json.dumps({"outcome": "cancelled", "codegraph_queries": cancelled})
+    (rc_dir / "v0.13.0.json").write_text(payload, encoding="utf-8")
+
+    spans = (([], {}, range(3, 13)), (["--all"], {"all": "true"}, range(1, 13)))
+    spans += ((["--last", "3"], {"last": "3"}, range(10, 13)),)
+    with api_server_fixture(_server_logs(tmp_path), kanban_root=board_root) as handle:
+        bodies = [(_rest_body(handle.port, params), args, minors) for args, params, minors in spans]
+    script = board_root / "scripts" / "dashboard" / "agent-metrics.sh"
+
+    for body, args, minors in bodies:
+        result = subprocess.run(
+            ["bash", str(script), "--kanban-root", str(board_root), *args],
+            capture_output=True,
+            text=True,
+            env=_cli_env(board_root),
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        rest = {row["project"]: row for row in body["code_graph"]}
+        sections = _pane_sections(result.stdout)
+        assert list(sections) == list(rest) == [PROJECT_NAME, "off", "fresh"]
+        # The projects with no graph print their one-line forms (a long reason wraps), with no labelled rows.
+        assert sections["off"][0].startswith("off  unavailable (") and sections["fresh"] == ["fresh  not built"]
+        assert all(_labelled_row(sections["off"], label) is None for label in ("graph", "docs", "queries"))
+
+        docs_rows = [line.split() for line in _labelled_row(sections[PROJECT_NAME], "docs") or []]
+        queries_rows = [line.split() for line in _labelled_row(sections[PROJECT_NAME], "queries") or []]
+        assert docs_rows[0] == ["files", "mentions", "unresolved"], result.stdout
+        assert queries_rows[0] == ["total", "pm", "coder", "writer", "tester"], result.stdout
+        docs, by_role = rest[PROJECT_NAME]["docs"], rest[PROJECT_NAME]["queries_by_role"]
+        assert docs["state"] == "indexed"
+        assert [int(value.replace(",", "")) for value in docs_rows[1]] == [
+            docs["files"], docs["mentions"], docs["unresolved"]
+        ]  # fmt: skip
+        figures = [int(value.replace(",", "")) for value in queries_rows[1]]
+        roles = ("pm", "coder", "writer", "tester")
+        assert figures == [rest[PROJECT_NAME]["codegraph_queries"], *(by_role[role] for role in roles)]
+        hand = {"pm": sum(minors), "coder": 25 * sum(minors), "writer": 2 * len(minors), "tester": sum(minors)}
+        assert by_role == hand
+        # Thousands-separated as the row's cells are (the default and --all spans reach the thousands).
+        assert f"{hand['coder']:,}" in queries_rows[1]

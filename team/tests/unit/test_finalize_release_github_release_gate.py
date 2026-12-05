@@ -13,6 +13,11 @@ follows the same push_to_remote gate as the branch and tag pushes.
     the release as skipped for that reason.
   - ``push_to_remote = true``: with an authenticated gh, exactly one
     ``gh release create`` call is made for the version, as before.
+  - A push the fixture origin refuses (a pre-receive hook): no GitHub
+    release, and the push-lag notice promises the push-lag check's retry
+    only for ``push_to_remote = true``; with the key blank (read as absent:
+    the script still pushes) it says nothing retries the push and names
+    push-watchdog.sh.
 
 Design:
   - gh is a PATH stub that records every argv it receives to a log file and
@@ -138,9 +143,13 @@ def _install_gh_stub(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path
 # ---------------------------------------------------------------------------
 
 
-def _run_finalize(tmp_path: pathlib.Path, push_to_remote: str):
+def _run_finalize(tmp_path: pathlib.Path, push_to_remote: str, *, refuse_pushes: bool = False):
     """Run finalize-release.sh against a fresh sandbox; return its result and gh calls."""
     repo, origin = _build_repos(tmp_path)
+    if refuse_pushes:
+        hook = origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'fixture remote: rejected' >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
     root = _build_kanban_root(tmp_path, repo, push_to_remote)
     stub_bin, gh_log = _install_gh_stub(tmp_path)
     foreign_cwd = tmp_path / "elsewhere"
@@ -222,3 +231,21 @@ def test_pushing_project_creates_exactly_one_github_release(tmp_path: pathlib.Pa
     assert (
         _git(origin, "tag", "--list", _VERSION).strip() == _VERSION
     ), f"The release tag must reach the fixture origin.\n{diag}"
+
+
+@pytest.mark.parametrize("push_to_remote", ["true", ""], ids=["true", "blank"])
+def test_refused_push_promises_a_retry_only_for_an_explicit_true(tmp_path: pathlib.Path, push_to_remote: str) -> None:
+    rc, stdout, stderr, calls, origin = _run_finalize(tmp_path, push_to_remote, refuse_pushes=True)
+    diag = _diagnostic(rc, stdout, stderr, calls)
+
+    assert rc == 0, f"a refused push is push lag, not a failure.\n{diag}"
+    assert _release_create_calls(calls) == [], diag
+    assert "cm-finalize-release.push-lag" in stderr, diag
+    if push_to_remote == "true":
+        assert "the push-lag check pushes main and the tag once origin accepts. The GitHub release is skipped." in (
+            stderr
+        ), diag
+    else:
+        assert "the push-lag check pushes main" not in stderr, diag
+        assert "nothing retries the push automatically" in stderr, diag
+        assert f"/scripts/cm/push-watchdog.sh --project {_PROJECT}. The GitHub release is skipped." in stderr, diag

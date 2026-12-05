@@ -37,6 +37,7 @@
 #   pgai_lock_field <content> <key>
 #   pgai_lock_pid_liveness_verdict <content>
 #   pgai_proc_start_time <pid>
+#   pgai_lock_pid_in_own_ancestry <pid>
 #   pgai_boot_id
 #   pgai_lock_format_age_seconds <seconds>
 #   pgai_lock_files_for_project <project>
@@ -65,8 +66,14 @@
 #   op=<value>
 #   task=<value>
 #   acquired_at=<ISO-8601 UTC, YYYY-MM-DDThh:mm:ssZ>
-# Exactly these five fields and nothing else -- no environment dumps, no
-# tokens, no command lines that could carry a credential. The first four
+#   pid_start=<the pid's start time, clock ticks since boot>
+# Exactly these six fields and nothing else -- no environment dumps, no
+# tokens, no command lines that could carry a credential. pid_start is
+# written only when the recorded pid's start time can be read; a record
+# without it (or written before it existed) is read as before. With it,
+# a pid reused by another process reads as stale, so release-locks.sh
+# --force never signals a process merely because it has the recorded
+# number. The first four
 # are the caller's; acquired_at is stamped by pgai_lock_acquire itself, in
 # the same staged write as the other four, so how long a lock has been
 # held is a recorded fact rather than an inference from the file's mtime
@@ -349,7 +356,14 @@
 #   never reaped on age, so the only effect is an overdue narration
 #   against a long-running task.
 
-_PGAI_LOCK_PROVENANCE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_PGAI_LOCK_PROVENANCE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PGAI_LOCK_PROVENANCE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PGAI_LOCK_PROVENANCE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PGAI_LOCK_PROVENANCE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PGAI_LOCK_PROVENANCE_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=error_contract.sh
 source "${_PGAI_LOCK_PROVENANCE_LIB_DIR}/error_contract.sh"
 # shellcheck source=ini_parser.sh
@@ -476,6 +490,41 @@ pgai_proc_start_time() {
     # fields[0] is field 3 (state), so field 22 (starttime) is fields[19].
     [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] && printf '%s\n' "${fields[19]}"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# pgai_lock_pid_in_own_ancestry <pid>
+# Return 0 when <pid> is this shell's own process ($BASHPID) or one of its
+# ancestors, 1 otherwise. This is how a contended caller tells "the lock is
+# held by the wake chain I run inside" from "the lock is held by someone
+# else": a chain records its own pid when it takes a lock and holds it until
+# every process it started has exited, so a recorded pid that is this
+# process's parent, grandparent, ... is that chain, and a dead holder's
+# leftover record never matches. Liberal on read: surrounding whitespace is
+# ignored; anything that is not a whole number above 1 never matches (pid 1
+# and below name no chain). The walk follows the ppid field of
+# /proc/<pid>/stat upward, at most 1024 links, and stops at the first link
+# it cannot read, so a host without /proc answers 1 rather than guessing.
+# Its Python form is pgai_agent_kanban.ops.locks.pid_in_own_ancestry.
+# ---------------------------------------------------------------------------
+pgai_lock_pid_in_own_ancestry() {
+    local wanted="${1:-}" current="${BASHPID:-$$}" stat rest depth
+    wanted="${wanted//[[:space:]]/}"
+    [[ "$wanted" =~ ^[0-9]+$ ]] || return 1
+    wanted=$((10#$wanted))
+    (( wanted > 1 )) || return 1
+    local -a fields
+    for (( depth = 0; depth < 1024; depth++ )); do
+        (( current > 1 )) || return 1
+        (( current == wanted )) && return 0
+        { stat="$(< "/proc/${current}/stat")"; } 2>/dev/null || return 1
+        rest="${stat##*) }"
+        read -r -a fields <<< "$rest"
+        # fields[0] is field 3 (state), so field 4 (ppid) is fields[1].
+        [[ "${fields[1]:-}" =~ ^[0-9]+$ ]] || return 1
+        current="${fields[1]}"
+    done
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -623,7 +672,7 @@ pgai_lock_acquired_epoch() {
 pgai_lock_held_seconds() {
     local content="$1" now="${2:-}" acquired held
     acquired="$(pgai_lock_acquired_epoch "$content")" || return 1
-    [[ "$now" =~ ^[0-9]+$ ]] || now="$(date +%s)"
+    [[ "$now" =~ ^[0-9]+$ ]] || clock_epoch_into now
     held=$(( now - acquired ))
     (( held < 0 )) && held=0
     echo "$held"
@@ -1137,20 +1186,39 @@ pgai_lock_contention_probe_count() {
 # project in op ("wake-batch:<agent>:<project>") belongs to that project
 # only; any other name that also ends "-<other>.lock" for a longer project
 # directory under $KANBAN_ROOT/projects/ belongs to that other project.
+# Every *.lock in the project's own lock folder,
+# $KANBAN_ROOT/projects/<project>/locks/ (the operator inbox lock lives
+# there), follows: all of them are the project's.
 # Its Python form, pgai_agent_kanban.ops.locks.project_lock_files, is what
 # why.sh's lock pane and STUCK-LOCK correlation (pgai_agent_kanban.ops.verdict)
 # read; a unit test holds the two to the same answer on the same root.
 #
-# KANBAN_ROOT must be exported. Echoes nothing (not an error) when locks/
-# is absent or no lock file matches.
+# KANBAN_ROOT must be exported. Echoes nothing (not an error) when neither
+# folder exists or no lock file matches.
 # ---------------------------------------------------------------------------
 pgai_lock_files_for_project() {
     local project="$1"
     local locks_dir="${KANBAN_ROOT}/locks"
+    _pgai_root_lock_files_for_project "${project}" "${locks_dir}"
+    # A plain project name only: anything else could leave projects/.
+    [[ "${project}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
+    local own
+    for own in "${KANBAN_ROOT}/projects/${project}/locks"/*.lock; do
+        [[ -e "${own}" ]] && printf '%s\n' "${own}"
+    done
+    return 0
+}
+
+# _pgai_root_lock_files_for_project <project> <locks_dir>: the root locks/
+# half of pgai_lock_files_for_project, in name order.
+_pgai_root_lock_files_for_project() {
+    local project="$1" locks_dir="$2"
     [[ -d "${locks_dir}" ]] || return 0
 
-    local repo_id
-    repo_id="$(printf '%s' "${project}" | tr '/' '_' | tr -cd '[:alnum:]_-')"
+    # Slashes become underscores, then every byte but an ASCII letter, digit,
+    # '_' or '-' is dropped -- what tr '/' '_' | tr -cd '[:alnum:]_-' keeps.
+    local repo_id="${project//\//_}"
+    repo_id="${repo_id//[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]/}"
 
     # Every other project directory: a longer name among them that the lock
     # name also ends with owns the lock instead.
@@ -1352,7 +1420,7 @@ pgai_lock_acquire() {
     fi
 
     local lock_dir
-    lock_dir="$(dirname "$lock_file")"
+    path_dirname_into lock_dir "$lock_file"
     mkdir -p "$lock_dir" 2>/dev/null || {
         echo "lock_provenance.sh: pgai_lock_acquire: cannot create lock directory: ${lock_dir}" >&2
         return 2
@@ -1398,9 +1466,13 @@ pgai_lock_acquire() {
     # acquired_at rides in the same single staged write as the four caller
     # fields, so the record that appears at the lock path is complete from
     # its first instant (write-ordering invariant above).
-    local _acquired_at
-    _acquired_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    if ! printf 'holder=%s\npid=%s\nop=%s\ntask=%s\nacquired_at=%s\n' "$holder" "$pid" "$op" "$task" "$_acquired_at" 1>&"$_fd" 2>/dev/null; then
+    # pid_start rides in it too, when the recorded pid's start time can be
+    # read: it is what tells this holder from a later process given its pid.
+    local _acquired_at _pid_start _identity=""
+    TZ=UTC0 clock_format_into _acquired_at '%Y-%m-%dT%H:%M:%SZ'
+    _pid_start="$(pgai_proc_start_time "$pid")"
+    [[ -n "$_pid_start" ]] && _identity="pid_start=${_pid_start}"$'\n'
+    if ! printf 'holder=%s\npid=%s\nop=%s\ntask=%s\nacquired_at=%s\n%s' "$holder" "$pid" "$op" "$task" "$_acquired_at" "$_identity" 1>&"$_fd" 2>/dev/null; then
         echo "lock_provenance.sh: pgai_lock_acquire: cannot write provenance to staging file: ${_tmp}" >&2
         { exec {_fd}>&-; } 2>/dev/null || true
         rm -f -- "$_tmp" 2>/dev/null || true
@@ -1520,7 +1592,7 @@ pgai_lock_acquire() {
         if [[ -e "$lock_file" ]]; then
             local _lock_mtime _now_epoch
             _lock_mtime="$(stat -c '%Y' "$lock_file" 2>/dev/null || true)"
-            _now_epoch="$(date +%s)"
+            clock_epoch_into _now_epoch
             if [[ "$_lock_mtime" =~ ^[0-9]+$ ]]; then
                 _lock_age_secs=$(( _now_epoch - _lock_mtime ))
                 (( _lock_age_secs < 0 )) && _lock_age_secs=0
@@ -1700,7 +1772,9 @@ pgai_lock_acquire() {
 # and the wait it bounds can never disagree.
 # ---------------------------------------------------------------------------
 pgai_lock_wait_now() {
-    date +%s
+    local now
+    clock_epoch_into now
+    printf '%s\n' "$now"
 }
 
 pgai_lock_wait_pause() {
@@ -2109,7 +2183,7 @@ pgai_lock_refresh_held_mtime() {
 # pgai_lock_set_task <lock_file> <fd> <task>
 #
 # Rewrite the task= field of a lock this process holds, keeping holder,
-# pid, op and acquired_at exactly as recorded. A wake chain takes its repo
+# pid, op, acquired_at and pid_start exactly as recorded. A wake chain takes its repo
 # lock before it has chosen a task (task=none) and calls this as it
 # dispatches each one, so the lock names what its holder is doing.
 #
@@ -2139,7 +2213,7 @@ pgai_lock_set_task() {
     [[ -n "${_PGAI_LOCK_HELD_FDS[$lock_file]+set}" ]] || return 1
     [[ "$(_pgai_lock_path_verdict "$lock_file" "$fd")" == "own" ]] || return 1
 
-    local _held="/proc/self/fd/${fd}" _old _old_size _acquired_at _new
+    local _held="/proc/self/fd/${fd}" _old _old_size _acquired_at _pid_start _new
     _old="$(cat "$_held" 2>/dev/null)" || return 1
     _old_size="$(stat -L -c '%s' "$_held" 2>/dev/null)" || return 1
     [[ "$_old_size" =~ ^[0-9]+$ ]] || return 1
@@ -2149,6 +2223,8 @@ pgai_lock_set_task() {
         "$(_pgai_lock_field "$_old" op)" "$task")"
     _acquired_at="$(_pgai_lock_field "$_old" acquired_at)"
     [[ -n "$_acquired_at" ]] && _new+=$'\n'"acquired_at=${_acquired_at}"
+    _pid_start="$(_pgai_lock_field "$_old" pid_start)"
+    [[ -n "$_pid_start" ]] && _new+=$'\n'"pid_start=${_pid_start}"
     _new+=$'\n'
     while (( ${#_new} < _old_size )); do
         _new+=$'\n'
@@ -2202,7 +2278,7 @@ if [[ -z "${_PGAI_LOCK_PROVENANCE_EXIT_HOOK_INSTALLED:-}" ]]; then
         CLEANUP_ON_EXIT_PRE_HOOK=_pgai_lock_provenance_exit_hook
     else
         # shellcheck source=scripts/lib/exit_trap.sh
-        source "$(dirname "${BASH_SOURCE[0]}")/exit_trap.sh"
+        source "${_PGAI_LOCK_PROVENANCE_LIB_DIR}/exit_trap.sh"
         exit_trap_add pgai_lock_release_all_held
         trap 'pgai_lock_release_all_held; exit 143' SIGTERM
         trap 'pgai_lock_release_all_held; exit 130' SIGINT

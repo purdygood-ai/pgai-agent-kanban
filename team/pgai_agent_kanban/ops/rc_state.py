@@ -25,12 +25,16 @@ Checks, each under its own ``--- Check <x>: ... ---`` heading:
   b. Every open task entry in the agent backlogs has a task folder, and
      every task folder a queue entry (or a DONE / WONT-DO state).
   c. Each queued task's ``## State`` matches its queue marker.
-  d. Every ``CLAUDE-...`` id under a README's ``## Prerequisites`` names a
-     task folder, live or archived (``archive.lookup.archived_task_ids``).
+  d. Every task id (legacy ``CLAUDE-`` prefix optional) and
+     ``HUMAN-APPROVE-vX.Y.Z-NNN`` gate id under a task README's
+     ``## Prerequisites`` names a task folder, live or archived
+     (``archive.lookup.archived_task_ids``).
   e. The Active RC has its local ``<prefix>rc/<version>`` branch in the dev
      tree and no other RC branch is left over (git reads only).
-  f. Every BUG-/PRIORITY- item a requirements bundle lists exists, and every
-     ``[x]`` backlog item appears in some bundle.
+  f. Every BUG-/PRIORITY- item a requirements bundle lists exists, live or
+     archived (``archive.lookup.find_item`` in the project's archive, consulted
+     only when the live folder has no match), and every ``[x]`` backlog item
+     appears in some bundle.
 
 Output lines are ``[OK]    <message>`` (with *verbose* only), ``[WARN]  ...``
 and ``[ERROR] ...``, then ``verify-rc-state: N errors, N warnings, N ok``.
@@ -55,7 +59,14 @@ import traceback
 from typing import TextIO
 from collections.abc import Callable, Iterable, Iterator, Mapping
 
-from pgai_agent_kanban.archive.lookup import archived_task_ids
+from pgai_agent_kanban.archive.layout import (
+    CATEGORY_BUGS,
+    CATEGORY_PRIORITY,
+    CATEGORY_TASKS,
+    archive_layout_for_category_dir,
+)
+from pgai_agent_kanban.archive.lookup import archived_task_ids, classify_item_id, find_item
+from pgai_agent_kanban.cm.approval_gate import GATE_ID_RE
 from pgai_agent_kanban.cm.read_state_field import read_state_field, validate_release_state_fields
 from pgai_agent_kanban.lib.dev_tree import resolve_dev_tree
 from pgai_agent_kanban.lib import semver
@@ -80,10 +91,27 @@ _SCRIPT = "verify-rc-state.sh"
 _QUEUE_AGENTS = ("coder", "cm", "pm", "tester", "writer", "bug", "priority")
 
 _LINE_PAT = re.compile(r"^\s*-\s+\[([^\]]*)\]\s+(\S+)")
-_TASK_ID_PAT = re.compile(r"^[A-Z]+-[A-Z]+-\d{8}-\d+")
-_PREREQ_ID_PAT = re.compile(r"\b(CLAUDE-[A-Z]+-\d{8}-\d+-\S+)")
+#: A run of the characters task and gate ids are made of; check d reads each
+#: run in a ``## Prerequisites`` line as a candidate id.
+_ID_TOKEN_PAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 _BUNDLE_REF_PAT = re.compile(r'\b((?:PRIORITY|BUG)-\d+[^\s\`)"]*)')
 _BRANCH_PREFIX_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def _is_task_id(name: str) -> bool:
+    """True when *name* has the canonical task-id shape, legacy ``CLAUDE-`` prefix optional.
+
+    The shape is ``kanban_task_id_pattern``'s (``team/scripts/lib/task_ids.sh``),
+    read through ``archive.lookup.classify_item_id``; ``BUG-`` and
+    ``PRIORITY-`` ids and gate ids are not task ids.
+    """
+    item = classify_item_id(name)
+    return item is not None and item.category == CATEGORY_TASKS and item.canonical == name
+
+
+def _is_gate_id(name: str) -> bool:
+    """True when *name* is a human-approval gate id, ``HUMAN-APPROVE-vX.Y.Z-NNN``."""
+    return GATE_ID_RE.fullmatch(name) is not None
 
 
 class _Stop(Exception):
@@ -256,11 +284,11 @@ def _queue_folder_findings(tasks_dir: pathlib.Path, queue_files: list[pathlib.Pa
     all_queued = {tid: (marker, qname) for tid, marker, qname in _queue_entries(queue_files)}
     open_queued = {tid: entry for tid, entry in all_queued.items() if entry[0] != "x"}
 
-    # Only task ids (OWNER-ROLE-YYYYMMDD-NNN) live under tasks/; BUG- and
-    # PRIORITY- ids belong to their own directories.
+    # Only task ids (ROLE-YYYYMMDD-NNN-slug, legacy CLAUDE- prefix optional)
+    # live under tasks/; BUG- and PRIORITY- ids belong to their own directories.
     ok1 = 0
     for tid, (_marker, qname) in sorted(open_queued.items()):
-        if not _TASK_ID_PAT.match(tid):
+        if not _is_task_id(tid):
             continue
         folder = tasks_dir / tid
         if folder.is_dir():
@@ -272,7 +300,7 @@ def _queue_folder_findings(tasks_dir: pathlib.Path, queue_files: list[pathlib.Pa
 
     ok2 = 0
     for d in sorted(tasks_dir.iterdir()):
-        if not d.is_dir() or d.name in ("queues", "README.md") or not _TASK_ID_PAT.match(d.name):
+        if not d.is_dir() or d.name in ("queues", "README.md") or not _is_task_id(d.name):
             continue
         if d.name in all_queued:
             ok2 += 1
@@ -326,7 +354,7 @@ def _state_marker_findings(tasks_dir: pathlib.Path, queue_files: list[pathlib.Pa
 
     c_ok = 0
     for d in sorted(tasks_dir.iterdir()):
-        if not d.is_dir() or not _TASK_ID_PAT.match(d.name) or d.name not in id_to_marker:
+        if not d.is_dir() or not _is_task_id(d.name) or d.name not in id_to_marker:
             continue
         status_file = d / "status.md"
         if not status_file.is_file():
@@ -378,27 +406,33 @@ def _check_c(report: _Report, tasks_dir: pathlib.Path, err: TextIO) -> None:
 def _prerequisite_findings(tasks_dir: pathlib.Path) -> Iterator[tuple[str, str]]:
     """Check d's findings: every prerequisite a live task names must resolve.
 
-    A prerequisite resolves to its live task folder first; one with no
+    Every task folder (canonical id, legacy ``CLAUDE-`` prefix optional) has
+    its README's ``## Prerequisites`` read for task ids and
+    ``HUMAN-APPROVE-vX.Y.Z-NNN`` gate ids. A prerequisite resolves to its live task folder first; one with no
     live folder resolves when the task has been archived
     (``<kanban_root>/archive/<project>/tasks/<id>/``, the archive of the
     kanban root *tasks_dir* sits in), since only finished tasks are
     archived. Only a prerequisite that is neither live nor archived is
     reported as a dangling reference.
     """
-    task_folders = {d.name for d in tasks_dir.iterdir() if d.is_dir() and _TASK_ID_PAT.match(d.name)}
+    task_folders = {
+        d.name for d in tasks_dir.iterdir() if d.is_dir() and (_is_task_id(d.name) or _is_gate_id(d.name))
+    }
     archived: dict[str, bool] = {}
     d_ok = 0
     d_archived = 0
     for d in sorted(tasks_dir.iterdir()):
-        if not d.is_dir() or not _TASK_ID_PAT.match(d.name):
+        if not d.is_dir() or not _is_task_id(d.name):
             continue
         readme = d / "README.md"
         if not readme.is_file():
             continue
         prereqs = read_section(readme.read_text(), "Prerequisites") or ""
         for line in prereqs.split("\n"):
-            for m in _PREREQ_ID_PAT.finditer(line.strip().rstrip(".,")):
-                prereq_id = m.group(1).rstrip(".,")
+            for m in _ID_TOKEN_PAT.finditer(line):
+                prereq_id = m.group(0).rstrip(".")
+                if not (_is_task_id(prereq_id) or _is_gate_id(prereq_id)):
+                    continue
                 if prereq_id in task_folders:
                     d_ok += 1
                     continue
@@ -563,6 +597,29 @@ def _bundled_ids(req_file: pathlib.Path) -> list[str]:
     return ids
 
 
+def _archived_bundle_ref(
+    ref_dir: pathlib.Path, category: str, ref_id: str
+) -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Look *ref_id* up in the archive of the live directory *ref_dir*.
+
+    Returns ``(archive_dir, path)``: *archive_dir* is the archive's
+    *category* directory (``<kanban_root>/archive/<project>/<category>``),
+    or ``None`` when *ref_dir* is not in the live-project shape (a
+    single-project install has no per-project archive); *path* is the
+    archived file numbered like *ref_id*, or ``None``. A missing or
+    unreadable archive directory reads as not archived; nothing raises and
+    nothing is written.
+    """
+    layout = archive_layout_for_category_dir(ref_dir, category)
+    if layout is None:
+        return None, None
+    archive_dir = layout.category_dir(category)
+    try:
+        return archive_dir, find_item(layout, ref_id)
+    except (OSError, ValueError):
+        return archive_dir, None
+
+
 def _bundle_findings(
     priority_dir: pathlib.Path,
     bugs_dir: pathlib.Path,
@@ -570,19 +627,38 @@ def _bundle_findings(
     bug_backlog: pathlib.Path,
     req_files: list[pathlib.Path],
 ) -> Iterator[tuple[str, str]]:
+    """Check f's findings: bundled items resolve, and ``[x]`` backlog items are bundled.
+
+    A BUG-/PRIORITY- id a bundle lists resolves to a file in the live
+    *bugs_dir* / *priority_dir* first. Only when the live folder has no match
+    is the project's archive consulted (:func:`_archived_bundle_ref`), since
+    the archive step moves a shipped bundle's items there. An id found in
+    neither place is an ERROR naming both places looked in.
+    """
     f_ok = 0
+    f_archived = 0
     for req_file in req_files:
         for ref_id in _bundled_ids(req_file):
             if ref_id.startswith("PRIORITY-"):
-                ref_dir = priority_dir
+                ref_dir, category = priority_dir, CATEGORY_PRIORITY
             elif ref_id.startswith("BUG-"):
-                ref_dir = bugs_dir
+                ref_dir, category = bugs_dir, CATEGORY_BUGS
             else:
                 continue
             candidate = next(iter(ref_dir.glob(ref_id + "*.md")), None) if ref_dir.is_dir() else None
             if candidate is not None:
                 yield "OK", f"Bundle ref exists: {ref_id} -> {candidate} (in {req_file.name})"
                 f_ok += 1
+                continue
+            archive_dir, archived = _archived_bundle_ref(ref_dir, category, ref_id)
+            if archived is not None:
+                yield "OK", f"Bundle ref archived: {ref_id} -> {archived} (in {req_file.name})"
+                f_archived += 1
+            elif archive_dir is not None:
+                yield "ERROR", (
+                    f"Bundle invariant: {req_file.name} references {ref_id} but no matching file "
+                    f"found in {ref_dir} or in the archive {archive_dir}"
+                )
             else:
                 yield "ERROR", (
                     f"Bundle invariant: {req_file.name} references {ref_id} but no matching file " f"found in {ref_dir}"
@@ -615,6 +691,8 @@ def _bundle_findings(
 
     if f_ok:
         yield "OK", f"Bundle invariants: {f_ok} reference(s) validated"
+    if f_archived:
+        yield "OK", f"Bundle invariants: {f_archived} reference(s) resolved to archived items"
 
 
 def _check_f(report: _Report, project_root: pathlib.Path, err: TextIO) -> None:

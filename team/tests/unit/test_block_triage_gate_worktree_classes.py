@@ -106,7 +106,9 @@ class Sandbox:
         self.repo = tmp_path / "repo"
         self.bin_dir = tmp_path / "bin"
         self.trace = tmp_path / "git-trace.log"
-        self.worktree_base = self.root / "tmp" / "worktrees"
+        # PGAI_WORKTREE_BASE; the project's worktrees sit in its own folder under it.
+        self.worktree_override = self.root / "tmp" / "worktrees"
+        self.worktree_base = self.worktree_override / _PROJECT
         self.worktree = self.worktree_base / _TASK
         self.home = tmp_path / "home"
         for d in (
@@ -259,7 +261,7 @@ class Sandbox:
                 "KANBAN_ROOT": str(self.root),
                 "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
                 "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.root / "tmp"),
-                "PGAI_WORKTREE_BASE": str(self.worktree_base),
+                "PGAI_WORKTREE_BASE": str(self.worktree_override),
                 "OVERWATCH_PROJECT": _PROJECT,
                 "HALT_OVERWATCH": "",
                 **extra,
@@ -288,8 +290,9 @@ class Sandbox:
         return result
 
     def create_worktree(self, mode: str = "fresh") -> subprocess.CompletedProcess:
-        """The wake's real worktree create for the task."""
+        """The wake's real worktree create for the task, in the project context the wake loads."""
         return self.bash(textwrap.dedent(f"""\
+            export PP_project_name='{_PROJECT}'
             source scripts/lib/temp.sh
             source scripts/lib/worktree.sh
             create_task_worktree '{_TASK}' '{_RC}' '{_FEATURE}' '{self.repo}' '{mode}'

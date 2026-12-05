@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # team/scripts/lib/wake_driver_invoke.sh
 # Task-invocation stage of the shared wake pipeline: builds the task prompt
-# (including the verbose-mode and documentation-feedback-mode injections),
+# (_wd_build_task_prompt, wake_driver_prompt.sh, self-sourced below),
 # performs the BACKLOG -> WORKING state transition, stamps the resolved model,
 # rotates stale artifacts, activates the git remote-boundary guard for non-CM
 # roles (wd_install_git_boundary_guard, wake_guard_wiring.sh), takes the pre-task
@@ -12,7 +12,7 @@
 # Public entry point
 # -------------------
 #   wd_invoke_task
-#       Builds the prompt, transitions the task to WORKING, stamps the
+#       Builds the prompt (wake_driver_prompt.sh), transitions the task to WORKING, stamps the
 #       model, rotates stale report.md/gaps.md artifacts, takes the
 #       pre-task snapshots, and runs the provider CLI (via provider_dispatch
 #       / provider_parse_output, orchestrated by the private
@@ -39,46 +39,79 @@
 # answers whether that CLI refused the dispatch before any work began.
 # CLEANUP_ON_EXIT_PROCESS_GROUP (script_common.sh) is the global through which
 # the provider's process group is exposed to the wake's exit trap while it may
-# still have members; wd_finalize_task clears it after its drain. Before the
+# still have members; wd_finalize_task clears it after its drain.
+# CLEANUP_ON_EXIT_USAGE_HOOK (script_common.sh) names
+# wd_recover_signal_stopped_call_usage (wake_driver_usage_recovery.sh) while a
+# provider runs with no watchdog, so a wake stopped mid-call still records
+# that call's usage. Before the
 # [A] write, task_finalize_record_clear (wake_reconcile_sweeps.sh) drops the
 # previous dispatch's finalize record, so a DONE this dispatch reaches without
 # the wake's own finalize is gated by the reconciliation sweeps.
 #
-# Dependencies: wake_bracket_compute_temp_subtree / wake_bracket_pre_dispatch
+# Dependencies: wd_pollution_pre_snapshot / wd_devtree_restore (wake_driver_devtree.sh,
+# self-sourced below), wake_bracket_compute_temp_subtree / wake_bracket_pre_dispatch
 # (wake_bracket.sh), _resolve_training_gate (wake_bootstrap.sh),
 # mark_backlog / set_state and the model-stamp writer (wake_task_state.sh),
 # wf_load_plugin / wf_git_mode (workflow.sh), teardown_task_worktree
 # (worktree.sh), pp_project_root / pp_tasks_dir (project_paths.sh),
 # pgai_temp_dir / pgai_mktemp (temp.sh), token_capture_merge_into_task_artifacts
-# / token_canonicalize_model (token_capture.sh), get_release_state_field
+# / token_record_model (token_capture.sh), get_release_state_field
 # (wake_autonomous_scan.sh), provider_dispatch / provider_parse_output (the
 # five-function provider interface — provider_claude.sh today), log()
 # (wake_bootstrap.sh), _wd_build_governance_line (wake_governance_composer.sh,
 # self-sourced below; it in turn calls read_order_resolve_role from
-# read_order.sh), _wd_is_safeguard_refusal (wake_safeguard_refusal.sh,
-# self-sourced below), pgai_emit_error_contract (error_contract.sh),
-# wd_install_git_boundary_guard (wake_guard_wiring.sh), agent_run_begin /
-# agent_run_end (agent_run_reap.sh, self-sourced below) — all sourced before
-# this file's functions run.
+# read_order.sh), _wd_is_safeguard_refusal / _wd_provider_own_output /
+# _wd_task_still_working (wake_safeguard_refusal.sh, self-sourced below),
+# pgai_emit_error_contract (error_contract.sh), wd_install_git_boundary_guard
+# (wake_guard_wiring.sh), agent_run_begin / agent_run_end (agent_run_reap.sh,
+# self-sourced below), wd_codegraph_paragraph
+# (wake_driver_codegraph.sh), _wd_build_task_prompt (wake_driver_prompt.sh), wd_provider_dispatch /
+# wd_prompt_sessions_reset / wd_reserve_first_session_id / wd_call_ids_open / wd_call_ids_record /
+# wd_call_ids_close (wake_driver_prompt_files.sh; these three self-sourced),
+# wd_call_session_report / wd_recover_killed_call_usage / wd_recover_signal_stopped_call_usage /
+# wd_recover_linger_stopped_call_usage (wake_driver_usage_recovery.sh, self-sourced),
+# wd_done_linger_arm / wd_done_linger_due / wd_done_linger_log_stop / wd_done_linger_disarm
+# (wake_done_linger.sh, which wake_task_budget.sh sources with _wd_epoch_now),
+# _wd_run_provider_with_stack_flag_fallback (wake_driver_stack_fallback.sh, self-sourced),
+# wd_cm_scripted_model_value / wd_cm_scripted_run (wake_cm_scripted.sh, self-sourced) — all defined before use.
 #
 # Telemetry-block safeguard retry: the optional documentation-feedback block
 # is pure prompt-engineering instrumentation, so a provider safeguard
-# refusing it must never take the whole wake down. wd_invoke_task's call
-# sites route through _wd_run_provider_with_telemetry_safeguard_retry (see
+# refusing it must never take the whole wake down. wd_invoke_task's dispatch
+# body routes through _wd_run_provider_with_telemetry_safeguard_retry (see
 # its own header below) instead of the bare capture function.
 
-# The governance composer (_wd_build_governance_line) and the safeguard-refusal
-# classifier (_wd_is_safeguard_refusal) are self-sourced here rather than by
-# wake_driver.sh so they are defined whether this stage is loaded through the
-# driver or sourced on its own; the same shape wake_task_state.sh uses for
-# atomic_write.sh.
-_WAKE_DRIVER_INVOKE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The governance composer, safeguard-refusal classifier, agent-run reaper, code-graph, prompt, prompt-file,
+# usage-recovery, stack-flag fallback and scripted-CM stages are self-sourced here, not by wake_driver.sh, so
+# they are defined however this stage is loaded (wake_task_state.sh does the same for atomic_write.sh).
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_WAKE_DRIVER_INVOKE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WAKE_DRIVER_INVOKE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WAKE_DRIVER_INVOKE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WAKE_DRIVER_INVOKE_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=wake_governance_composer.sh
 source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_governance_composer.sh"
 # shellcheck source=wake_safeguard_refusal.sh
 source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_safeguard_refusal.sh"
 # shellcheck source=agent_run_reap.sh
 source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/agent_run_reap.sh"
+# shellcheck source=wake_driver_codegraph.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_codegraph.sh"
+# shellcheck source=wake_driver_prompt.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_prompt.sh"
+# shellcheck source=wake_driver_prompt_files.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_prompt_files.sh"
+# shellcheck source=wake_driver_usage_recovery.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_usage_recovery.sh"
+# shellcheck source=wake_driver_stack_fallback.sh
+source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_stack_fallback.sh"
+# shellcheck source=wake_cm_scripted.sh
+declare -F wd_cm_scripted_run >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_cm_scripted.sh"
+# shellcheck source=wake_driver_devtree.sh
+declare -F wd_pollution_pre_snapshot >/dev/null || source "${_WAKE_DRIVER_INVOKE_LIB_DIR}/wake_driver_devtree.sh"
 # The JSON field reads below go through pp_run_ops (wake_bootstrap.sh's,
 # when this stage is loaded through the driver).
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
@@ -87,21 +120,65 @@ if ! declare -F pp_run_ops >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
+# _wd_dispatch_without_wake_pass_env <wd_provider_dispatch args>... (private)
+#
+# wd_provider_dispatch with every CONFIG_LOADER_WAKE_PASS_ONLY_NAMES entry
+# (config_loader.sh) un-exported for the call, so no dispatched agent, of
+# any role, inherits a [wake] value only the wake's own pass reads. The wake
+# shell keeps the values and re-exports each name it un-exported once the
+# dispatch returns. Returns wd_provider_dispatch's status.
+# ---------------------------------------------------------------------------
+_wd_dispatch_without_wake_pass_env() {
+  local _wd_wpe_name _wd_wpe_rc=0 _wd_wpe_hidden=()
+  for _wd_wpe_name in ${CONFIG_LOADER_WAKE_PASS_ONLY_NAMES[@]+"${CONFIG_LOADER_WAKE_PASS_ONLY_NAMES[@]}"}; do
+    [[ -v $_wd_wpe_name && "${!_wd_wpe_name@a}" == *x* ]] || continue
+    export -n "$_wd_wpe_name"
+    _wd_wpe_hidden+=("$_wd_wpe_name")
+  done
+  wd_provider_dispatch "$@" || _wd_wpe_rc=$?
+  (( ${#_wd_wpe_hidden[@]} == 0 )) || export "${_wd_wpe_hidden[@]}"
+  return "$_wd_wpe_rc"
+}
+
+# ---------------------------------------------------------------------------
+# wd_provider_work_dir
+#
+# Print the directory the provider CLI starts in: the task's worktree
+# (_task_worktree_path, from dynamic scope) when it is a directory, else the
+# task folder (the folder holding task_status) -- a PM or CM task has no
+# worktree. Prints nothing when neither is a directory; the CLI then starts
+# in the wake's own directory. Never the dev tree the wake was started from.
+# ---------------------------------------------------------------------------
+wd_provider_work_dir() {
+  local _dir="${_task_worktree_path:-}"
+  [[ -n "$_dir" && -d "$_dir" ]] || _dir="${task_status:+${task_status%/*}}"
+  [[ -n "$_dir" && -d "$_dir" ]] || return 0
+  printf '%s\n' "$_dir"
+}
+
+# ---------------------------------------------------------------------------
 # _wd_run_provider_and_capture_tokens (private)
 #
 # Provider-neutral orchestration around the two provider-owned interface
 # calls: creates the raw-output/result-text temp files, calls
-# provider_dispatch then provider_parse_output, resolves the canonical model
-# id, merges usage into tokens.json via token_capture_merge_into_task_artifacts,
-# and verifies the merge landed. This is the boilerplate that was previously
-# duplicated near-verbatim inside wake_claude_provider.sh's and
-# wake_codex_provider.sh's own provider_invoke_agent — centralizing it here
-# so the boilerplate exists once is the whole point of the shared driver.
+# provider_dispatch (through _wd_dispatch_without_wake_pass_env and
+# wd_provider_dispatch, which writes the prompt files first when [providers]
+# prompt_files is on) then provider_parse_output, resolves the model id to
+# record (token_record_model when the output names none), merges usage into
+# tokens.json via token_capture_merge_into_task_artifacts, and verifies the
+# merge landed. The merge gets the call's own entry values: its session id
+# (PROVIDER_SESSION_ID, else the usage record's session_id), exit code, elapsed seconds, killed flag (a SIGTERM
+# reached the watchdog's wrapper subshell: _wd_call_terminated, set by its
+# trap) and the session reader's report (wd_call_session_report), whose usage
+# the merge records when the output did not parse. The session id is also
+# added to the dispatch's call ids list (wd_call_ids_record), with or
+# without token capture.
 #
 # Reads (dynamic scope, from wd_invoke_task's own locals, which are in turn
 # process_one_task's locals): prompt selected_model model_source
 # selected_effort effort_source task_id task_artifact_dir SUBAGENT LOG_FILE
-# AGENT. Sets PROVIDER_AGENT_EXIT_CODE (global).
+# AGENT task_log_dir _wd_call_terminated _task_worktree_path task_status. Sets
+# PROVIDER_AGENT_EXIT_CODE and PROVIDER_WORK_DIR (wd_provider_work_dir; globals).
 # ---------------------------------------------------------------------------
 _wd_run_provider_and_capture_tokens() {
   local _tc_raw_output _tc_result_text _tc_capture_dir
@@ -114,8 +191,10 @@ _wd_run_provider_and_capture_tokens() {
   _tc_invocation_start="$(date +%s)"
 
   set +e
+  PROVIDER_SESSION_ID=""   # a call that never reaches provider_dispatch has none
+  PROVIDER_WORK_DIR="$(wd_provider_work_dir)"   # where provider_dispatch starts the CLI
   if [[ -n "$_tc_raw_output" && -n "$_tc_result_text" ]]; then
-    provider_dispatch \
+    _wd_dispatch_without_wake_pass_env \
       "$prompt" \
       "${selected_model:-}" \
       "${model_source:-}" \
@@ -134,7 +213,7 @@ _wd_run_provider_and_capture_tokens() {
     _tc_usage_record="$(provider_parse_output "$_tc_raw_output" "$_tc_result_text" "${selected_model:-}" 2>>"$LOG_FILE")"
     _tc_parse_exit=$?
     if [[ -f "$_tc_result_text" ]]; then
-      tee -a "$LOG_FILE" < "$_tc_result_text" >/dev/null
+      { cat "$_tc_result_text"; [[ -z "$(tail -c 1 "$_tc_result_text")" ]] || echo; } >> "$LOG_FILE"  # always newline-ended
     fi
 
     # Compute elapsed seconds
@@ -151,9 +230,8 @@ _wd_run_provider_and_capture_tokens() {
     if [[ -n "$_tc_canonical_model_id" ]]; then
       _tc_model="$_tc_canonical_model_id"
     else
-      local _tc_raw_model
-      _tc_raw_model="${selected_model:-unknown}"
-      _tc_model="$(token_canonicalize_model "$_tc_raw_model" 2>>"$LOG_FILE" || echo "$_tc_raw_model")"
+      local _tc_raw_model="${selected_model:-unknown}"
+      _tc_model="$(token_record_model "${selected_model:-}" 2>>"$LOG_FILE")"  # one line; "mapped" only when it differs
       if [[ "$_tc_model" != "$_tc_raw_model" ]]; then
         echo "[$(date -Iseconds)] wake(${AGENT}): token capture: mapped model shortname '${_tc_raw_model}' -> '${_tc_model}'" | tee -a "$LOG_FILE"
       fi
@@ -168,32 +246,40 @@ _wd_run_provider_and_capture_tokens() {
       _tc_rc_version="none"
     fi
 
-    # Merge usage into task artifacts/tokens.json.
-    # On parse failure, _tc_usage_record contains a captured:false sentinel
-    # from provider_parse_output, pass it directly so merge writes an
-    # explicit failure record rather than zeroed counts.
-    local _tc_merge_exit=0
-    if [[ $_tc_parse_exit -eq 0 ]]; then
-      token_capture_merge_into_task_artifacts \
-        "$_tc_usage_record" "$task_artifact_dir" \
-        "$_tc_model" "$_tc_provider" "$SUBAGENT" "$_tc_elapsed" "$_tc_rc_version" \
-        "${selected_effort:-}" \
-        2>>"$LOG_FILE" || _tc_merge_exit=$?
-    else
+    # Merge usage into task artifacts/tokens.json, with this call's entry
+    # values. On parse failure, _tc_usage_record is provider_parse_output's
+    # captured:false sentinel: the merge marks this call captured:false and
+    # keeps every earlier total and entry, and takes the call's usage from
+    # its session report when the CLI kept records for it.
+    local _tc_session_id="${PROVIDER_SESSION_ID:-}" _tc_report="" _tc_merge_exit=0
+    if [[ -z "$_tc_session_id" ]]; then   # a provider that learns the id from its output prints it
+      if command -v jq >/dev/null 2>&1; then
+        _tc_session_id="$(printf '%s' "$_tc_usage_record" | jq -r 'if (.session_id | type) == "string" then .session_id else "" end' 2>/dev/null)" || _tc_session_id=""
+      else
+        _tc_session_id="$(pp_run_ops pgai_agent_kanban.lib.json_field --string-only "$_tc_usage_record" session_id 2>/dev/null)" || _tc_session_id=""
+      fi
+    fi
+    wd_call_ids_record "$_tc_session_id"   # the returned ledger record's session_ids
+    _tc_report="$(wd_call_session_report "$_tc_session_id")" || _tc_report=""
+    if [[ $_tc_parse_exit -ne 0 && -n "$_tc_report" ]]; then
+      echo "token capture: WARNING: parse_result failed (exit ${_tc_parse_exit}) — usage for ${task_id} recovered from session ${_tc_session_id}'s records" \
+        | tee -a "$LOG_FILE" >&2
+    elif [[ $_tc_parse_exit -ne 0 ]]; then
       echo "token capture: WARNING: parse_result failed (exit ${_tc_parse_exit}) — no usage captured for ${task_id}" \
         | tee -a "$LOG_FILE" >&2
-      token_capture_merge_into_task_artifacts \
-        "$_tc_usage_record" "$task_artifact_dir" \
-        "$_tc_model" "$_tc_provider" "$SUBAGENT" "$_tc_elapsed" "$_tc_rc_version" \
-        "${selected_effort:-}" \
-        2>>"$LOG_FILE" || _tc_merge_exit=$?
     fi
+    token_capture_merge_into_task_artifacts \
+      "$_tc_usage_record" "$task_artifact_dir" \
+      "$_tc_model" "$_tc_provider" "$SUBAGENT" "$_tc_elapsed" "$_tc_rc_version" \
+      "${selected_effort:-}" "$_tc_session_id" "${PROVIDER_AGENT_EXIT_CODE:-}" "${_wd_call_terminated:-false}" \
+      "$_tc_report" "" \
+      2>>"$LOG_FILE" || _tc_merge_exit=$?
 
     # Verify tokens.json landed and determine capture status.
     if [[ -f "${task_artifact_dir}/tokens.json" ]]; then
       local _tc_was_captured
       if command -v jq >/dev/null 2>&1; then
-        _tc_was_captured="$(jq -r '.captured // "true"' "${task_artifact_dir}/tokens.json" 2>/dev/null || echo "true")"
+        _tc_was_captured="$(jq -r '.captured | if . == null then true else . end' "${task_artifact_dir}/tokens.json" 2>/dev/null || echo "true")"
       else
         _tc_was_captured="$(pp_run_ops pgai_agent_kanban.lib.json_field --file --default true "${task_artifact_dir}/tokens.json" captured 2>/dev/null || echo "true")"
         _tc_was_captured="${_tc_was_captured,,}"
@@ -201,6 +287,8 @@ _wd_run_provider_and_capture_tokens() {
       # A dispatch the CLI refused before any work began still writes tokens.json (the attempt stays accounted for) but is never reported as success.
       if provider_dispatch_refused "$task_id"; then
         echo "token capture status: NOT STARTED (provider refused the dispatch before any work began) — tokens.json written for ${task_id}" | tee -a "$LOG_FILE" >&2
+      elif [[ "$_tc_was_captured" == "false" && -n "$_tc_report" ]]; then
+        echo "token capture status: RECOVERED (usage from the session records) — tokens.json written for ${task_id}" | tee -a "$LOG_FILE" >&2
       elif [[ "$_tc_was_captured" == "false" ]]; then
         echo "token capture status: INCOMPLETE (no usage emitted) — tokens.json written for ${task_id}" | tee -a "$LOG_FILE" >&2
       else
@@ -216,7 +304,7 @@ _wd_run_provider_and_capture_tokens() {
     # Temp file creation failed — fall back to plain invocation (no token capture)
     echo "token capture: WARNING: cannot create temp files under ${_tc_capture_dir} — token capture disabled for ${task_id}" \
       | tee -a "$LOG_FILE" >&2
-    provider_dispatch \
+    _wd_dispatch_without_wake_pass_env \
       "$prompt" \
       "${selected_model:-}" \
       "${model_source:-}" \
@@ -226,249 +314,85 @@ _wd_run_provider_and_capture_tokens() {
       "$LOG_FILE" \
       "$SUBAGENT" \
       ""
+    wd_call_ids_record "${PROVIDER_SESSION_ID:-}"
   fi
   set -e
 }
 
 # ---------------------------------------------------------------------------
-# _wd_build_task_prompt (private)
-# Builds the `prompt` variable (process_one_task's local), including the
-# working-directory override line, the verbose-mode progress-logging block,
-# and the documentation-feedback-mode block.
-# ---------------------------------------------------------------------------
-_wd_build_task_prompt() {
-  # Build the working-directory override line for the prompt.
-  # For git-workflow CODER/WRITER tasks: the agent works in the isolated worktree
-  # with a feature branch.  For TESTER: the agent works in a detached worktree;
-  # no feature branch is mentioned.
-  local _prompt_working_dir_override=""
-  if [[ -n "$_task_worktree_path" ]]; then
-    if [[ "$SUBAGENT" == "tester" ]]; then
-      _prompt_working_dir_override="IMPORTANT: The working directory for this task is the isolated git worktree at ${_task_worktree_path} (not the path listed in the task README's ## Working Directory field). The worktree is checked out in detached HEAD mode at the RC branch. All source reads and test runs must happen inside ${_task_worktree_path}. Do NOT create a feature branch. PGAI_DEV_TREE_PATH has been set to ${_task_worktree_path} for the duration of this task."
-    else
-      _prompt_working_dir_override="IMPORTANT: The working directory for this task is the isolated git worktree at ${_task_worktree_path} (not the path listed in the task README's ## Working Directory field, and whatever its ## Git Repo field says — 'none' there means no remote, not no git). All source-tree edits must happen inside ${_task_worktree_path}. The feature branch ${_task_feature_branch} is already checked out there; merge it --no-ff into the source branch and delete it with -d before you set DONE."
-    fi
-  fi
-
-  # Resolve the per-project temp subtree at dispatch time so the emitted prompt
-  # contains the absolute path rather than an unexpanded variable reference.
-  local _project_temp_subtree
-  _project_temp_subtree="$(wake_bracket_compute_temp_subtree "${_CURRENT_PROJECT:-}")"
-
-  # Resolve the governance read list for the dispatched role from its
-  # read-order manifest (read-order/${SUBAGENT}.txt) so that adding a
-  # document to a role's wake is a manifest edit, not a code change here.
-  # See _wd_build_governance_line's own header (wake_governance_composer.sh)
-  # for the fallback and project-readme-splice behavior.
-  local _wd_governance_line=""
-  _wd_build_governance_line "$SUBAGENT" "$role" "$TEAM_ROOT" "$project_readme_line"
-
-  prompt=$(cat <<EOF
-Use the ${SUBAGENT} subagent to process the kanban task at ${task_dir}.
-
-The task ID is ${task_id}. The kanban root is ${TEAM_ROOT}.
-
-Before starting, read the governance stack: ${_wd_governance_line}. The role file is your procedure.
-
-Read the task README at ${task_readme} for the assignment. Read the status at ${task_status} to see what earlier sessions left. The wake set it to WORKING before starting you, so the state alone does not mean resume: treat this as a resume only if ${task_log_dir}/progress.log, ${task_artifact_dir} or the feature branch shows earlier work, otherwise as a fresh start, and replace any placeholder status fields before beginning. Do the work: source changes go in your working directory (the worktree named below, when there is one), and reports, notes and other task deliverables go in ${task_artifact_dir}. Update ${task_status} with the final state when done.
-
-${_prompt_working_dir_override}
-Scratch/diagnostic output goes under ${_project_temp_subtree} — never bare /tmp (SOP: Temporary File Convention).
-
-You are running autonomously. No human is reviewing your output in real time. Your terminal states are exactly: DONE (work shipped), BLOCKED (specific named obstacle), or WONT-DO (cancelled). There is no third state for "I want a human to look at this." If you find yourself reaching for one, either name a concrete obstacle and BLOCK, or finish the work and document any concerns in the status Summary while marking DONE.
-
-${role_reminder}
-EOF
-)
-
-  # --- Verbose mode prompt injection ---
-  if [[ "${_debug_gate}" == "true" ]]; then
-    mkdir -p "${task_log_dir}"
-    # Derive central_debug_log explicitly from _CURRENT_PROJECT so that the
-    # agent-progress stream always routes per-project when a project is resolved,
-    # and to root only for genuine pre-project/framework work.
-    # This avoids relying on task_debug_log, which may have been captured before
-    # _CURRENT_PROJECT was fully resolved in edge cases.
-    local central_debug_log
-    if [[ -n "${_CURRENT_PROJECT:-}" ]]; then
-      central_debug_log="${KANBAN_ROOT}/projects/${_CURRENT_PROJECT}/logs/debug/${SUBAGENT}.log"
-    else
-      central_debug_log="${KANBAN_ROOT}/logs/debug/${SUBAGENT}.log"
-    fi
-    prompt="${prompt}
-
-## Progress Logging (verbose mode)
-
-As you work this task, append progress notes to ${task_log_dir}/progress.log AND mirror each line to the central agent debug log. After every significant action — reading a key file, making an edit, running a test, completing a subtask — write a single one-line note using this pattern:
-
-  _msg=\"<description>\"
-  echo \"\$(date -Iseconds) \${_msg}\" >> ${task_log_dir}/progress.log
-  echo \"\$(date -u +%Y-%m-%dT%H:%M:%S+00:00) [${task_id}] \${_msg}\" >> ${central_debug_log}
-
-Examples of significant actions worth logging:
-- \"Read task README and identified files to modify\"
-- \"Created feature branch feature/<task-id>\"
-- \"Edit 1 of 3: <file> — <what changed>\"
-- \"Running bash -n on modified scripts\"
-- \"All tests pass; merging into RC\"
-- \"Marking task DONE\"
-
-Do not over-log. One note per significant action, not one per line of code. The operator wants to know roughly where you are in the task, not a transcript of your reasoning."
-    log "debug gate active: verbose prompt block injected; progress log: ${task_log_dir}/progress.log; central debug log: ${central_debug_log}"
-  fi
-
-  # --- Documentation-feedback mode prompt injection ---
-  # Gate on the same condition as wake_driver_finalize.sh's training-corpus
-  # copy block so that injection and copy are always in sync.
-  # _resolve_training_gate handles the legacy PGAI_REASONING_TRACE=1
-  # env-var shim internally, so this call preserves backward compat without
-  # duplicating the env-var check here. (wake_common.sh carries no
-  # prompt-injection logic of its own today — it is a thin sourcing shell
-  # over the staged lib files this header describes; the training-copy
-  # counterpart of this gate lives in wake_driver_finalize.sh.)
-  #
-  # _wd_prompt_sans_telemetry and _wd_telemetry_gate_active are declared
-  # local by the caller (wd_invoke_task) and written here without a local
-  # of the same name, per this file's own dynamic-scoping convention (see
-  # _wd_build_governance_line in wake_governance_composer.sh) —
-  # wd_invoke_task's invocation call
-  # sites read both to decide whether a safeguard-refusal retry applies.
-  _wd_prompt_sans_telemetry="$prompt"
-  _wd_telemetry_gate_active="$(_resolve_training_gate "${_CURRENT_PROJECT:-}" "${SUBAGENT}")"
-  # One-shot deprecation-warning guard propagation (mirrors Stage-2 pattern).
-  if [[ "${PGAI_REASONING_TRACE:-0}" == "1" ]]; then
-      _REASONING_TRACE_DEPRECATION_WARNED=true
-  fi
-  if [[ "${_wd_telemetry_gate_active}" == "true" ]]; then
-    mkdir -p "${task_artifact_dir}"
-    prompt="${prompt}
-
-## Documentation Feedback (documentation-feedback mode)
-
-In addition to your normal work, write a documentation-feedback file to ${task_artifact_dir}/task-notes.md as you work the task. The file has seven sections, written in this order as you reach each phase of the task. It is everything a project's \`[training]\` settings ask of you: the wake copies it into the training corpus after you exit, so write nothing else for them. Write plainly: where the documentation was clear, say so; where it wasn't, say that too — do not paper over a gap with invented certainty.
-
-### 1. Task framing
-
-What the task README and role file told you to do, and what \"done\" looks like per that documentation. Note anywhere the written scope was ambiguous.
-
-### 2. Inputs gathered
-
-For each file you read: file path, what you found in it, why the documentation pointed you there.
-
-### 3. Decisions made
-
-For each meaningful choice the documentation left open: what the instructions didn't specify, what you chose to fill the gap, and why. Not \"I edited file F\" — that's a fact, not a decision. We want \"the docs didn't say X, so I chose Y because Z.\"
-
-### 4. Anti-patterns avoided
-
-What you almost did but the role file's guidance steered you away from — cite the section that caught you. Empty if nothing applied; that is valid signal too.
-
-### 5. Documentation sufficiency
-
-Which parts of the task documentation gave you everything you needed on the first read, and which you had to re-read or guess past. Be specific about which sections were thin.
-
-### 6. Validation strategy
-
-How you decided the work was done. What checks ran. What would have told you it wasn't done yet.
-
-### 7. Documentation feedback (optional, plain)
-
-Where the role file or task README could have made your job easier, or where they already did. Be specific:
-
-- \"The role file's section on X was clear and useful.\" (positive — keep)
-- \"I had to make a judgment call on X without guidance; here's what I chose and why.\" (genuine gap — add scaffolding)
-- \"The role file said X but I read it as meaning Y; could be clearer.\" (structural — restructure)
-- \"The role file's anti-pattern section caught me from doing Z.\" (positive — keep, this works)
-- Empty if no notes — that's also valid signal.
-
-Important: do NOT suggest improvements that just amount to more detailed step-by-step instructions. The role files are deliberately principle-based, not procedural. Note what left you uncertain, not what would have removed all uncertainty.
-
-This file is for human documentation-improvement review, not for orchestration. It does not affect task state, queue progression, or your task outcome. Write it as plain feedback on the documentation, not as a performance."
-    log "training gate true (${_CURRENT_PROJECT:-<unknown>}/${SUBAGENT}): documentation-feedback prompt block injected; notes file: ${task_artifact_dir}/task-notes.md"
-  fi
-}
-
-# ---------------------------------------------------------------------------
 # _wd_run_provider_with_telemetry_safeguard_retry (private)
 #
-# CENSUS CLASS: CONVERT — a provider safeguard refusing the optional
-# documentation-feedback block carries zero risk to the shipped artefact
-# (the block is pure prompt-engineering instrumentation; it contributes
-# nothing to whether the task ships), so a refusal here must warn and
+# CENSUS CLASS: CONVERT — a provider safeguard stopping a call that carries
+# the optional documentation-feedback block carries zero risk to the shipped
+# artefact (the block is pure prompt-engineering instrumentation; it
+# contributes nothing to whether the task ships), so the stop must warn and
 # continue, never stop the wake. See docs/blocking-site-census.md.
 #
-# Wraps _wd_run_provider_and_capture_tokens with a single, narrowly-scoped
-# retry: when the documentation-feedback block was injected into `prompt`
-# (_wd_telemetry_gate_active == true) AND the first invocation's newly
-# logged output carries a safeguard-shaped refusal (_wd_is_safeguard_refusal
-# in wake_safeguard_refusal.sh), swap `prompt` for the pre-injection copy
-# _wd_build_task_prompt saved in _wd_prompt_sans_telemetry and invoke
-# exactly once more. A second
-# refusal after the block is already gone is a real provider failure and is
-# returned to the caller unchanged — this function never loops.
+# Wraps _wd_run_provider_and_capture_tokens -- through
+# _wd_run_provider_with_stack_flag_fallback (wake_driver_stack_fallback.sh),
+# which retries a call whose CLI refused the stack flag once without it and
+# is otherwise a pass-through -- with one narrowly-scoped retry.
+# After the first call, whatever its exit status, it retries exactly once
+# with `prompt` swapped for the copy without the block
+# (_wd_prompt_sans_telemetry) when, and only when, all of these hold:
+#   1. the block was in the prompt (_wd_telemetry_gate_active == true);
+#   2. the provider's own output — the log past PROVIDER_OUTPUT_LOG_OFFSET,
+#      which provider_dispatch records just after its argv dump, so never
+#      the prompt or the dump (_wd_provider_own_output) — carries the
+#      provider's safeguard stop and no timeout/network/auth/rate-limit
+#      signature (_wd_is_safeguard_refusal);
+#   3. the task's status.md State still reads WORKING (_wd_task_still_working);
+#   4. no retry has run in this dispatch (_wd_safeguard_retry_ran, a
+#      wd_invoke_task local).
+# With prompt files on, the retry's files replace the first call's. A second
+# stop after the block is gone is returned unchanged — never a third call.
 #
-# When the block was not injected (_wd_telemetry_gate_active != true, the
-# default path since the training gate is off by default), this function is
-# a bare pass-through to _wd_run_provider_and_capture_tokens: no log-offset
-# capture, no pattern match, no extra log line — byte-for-byte today's
-# behaviour on the default path.
+# When the block was not injected (the default path, since the training
+# gate is off by default), this function is a bare pass-through to
+# _wd_run_provider_with_stack_flag_fallback: no output read, no pattern
+# match, no extra log line.
 #
-# Runs inside the SAME watchdog wrapper wd_invoke_task already applies to a
-# single invocation (the background subshell / MAX_TASK_SECONDS polling
-# loop below calls this function in place of the bare capture function) —
-# the retry therefore draws from the one MAX_TASK_SECONDS budget already in
+# Runs inside the SAME watchdog wrapper wd_invoke_task applies to a single
+# call, so the retry draws from the one MAX_TASK_SECONDS budget already in
 # force rather than being granted a second budget of its own.
 #
 # Reads (dynamic scope, same as _wd_run_provider_and_capture_tokens, plus):
-#   _wd_telemetry_gate_active _wd_prompt_sans_telemetry LOG_FILE AGENT
-#   task_id. Sets PROVIDER_AGENT_EXIT_CODE (global, via
-#   _wd_run_provider_and_capture_tokens) and may overwrite `prompt`.
+#   _wd_telemetry_gate_active _wd_prompt_sans_telemetry _wd_safeguard_retry_ran
+#   task_status LOG_FILE AGENT task_id. Sets PROVIDER_AGENT_EXIT_CODE (global,
+#   via _wd_run_provider_and_capture_tokens) and may overwrite `prompt`.
 # ---------------------------------------------------------------------------
 _wd_run_provider_with_telemetry_safeguard_retry() {
   if [[ "${_wd_telemetry_gate_active:-false}" != "true" ]]; then
-    _wd_run_provider_and_capture_tokens
+    _wd_run_provider_with_stack_flag_fallback
     return 0
   fi
 
-  local _sr_log_offset_before=0
-  if [[ -f "${LOG_FILE:-}" ]]; then
-    _sr_log_offset_before="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
-  fi
+  PROVIDER_OUTPUT_LOG_OFFSET=""
+  _wd_run_provider_with_stack_flag_fallback
+  local _sr_first_exit="${PROVIDER_AGENT_EXIT_CODE:-0}" _sr_new_output=""
+  [[ "${_wd_safeguard_retry_ran:-false}" != "true" ]] || return 0
+  _sr_new_output="$(_wd_provider_own_output "${LOG_FILE:-}" "${PROVIDER_OUTPUT_LOG_OFFSET:-}")" || return 0
 
-  _wd_run_provider_and_capture_tokens
-  local _sr_first_exit="${PROVIDER_AGENT_EXIT_CODE:-0}"
-
-  if [[ "$_sr_first_exit" -eq 0 ]]; then
-    return 0
-  fi
-
-  local _sr_new_output=""
-  if [[ -f "${LOG_FILE:-}" ]]; then
-    _sr_new_output="$(tail -c +"$(( _sr_log_offset_before + 1 ))" "$LOG_FILE" 2>/dev/null || echo "")"
-  fi
-
-  if ! _wd_is_safeguard_refusal "$_sr_new_output"; then
-    # Not a safeguard-shaped refusal -- a real provider failure (timeout,
-    # network, auth, rate-limit, or anything else). Follow the existing
-    # failure path unchanged; PROVIDER_AGENT_EXIT_CODE is already set from
-    # the attempt above.
-    return 0
-  fi
+  # Not the provider's safeguard stop (a timeout, network, auth or rate-limit
+  # failure, or anything else), or the task already left WORKING: follow the
+  # existing path unchanged; PROVIDER_AGENT_EXIT_CODE is the call's own.
+  _wd_is_safeguard_refusal "$_sr_new_output" && _wd_task_still_working "${task_status:-}" || return 0
 
   {
-    echo "[$(date -Iseconds)] wake(${AGENT}): task ${task_id}: documentation-feedback block refused by provider safeguard (exit ${_sr_first_exit}) -- verbatim provider output follows:"
+    echo "[$(date -Iseconds)] wake(${AGENT}): task ${task_id}: documentation-feedback block stopped by provider safeguard (exit ${_sr_first_exit}) -- verbatim provider output follows:"
     printf '%s\n' "$_sr_new_output"
     echo "[$(date -Iseconds)] wake(${AGENT}): task ${task_id}: skipping trace injection: provider safeguard"
   } | tee -a "$LOG_FILE" >/dev/null
   # CENSUS-ANCHOR: wake-driver-invoke-01
   pgai_emit_error_contract \
     "wake-driver-invoke-telemetry-safeguard" \
-    "task ${task_id}: provider refused the first invocation (exit ${_sr_first_exit}) while the optional documentation-feedback block was in the prompt; the refusal text matched a safeguard pattern, not a timeout/network/auth/rate-limit signature." \
-    "Read the verbatim provider output logged immediately above in ${LOG_FILE}. The task retried automatically without the block, so no operator action is required unless this recurs across tasks -- if it does, the safeguard's trigger vocabulary has likely shifted again; reword the block built in _wd_build_task_prompt (team/scripts/lib/wake_driver_invoke.sh)." \
+    "task ${task_id}: the provider's safeguard stopped the first call (exit ${_sr_first_exit}) while the optional documentation-feedback block was in the prompt and the task still read WORKING; the provider's own output carried its safeguard stop, not a timeout/network/auth/rate-limit signature." \
+    "Read the verbatim provider output logged immediately above in ${LOG_FILE}. The task retried automatically without the block, so the retry asked for no task notes; no operator action is required unless this recurs across tasks -- if it does, reword the block built in _wd_build_task_prompt (team/scripts/lib/wake_driver_prompt.sh) so it still asks only for feedback on the task's documents." \
     2>&1 | tee -a "$LOG_FILE" >/dev/null
 
+  _wd_safeguard_retry_ran=true
   prompt="$_wd_prompt_sans_telemetry"
-  _wd_run_provider_and_capture_tokens
+  _wd_run_provider_with_stack_flag_fallback
   return 0
 }
 
@@ -486,8 +410,8 @@ _wd_refresh_project_lock_mtime() {
 
 wd_invoke_task() {
   local prompt
-  local _wd_prompt_sans_telemetry=""
-  local _wd_telemetry_gate_active="false"
+  local _wd_prompt_sans_telemetry="" _wd_prompt_sans_stack="" _wd_prompt_sans_stack_telemetry=""
+  local _wd_telemetry_gate_active="false" _wd_safeguard_retry_ran=false   # the retry runs at most once per dispatch
   _wd_build_task_prompt
 
   # A finalize record names the dispatch whose finalize wrote it; this one has
@@ -502,12 +426,12 @@ wd_invoke_task() {
   log "task ${task_id}: transitioned to WORKING [A]"
 
   # --- Wake-stamp resolved model into status.md ## Model section ---
-  # The wake script holds the authoritative resolved model string at this point.
-  # Stamping here (before spawn) makes the field an execution record written by
-  # the party that knows, not a self-report from the agent (which cannot reliably
-  # self-identify). Only ## Model is written; all other status fields are preserved.
-  stamp_model_field "$task_status" "${selected_model:-<provider default>}"
-  log "task ${task_id}: stamped ## Model = '${selected_model:-<provider default>}' into status.md"
+  # The wake holds the authoritative resolved model string here. Stamping before spawn makes the field an
+  # execution record written by the party that knows, not a self-report from the agent (which cannot reliably
+  # self-identify). Only ## Model is written; all other status fields are preserved. A scripted CM task
+  # stamps 'none (scripted)' (wd_cm_scripted_model_value), and its model if the agent is dispatched after all.
+  local _wd_model; _wd_model="$(wd_cm_scripted_model_value "${selected_model:-<provider default>}")"
+  stamp_model_field "$task_status" "$_wd_model"; log "task ${task_id}: stamped ## Model = '${_wd_model}' into status.md"
 
   # --- Stale-artifact preservation on re-run ---
   _rotate_artifact() {
@@ -539,18 +463,18 @@ wd_invoke_task() {
     if [[ "$SUBAGENT" == "tester" && -n "${_task_worktree_path:-}" ]]; then
       export PGAI_DEV_TREE_PATH="${_canonical_dev_tree_path}"
     fi
-    # Tear down any worktree created for this task before returning.
+    # Tear down any worktree created for this task before returning; the
+    # torn-down line is logged only when the teardown returned 0, as on the
+    # finalize path. A failed teardown does not stop the rest of this block.
     if [[ -n "${_task_worktree_path:-}" ]]; then
-      teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}" || true
-      log "task ${task_id}: worktree torn down (FATAL path)"
+      if teardown_task_worktree "$task_id" "${_canonical_dev_tree_path}"; then
+        log "task ${task_id}: worktree torn down (FATAL path)"
+      else
+        log "task ${task_id}: worktree teardown FAILED (left at ${_task_worktree_path})"
+      fi
     fi
-    # Restore canonical dev tree HEAD to resting branch (FATAL early-exit).
-    if [[ -n "${_park_resting_branch:-}" && -n "${_canonical_dev_tree_path:-}" && -d "${_canonical_dev_tree_path}/.git" ]]; then
-      set +e
-      git -C "$_canonical_dev_tree_path" checkout "$_park_resting_branch" 2>/dev/null
-      set -e
-      log "task ${task_id}: canonical dev tree HEAD restored to ${_park_resting_branch} (FATAL early-exit)"
-    fi
+    # Put a parked dev tree back on the branch it was found on (FATAL early-exit).
+    wd_devtree_restore "FATAL early-exit"
     return 2
   fi
 
@@ -558,6 +482,9 @@ wd_invoke_task() {
   export PGAI_PROJECT_ROOT="$(pp_project_root "$_CURRENT_PROJECT")" PGAI_TASK_ID="$task_id"
   export PGAI_PROJECT_NAME="$_CURRENT_PROJECT"
   export PGAI_TASKS_DIR="$(pp_tasks_dir "$_CURRENT_PROJECT")"
+  # The project's integration test level (project.cfg [testing] integration_tests: off, standard or full),
+  # for every role. Reported only: nothing in the wake reads it back to decide anything.
+  export PGAI_INTEGRATION_TESTS="$(pp_integration_tests "$_CURRENT_PROJECT")"
 
   # Positive wake-context signal: "an agent wake is running this", read by
   # team/scripts/cm/release.sh to refuse --force (the operator-only ship
@@ -575,57 +502,23 @@ wd_invoke_task() {
   _litter_snapshot_file="$(wake_bracket_pre_dispatch "$task_id")"
 
   # --- Pre-task pollution snapshot ---
-  # Snapshot the canonical dev tree's porcelain state before the agent runs.
-  # The diff is compared post-task to detect files left behind.
-  # Best-effort: any failure here logs a WARNING and does not block the task.
-  _pollution_pre_snapshot=""
-  _pollution_snapshot_ok=false
-  {
-    if [[ -d "${_sweep_canonical_tree:-}" ]]; then
-      _pollution_pre_snapshot="$(git -C "${_sweep_canonical_tree}" status --porcelain=v1 --untracked-files=all 2>/dev/null)"
-      _pollution_snapshot_ok=true
-    else
-      # Distinguish intentional absence (git_mode=none workflow / no dev_tree_path
-      # configured) from a misconfiguration (git_mode=rw project with missing path).
-      # Workflows with git_mode=none have no dev tree by design; skip silently at
-      # info level. Reserve WARNING for git-workflow projects whose configured
-      # dev_tree_path does not resolve.
-      # Use WF_MANIFEST_GIT_MODE from the plugin loaded for this task when
-      # available; otherwise attempt a best-effort load of PP_workflow_type.
-      local _sweep_wf_git_mode="${WF_MANIFEST_GIT_MODE:-}"
-      if [[ -z "$_sweep_wf_git_mode" && -n "${PP_workflow_type:-}" ]]; then
-        local _sweep_wf_load_exit=0
-        set +e
-        wf_load_plugin "${PP_workflow_type}"
-        _sweep_wf_load_exit=$?
-        set -e
-        if [[ $_sweep_wf_load_exit -eq 0 ]]; then
-          _sweep_wf_git_mode="$(wf_git_mode)"
-        fi
-      fi
-      if [[ -z "${_sweep_canonical_tree:-}" || "${_sweep_wf_git_mode:-rw}" == "none" ]]; then
-        log "INFO: pollution sweep: no dev tree configured for this project (${PP_workflow_type:-release} workflow; git_mode=${_sweep_wf_git_mode:-unknown}); snapshot not applicable"
-      else
-        log "WARNING: pollution sweep: canonical dev tree '${_sweep_canonical_tree}' not found; pre-task snapshot skipped"
-      fi
-    fi
-  } || {
-    log "WARNING: pollution sweep: pre-task snapshot failed for ${task_id}; sweep disabled for this task"
-    _pollution_snapshot_ok=false
-  }
+  # Snapshot the canonical dev tree's porcelain state before the agent runs;
+  # the diff is compared post-task to detect files left behind. A tree the
+  # wake leaves alone (an operator's branch or uncommitted work) is not
+  # watched. Best-effort: a failure logs a WARNING and never blocks the task
+  # (wd_pollution_pre_snapshot, wake_driver_devtree.sh).
+  wd_pollution_pre_snapshot || _pollution_snapshot_ok=false
 
   # --- Mark the agent run: every process it starts inherits its run id (agent_run_reap.sh) ---
+  wd_prompt_sessions_reset   # the session ids file holds this dispatch's calls only
   agent_run_begin "$task_id" "${task_log_dir}/process-reap.log"
 
   # --- Invoke provider CLI (through the five-function provider interface) ---
-  # _wd_run_provider_with_telemetry_safeguard_retry calls
-  # _wd_run_provider_and_capture_tokens (provider_dispatch then
-  # provider_parse_output) and sets PROVIDER_AGENT_EXIT_CODE to the CLI exit
-  # code; when the documentation-feedback block is in the prompt and the
-  # first attempt is refused by a provider safeguard, it retries exactly
-  # once with the block omitted before returning. On the default path (no
-  # block injected) it is a bare pass-through — see the function's own
-  # header above for the full contract.
+  # Both paths below run the one dispatch body, _wd_run_dispatch_body. A task marked as a scripted CM
+  # operation runs its script there instead (wd_cm_scripted_run, wake_cm_scripted.sh), which itself makes
+  # the diagnosis dispatch after a failed run. The provider call is _wd_run_provider_with_telemetry_safeguard_retry,
+  # which sets PROVIDER_AGENT_EXIT_CODE to the CLI exit code; its own header has the contract (the
+  # one safeguard retry, the stack-flag fallback, the bare pass-through on the default path).
   #
   # Per-task hard preemption: when the armed limit is > 0 the invocation (retry
   # included -- it draws from this budget, never a second one) runs in a
@@ -640,9 +533,12 @@ wd_invoke_task() {
   # shell's functions and dynamic scope into the child. At the deadline the
   # watchdog SIGTERMs the group, polls the GROUP (not the wrapper pid) through
   # KILL_GRACE_SECONDS, and SIGKILLs the group if anything survived. The
-  # wrapper's no-op SIGTERM handler lets token capture and the exit-code file
-  # (124 on a kill) finish after the group SIGTERM; a handler, unlike an ignored
-  # signal, resets to default across exec, so the CLI itself still dies. The
+  # wrapper's SIGTERM handler only sets _wd_call_terminated, so token capture
+  # (which records the call killed) and the exit-code file (124 on a kill)
+  # finish after the group SIGTERM; a handler, unlike an ignored signal,
+  # resets to default across exec, so the CLI itself still dies. Calls a
+  # SIGKILL ended before their capture ran are merged after the group is
+  # gone (wd_recover_killed_call_usage, below the watchdog block). The
   # _provider_* variables are process_one_task's locals, read by finalize's
   # wd_drain_provider_process_group to hold finalization until the group is
   # empty. While the poll loop runs it also refreshes the held project
@@ -663,19 +559,33 @@ wd_invoke_task() {
   # reader (OVERWATCH's transient-error check) can tail exactly this task's
   # provider output. Best-effort: a ledger write failure is narrated and the
   # dispatch proceeds — the ledger informs a diagnosis, it never gates one.
-  local _dispatch_log_offset_start=0
+  # The record names the session id reserved for the first call
+  # (wd_reserve_first_session_id), corrected by wd_provider_dispatch when that
+  # call does not run under it; each call adds its id to the call ids list
+  # (wd_call_ids_*) that the returned record's session_ids is read from.
+  local _dispatch_log_offset_start=0 _wd_call_ids_file="" _wd_call_ids=()
   if [[ -f "${LOG_FILE:-}" ]]; then
     _dispatch_log_offset_start="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
   fi
-  if dispatch_record_append "$task_dir" "dispatched" "$LOG_FILE" "$_dispatch_log_offset_start"; then
+  wd_call_ids_open
+  wd_reserve_first_session_id
+  if dispatch_record_append "$task_dir" "dispatched" "$LOG_FILE" "$_dispatch_log_offset_start" "" "" \
+      "${PROVIDER_NEXT_SESSION_ID:-}"; then
     log "task ${task_id}: dispatch ledger: batch log ${LOG_FILE} from byte ${_dispatch_log_offset_start} (${task_log_dir}/dispatch.jsonl)"
   else
     log "WARNING: task ${task_id}: dispatch ledger write failed (${task_log_dir}/dispatch.jsonl); the transient-error check will skip this task until its next dispatch"
   fi
 
   # WATCHDOG-INVOKE-BEGIN
+  # The dispatch body: the one call both paths below make to run the task.
+  _wd_run_dispatch_body() {
+    if [[ -n "${WD_CM_SCRIPTED_OPERATION:-}" ]]; then wd_cm_scripted_run; else _wd_run_provider_with_telemetry_safeguard_retry; fi
+  }
   PROVIDER_AGENT_EXIT_CODE=0
   _task_killed=false
+  # The post-terminal-state bound's state (wake_done_linger.sh, loaded with wake_task_budget.sh).
+  local _wd_linger_limit=0 _wd_linger_status="" _wd_linger_record="" _wd_linger_ref="" _wd_linger_state=""
+  local _wd_linger_since="" _wd_linger_stopped=false
   _provider_pgid=""; _provider_deadline_epoch=""; _provider_group_sigkilled=false
   local _max_task_cfg; _max_task_cfg="$(wd_configured_max_task_seconds)"
   _provider_timeout_seconds="${_task_timeout_budget_seconds:-${_max_task_cfg}}"
@@ -695,8 +605,8 @@ wd_invoke_task() {
     # Job control on for the launch only: the subshell leads a new process group.
     set -m
     (
-      set +e; trap ':' TERM
-      _wd_run_provider_with_telemetry_safeguard_retry
+      set +e; trap '_wd_call_terminated=true' TERM
+      _wd_run_dispatch_body
       _sub_exit="${PROVIDER_AGENT_EXIT_CODE:-$?}"
       [[ -n "${_exit_code_file:-}" ]] && echo "${_sub_exit}" > "${_exit_code_file}"
     ) &
@@ -715,16 +625,23 @@ wd_invoke_task() {
     # time, never extra iterations. The wrapper, not the group, marks
     # completion: a stray left in the group is the finalize drain's to reap.
     # The held project lock's mtime is refreshed every _lock_refresh_every
-    # seconds of wall-clock time; a non-positive interval disables it.
+    # seconds of wall-clock time; a non-positive interval disables it. Each
+    # poll also asks wd_done_linger_due whether the task has been DONE or
+    # WONT-DO for [wake] done_linger_seconds with the session still running;
+    # if so the group is stopped below exactly as at the deadline, but the
+    # call is not a timeout: _task_killed stays false and the task keeps its
+    # state (wake_done_linger.sh).
     local _lock_refresh_every="${_PGAI_LOCK_HELD_REFRESH_INTERVAL_SECONDS:-60}"
     [[ "$_lock_refresh_every" =~ ^[0-9]+$ ]] || _lock_refresh_every=60
     local _launch_epoch _deadline_epoch _now_epoch _next_refresh_epoch
     _launch_epoch="$(_wd_epoch_now)"
     _deadline_epoch=$(( _launch_epoch + _limit ))
     _next_refresh_epoch=$(( _launch_epoch + _lock_refresh_every ))
+    wd_done_linger_arm "${task_status:-}"
     while kill -0 "$_provider_pgid" 2>/dev/null; do
       _now_epoch="$(_wd_epoch_now)"
       (( _now_epoch < _deadline_epoch )) || break   # deadline reached
+      if wd_done_linger_due "$_now_epoch"; then _wd_linger_stopped=true; break; fi
       if (( _lock_refresh_every > 0 && _now_epoch >= _next_refresh_epoch )); then
         _wd_refresh_project_lock_mtime
         _next_refresh_epoch=$(( _now_epoch + _lock_refresh_every ))
@@ -733,13 +650,18 @@ wd_invoke_task() {
     done
 
     if kill -0 "$_provider_pgid" 2>/dev/null; then
-      # At the deadline: SIGTERM the group, then poll the GROUP through the
-      # grace window -- itself a wall-clock deadline, for the same reason.
-      _provider_deadline_epoch="$(_wd_epoch_now)"
-      log "task ${task_id}: timeout fired after $(( _provider_deadline_epoch - _launch_epoch ))s (limit ${_limit}s); sending SIGTERM to provider process group ${_provider_pgid}"
+      # At the deadline (or the linger bound): SIGTERM the group, then poll the
+      # GROUP through the grace window -- itself a wall-clock deadline, for the same reason.
+      local _stop_epoch; _stop_epoch="$(_wd_epoch_now)"
+      if [[ "${_wd_linger_stopped}" == "true" ]]; then
+        wd_done_linger_log_stop "$_provider_pgid" "$_stop_epoch"
+      else
+        _provider_deadline_epoch="$_stop_epoch"
+        log "task ${task_id}: timeout fired after $(( _provider_deadline_epoch - _launch_epoch ))s (limit ${_limit}s); sending SIGTERM to provider process group ${_provider_pgid}"
+        _timed_out=true
+      fi
       kill -TERM -- "-${_provider_pgid}" 2>/dev/null || true
-      _timed_out=true
-      local _grace_deadline_epoch=$(( _provider_deadline_epoch + _grace ))
+      local _grace_deadline_epoch=$(( _stop_epoch + _grace ))
       while kill -0 -- "-${_provider_pgid}" 2>/dev/null; do
         (( $(_wd_epoch_now) < _grace_deadline_epoch )) || break
         sleep 1
@@ -749,7 +671,10 @@ wd_invoke_task() {
         kill -KILL -- "-${_provider_pgid}" 2>/dev/null || true
         _provider_group_sigkilled=true
       fi
+    else
+      _wd_linger_stopped=false   # the wrapper exited on its own after the last poll
     fi
+    wd_done_linger_disarm
 
     # Collect the wrapper (suppress "Killed" noise on stderr).
     wait "$_provider_pgid" 2>/dev/null || true
@@ -771,12 +696,19 @@ wd_invoke_task() {
       PROVIDER_AGENT_EXIT_CODE=1
     fi
   else
-    # Timeout disabled — invoke directly (original path).
+    # Timeout disabled — run the dispatch body directly, unwatched. A
+    # SIGTERM/SIGINT/SIGHUP stopping the wake meanwhile runs the exit trap
+    # from inside this call, so the call's own capture never runs: the
+    # trap's usage hook merges each unmerged call, marked killed, first.
+    CLEANUP_ON_EXIT_USAGE_HOOK=wd_recover_signal_stopped_call_usage
     set +e
-    _wd_run_provider_with_telemetry_safeguard_retry
+    _wd_run_dispatch_body
     set -e
+    CLEANUP_ON_EXIT_USAGE_HOOK=""
   fi
   # WATCHDOG-INVOKE-END
+  [[ "${_task_killed}" != "true" ]] || wd_recover_killed_call_usage
+  [[ "${_wd_linger_stopped}" != "true" ]] || wd_recover_linger_stopped_call_usage
 
   agent_exit="${PROVIDER_AGENT_EXIT_CODE:-0}"
 
@@ -785,8 +717,9 @@ wd_invoke_task() {
   if [[ -f "${LOG_FILE:-}" ]]; then
     _dispatch_log_offset_end="$(wc -c < "$LOG_FILE" 2>/dev/null || echo "")"
   fi
+  wd_call_ids_close _wd_call_ids
   dispatch_record_append "$task_dir" "returned" "$LOG_FILE" "$_dispatch_log_offset_start" \
-    "$_dispatch_log_offset_end" "$agent_exit" \
+    "$_dispatch_log_offset_end" "$agent_exit" ${_wd_call_ids[@]+"${_wd_call_ids[@]}"} \
     || log "WARNING: task ${task_id}: dispatch ledger close failed (${task_log_dir}/dispatch.jsonl); the open record still names the batch log"
   # DISPATCH-LEDGER-END
 

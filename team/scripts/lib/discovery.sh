@@ -94,9 +94,19 @@
 # it relies on pp_* helpers. The caller must also have TEAM_ROOT defined.
 
 # ---------------------------------------------------------------------------
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+# ---------------------------------------------------------------------------
+_DISC_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DISC_LIB_DIR "${BASH_SOURCE[0]}"
+
+# ---------------------------------------------------------------------------
 # Source temp helpers so pgai_temp_dir / pgai_mktemp are available.
 # ---------------------------------------------------------------------------
-_DISC_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Kept after the sourcing block below unsets _DISC_LIB_DIR: the default
 # write lock sources lock_provenance.sh from here on first need.
 _DISC_SELF_DIR="$_DISC_LIB_DIR"
@@ -432,7 +442,7 @@ _disc_run_pipeline_once() {
         pgai_emit_error_contract \
             "discovery.ceiling-unreadable" \
             "discovery will not queue work for project '${project_name}' this run because a version ceiling in its project config is unreadable (one line printed above names the file, key and value)." \
-            "Inspect and correct the ceilings: $(printf '%q' "${TEAM_ROOT}/scripts/set-version-ceiling.sh") --project $(printf '%q' "${project_name}") --show" \
+            "Inspect and correct the ceiling lines (max_patch, max_minor, max_major): $(pp_version_ceiling_inspect_command "$project_name")" \
             "${project_name}"
         # CENSUS-ANCHOR: discovery-ceiling-unreadable-01
         DISCOVERY_LAST_STATUS="blocked"

@@ -6,7 +6,8 @@
 #   2. kanban.cfg [paths] dev_tree_path (middle)
 #   3. self-located repo root derived from this script's own location (fallback)
 # The script fails fast with a clear error only when none of the three tiers
-# yields a valid dev tree directory.
+# yields a valid dev tree directory. --help/-h needs no dev tree: it prints
+# the usage and exits 0 even when the resolved path does not exist.
 # Repository root: run from a checkout (<repo>/team/scripts/), the runner
 # works in that checkout, whatever PGAI_DEV_TREE_PATH names; run from an
 # install (<kanban-root>/scripts/), it works in the resolved dev tree above.
@@ -54,9 +55,11 @@
 #   0  = all tests passed
 #   1  = test failure, or (--files only) a per-file test-authoring lint
 #        finding in a named file, or (--pre-merge only) a failed pre-merge
-#        check
-#   2  = pytest not installed, or (--pre-merge only) the pre-merge engine
-#        could not start (unknown base, no RC or main branch to default to)
+#        check, or (with [testing] live_temp_check = fail) an entry the
+#        suite added to the live temp root
+#   2  = pytest not installed, or the run's scratch root could not be
+#        made, or (--pre-merge only) the pre-merge engine could not start
+#        (unknown base, no RC or main branch to default to)
 #
 # Targeted runs (--files): pytest runs exactly the named test files, which
 # must exist under tests/unit/ or pgai_agent_kanban/api/tests/ (paths are
@@ -118,22 +121,29 @@
 # and after the last lane writes the slowest tests (at most 25, each at
 # least 1.0s), the total run time and the test count to
 # ${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/durations-unit.json, beside the
-# findings file (team/scripts/lib/gated_runner_durations.py). Informational
-# only: it never gates, never files a bug, never changes the exit code.
+# findings file (team/scripts/lib/gated_runner_durations.py). After each
+# lane it also rewrites lint/durations-files-unit.json beside it: every
+# test file with its test count and seconds, slowest first (at most 2,000,
+# then "cut": N), the lanes with their times (a lane with no report yet
+# marked missing) and seconds_total -- so a run killed during a later lane
+# still leaves the finished lanes' files. Informational only: it never
+# gates, never files a bug, never changes the exit code.
 #
 # Run evidence: a certification run (any run but --files, --pre-merge and
 # --help) first removes every file an earlier unit run left at
 # ${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/findings-unit.json and its .runid,
 # lint/*_unit.json (per-lint findings), lint/durations-unit.json,
+# lint/durations-files-unit.json,
 # coverage/unit.json and coverage/unit-data/.coverage*, before any
 # gate runs (gated_runner_clear_run_evidence in
 # team/scripts/lib/gated_runner_lint.sh). Every file at those paths after
 # the run was written by this run; an earlier run's file is never read or
 # merged. The other suite's files are left alone.
 #
-# Green ledger: every certification run (any run without --files) appends
-# {commit, suite, selection, exit, findings_sha, tree_clean} to the per-RC
-# green ledger under the framework temp root. With --reuse-if-green the
+# Green ledger: every certification run (any run without --files or
+# --pre-merge) appends {commit, suite, selection, exit, findings_sha,
+# tree_clean} to the per-RC green ledger under the framework temp root; a
+# --files or --pre-merge run never appends to it. With --reuse-if-green the
 # runner still runs every pre-flight gate and quality-class lint, then
 # returns the recorded green result -- printing a "reused" line and exiting
 # 0 without starting pytest -- when the ledger holds a green unit run at
@@ -144,8 +154,10 @@
 # team/scripts/lib/green_ledger.sh.
 #
 # Quarantine marker: tests marked @pytest.mark.quarantine (registered in
-# team/pyproject.toml; order- or timing-dependent verdicts) are deselected
-# on every run by default (-m "not quarantine"), --files runs included.
+# team/pyproject.toml; order- or timing-dependent verdicts) and the slow tier
+# (@pytest.mark.slow, too costly for every release candidate's gated run;
+# run-integration-tests.sh --full runs it) are deselected on every run by
+# default (-m "not quarantine and not slow"), --files runs included.
 # --quarantined inverts the selection (-m "quarantine") and runs exactly the
 # quarantined tests -- not a certification run of the suite. A run whose
 # marker selection leaves no test to run (pytest exit 5) exits 0 with a
@@ -154,12 +166,13 @@
 #
 # Wake tunables: pytest never inherits the [wake] tunables a wake's own
 # config load exports -- MAX_TASKS_PER_WAKE, MAX_RUNTIME_SECONDS,
-# PAUSE_BETWEEN_TASKS, STOP_ON_BLOCKED, STOP_FILE, PM_MAX_TASKS,
-# MAX_TASK_SECONDS, MAX_PROJECT_SECONDS, KILL_GRACE_SECONDS,
-# TRANSIENT_RETRY_CAP, ZERO_PROGRESS_CAP, BLOCK_STORM_WINDOW,
+# PAUSE_BETWEEN_TASKS, STOP_ON_BLOCKED, STOP_FILE, STOP_FILE_SOURCE,
+# PM_MAX_TASKS, MAX_TASK_SECONDS, MAX_PROJECT_SECONDS, KILL_GRACE_SECONDS,
+# DONE_LINGER_SECONDS, TRANSIENT_RETRY_CAP, ZERO_PROGRESS_CAP, BLOCK_STORM_WINDOW,
 # BLOCK_HOLD_CAP, SYSTEMIC_BLOCK_REASONS, LOCK_WAIT_SECONDS,
 # LOCK_STARVATION_FIRINGS, USAGE_LIMIT_PAUSE_SECONDS,
-# MODEL_PREFLIGHT_TTL_SECONDS and MODEL_PREFLIGHT_TIMEOUT_SECONDS
+# MODEL_PREFLIGHT_TTL_SECONDS, MODEL_PREFLIGHT_TIMEOUT_SECONDS,
+# IDLE_FULL_PASS_MINUTES, REMOTE_TIMEOUT_SECONDS and FETCH_EVERY_PASS
 # (CONFIG_LOADER_WAKE_ENV_NAMES in team/scripts/lib/config_loader.sh).
 # This script unsets every one of them before pytest starts, as it does
 # GIT_GUARD_REAL_GIT and PGAI_GIT_GUARD_DEPTH, so a run started inside an
@@ -185,32 +198,83 @@
 # line. See docs/test-authoring-guidelines.md "The two gated test
 # scripts" for the full rationale.
 #
+# Scratch root: every run that starts pytest (a --pre-merge run's engine
+# included) first makes its own scratch root, pgai-test-run.XXXXXX in the
+# system temp folder (/tmp), outside the live temp root -- or inside
+# PGAI_TEST_TEMP_PARENT when that names an existing folder outside the live
+# root, so a run started from inside another run's test session nests in
+# that session's scratch root (gated_runner_scratch_root_create in
+# team/scripts/lib/gated_runner_lint.sh). Each pytest launch gets
+# PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT naming it, so
+# every fixture folder, tmp_path, mktemp file and fixture kanban root with
+# no [paths] (or tmp_root = /tmp) lands there, never in the live temp root
+# (team/scripts/lib/temp.sh, "Test scratch root"). The fake-crontab seam
+# lives there too. Everything this script writes for its readers stays at
+# the live temp root: the *.exit files, lint/*.json, the findings file and
+# its .runid, the green ledger, durations, coverage and the pre-suite
+# snapshots. The scratch root is removed when the run exits 0 and kept
+# when it exits non-zero, with one "[gated-runner] scratch root kept for
+# inspection" line naming it and the command that removes it. A green
+# run's "Replay this exact run:" line names a scratch root that is gone
+# (pytest recreates its basetemp, but not the crontab seam); a red run's
+# replays in place. When the scratch root cannot be made the run stops
+# before pytest with exit 2.
+#
 # pytest basetemp: every invocation of this script claims its own pytest
-# basetemp, ${PGAI_AGENT_KANBAN_TEMP_DIR}/pytest/unit-<scope>.XXXXXX, where
-# <scope> is PGAI_TASK_ID when the wake layer exported one and pid<pid>
-# otherwise, and the random suffix is mktemp's (gated_runner_pytest_basetemp
-# in team/scripts/lib/gated_runner_lint.sh). pytest removes and recreates
+# basetemp, <scratch root>/pytest/unit-<scope>.XXXXXX, where <scope> is
+# PGAI_TASK_ID when the wake layer exported one and pid<pid> otherwise, and
+# the random suffix is mktemp's (gated_runner_pytest_basetemp in
+# team/scripts/lib/gated_runner_lint.sh). pytest removes and recreates
 # whatever --basetemp it is given at session start, so a path shared with
 # any other live pytest session on the host -- a second run of this script,
 # a sibling agent's run, run-integration-tests.sh -- would delete that
 # session's fixture directories mid-run; a directory per invocation removes
-# the interference entirely. The directory is removed on this script's own
-# exit path, whatever the exit, so the pytest/ subtree never accumulates one
-# directory per historical run. The "Replay this exact run:" line names the
-# exact path this run used, and pasting it recreates that path (pytest makes
-# its basetemp on startup; the pytest/ parent survives). A failing test's
-# retained tmp_path therefore lives only as long as this script does -- to
-# inspect one after the fact, paste the replay line, which runs pytest
-# without this script's exit hook and leaves its basetemp in place.
+# the interference entirely. It goes and stays with the scratch root: gone
+# after a green run, kept after a red one, so a failing test's retained
+# tmp_path can be read after the run. The "Replay this exact run:" line
+# names the exact path this run used.
+#
+# Live temp check: around the suite the runner lists the live temp root's
+# top level and its projects/ folder -- just before pytest starts and again
+# after it ends, whatever its exit code -- and reports, by full path, each
+# new entry that no wake, dashboard or cron makes: at the top level a name
+# the temp name list knows (team/pgai_agent_kanban/lib/temp_names.py), a
+# provider session folder (claude-*, codex-*, gemini-*), an agent scratch
+# folder a concurrent wake made (sandbox-XXXXXX, tester055-bugs-XXXX) or a
+# registered project's runner scratch root (pgai_<name>_tmp, as
+# pgai_myapp_tmp) is accepted, under projects/ a project registered in the
+# live projects.cfg;
+# anything else is a test writing the live root by literal path
+# (pgai_agent_kanban.testing.live_temp). kanban.cfg [testing]
+# live_temp_check (config_testing_live_temp_check in
+# team/scripts/lib/config_loader.sh) decides what follows: warn (default)
+# prints a "[pgai-live-temp]" line per entry and records one quality
+# finding each, like the other post-suite checks, leaving the exit code
+# pytest's; fail does the same and makes the run exit 1; off takes no
+# listing. Any other value prints one warning line and acts as warn. A
+# --pre-merge run takes no listing, and when the lister cannot run (the
+# package is not beside this script) the check prints one "skipped" line
+# and records nothing.
 #
 # Post-suite checks on every exit code: the pre-suite snapshots (bare-/tmp
-# residue, framework-rooted TCP listeners, and the live kanban root's
-# HALT / HALT-AFTER / DEFER-LOW-BUGS sentinel set) are compared after
-# pytest exits WHATEVER its exit code, so a red suite prints the same
-# "[pgai-sentinel] ..." verdict line and records the same quality-class
-# findings as a green one; the exit code stays pytest's. Only the
+# residue, framework-rooted TCP listeners, the live kanban root's
+# HALT / HALT-AFTER / DEFER-LOW-BUGS sentinel set, and the live temp
+# root's listing) are compared after pytest exits WHATEVER its exit code,
+# so a red suite prints the same "[pgai-sentinel] ..." verdict line and
+# records the same quality-class findings as a green one; the exit code
+# stays pytest's (live_temp_check = fail aside). Only the
 # scratch-tests sweep is green-only, so a failing test's scratch survives
 # for debugging.
+#
+# Pre-suite snapshots are removed on exit: the three snapshot files
+# (tmp_cleanliness_snapshot.*, listener_presuite_snapshot.*,
+# sentinel_presuite_snapshot.* under ${PGAI_AGENT_KANBAN_TEMP_DIR}) are
+# deleted by the exit hook once the post-suite checks have read them, on
+# a green and a red run alike, and on every earlier exit after they were
+# taken (gated_runner_presuite_snapshot_cleanup in
+# team/scripts/lib/gated_runner_lint.sh). A removal that fails prints one
+# "[gated-runner] presuite_snapshot_cleanup: ..." line and never changes
+# the exit code.
 #
 # Stale tmux sockets: on every exit, targeted and pre-merge runs included,
 # the runner removes private tmux sockets that test runs left behind --
@@ -221,7 +285,7 @@
 # (gated_runner_tmux_socket_sweep in team/scripts/lib/gated_runner_lint.sh).
 #
 # Configuration:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 
 # --- Bootstrap: self-locate → source shell-env → fail loud ---
 # Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
@@ -234,7 +298,7 @@
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve kanban root and script directory ---
-# PGAI_AGENT_KANBAN_ROOT_PATH is now set by env_bootstrap.sh or the operator.
+# PGAI_AGENT_KANBAN_ROOT_PATH is set by env_bootstrap.sh or the operator.
 TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 _RUT_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
@@ -300,7 +364,18 @@ if [[ -z "${PGAI_DEV_TREE_PATH:-}" && -d "${_RUT_SELF_ROOT}" ]]; then
     export PGAI_DEV_TREE_PATH="${_RUT_SELF_ROOT}"
 fi
 unset _RUT_SELF_ROOT
-require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+# A help invocation (--help/-h) is decided here, ahead of the dev-tree
+# check: it only prints usage, so it needs no dev tree, claims nothing and
+# registers no exit hook below -- an existing findings file, its .runid
+# claim and the green ledger stay byte-identical. The parse loop's
+# --help|-h arm prints the usage and exits 0.
+_RU_HELP_ONLY=false
+if gated_runner_argv_requests_help "$@"; then
+  _RU_HELP_ONLY=true
+fi
+if [[ "$_RU_HELP_ONLY" != "true" ]]; then
+  require_dev_tree "${PGAI_DEV_TREE_PATH:-}" "$TEAM_ROOT/kanban.cfg"
+fi
 
 # --- Now enable strict mode for our own code ---
 set -euo pipefail
@@ -313,9 +388,13 @@ trap cleanup_on_exit EXIT
 # --- Resolve script directory and the repository root ---
 # Run from a checkout (team/scripts/), the root is that checkout; run from an
 # install (scripts/), it is the resolved dev tree, PGAI_DEV_TREE_PATH
-# (resolve_runner_repo_root in lib/dev_tree.sh).
+# (resolve_runner_repo_root in lib/dev_tree.sh). A help invocation reads
+# no tree, so it resolves none.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+REPO_ROOT=""
+if [[ "$_RU_HELP_ONLY" != "true" ]]; then
+  REPO_ROOT="$(resolve_runner_repo_root "$SCRIPT_DIR" "$TEAM_ROOT/kanban.cfg")"
+fi
 
 # --- Resolve this project's temp subtree ---
 # Scopes both the pre-suite listener snapshot and the post-suite listener
@@ -346,11 +425,10 @@ unset _PGAI_TEMP_ROOT _rel _proj_name
 # fatal pre-flight gates below (pytest-missing, breakage-class) and the
 # Dockerfile static lint gate -- so no abort between here and the
 # quality-class lint block can leave a PRIOR invocation's findings file in
-# place. This registration used to sit after the last quality-class lint
-# (see "Run tests" below): a fatal abort before that point skipped the
-# write entirely, and since PGAI_AGENT_KANBAN_TEMP_DIR is shared across
+# place. Registered any later, a fatal abort before that point would skip
+# the write entirely, and since PGAI_AGENT_KANBAN_TEMP_DIR is shared across
 # every worktree and project on the host, whatever a PRIOR, unrelated
-# invocation had written there looked like it described THIS run.
+# invocation had written there would look like it described THIS run.
 #
 # gated_runner_claim_findings_file (team/scripts/lib/gated_runner_lint.sh)
 # both clears the shared path for this run and records a run-identity
@@ -368,14 +446,8 @@ _RU_TARGETED=false
 if gated_runner_argv_requests_targeted_run "$@"; then
   _RU_TARGETED=true
 fi
-# A help invocation (--help/-h) is decided here too: it only prints usage,
-# so it claims nothing and registers no exit hook below -- an existing
-# findings file, its .runid claim and the green ledger stay byte-identical.
-# The parse loop's --help|-h arm prints the usage and exits 0.
-_RU_HELP_ONLY=false
-if gated_runner_argv_requests_help "$@"; then
-  _RU_HELP_ONLY=true
-fi
+# A help invocation (_RU_HELP_ONLY) was decided above, ahead of the
+# dev-tree check.
 # A pre-merge run (--pre-merge) is decided here as well: like a targeted
 # run it is never a certification run, so it claims nothing; its exit hook
 # records the exit code in pre-merge.exit instead (see "Pre-merge runs" in
@@ -397,12 +469,16 @@ _RU_RUN_TOKEN="$(gated_runner_claim_findings_file "$_RU_FINDINGS_FILE" "run-unit
 fi
 _ru_targeted_on_exit() {
   gated_runner_write_targeted_exit_file "$_RU_TARGETED_EXIT_FILE" "${1:-0}"
-  gated_runner_pytest_basetemp_cleanup "${_RUT_PYTEST_BASETEMP:-}"
+  gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
+  gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
+    "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ru_pre_merge_on_exit() {
   gated_runner_write_targeted_exit_file "$_RU_PRE_MERGE_EXIT_FILE" "${1:-0}"
-  gated_runner_pytest_basetemp_cleanup "${_RUT_PYTEST_BASETEMP:-}"
+  gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
+  gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
+    "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 _ru_write_findings_on_exit() {
@@ -437,12 +513,16 @@ _ru_write_findings_on_exit() {
   if declare -F green_ledger_record_exit >/dev/null 2>&1; then
     green_ledger_record_exit "${1:-0}"
   fi
-  # Release this invocation's own pytest basetemp (claimed further down, at
-  # "Claim this invocation's own pytest basetemp") on the same exit path, so
-  # the pytest/ subtree never keeps one directory per historical run. Empty
-  # until that claim has happened, which the helper treats as a no-op; the
-  # helper never affects this runner's own exit code.
-  gated_runner_pytest_basetemp_cleanup "${_RUT_PYTEST_BASETEMP:-}"
+  # Release this run's scratch root (made further down, at "Make this run's
+  # scratch root") on the same exit path: removed when the run exits 0,
+  # kept and named otherwise, with the pytest basetemp inside it. Empty
+  # until it is made, which the helper treats as a no-op; the helper never
+  # affects this runner's own exit code. The three pre-suite snapshots go
+  # too: the post-suite checks, their only reader, run before every exit
+  # that follows pytest.
+  gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}" "${1:-0}"
+  gated_runner_presuite_snapshot_cleanup "${_TMP_SNAPSHOT_FILE:-}" "${_LISTENER_SNAPSHOT_FILE:-}" \
+    "${_SENTINEL_SNAPSHOT_FILE:-}"
   gated_runner_tmux_socket_sweep
 }
 if [[ "$_RU_HELP_ONLY" == "true" ]]; then
@@ -466,9 +546,11 @@ Usage: $(basename "$0") [--verbose] [--coverage] [--workers N] [--no-scratch-swe
 
 Run the unit test suite for pgai-agent-kanban team scripts.
 
-Tests marked @pytest.mark.quarantine (order- or timing-dependent verdicts;
-marker registered in team/pyproject.toml) are excluded from every run by
-default: pytest is passed -m "not quarantine", --files runs included.
+Tests marked @pytest.mark.quarantine (order- or timing-dependent verdicts)
+and @pytest.mark.slow (too costly for every release candidate's gated run;
+run-integration-tests.sh --full runs them), both registered in
+team/pyproject.toml, are excluded from every run by default: pytest is
+passed -m "not quarantine and not slow", --files runs included.
 
 Parallel workers: a full run reads kanban.cfg [testing] workers (default
 3). Above 1, with pytest-xdist importable, the tests not marked
@@ -484,17 +566,41 @@ more than [testing] workers pytest workers run at once.
 Slowest tests: a certification run (no --files, no --quarantined) passes
 pytest --durations=25 --durations-min=1.0 and writes the slowest tests,
 the total run time and the test count to
-<temp-root>/lint/durations-unit.json, beside the findings file.
+<temp-root>/lint/durations-unit.json, beside the findings file. After
+each lane it also writes every test file's test count and seconds, slowest
+first, the lanes' times and the seconds total to
+<temp-root>/lint/durations-files-unit.json.
 Informational only: never a gate, never a filed bug, never a change to
 the exit code.
 
 Run evidence: a certification run starts by removing every file an
 earlier unit run left at <temp-root>/lint/findings-unit.json (and
 its .runid), <temp-root>/lint/*_unit.json, <temp-root>/lint/durations-unit.json,
+<temp-root>/lint/durations-files-unit.json,
 <temp-root>/coverage/unit.json and <temp-root>/coverage/unit-data/,
 and prints one line naming them. Every file there after the run is this
 run's own; files from earlier runs are never read. --files, --pre-merge
 and --help remove nothing.
+
+Scratch root: every run that starts pytest makes its own
+pgai-test-run.XXXXXX in /tmp (inside PGAI_TEST_TEMP_PARENT when that names
+a folder outside the live temp root), outside <temp-root>, and starts
+pytest with PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT
+naming it; the pytest basetemp and the fake-crontab seam live there. The
+runner's own outputs (the *.exit files, lint/*.json, the findings file,
+the green ledger) stay at <temp-root>. The scratch root is removed when
+the run exits 0 and kept, and named, when it does not.
+
+Live temp check: <temp-root>'s top level and projects/ are listed before
+and after the suite, and each new entry no wake, dashboard or cron makes
+(a name outside the temp name list, not a provider session folder, not an
+agent scratch folder such as sandbox-XXXXXX or tester055-bugs-XXXX, not a
+registered project's runner root such as pgai_myapp_tmp, not a project in
+projects.cfg) is named by its full path. kanban.cfg [testing]
+live_temp_check: warn (default) records one quality finding per entry and
+keeps pytest's exit code; fail also exits 1; off takes no listing. Any
+other value prints one warning and acts as warn. --pre-merge runs take no
+listing.
 
 Options:
   --verbose, -v   Pass --verbose flag through to pytest
@@ -589,13 +695,13 @@ Options:
                   Refused without --pre-merge.
   --quarantined   Run exactly the quarantine-marked tests and nothing else
                   (pytest -m "quarantine" in place of the default
-                  -m "not quarantine"). Not a certification run of the
+                  -m "not quarantine and not slow"). Not a certification run of the
                   suite. Combined with --files, runs only the quarantined
                   tests inside the named files.
   --reuse-if-green
                   Skip pytest when this exact run is already certified green.
-                  Every run without --files appends {commit, suite, exit,
-                  findings_sha} to the per-RC green ledger at
+                  Every run without --files or --pre-merge appends {commit,
+                  suite, exit, findings_sha} to the per-RC green ledger at
                   <temp-root>/projects/<project>/green-ledger/<active-rc>/ledger.jsonl.
                   With this flag the pre-flight gates and quality-class
                   lints still run; then, if the ledger holds a green unit
@@ -612,13 +718,15 @@ Options:
                   green ledger is never read or written.
 
 Exit codes:
-  0  = all tests passed (also: the quarantine marker selection left no test
+  0  = all tests passed (also: the marker selection left no test
        to run -- pytest exit code 5 -- which is narrated, not a failure)
   1  = test failure, or (--files only) a test anti-pattern or
        skip-citation finding in a named file, or (--pre-merge only) a
-       failed pre-merge check
-  2  = pytest not installed, or (--pre-merge only) the pre-merge engine
-       could not start (unknown base, no RC or main branch to default to)
+       failed pre-merge check, or (live_temp_check = fail) an entry the
+       suite added to <temp-root>
+  2  = pytest not installed, or the scratch root could not be made, or
+       (--pre-merge only) the pre-merge engine could not start (unknown
+       base, no RC or main branch to default to)
 EOF
 }
 gated_runner_parse_args run-unit-tests "${BASH_SOURCE[0]}" _ru_print_help "$@"
@@ -688,6 +796,15 @@ if [[ "$COVERAGE" == "true" ]]; then
     exit 1
   fi
 fi
+# [testing] live_temp_check through config_testing_live_temp_check: warn,
+# fail or off for the live temp check around the suite (header, "Live temp
+# check"). It never refuses -- a value it does not accept prints one warning
+# line and reads as warn -- and a pre-merge run, which takes no listing,
+# does not read it.
+_RU_LIVE_TEMP_CHECK=off
+if [[ "$_RU_PRE_MERGE" != "true" ]]; then
+  _RU_LIVE_TEMP_CHECK="$(config_testing_live_temp_check "$_RU_KANBAN_CFG")"
+fi
 
 # --- Check pytest is available ---
 if ! gated_runner_pytest_available; then
@@ -711,11 +828,12 @@ fi
 # header, "Pre-merge runs"), so it skips them. The body is deliberately
 # left at its original indentation.
 if [[ "$_RU_PRE_MERGE" != "true" ]]; then
-# --- Run breakage-class gate (fatal; one of two fatal pre-flight checks) ---
+# --- Run breakage-class gate (fatal; one of four fatal pre-flight gates) ---
 # Syntax errors, compile failures, and unresolved first-party imports mean
-# running the suite is meaningless -- this is one of the two pre-flight
-# checks that still block before pytest (the Dockerfile static lint just
-# below is the other).  Every other pre-flight check below is
+# running the suite is meaningless -- this is one of the four pre-flight
+# gates that still block before pytest (the Dockerfile static lint, the
+# container-engine-free lint and the API-parity census-walk gate just below
+# are the other three).  Every other pre-flight check below is
 # quality-class: non-fatal, findings filed, runner continues to pytest.
 # See team/scripts/lib/gated_runner_lint.sh for the split rationale and the
 # findings-file schema quality-class checks write into.
@@ -852,23 +970,53 @@ fi
 fi
 # --- end of fatal pre-flight gates ---
 
-# --- Claim this invocation's own pytest basetemp under the framework temp root ---
+# --- Make this run's scratch root ---
+# Everything pytest and the processes it starts write goes here, outside
+# the live temp root (header, "Scratch root"); the exit hook registered
+# above removes it when the run exits 0 and keeps it otherwise.
+# PGAI_AGENT_KANBAN_TEMP_DIR stays the live temp root for this script
+# itself, so every output its readers look for lands where it always has;
+# _ru_in_scratch_root hands the scratch root to each pytest launch alone.
+# TMPDIR and PGAI_TEST_TEMP_PARENT join the replay family, so the "Replay
+# this exact run:" line carries the scratch environment too.
+_RU_LIVE_TEMP_ROOT="${PGAI_AGENT_KANBAN_TEMP_DIR}"
+if ! _RU_SCRATCH_ROOT="$(gated_runner_scratch_root_create "$_RU_LIVE_TEMP_ROOT")"; then
+  _RU_SCRATCH_ROOT=""
+  gated_runner_record_finding "runner_incomplete" \
+    "run-unit-tests.sh aborted before pytest ran: the run's scratch root could not be made."
+  # BLOCK-WORTHY: verification unable to run -- without a scratch root the
+  # suite would write the live temp root wakes and the dashboard use.
+  # CENSUS-ANCHOR: run-unit-tests-scratch-root-01
+  pgai_emit_error_contract "run-unit-tests.scratch-root-unavailable" \
+    "could not make the per-run scratch root (pgai-test-run.XXXXXX) under ${PGAI_TEST_TEMP_PARENT:-${_PGAI_TEMP_DEFAULT_PARENT}}; the reason is printed above. The unit suite is not started without one." \
+    "df -h -- ${_PGAI_TEMP_DEFAULT_PARENT} && ls -ld -- ${_PGAI_TEMP_DEFAULT_PARENT}"
+  exit 2
+fi
+echo "Scratch root for this run: ${_RU_SCRATCH_ROOT} (removed after a green run, kept after a red one)"
+GATED_RUNNER_REPLAY_ENV_NAMES+=(TMPDIR PGAI_TEST_TEMP_PARENT)
+# _ru_in_scratch_root <command...>: run <command...> with
+# PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT naming this
+# run's scratch root, exported to it alone.
+_ru_in_scratch_root() {
+  PGAI_AGENT_KANBAN_TEMP_DIR="$_RU_SCRATCH_ROOT" TMPDIR="$_RU_SCRATCH_ROOT" \
+    PGAI_TEST_TEMP_PARENT="$_RU_SCRATCH_ROOT" "$@"
+}
+
+# --- Claim this invocation's own pytest basetemp under the scratch root ---
 # Keeps pytest from creating /tmp/pytest-of-<user>/, and -- because pytest
 # removes and recreates its basetemp at session start -- keeps this run's
 # fixture directories out of reach of every other live pytest session on
 # the host: run-integration-tests.sh, a second run of this script, or a
 # sibling agent's run of either. gated_runner_pytest_basetemp
-# (team/scripts/lib/gated_runner_lint.sh) resolves a directory that belongs
-# to this invocation alone (its shape is in this script's header); the exit
-# hook registered above removes it on every exit path, so the pytest/
-# subtree never holds one directory per historical run. The variable stays
-# set, unexported, so that hook can find it. PYTEST_ADDOPTS is appended to
-# (not overwritten) in case the caller already has flags set -- and because
-# it is in the replay family, the "Replay this exact run:" line below names
-# the exact basetemp this run used. PGAI_AGENT_KANBAN_TEMP_DIR itself was
-# already resolved and exported above, at the findings-file claim, which is
-# also what lets conftest.py's PYTEST_DEBUG_TEMPROOT guard see it.
-_RUT_PYTEST_BASETEMP="$(gated_runner_pytest_basetemp unit)"
+# (team/scripts/lib/gated_runner_lint.sh) resolves a directory under the
+# scratch root that belongs to this invocation alone (its shape is in this
+# script's header); it goes with the scratch root on exit. The variable
+# stays set, unexported. PYTEST_ADDOPTS is appended to (not overwritten) in
+# case the caller already has flags set -- and because it is in the replay
+# family, the "Replay this exact run:" line below names the exact basetemp
+# this run used. conftest.py's PYTEST_DEBUG_TEMPROOT guard sees the scratch
+# root as each launch's PGAI_AGENT_KANBAN_TEMP_DIR.
+_RUT_PYTEST_BASETEMP="$(gated_runner_pytest_basetemp unit "$_RU_SCRATCH_ROOT")"
 export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--basetemp=${_RUT_PYTEST_BASETEMP}"
 
 # --- Pre-suite /tmp cleanliness snapshot ---
@@ -940,8 +1088,8 @@ if [[ "$_RU_TARGETED" == "true" ]]; then
   )
 fi
 # Quarantine marker selection (team/scripts/lib/gated_runner_lint.sh):
-# every run, targeted or not, deselects quarantined tests by default;
-# --quarantined selects exactly them instead.
+# every run, targeted or not, deselects quarantined and slow-tier tests by
+# default; --quarantined selects exactly the quarantined tests instead.
 _RU_MARKER_EXPRESSION="$(gated_runner_quarantine_marker_expression "$QUARANTINED")"
 PYTEST_ARGS+=("-m" "$_RU_MARKER_EXPRESSION")
 if [[ "$VERBOSE" == "true" ]]; then
@@ -957,8 +1105,9 @@ fi
 # lookup.  Exporting it here covers every shell-based test that invokes
 # install.sh or install-crontab.sh without its own per-test seam setup.
 # The fake writer accepts all crontab invocation forms and writes to a
-# temporary file under the pgai temp root; it never touches /var/spool/cron.
-_CRONTAB_SEAM_DIR="$(pgai_mktemp_d crontab_seam)"
+# temporary file under this run's scratch root, which the tests write and
+# which goes with it; it never touches /var/spool/cron.
+_CRONTAB_SEAM_DIR="$(PGAI_AGENT_KANBAN_TEMP_DIR="$_RU_SCRATCH_ROOT" pgai_mktemp_d crontab_seam)"
 _CRONTAB_SEAM_STATE="${_CRONTAB_SEAM_DIR}/state"
 touch "$_CRONTAB_SEAM_STATE"
 cat > "${_CRONTAB_SEAM_DIR}/fake-crontab" <<'__SEAM_EOF__'
@@ -999,8 +1148,8 @@ if [[ "$_RU_TARGETED" != "true" && "$_RU_PRE_MERGE" != "true" ]]; then
 # team/scripts/lib/gated_runner_lint.sh): findings print in full via
 # gated_runner_run_quality_lint, are recorded into GATED_RUNNER_FINDINGS,
 # and the runner ALWAYS continues to the next lint and eventually to
-# pytest, regardless of any individual lint's exit code.  The breakage-class
-# gate above is the only fatal pre-flight check.
+# pytest, regardless of any individual lint's exit code.  Nothing in this
+# block is fatal: the four fatal pre-flight gates sit above it.
 cd "$REPO_ROOT/team"
 
 # Test anti-pattern lint: scans team/tests/ for anti-pattern 1 (pattern-scan
@@ -1052,9 +1201,9 @@ gated_runner_run_quality_lint "orphan_tests" -- \
 gated_runner_merge_findings_file "$_RU_ORPHAN_TESTS_FINDINGS"
 unset _RU_ORPHAN_TESTS_FINDINGS
 
-# API-parity lint has moved: it is now the BLOCK-WORTHY census-walk gate run
-# in the fatal pre-flight section above (docs/blocking-site-census.md row 34,
-# anchor api-parity-census-gate-01) rather than a quality-class finding here.
+# API-parity lint: the BLOCK-WORTHY census-walk gate run in the fatal
+# pre-flight section above (docs/blocking-site-census.md row 34, anchor
+# api-parity-census-gate-01), not a quality-class finding here.
 
 # Operator-verb-manifest reconciliation lint: asserts that
 # team/config/operator_verbs.manifest agrees with the tree it describes --
@@ -1178,9 +1327,8 @@ unset KANBAN_ROOT PYTHONHASHSEED
 # CONVERT-class (team/SOP-core.md "Gates and Refusals"; see
 # lint_doc_command_truth.py's own "CENSUS CLASS" docstring note): a stale or
 # false doc citation carries zero runtime-failure risk, so this warns,
-# reports, and continues rather than blocking the suite. Previously an
-# orphan verb nothing in the tree invoked -- its findings reached
-# nobody unless a human ran it by hand.
+# reports, and continues rather than blocking the suite. Run here, its
+# findings reach the aggregate instead of waiting for a hand-run.
 echo "Running doc-truth lint..."
 gated_runner_run_quality_lint "doc_command_truth" -- \
   python3 scripts/lint_doc_command_truth.py
@@ -1237,30 +1385,50 @@ gated_runner_run_quality_lint "help_presence" -- \
 gated_runner_merge_findings_file "$_RU_HELP_PRESENCE_FINDINGS"
 unset _RU_HELP_PRESENCE_FINDINGS
 
+# Temp-name lint: compares the temp names the code creates (pgai_mktemp,
+# pgai_mktemp_d and pgai_temp_subdir arguments, Python tempfile calls under
+# the temp root, fixed names joined to it) with the name list in
+# pgai_agent_kanban/lib/temp_names.py, and reports each name on one side
+# only and each call site whose name it cannot resolve.
+# Exits 0 on findings and writes them per instance with --findings-file;
+# they are merged into the aggregate below. The wrapper still records a
+# non-zero exit (a usage error or a crash) as one coarse finding.
+echo "Running temp-name lint..."
+_RU_TEMP_NAMES_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/temp_names_unit.json"
+mkdir -p "$(dirname "$_RU_TEMP_NAMES_FINDINGS")"
+rm -f "$_RU_TEMP_NAMES_FINDINGS"
+gated_runner_run_quality_lint "temp_names" -- \
+  python3 scripts/lint_temp_names.py --findings-file "$_RU_TEMP_NAMES_FINDINGS"
+gated_runner_merge_findings_file "$_RU_TEMP_NAMES_FINDINGS"
+unset _RU_TEMP_NAMES_FINDINGS
+
 # Hygiene lint: consolidated per-instance quality scan covering provenance
 # (code files in team/scripts/ and team/pgai_agent_kanban/, release-summary
 # prose in release-notes/, and declarative config in team/config/ must not
 # cite internal bug IDs, task IDs, priority IDs, or version-bundle names --
 # Directive 8, docs/coding-standards.md), version-named-test naming, and
 # comment-drift.
-# Always exits 0 by design (like the dual-channel-pair and census-compliance
-# lints above); it already emits per-instance structured findings via
-# --findings-file, one record per hygiene finding each carrying its own
-# class, so its output is merged directly into the aggregate rather than
-# wrapped through gated_runner_run_quality_lint's coarse pass/fail shape --
-# folding it into that wrapper would collapse every finding's class into a
-# single exit-code-shaped record, destroying the per-class information the
+# Exits 0 on findings and writes them per instance with --findings-file,
+# one record per hygiene finding each carrying its own class; they are
+# merged into the aggregate below, keeping the per-class information the
 # aggregate bug filer keys on.
+# The wrapper records a non-zero exit (a crash, an unreadable file, a usage
+# error) as one coarse finding naming the lint and its exit code, and the
+# runner continues; whatever findings file the lint wrote is merged either
+# way.
 echo "Running hygiene lint..."
 _RU_HYGIENE_LINT_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/hygiene_unit.json"
 mkdir -p "$(dirname "$_RU_HYGIENE_LINT_FINDINGS")"
-python3 scripts/lint_hygiene.py --findings-file "$_RU_HYGIENE_LINT_FINDINGS"
+rm -f "$_RU_HYGIENE_LINT_FINDINGS"
+gated_runner_run_quality_lint "hygiene" -- \
+  python3 scripts/lint_hygiene.py --findings-file "$_RU_HYGIENE_LINT_FINDINGS"
 gated_runner_merge_findings_file "$_RU_HYGIENE_LINT_FINDINGS"
 unset _RU_HYGIENE_LINT_FINDINGS
 
 # Import-completeness lint: asserts that every third-party Python import
 # across team/scripts/, team/pgai_agent_kanban/, and team/tests/ is
-# declared in requirements.txt or requirements-test.txt.
+# declared in requirements.txt, requirements-test.txt or
+# requirements-codegraph-languages.txt.
 # Exits 0 on findings and writes them per instance with --findings-file;
 # they are merged into the aggregate below. The wrapper still records a
 # non-zero exit (a usage error or a crash) as one coarse finding.
@@ -1276,9 +1444,8 @@ unset _RU_IMPORT_COMPLETENESS_FINDINGS
 # Dashboard network-git gate: asserts that no network-capable git verb
 # (ls-remote, fetch, pull, push, clone) appears anywhere under
 # team/scripts/dashboard/ — the dashboard render path must stay local-only.
-# CONVERT-class per docs/blocking-site-census.md row 39: previously a
-# standalone script with no call site in either gated runner; wired in here
-# so a regression is filed as a finding instead of never surfacing at all.
+# CONVERT-class per docs/blocking-site-census.md row 39: run here so a
+# regression is filed as a finding.
 # Exits 0 on findings and writes them per instance with --findings-file;
 # they are merged into the aggregate below. The wrapper still records a
 # non-zero exit (a usage error or a crash) as one coarse finding.
@@ -1373,14 +1540,19 @@ gated_runner_merge_findings_file "$_RU_DOCSTRING_COVERAGE_FINDINGS"
 unset _RU_DOCSTRING_COVERAGE_FINDINGS
 
 # Dual-channel error-contract pair lint: flags any fail-loud call site
-# missing the error/message/remedy triple.  Always exits 0 by design; it
-# already emits per-instance structured findings via --findings-file, so
-# its output is merged directly into the aggregate rather than wrapped
-# through gated_runner_run_quality_lint's coarse pass/fail shape.
+# missing the error/message/remedy triple.  Exits 0 on findings and writes
+# them per instance with --findings-file; they are merged into the
+# aggregate below.
+# The wrapper records a non-zero exit (a crash, an unreadable file, a usage
+# error) as one coarse finding naming the lint and its exit code, and the
+# runner continues; whatever findings file the lint wrote is merged either
+# way.
 echo "Running dual-channel error-contract pair lint..."
 _RU_PAIR_LINT_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/dual_channel_pair_unit.json"
 mkdir -p "$(dirname "$_RU_PAIR_LINT_FINDINGS")"
-python3 scripts/lint_dual_channel_pair.py --findings-file "$_RU_PAIR_LINT_FINDINGS"
+rm -f "$_RU_PAIR_LINT_FINDINGS"
+gated_runner_run_quality_lint "dual_channel_pair" -- \
+  python3 scripts/lint_dual_channel_pair.py --findings-file "$_RU_PAIR_LINT_FINDINGS"
 gated_runner_merge_findings_file "$_RU_PAIR_LINT_FINDINGS"
 unset _RU_PAIR_LINT_FINDINGS
 
@@ -1391,10 +1563,9 @@ unset _RU_PAIR_LINT_FINDINGS
 # dual-channel triple is already present and non-blank (lint_dual_channel_pair
 # above already covers that), so a placeholder-laden remedy is a
 # usability/quality regression, never a runtime failure -- wrapped through
-# gated_runner_run_quality_lint so its own non-zero exit (unlike the two
-# always-exit-0 lints above) never stops this runner.  Also emits a
-# findings-file so per-instance detail (file, line, offending substring)
-# merges into the aggregate exactly like the two lints above.
+# gated_runner_run_quality_lint so its own non-zero exit never stops this
+# runner.  Also emits a findings-file so per-instance detail (file, line,
+# offending substring) merges into the aggregate like the lints above.
 echo "Running runnable-remedy lint..."
 _RU_REMEDY_LINT_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/runnable_remedy_unit.json"
 mkdir -p "$(dirname "$_RU_REMEDY_LINT_FINDINGS")"
@@ -1408,17 +1579,19 @@ unset _RU_REMEDY_LINT_FINDINGS
 # census-documented loop-bearing surface must declare its classification
 # comment and carry the dual-channel error contract.  Scoped by default to
 # the exact files docs/blocking-site-census.md documents; pure operator-CLI
-# utilities the census excludes are never scanned.  Always exits 0 by
-# design (like the dual-channel-pair lint above); it already emits
-# per-instance structured findings via --findings-file, so its output is
-# merged directly into the aggregate rather than wrapped through
-# gated_runner_run_quality_lint's coarse pass/fail shape -- that wrapper
-# only records a finding when the underlying command's own exit code is
-# non-zero, which this lint's exit code never is.
+# utilities the census excludes are never scanned.  Exits 0 on findings
+# and writes them per instance with --findings-file; they are merged into
+# the aggregate below.
+# The wrapper records a non-zero exit (a crash, an unreadable file, a usage
+# error) as one coarse finding naming the lint and its exit code, and the
+# runner continues; whatever findings file the lint wrote is merged either
+# way.
 echo "Running census-compliance lint..."
 _RU_CENSUS_LINT_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/gate_census_compliance_unit.json"
 mkdir -p "$(dirname "$_RU_CENSUS_LINT_FINDINGS")"
-python3 scripts/lint_gate_census_compliance.py --findings-file "$_RU_CENSUS_LINT_FINDINGS"
+rm -f "$_RU_CENSUS_LINT_FINDINGS"
+gated_runner_run_quality_lint "gate_census_compliance" -- \
+  python3 scripts/lint_gate_census_compliance.py --findings-file "$_RU_CENSUS_LINT_FINDINGS"
 gated_runner_merge_findings_file "$_RU_CENSUS_LINT_FINDINGS"
 unset _RU_CENSUS_LINT_FINDINGS
 
@@ -1428,13 +1601,19 @@ unset _RU_CENSUS_LINT_FINDINGS
 # render, or a Python "State"/"BLOCKED" write) with no block_record_write /
 # write_block_record call beside it -- a block triage cannot classify.
 # The status-writer tool records its own Block Record, so its BLOCKED calls
-# are never reported.  CONVERT-class: always exits 0 and emits per-instance
-# findings via --findings-file, merged directly into the aggregate like the
+# are never reported.  CONVERT-class: exits 0 on findings and writes them
+# per instance with --findings-file, merged into the aggregate like the
 # census lint above.
+# The wrapper records a non-zero exit (a crash, an unreadable file, a usage
+# error) as one coarse finding naming the lint and its exit code, and the
+# runner continues; whatever findings file the lint wrote is merged either
+# way.
 echo "Running block-record census lint..."
 _RU_BLOCK_RECORD_LINT_FINDINGS="${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/block_record_sites_unit.json"
 mkdir -p "$(dirname "$_RU_BLOCK_RECORD_LINT_FINDINGS")"
-python3 scripts/lint_block_record_sites.py --findings-file "$_RU_BLOCK_RECORD_LINT_FINDINGS"
+rm -f "$_RU_BLOCK_RECORD_LINT_FINDINGS"
+gated_runner_run_quality_lint "block_record_sites" -- \
+  python3 scripts/lint_block_record_sites.py --findings-file "$_RU_BLOCK_RECORD_LINT_FINDINGS"
 gated_runner_merge_findings_file "$_RU_BLOCK_RECORD_LINT_FINDINGS"
 unset _RU_BLOCK_RECORD_LINT_FINDINGS
 
@@ -1687,7 +1866,8 @@ GATED_RUNNER_REPLAY_ENV_NAMES+=("${CONFIG_LOADER_WAKE_ENV_NAMES[@]}")
 # lanes with the same planner as this script, so no more than the worker
 # budget's pytest workers run at once. It prints its narration and summary
 # block on stdout, and its dual-channel error on stderr when a check fails
-# or it cannot start. The run ends here: no lane planning, green ledger or
+# or it cannot start. It runs inside this run's scratch root, as any pytest
+# launch does, so its own scratch folder goes with it. The run ends here: no lane planning, green ledger or
 # post-suite check below applies to it, and the exit hook writes
 # pre-merge.exit. pp_run_ops puts this tree's own team/ -- the tree --repo
 # names -- ahead of KANBAN_ROOT on PYTHONPATH, and the cd makes team/ the
@@ -1706,7 +1886,7 @@ if [[ "$_RU_PRE_MERGE" == "true" ]]; then
   source "${SCRIPT_DIR}/lib/pp_run_ops.sh"
   cd "$REPO_ROOT/team"
   set +e
-  pp_run_ops pgai_agent_kanban.testing.pre_merge "${_RU_PRE_MERGE_ARGV[@]}"
+  _ru_in_scratch_root pp_run_ops pgai_agent_kanban.testing.pre_merge "${_RU_PRE_MERGE_ARGV[@]}"
   _RU_PRE_MERGE_RC=$?
   set -e
   if [[ $_RU_PRE_MERGE_RC -eq 0 ]]; then
@@ -1761,8 +1941,10 @@ else
 fi
 # A certification run records its slowest tests (informational only): the
 # planner gave every lane --durations=25 --durations-min=1.0 and a JUnit
-# report in this directory; gated_runner_record_durations merges them into
-# lint/durations-unit.json once the last lane is done. A --files or
+# report in this directory; gated_runner_record_file_durations merges them
+# into lint/durations-files-unit.json after each lane, and
+# gated_runner_record_durations into lint/durations-unit.json once the
+# last lane is done. A --files or
 # --quarantined run records nothing.
 [[ -n "$GATED_RUNNER_DURATIONS_DIR" ]] && mkdir -p "$GATED_RUNNER_DURATIONS_DIR"
 unset _RU_PLAN_OPTS
@@ -1792,6 +1974,21 @@ elif [[ "$REUSE_IF_GREEN" == "true" ]]; then
   echo "[green-ledger] unit: team/scripts/lib/green_ledger.sh is not available; running the unit suite normally."
 fi
 
+# --- Live temp check: list the live temp root just before pytest starts ---
+# The listing the post-suite live temp check compares against (header,
+# "Live temp check"). Taken here, after everything this script writes at
+# the live root before pytest, so none of that reads as the suite's.
+_RU_LIVE_TEMP_BEFORE=""
+_RU_LIVE_TEMP_LISTED=false
+if [[ "$_RU_LIVE_TEMP_CHECK" == "off" ]]; then
+  echo "Live temp check: off (kanban.cfg [testing] live_temp_check); the live temp root is not listed."
+elif _RU_LIVE_TEMP_BEFORE="$(gated_runner_live_temp_list "$_RU_LIVE_TEMP_ROOT")"; then
+  _RU_LIVE_TEMP_LISTED=true
+  echo "Live temp check: ${_RU_LIVE_TEMP_CHECK} (kanban.cfg [testing] live_temp_check); listed ${_RU_LIVE_TEMP_ROOT} before the suite."
+else
+  echo "[gated-runner] live_temp: skipped (the lister, pgai_agent_kanban.testing.live_temp, could not run from this tree); nothing recorded."
+fi
+
 # --- Run tests ---
 if [[ "$_RU_TARGETED" == "true" ]]; then
   echo "Running targeted unit tests in $(pwd): ${_RU_TARGETED_RESOLVED[*]}"
@@ -1802,7 +1999,7 @@ echo "Test order: stated (pytest-randomly neutralized via -p no:randomly)."
 if [[ "$QUARANTINED" == "true" ]]; then
   echo "Marker selection: -m \"${_RU_MARKER_EXPRESSION}\" (quarantined tests only -- not a certification run of the suite)."
 else
-  echo "Marker selection: -m \"${_RU_MARKER_EXPRESSION}\" (quarantined tests excluded; --quarantined runs them)."
+  echo "Marker selection: -m \"${_RU_MARKER_EXPRESSION}\" (quarantined and slow-tier tests excluded; --quarantined runs the quarantined ones)."
 fi
 # The replay line carries this runner's own PYTEST_ADDOPTS/PYTHONHASHSEED/
 # PGAI_*/KANBAN_ROOT state (via gated_runner_replay_command, team/scripts/
@@ -1822,11 +2019,12 @@ for _ru_lane in "${!GATED_RUNNER_LANE_NAMES[@]}"; do
   if (( _RU_LANE_TOTAL > 1 )); then
     echo "Lane $((_ru_lane + 1)) of ${_RU_LANE_TOTAL}: ${GATED_RUNNER_LANE_NAMES[_ru_lane]}"
   fi
-  echo "Replay this exact run: (cd \"$(pwd)\" && $(gated_runner_replay_command "python3 -m pytest $(gated_runner_quote_argv "${GATED_RUNNER_LANE_ARGS[@]}")"))"
+  echo "Replay this exact run: (cd \"$(pwd)\" && $(_ru_in_scratch_root gated_runner_replay_command "python3 -m pytest $(gated_runner_quote_argv "${GATED_RUNNER_LANE_ARGS[@]}")"))"
   set +e
-  python3 -m pytest "${GATED_RUNNER_LANE_ARGS[@]}"
+  _ru_in_scratch_root python3 -m pytest "${GATED_RUNNER_LANE_ARGS[@]}"
   _RU_LANE_EXITS+=("$?")
   set -e
+  gated_runner_record_file_durations unit "${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/durations-files-unit.json"
 done
 PYTEST_EXIT="$(gated_runner_combine_lane_exits "${_RU_LANE_EXITS[@]}")"
 gated_runner_record_durations unit "${PGAI_AGENT_KANBAN_TEMP_DIR}/lint/durations-unit.json"
@@ -1835,8 +2033,8 @@ if (( _RU_LANE_TOTAL > 1 )); then
 fi
 unset _ru_lane _RU_LANE_TOTAL
 # pytest exit 5 ("no tests ran") on a targeted or --quarantined run means
-# the quarantine marker selection deselected every test the run named --
-# a file whose tests are all quarantined, or a --quarantined run over files
+# the marker selection deselected every test the run named -- a file whose
+# tests are all quarantined or slow, or a --quarantined run over files
 # holding none. Nothing failed, so it is narrated and treated as a pass. On
 # a full default run exit 5 would mean the suite collected nothing at all,
 # which stays a failure.
@@ -1942,6 +2140,32 @@ echo "Checking the live kanban root for leaked HALT / HALT-AFTER / DEFER-LOW-BUG
 gated_runner_run_instance_check "sentinel_leak" PGAI_SENTINEL_LEAKS_FOUND \
   gated_runner_sentinel_finding -- _run_unit_sentinel_leak_check
 
+# --- Post-suite live temp check (quality-class: warn, file, continue) ---
+# CONVERT-class per docs/blocking-site-census.md ("Live temp check" row):
+# each entry the suite added to the live temp root's top level or
+# projects/ that no wake, dashboard or cron makes (PGAI_LIVE_TEMP_NEW_FOUND,
+# gated_runner_live_temp_check in team/scripts/lib/gated_runner_lint.sh)
+# is recorded as its own finding, compared against the listing taken just
+# before pytest started. Runs on every pytest outcome, like the checks
+# above; only kanban.cfg [testing] live_temp_check = fail turns a finding
+# into this run's exit code, after the pytest verdict below.
+_run_unit_live_temp_check() {
+  if ! gated_runner_live_temp_check "$_RU_LIVE_TEMP_ROOT" "$TEAM_ROOT" "$_RU_LIVE_TEMP_BEFORE"; then
+    # Non-deterministic (exempt) per docs/coding-standards.md -- which test
+    # wrote the live root is not computable at detection time; the
+    # '[pgai-live-temp]' lines above name each path as the starting evidence.
+    echo "Next diagnostic step: the '[pgai-live-temp]' lines above name each" >&2
+    echo "new entry; find the test that builds that path from a literal temp" >&2
+    echo "root instead of tmp_path or its own PGAI_AGENT_KANBAN_TEMP_DIR." >&2
+    return 1
+  fi
+}
+if [[ "$_RU_LIVE_TEMP_LISTED" == "true" ]]; then
+  echo "Checking the live temp root for entries the suite added..."
+  gated_runner_run_instance_check "live_temp" PGAI_LIVE_TEMP_NEW_FOUND \
+    gated_runner_live_temp_finding -- _run_unit_live_temp_check
+fi
+
 # --- Pytest verdict ---
 # Acted on only after the post-suite checks above have run and recorded
 # their findings; the exit code is pytest's, unchanged by any of them.
@@ -1980,17 +2204,29 @@ if [[ "$_RU_TARGETED" == "true" && ${#GATED_RUNNER_TARGETED_LINT_FAILURES[@]} -g
   exit 1
 fi
 
+# --- Live temp check verdict under [testing] live_temp_check = fail ---
+# Every test passed, but the suite wrote the live temp root; with fail the
+# operator asked for that to fail the run. The findings were recorded by
+# the post-suite check above either way.
+if [[ "$_RU_LIVE_TEMP_CHECK" == "fail" && ${#PGAI_LIVE_TEMP_NEW_FOUND[@]} -gt 0 ]]; then
+  # BLOCK-WORTHY: an invariant the operator opted into with
+  # [testing] live_temp_check = fail; warn, the default, only records it.
+  # CENSUS-ANCHOR: run-unit-tests-live-temp-fail-01
+  pgai_emit_error_contract "run-unit-tests.live-temp-entries" \
+    "the suite added ${#PGAI_LIVE_TEMP_NEW_FOUND[@]} entries to the live temp root ${_RU_LIVE_TEMP_ROOT} that no wake, dashboard or cron makes (each is named on a '[pgai-live-temp]' line above), and kanban.cfg [testing] live_temp_check = fail. Make the test that wrote each one use tmp_path or its own PGAI_AGENT_KANBAN_TEMP_DIR, remove the entry, and re-run." \
+    "ls -ld -- $(printf '%q ' "${PGAI_LIVE_TEMP_NEW_FOUND[@]}")"
+  exit 1
+fi
+
 echo "Unit tests PASSED"
 
 # --- Post-suite scratch-tests sweep (quality-class: warn, file, continue) ---
 # CONVERT-class per docs/blocking-site-census.md ("Post-suite scratch-tests
 # sweep" row): an aborted or crashed earlier run can leave a read-only
-# (0555) leftover directory under ${PGAI_AGENT_KANBAN_TEMP_DIR}/tests,
-# and pgai_temp_cleanup_tests's bare `rm -rf` used to abort under this
-# script's `set -euo pipefail` on that permission error, turning a purely
-# cosmetic housekeeping failure into this runner's own exit status even
-# though every test passed and no lint was fatal. pgai_temp_cleanup_tests
-# now recovers permissions itself (team/scripts/lib/temp.sh); running the
+# (0555) leftover directory under ${PGAI_AGENT_KANBAN_TEMP_DIR}/tests.
+# pgai_temp_cleanup_tests recovers permissions itself
+# (team/scripts/lib/temp.sh), so a purely cosmetic housekeeping failure
+# never becomes this runner's own exit status; running the
 # call through gated_runner_run_instance_check, exactly like the checks
 # above, means that each leftover it still can't remove
 # (PGAI_TEMP_CLEANUP_LEFTOVERS) is recorded as its own non-blocking finding

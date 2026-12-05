@@ -9,13 +9,15 @@ reports the Python copy a shared helper was meant to replace:
   1. **Engine size** -- none of the files this decomposition reduced to a
      thin driver, or extracted into a single-concern lib stage, may grow
      back past 800 lines without anyone noticing.
-  2. **Function-name duplication, tree-wide** -- no shell function name may
+  2. **Function-name duplication, tree-wide** -- no shell function name
+     defined as ``name()`` at column 0, public or underscore-prefixed, may
      be defined in two or more files that can end up loaded into the same
      bash process (one sources the other, directly or transitively, or a
-     third file sources both). Bash's silent last-definition-wins semantics
-     turn that into a load-order-dependent argument-misrouting bug (the
-     defect class this lint's narrower predecessor, ``lint_lib_function_
-     dedupe.py``, was built to catch for ``lib/*.sh`` alone).
+     third file sources both). Bash's silent last-definition-wins
+     semantics turn that into a load-order-dependent argument-misrouting
+     bug (the defect class this lint's narrower predecessor,
+     ``lint_lib_function_dedupe.py``, was built to catch for ``lib/*.sh``
+     alone, public names only).
   3. **Python def duplication** -- no module-level Python function may be
      defined, under the same name and with the same body, in two or more
      modules of the package: the second copy is a helper that belongs in
@@ -28,7 +30,8 @@ monolithic engine files -- ``cm/release.sh`` (~3.9k lines),
 ``lib/discovery.sh`` (~3.2k), ``lib/wake_common.sh`` (~3.1k),
 ``dashboard/column-render.sh`` (~2.5k), and the near-twin providers
 ``wake/claude.sh`` + ``wake/codex.sh`` (~2k each) -- into thin drivers
-(<300 lines) composing single-concern lib stages (<800 lines each). Nothing
+composing single-concern lib stages. The one size rule checked is the
+800-line ceiling, applied alike to every driver and stage. Nothing
 in the tree stopped any of those files from silently growing back into a
 monolith, or a future edit from reintroducing a duplicate helper across two
 files that get sourced together. This lint is that guardrail, wired into
@@ -75,7 +78,13 @@ CHECK 2: FUNCTION-NAME DUPLICATION, TREE-WIDE
 -----------------------------------------------
 Scope is every ``*.sh`` file under ``--scripts-dir``, recursive -- this is
 the generalization of ``lint_lib_function_dedupe.py``'s flat, non-recursive
-``lib/*.sh`` glob to the whole of ``team/scripts/``. A naive tree-wide scan
+``lib/*.sh`` glob to the whole of ``team/scripts/``. A definition is a
+line of the form ``name()`` at column 0 whose ``name`` matches
+``[a-z_][a-z0-9_]*`` (``SHELL_FUNCTION_DEF_RE``): public names and
+underscore-prefixed private helpers alike, since a private helper defined
+twice is shadowed exactly as a public one is. A definition written with
+the ``function`` keyword, indented (nested or conditional), or with an
+upper-case first letter is not counted. A naive tree-wide scan
 by name alone is far too noisy: dozens of independent, never-co-sourced
 scripts (``verify-*.sh``, ``install-*.sh``, per-panel ``dashboard/show-*.sh``
 helpers) each define their own local ``fail``/``pass``/``warn``/``get_val``
@@ -242,13 +251,15 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# team/ import path -- needed for the dual-channel error-contract emitter.
+# team/ import path -- needed for the dual-channel error-contract emitter and
+# the shared bash ``source`` pattern.
 # ---------------------------------------------------------------------------
 _TEAM_DIR = Path(__file__).resolve().parent.parent  # team/
 _team_str = str(_TEAM_DIR)
 if _team_str not in sys.path:
     sys.path.insert(0, _team_str)
 
+from pgai_agent_kanban.codegraph.extractors.bash_patterns import QUOTED_SOURCE_PREFIX_RE  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
 from pgai_agent_kanban.lint.findings import (  # noqa: E402
     display_path,
@@ -285,25 +296,31 @@ ENGINE_FILES: tuple[str, ...] = (
     "dashboard/column-render.sh",
     "wake/claude.sh",
     "wake/codex.sh",
-    # cm/release.sh's lib stages (the five original stages plus the
-    # closing-summary formatter, Fixed-In stage, archive stage and hook
-    # runner release_finalize.sh sources, the ship-posture stage release_ship_policy.sh calls into, the
+    # cm/release.sh's eighteen lib stages (the five original stages plus the
+    # approval-gate stage, the closing-summary formatter, the post-tag close stage and hook runner
+    # release_finalize.sh sources, the Fixed-In, archive, close-marker, resume and
+    # integration-level stages release_close.sh sources, the ship-posture stage release_ship_policy.sh calls into, the
     # VERSION-file stage release_notes.sh calls, the --decide-only
     # stage, and the squash-conflict / push-lag / tag-on-remote stage
-    # release_squash.sh and release_finalize.sh call).
+    # release_squash.sh, release_finalize.sh and release_close.sh call).
     "lib/cm/release_preflight.sh",
+    "lib/cm/release_approval_gate.sh",
     "lib/cm/release_ship_policy.sh",
     "lib/cm/release_ship_posture.sh",
     "lib/cm/release_squash.sh",
     "lib/cm/release_notes.sh",
     "lib/cm/release_version_file.sh",
     "lib/cm/release_finalize.sh",
+    "lib/cm/release_close.sh",
+    "lib/cm/release_close_marker.sh",
+    "lib/cm/release_resume.sh",
     "lib/cm/release_origin_summary.sh",
     "lib/cm/release_fixed_in.sh",
     "lib/cm/release_archive.sh",
     "lib/cm/release_hook_runner.sh",
     "lib/cm/release_decide_only.sh",
     "lib/cm/release_resolve.sh",
+    "lib/cm/release_integration_level.sh",  # sourced by cm/release.sh and release_close.sh
     # lib/discovery.sh's lib stages.
     "lib/discovery_guards.sh",
     "lib/discovery_state.sh",
@@ -312,10 +329,12 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/discovery_steps.sh",
     "lib/discovery_step_requirements.sh",
     "lib/discovery_bundle.sh",
-    # lib/wake_common.sh's nine lib stages.
+    "lib/discovery_hold_ends.sh",  # sourced by discovery_items.sh and discovery_defer.sh
+    # lib/wake_common.sh's lib stages.
     "lib/wake_bootstrap.sh",
     "lib/wake_task_state.sh",
     "lib/wake_task_id_gate.sh",  # sourced by wake_task_state.sh, not wake_common.sh directly
+    "lib/wake_queue_snapshot.sh",  # sourced by wake_task_id_gate.sh
     "lib/wake_reconcile_sweeps.sh",
     "lib/wake_task_transition.sh",
     "lib/wake_readme_meta.sh",
@@ -324,6 +343,9 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/wake_provider_pause.sh",
     "lib/wake_project.sh",
     "lib/wake_blocked_ledger.sh",
+    "lib/wake_halt_marker.sh",
+    "lib/wake_idle_stamp.sh",
+    "lib/wake_batch_precheck.sh",  # sourced by wake_common.sh, wake-batch.sh and two sibling stages
     # dashboard/column-render.sh's lib stages.
     "lib/dashboard/column_render_args.sh",
     "lib/dashboard/column_render_config.sh",
@@ -340,13 +362,23 @@ ENGINE_FILES: tuple[str, ...] = (
     "lib/wake_entry.sh",
     "lib/wake_driver.sh",
     "lib/wake_driver_prep.sh",
+    "lib/wake_cm_scripted.sh",  # sourced by wake_driver_prep.sh
     "lib/wake_driver_worktree.sh",
+    "lib/wake_driver_devtree.sh",  # sourced by wake_driver_worktree.sh, wake_driver_invoke.sh, wake_driver_finalize.sh
     "lib/wake_driver_invoke.sh",
+    "lib/wake_driver_codegraph.sh",  # sourced by wake_driver_invoke.sh
+    "lib/wake_driver_prompt.sh",  # sourced by wake_driver_invoke.sh
+    "lib/wake_driver_prompt_files.sh",  # sourced by wake_driver_invoke.sh
+    "lib/wake_driver_usage_recovery.sh",  # sourced by wake_driver_invoke.sh
+    "lib/wake_driver_stack_fallback.sh",  # sourced by wake_driver_invoke.sh
+    "lib/dispatch_prompt_files.sh",  # sourced by wake_driver_prompt_files.sh and both provider libs
     "lib/wake_driver_finalize.sh",
+    "lib/wake_done_linger.sh",  # sourced by wake_task_budget.sh; polled from wake_driver_invoke.sh's watchdog
     "lib/wake_agent_block_scan.sh",  # sourced by wake_driver_finalize.sh
     "lib/wake_driver_task_setup.sh",
     "lib/wake_driver_discovery.sh",
     "lib/wake_driver_idle.sh",
+    "lib/wake_dispatch_gates.sh",
     "lib/wake_lock_wait.sh",
     "lib/wake_governance_composer.sh",
     "lib/wake_safeguard_refusal.sh",
@@ -370,8 +402,12 @@ _DEFAULT_ALLOW_FILES: frozenset[str] = frozenset(
     }
 )
 
-_FUNC_DEF_RE: re.Pattern[str] = re.compile(r"^([a-z][a-z0-9_]*)\(\)")
-_SOURCE_PREFIX_RE: re.Pattern[str] = re.compile(r'^\s*(?:source|\.)\s+"')
+#: A shell function definition CHECK 2 counts: ``name()`` at column 0, ``name``
+#: lower case and optionally underscore-prefixed. Group 1 is the name. Wider than
+#: the shared ``CONVENTIONAL_FUNCTION_DEF_RE``, whose public-names-only matching
+#: set is the contract of ``lint_lib_function_dedupe.py`` and the code graph.
+SHELL_FUNCTION_DEF_RE: re.Pattern[str] = re.compile(r"^([a-z_][a-z0-9_]*)\(\)")
+
 _VAR_ASSIGN_PREFIX_RE: re.Pattern[str] = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)="')
 _BARE_VAR_RE: re.Pattern[str] = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)$")
 
@@ -389,10 +425,11 @@ def find_shell_files(scripts_dir: Path) -> list[Path]:
 def find_functions_in_file(path: Path) -> list[str]:
     """Return the list of top-level function names defined in *path*.
 
-    A definition is any line matching ``name()`` at column 0, where ``name``
-    is ``[a-z][a-z0-9_]*`` (this codebase's shell function naming
-    convention). Lines whose first non-whitespace character is ``#`` are
-    skipped. Duplicates within the same file are returned as-is.
+    A definition is any line matching ``SHELL_FUNCTION_DEF_RE``: ``name()``
+    at column 0, where ``name`` is ``[a-z_][a-z0-9_]*`` -- a public name or
+    an underscore-prefixed private helper. Lines whose first non-whitespace
+    character is ``#`` are skipped. Duplicates within the same file are
+    returned as-is.
 
     Raises FileNotFoundError if *path* does not exist.
     """
@@ -405,7 +442,7 @@ def find_functions_in_file(path: Path) -> list[str]:
         stripped = line.lstrip()
         if stripped.startswith("#"):
             continue
-        m = _FUNC_DEF_RE.match(line)
+        m = SHELL_FUNCTION_DEF_RE.match(line)
         if m:
             names.append(m.group(1))
     return names
@@ -444,7 +481,7 @@ def _find_quoted_source_argument(line: str) -> str | None:
     """Extract the double-quoted argument to a ``source``/``.`` line, or
     None when the line is not such an invocation (see
     ``_scan_double_quoted_value`` for why a plain regex is not enough)."""
-    m = _SOURCE_PREFIX_RE.match(line)
+    m = QUOTED_SOURCE_PREFIX_RE.match(line)
     if not m:
         return None
     return _scan_double_quoted_value(line, m.end())
@@ -952,7 +989,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"lint_engine_size_dupe: ok -- {len(ENGINE_FILES)} engine file(s) "
             f"within the {args.max_lines}-line ceiling, no cross-file "
-            "function-name collisions" + (", no copied Python defs" if python_dir else "") + " found.",
+            "collisions among column-0 name() shell functions (underscore-prefixed "
+            "included)" + (", no copied Python defs" if python_dir else "") + " found.",
             flush=True,
         )
         return 0

@@ -239,6 +239,15 @@ def test_re_arm_through_the_operator_verb_clears_the_latch(tmp_path: Path) -> No
     assert not (root / "HALT-AFTER.rc-gate").exists()
     assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "rc:v9.9.9\n"
 
+    # A latch whose sentinel was removed by hand does not carry over to a
+    # later arm through the verb, even of the token it was latched for.
+    halt_after(ctx, "demo", "coder")
+    assert evaluate(root, root, "coder").outcome is RcGateOutcome.DEFERRED
+    (root / "HALT-AFTER").unlink()
+    halt_after(ctx, "demo", "coder")
+    assert not (root / "HALT-AFTER.rc-gate").exists()
+    assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "coder\n"
+
 
 def _run_cli(root: Path):
     import subprocess
@@ -296,3 +305,208 @@ def test_latch_with_unchanged_sentinel_promotes_when_the_rc_closes(tmp_path: Pat
     assert result.returncode == 0, result.stderr
     assert (root / "HALT").exists()
     assert not (root / "HALT-AFTER.rc-gate").exists()
+
+
+def test_cli_keeps_halt_after_when_a_halt_is_already_in_place(tmp_path: Path) -> None:
+    root = _project_root(tmp_path, active_rc="none")
+    (root / "HALT-AFTER").write_text("pm\n", encoding="utf-8")
+    (root / "HALT").write_text(_CM_HALT_BODY, encoding="utf-8")
+
+    result = _run_cli(root)
+
+    assert result.returncode == 6, result.stderr
+    assert "HALT-AFTER kept" in result.stderr
+    assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "pm\n"
+    assert (root / "HALT").read_text(encoding="utf-8") == _CM_HALT_BODY
+
+
+# ---------------------------------------------------------------------------
+# A HALT already in place keeps HALT-AFTER for after it is cleared
+# ---------------------------------------------------------------------------
+
+_CM_HALT_BODY = (
+    "# HALT created by CM at 2026-11-14T00:00:00+00:00: squash conflict\n"
+    "# halt-writer: cm-release\n"
+    "# halt-reason: squash conflict\n"
+)
+
+
+def test_existing_halt_keeps_halt_after_until_it_is_cleared(tmp_path: Path) -> None:
+    root = _project_root(tmp_path, active_rc="none")
+    (root / "HALT-AFTER").write_text("pm\n", encoding="utf-8")
+    (root / "HALT").write_text(_CM_HALT_BODY, encoding="utf-8")
+
+    result = evaluate(root, root, "pm")
+
+    assert result.outcome is RcGateOutcome.HALT_PRESENT
+    assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "pm\n"
+    assert (root / "HALT").read_text(encoding="utf-8") == _CM_HALT_BODY
+    assert "## HALT Event" not in (root / "release-state.md").read_text(encoding="utf-8")
+
+    (root / "HALT").unlink()
+    result = evaluate(root, root, "pm")
+
+    assert result.outcome is RcGateOutcome.PROMOTED
+    assert not (root / "HALT-AFTER").exists()
+    assert (root / "HALT").read_text(encoding="utf-8").startswith("# HALT created by HALT-AFTER promotion at ")
+    assert (root / "release-state.md").read_text(encoding="utf-8").count("## HALT Event") == 1
+
+
+def test_latched_drain_keeps_its_latch_while_a_halt_is_in_place(tmp_path: Path) -> None:
+    root = _project_root(tmp_path, active_rc="none")
+    (root / "HALT-AFTER").write_text("cm\n", encoding="utf-8")
+    (root / "HALT-AFTER.rc-gate").write_text("cm\n", encoding="utf-8")
+    (root / "HALT").write_text(_CM_HALT_BODY, encoding="utf-8")
+
+    assert evaluate(root, root, "cm").outcome is RcGateOutcome.HALT_PRESENT
+    assert (root / "HALT-AFTER.rc-gate").exists()
+    assert (root / "HALT-AFTER").exists()
+
+    (root / "HALT").unlink()
+    _working_task(root, "CM")  # the latch decides, not the re-derived drain
+    assert evaluate(root, root, "cm").outcome is RcGateOutcome.PROMOTED
+    assert not (root / "HALT-AFTER.rc-gate").exists()
+
+
+def test_concurrent_evaluations_of_one_satisfied_drain_promote_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both evaluations see the drain satisfied at the same moment (check_drain
+    held on a two-party barrier); one promotes, the other finds its HALT."""
+    import threading
+
+    from pgai_agent_kanban.halt_after import rc_gate
+
+    root = _project_root(tmp_path, active_rc="none")
+    (root / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+    barrier = threading.Barrier(2, timeout=30)
+
+    def _drained_together(event, project_root, release_state_root=None):
+        barrier.wait()
+        return True
+
+    monkeypatch.setattr(rc_gate, "check_drain", _drained_together)
+    outcomes: list[RcGateOutcome] = []
+    errors: list[BaseException] = []
+
+    def _evaluate() -> None:
+        try:
+            outcomes.append(evaluate(root, root, "rc").outcome)
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    caplog.set_level("INFO")
+    threads = [threading.Thread(target=_evaluate) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert not errors, errors
+    assert sorted(o.value for o in outcomes) == ["halt-present", "promoted"]
+    assert (root / "release-state.md").read_text(encoding="utf-8").count("## HALT Event") == 1
+    assert "HALT-AFTER not found" not in caplog.text
+    assert not (root / "HALT-AFTER").exists()
+
+
+# ---------------------------------------------------------------------------
+# A root sentinel is judged on every enabled project
+# ---------------------------------------------------------------------------
+
+
+def _fleet(tmp_path: Path, projects: dict[str, str], disabled: tuple[str, ...] = ()) -> Path:
+    """A kanban root registering *projects* (name -> Active RC), each with tasks/."""
+    root = tmp_path / "kanban"
+    cfg = []
+    for index, (name, active_rc) in enumerate(projects.items(), start=1):
+        project = root / "projects" / name
+        (project / "tasks").mkdir(parents=True)
+        _write_release_state(project, active_rc=active_rc, last_released="v3.0.0" if name == "alpha" else "none")
+        cfg.append(f"[project:{name}]\npriority={index}\n" + ("enabled=false\n" if name in disabled else ""))
+    (root / "projects.cfg").write_text("\n".join(cfg), encoding="utf-8")
+    return root
+
+
+def test_root_rc_sentinel_waits_for_every_project_rc_to_close(tmp_path: Path) -> None:
+    root = _fleet(tmp_path, {"alpha": "none", "beta": "v0.9.0"})
+    alpha, beta = root / "projects" / "alpha", root / "projects" / "beta"
+    (root / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+
+    result = evaluate(root, alpha, "rc")
+
+    assert result.outcome is RcGateOutcome.NOT_DRAINED
+    assert not (root / "HALT").exists()
+    assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "rc\n", "a root sentinel captures no version"
+    assert evaluate(root, beta, "rc").outcome is RcGateOutcome.NOT_DRAINED
+    assert (root / "HALT-AFTER").read_text(encoding="utf-8") == "rc\n"
+
+    _write_release_state(beta, active_rc="none")
+    result = evaluate(root, alpha, "rc")
+
+    assert result.outcome is RcGateOutcome.PROMOTED
+    assert (root / "HALT").is_file()
+    assert not (root / "HALT-AFTER").exists()
+    assert not (alpha / "HALT").exists() and not (beta / "HALT").exists()
+
+
+def test_root_version_pinned_sentinel_waits_for_every_project_to_reach_the_version(tmp_path: Path) -> None:
+    """A root rc:v0.9.0 is judged per project: alpha's v3.0.0 satisfies it, and
+    beta satisfies it only once its RC has closed with v0.9.0 released."""
+    root = _fleet(tmp_path, {"alpha": "none", "beta": "v0.9.0"})
+    (root / "HALT-AFTER").write_text("rc:v0.9.0\n", encoding="utf-8")
+
+    assert evaluate(root, root / "projects" / "alpha", "rc:v0.9.0").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (root / "HALT").exists()
+
+    _write_release_state(root / "projects" / "beta", active_rc="none")
+    assert evaluate(root, root / "projects" / "alpha", "rc:v0.9.0").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (root / "HALT").exists()
+
+    _write_release_state(root / "projects" / "beta", active_rc="none", last_released="v0.9.0")
+    assert evaluate(root, root / "projects" / "alpha", "rc:v0.9.0").outcome is RcGateOutcome.PROMOTED
+
+
+def test_root_role_sentinel_waits_for_that_role_in_every_project(tmp_path: Path) -> None:
+    root = _fleet(tmp_path, {"alpha": "none", "beta": "none"})
+    alpha, beta = root / "projects" / "alpha", root / "projects" / "beta"
+    (root / "HALT-AFTER").write_text("coder\n", encoding="utf-8")
+    _working_task(beta, "CODER")
+
+    assert evaluate(root, alpha, "coder").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (root / "HALT").exists()
+
+    (beta / "tasks" / "CODER-777" / "status.md").write_text("## State\nDONE\n\n## Role\nCODER\n", encoding="utf-8")
+    assert evaluate(root, alpha, "coder").outcome is RcGateOutcome.PROMOTED
+    halt = (root / "HALT").read_text(encoding="utf-8")
+
+    # Promoted once: a later evaluation finds that HALT and changes nothing.
+    assert evaluate(root, beta, "coder").outcome is RcGateOutcome.HALT_PRESENT
+    assert (root / "HALT").read_text(encoding="utf-8") == halt
+
+
+def test_root_role_drain_with_an_rc_open_anywhere_is_latched_at_the_root(tmp_path: Path) -> None:
+    root = _fleet(tmp_path, {"alpha": "none", "beta": "v0.9.0"})
+    (root / "HALT-AFTER").write_text("writer\n", encoding="utf-8")
+
+    assert evaluate(root, root / "projects" / "alpha", "writer").outcome is RcGateOutcome.DEFERRED
+    assert (root / "HALT-AFTER.rc-gate").read_text(encoding="utf-8") == "writer\n"
+
+    _write_release_state(root / "projects" / "beta", active_rc="none")
+    assert evaluate(root, root / "projects" / "alpha", "writer").outcome is RcGateOutcome.PROMOTED
+    assert (root / "HALT").is_file()
+
+
+def test_root_sentinel_ignores_a_disabled_project(tmp_path: Path) -> None:
+    root = _fleet(tmp_path, {"alpha": "none", "gamma": "v0.2.0"}, disabled=("gamma",))
+    (root / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+
+    assert evaluate(root, root / "projects" / "alpha", "rc").outcome is RcGateOutcome.PROMOTED
+
+
+def test_root_sentinel_is_not_judged_when_projects_cfg_is_unreadable(tmp_path: Path) -> None:
+    root = _fleet(tmp_path, {"alpha": "none"})
+    (root / "projects.cfg").write_text("text before any section\n[project:alpha]\n", encoding="utf-8")
+    (root / "HALT-AFTER").write_text("rc\n", encoding="utf-8")
+
+    assert evaluate(root, root / "projects" / "alpha", "rc").outcome is RcGateOutcome.NOT_DRAINED
+    assert not (root / "HALT").exists()

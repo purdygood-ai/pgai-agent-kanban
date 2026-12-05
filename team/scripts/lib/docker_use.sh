@@ -21,24 +21,38 @@
 #            SKIPPED  a container-tier harness was called without operator
 #                     authorization and did nothing
 #            REFUSED  a harness refused before building (e.g. an image
-#                     name the manifest does not declare); adds reason=
+#                     name neither declared nor a docker/<flavor>/
+#                     Dockerfile); adds reason=
 #   actor    "operator" for a call from outside any agent wake; the agent
 #            role (PGAI_AGENT_ROLE, e.g. "coder") inside one, or "agent"
 #            when the role is not known
 #   task     PGAI_TASK_ID inside a wake, else "-"
 #
 # Enforcement class: non-blocking. A log directory that is missing is
-# created; one that cannot be created or written produces one narrated
-# warning on stderr per process and the caller carries on exactly as it
-# would have -- a log failure never changes an exit code.
+# created; one that cannot be created or written -- or no log at all,
+# because PGAI_AGENT_KANBAN_ROOT_PATH is unset and no default path is
+# assumed -- produces one narrated warning on stderr per process and the
+# caller carries on exactly as it would have -- a log failure never changes
+# an exit code.
 #
 # Public API
 # ----------
 #   docker_use_log_path
-#       Echoes the log's absolute path.
+#       Echoes the log's absolute path, under PGAI_AGENT_KANBAN_ROOT_PATH.
+#       With that unset it prints nothing on stdout, names the variable on
+#       stderr and returns 1.
 #
 #   docker_use_record <event> <script-name> <images> [key=value ...]
 #       Appends one event line. Always returns 0.
+#
+#   docker_use_root_hint
+#       Echoes the fix for an unset kanban root, for a warning line. From an
+#       install it names that install's root ("export
+#       PGAI_AGENT_KANBAN_ROOT_PATH=<this install>"); from a checkout, whose
+#       team/ folder is not a kanban root, it says no kanban root is set
+#       and names the variable and --kanban-root with a placeholder path.
+#       The install-or-checkout test is script_dir_is_checkout
+#       (dev_tree.sh), the one the entry scripts use.
 #
 #   docker_use_session_begin <script-name> <images>
 #       Records START and arranges for FINISH (duration, exit code) to be
@@ -64,13 +78,37 @@ _PGAI_DOCKER_USE_SH_LOADED=1
 
 # This file's directory, as an absolute path resolved once at load: no
 # function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_DOCKER_USE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _DOCKER_USE_LIB_DIR=""
+# file was named by a relative path. The path helpers (path_builtins.sh)
+# are found from BASH_SOURCE[0] by parameter expansion, since they are not
+# defined yet.
+_DOCKER_USE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DOCKER_USE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DOCKER_USE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DOCKER_USE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DOCKER_USE_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _DOCKER_USE_LIB_DIR=""
 
 _DOCKER_USE_WARNED=0
 
+docker_use_root_hint() {
+    if ! declare -F script_dir_is_checkout >/dev/null 2>&1 && [[ -n "${_DOCKER_USE_LIB_DIR}" ]]; then
+        # shellcheck source=dev_tree.sh
+        source "${_DOCKER_USE_LIB_DIR}/dev_tree.sh" 2>/dev/null || true
+    fi
+    if [[ -n "${_DOCKER_USE_LIB_DIR}" ]] && declare -F script_dir_is_checkout >/dev/null 2>&1 \
+        && ! script_dir_is_checkout "${_DOCKER_USE_LIB_DIR%/lib}"; then
+        printf 'export PGAI_AGENT_KANBAN_ROOT_PATH=%q' "${_DOCKER_USE_LIB_DIR%/scripts/lib}"
+        return 0
+    fi
+    printf 'no kanban root is set, and this script runs from a checkout, which is not one; export PGAI_AGENT_KANBAN_ROOT_PATH=/path/to/kanban-root or pass --kanban-root /path/to/kanban-root'
+}
+
 docker_use_log_path() {
-    printf '%s/logs/docker-use.log\n' "${PGAI_AGENT_KANBAN_ROOT_PATH:-${HOME}/pgai_agent_kanban}"
+    if [[ -z "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
+        printf 'docker-use log: PGAI_AGENT_KANBAN_ROOT_PATH is unset, so there is no kanban root to log under; %s\n' \
+            "$(docker_use_root_hint)" >&2
+        return 1
+    fi
+    printf '%s/logs/docker-use.log\n' "${PGAI_AGENT_KANBAN_ROOT_PATH}"
 }
 
 _docker_use_actor() {
@@ -86,7 +124,16 @@ docker_use_record() {
     shift 3 2>/dev/null || shift $#
     [[ -z "$images" ]] && images="-"
     local log_path log_dir line
-    log_path="$(docker_use_log_path)"
+    # CONVERT: no kanban root means no log to append to; one warning per
+    # process names the variable, and the caller's outcome is unchanged.
+    if ! log_path="$(docker_use_log_path 2>/dev/null)"; then
+        if [[ "${_DOCKER_USE_WARNED}" -eq 0 ]]; then
+            _DOCKER_USE_WARNED=1
+            printf 'docker-use log: WARNING: PGAI_AGENT_KANBAN_ROOT_PATH is unset, so this run continues without a docker-use record. Fix: %s\n' \
+                "$(docker_use_root_hint)" >&2
+        fi
+        return 0
+    fi
     log_dir="$(dirname "$log_path")"
     line="$(date -u +%Y-%m-%dT%H:%M:%SZ) ${event} actor=$(_docker_use_actor) task=${PGAI_TASK_ID:--} script=${script_name} images=${images}"
     if [[ $# -gt 0 ]]; then
@@ -168,7 +215,7 @@ pgai_docker() {
 
 docker_use_last_line() {
     local log_path
-    log_path="$(docker_use_log_path)"
+    log_path="$(docker_use_log_path 2>/dev/null)" || return 0
     [[ -r "$log_path" ]] || return 0
     tail -n 1 "$log_path" 2>/dev/null || true
 }

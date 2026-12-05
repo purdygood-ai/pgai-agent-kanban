@@ -11,9 +11,19 @@ Vocabulary
 ----------
 Exactly five verdict words exist; a project gets exactly one:
 
-  RUNNING     A task is in WORKING state.
-  BLOCKED     No task is WORKING, and a task is BLOCKED.
-  HALTED      A project-scoped HALT file is present: nothing can be dequeued
+  RUNNING     A task is in WORKING state, or a task reached DONE or WONT-DO
+              while its agent session is still running: the wake waits on
+              that session, holding the lane, until it exits or the wake
+              stops it ``[wake] done_linger_seconds`` after the terminal
+              state (see "Lingering sessions" below).
+  BLOCKED     No task is WORKING, and a task is BLOCKED. The remedy is the
+              installed ``task-status.sh`` command that returns that task to
+              BACKLOG with ``--needs-human no``, and says OVERWATCH's block
+              triage may requeue a recoverable block on its own.
+  HALTED      A project-scoped HALT file, or the fleet-wide one at the
+              kanban root, is present, or the operator stop file is, or the
+              active provider is paused at its usage limit, or the project
+              is held for a missing dev tree: nothing can be dequeued
               whatever the task states, so it outranks RUNNING and BLOCKED.
   STUCK-LOCK  No task is WORKING or BLOCKED, work is queued (BACKLOG or
               WAITING), and one of the project's own locks is stale or carries
@@ -22,19 +32,80 @@ Exactly five verdict words exist; a project gets exactly one:
   IDLE        Nothing is running or blocked and no lock is stuck: the project
               is disabled in projects.cfg (``enabled=false``), or has queued
               work not yet picked up, or has no non-terminal task at all. The
-              rendered line names which.
+              rendered line names which. Queued work held by a rejected
+              approval gate -- a queued task whose ``## Prerequisites``
+              names a ``HUMAN-APPROVE-vX.Y.Z-NNN`` task in WONT-DO, which
+              the wake never counts as met -- names that gate as rejected,
+              and its remedy is the installed ``cm/cancel-rc.sh --project
+              <project> --key vX.Y.Z`` for the gate's release. Only a gate
+              that counts under release.sh's per-cut rule
+              (``approval_gate.gate_standing``) is a rejection: one a cancel
+              retired, or one of an earlier cut of the open version, is not.
+              A counted gate still queued whose own prerequisites are met
+              waits on a person: the line names it and its remedy is the
+              approve and reject commands the human-review window prints
+              (``scan_human_approvals.approve_command`` /
+              ``reject_command``), naming the installed scripts. Failing
+              both, a queued task waiting on a gate a cancel retired (its
+              standing is ``retired``, whatever cut is open now) names that
+              gate as what holds it, and its remedy is the installed
+              ``wontdo.sh --project <project> --key <task>`` that retires
+              the cancelled cut's task. With no
+              non-terminal task, a requirements, priority or bug file
+              waiting in intake is named (several are counted by folder)
+              as what the next PM wake picks up; a bug the deferral
+              posture defers is named as deferred. A file a version
+              ceiling holds -- the version discovery would give it
+              exceeds ``max_major``, ``max_minor`` or ``max_patch`` in
+              project.cfg, or a ceiling there is unreadable -- is named
+              with that ceiling, its value and the refused version
+              (:func:`_ceiling_holds`); its remedy is the installed
+              ``set-version-ceiling.sh`` command that raises that
+              ceiling, or for an unreadable ceiling the command that
+              prints the ceiling lines. A requirements file whose
+              ``## Target Version`` names a version other than its
+              ``vX.Y.Z-<slug>.md`` name's, which discovery refuses
+              (:func:`_version_mismatches`), is named with both versions;
+              its remedy is the ``mv`` that renames it to the version its
+              section names. A requirements file whose version is at or
+              below the last release, which discovery skips for good
+              (:func:`_stale_requirements`), is named with its version and
+              the last release; its remedy files it again under the next
+              free version above it -- the ``mv`` that renames it, after
+              setting its ``## Target Version`` when that names a version.
 
 Precedence (highest wins)
 -------------------------
 1. ``enabled=false`` in projects.cfg -> IDLE.
-2. ``<project>/HALT`` present -> HALTED. While OVERWATCH's resolution stage is
+2. ``<project>/HALT``, the fleet-wide ``<root>/HALT``, the operator stop
+   file or an active provider pause present -> HALTED.
+   For the project's own HALT: while OVERWATCH's resolution stage is
    running (``<project>/overwatch/resolving.md`` carries lane, attempt and
    version) the cause names that attempt. Otherwise, when release-state.md's
-   last ``## OVERWATCH Decision`` event names the release still in
-   ``## Active RC`` (or the Active RC cannot be read), the cause is that
-   decision, its outcome cut at 200 characters. Otherwise the cause is the
-   HALT file's first non-blank line, ``#`` dropped.
-3. A WORKING task -> RUNNING (the most recently modified one).
+   last ``## OVERWATCH Decision`` event is about this HALT, the cause is that
+   decision, its outcome cut at 200 characters. Either kind of event must
+   have been written no earlier than the HALT file's mtime; then a
+   decision-wake event counts when its subject is ``halt:<project>``, and a
+   resolution-stage event (lanes A/B/C) when it names the release still in
+   ``## Active RC`` (or the Active RC cannot be read).
+   Otherwise the cause is the HALT file's first non-blank line, ``#``
+   dropped. The fleet-wide HALT is named after it by its own first line, or
+   alone when the project has no HALT; its remedy is ``unhalt-global.sh``.
+   The two other stops the wake refuses dispatch on are named after the
+   HALT files, or alone: the operator stop file (``[wake] stop_file`` in
+   kanban.cfg, else ``<root>/STOP``, an exported ``STOP_FILE`` winning, as
+   the wake resolves it; the old place ``<temp root>/wakeup/stop`` too
+   while the default stands), its remedy the ``rm -f`` that removes it;
+   and the active provider's usage-limit pause
+   (``<root>/provider-pause/<provider>.pause`` while its ``resumes_at`` is
+   ahead), naming the provider and that time. Last, a project the wake
+   skips for a missing dev tree is held: its project.cfg carries
+   ``[project] dev_tree_path`` blank or naming no directory while its
+   workflow's ``git_mode`` is not ``none`` (:func:`_dev_tree_stop`); the
+   remedy sets the path or restores the checkout.
+3. A WORKING task -> RUNNING (the most recently modified one); else a
+   DONE or WONT-DO task whose session the wake still waits on -> RUNNING
+   (the one that reached its state last).
 4. A BLOCKED task -> BLOCKED (the most recently modified one).
 5. Queued work and a stuck lock -> STUCK-LOCK.
 6. Otherwise -> IDLE.
@@ -76,8 +147,25 @@ Time in a state is the age of the task's status.md mtime: status.md carries
 no "entered this state at" field, and any edit resets the clock, so the
 figure under-counts, never over-counts. ``VERDICT_NOW_EPOCH``, set to digits
 in the environment, is used as "now" for the verdict (time in state, lock
-age, held time in the STUCK-LOCK cause); the ``--details`` lock readings
+age, held time in the STUCK-LOCK cause, whether a provider pause is in
+force); the ``--details`` lock readings
 always use the wall clock.
+
+Lingering sessions
+------------------
+While the wake waits on the provider session of a task whose ``## State``
+is DONE or WONT-DO, it keeps the task's ``logs/done-linger.txt``
+(:data:`DONE_LINGER_RECORD`; written by
+``team/scripts/lib/wake_done_linger.sh``): ``state=``, ``reached_at=`` (the
+epoch second the wake read that state) and ``stop_at=`` (when the wake stops
+the session). A task in DONE or WONT-DO with such a record makes the lane
+RUNNING, exit code :data:`EXIT_RUNNING`: the line names the task, its state,
+the whole minutes since ``reached_at``, that its session still holds the
+lane, and when the wake stops it (``stop_at``, in UTC, and the seconds
+left). ``task_state`` is the terminal state and ``minutes_in_state`` those
+minutes. A record whose ``stop_at`` is more than
+:data:`DONE_LINGER_RECORD_SLACK_SECONDS` past is read as one a stopped wake
+left behind and ignored, as is one whose times are not whole numbers.
 
 Exit codes
 ----------
@@ -104,9 +192,10 @@ printed over.
 Unresolved projects
 -------------------
 A named project with no directory has no verdict: the report entry is an
-:class:`UnresolvedProject` -- never an IDLE read off an empty scan. ``why.sh``
-refuses such a project itself before asking; its registry walk resolves every
-name (``unresolved_missing=False``).
+:class:`UnresolvedProject` -- never an IDLE read off an empty scan. ``why.sh
+--project`` refuses such a project itself before asking; its registry walk
+prints one unresolved line for it, naming the expected path, beside the other
+projects' verdict lines, and exits 1.
 
 Surfaces
 --------
@@ -120,7 +209,7 @@ CLI (``python3 -m pgai_agent_kanban.ops resolve_verdicts ...``)::
     resolve_verdicts --kanban-root=ROOT --render=why|report [--details] [PROJECT...]
 
 ``--render=why`` prints one verdict line per PROJECT and exits with the worst
-code; with ``--details`` (one PROJECT) it prints that project's line and the
+code, or 1 when a PROJECT has no directory (its line says so); with ``--details`` (one PROJECT) it prints that project's line and the
 locks, queue tails, show-queues --details and posture sections, exiting with
 the verdict's code. ``--render=report`` prints the key=value blocks
 ``verdict-report.sh`` documents and exits 0. Any refusal exits 1.
@@ -130,13 +219,16 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
+import io
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 from typing import Union
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 # Run by file path (``python3 .../verdict.py``) or loaded from a file
 # outside its package, this module has no parent package and the interpreter
@@ -150,14 +242,46 @@ if not __package__:
     if _OWN_PACKAGE_ROOT not in sys.path:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
+from pgai_agent_kanban.archive.lookup import archived_task_ids  # noqa: E402
+from pgai_agent_kanban.cm.approval_gate import (  # noqa: E402
+    GATE_ID_RE,
+    STANDING_COUNTED,
+    STANDING_RETIRED,
+    gate_standing,
+)
 from pgai_agent_kanban.cm.read_state_field import read_release_state_field  # noqa: E402
-from pgai_agent_kanban.lib import defer_posture, ini, md_fields  # noqa: E402
+from pgai_agent_kanban.dashboard.scan_human_approvals import approve_command, reject_command  # noqa: E402
+from pgai_agent_kanban.discovery.eligibility import list_eligible_requirements  # noqa: E402
+from pgai_agent_kanban.discovery.items import bug_severity, scan_unhandled_items  # noqa: E402
+from pgai_agent_kanban.lib import active_provider, defer_posture, ini, md_fields, provider_pause  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import emit_error_contract  # noqa: E402
+from pgai_agent_kanban.lib import semver  # noqa: E402
+from pgai_agent_kanban.lib.filename_contract import (  # noqa: E402
+    INTAKE_REQUIREMENTS_RE,
+    TARGET_EXPLICIT,
+    TARGET_MISMATCH,
+    TARGET_NEXT_PATCH,
+    renamed_for_target,
+    requirements_target,
+)
+from pgai_agent_kanban.lib.released_version import last_released_version  # noqa: E402
+from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
+from pgai_agent_kanban.lib.timeutil import try_parse_iso  # noqa: E402
+from pgai_agent_kanban.lib.version_ceiling import (  # noqa: E402
+    CeilingValueError,
+    exceeded_ceiling,
+    project_cfg_file,
+    read_ceilings,
+)
 from pgai_agent_kanban.ops import locks as ops_locks  # noqa: E402
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.ops.errors import OpsError  # noqa: E402
-from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command, unhalt_command  # noqa: E402
-from pgai_agent_kanban.task_status import read_section  # noqa: E402
+from pgai_agent_kanban.overwatch.halt_provenance import (  # noqa: E402
+    installed_script_command,
+    unhalt_command,
+    unhalt_global_command,
+)
+from pgai_agent_kanban.task_status import read_section, section_value  # noqa: E402
 
 __all__ = [
     "CLI_VERBS",
@@ -216,19 +340,48 @@ DECISION_OUTCOME_LIMIT = 200
 QUEUE_TAIL_LENGTH = 5
 #: The error field of a project with no directory.
 UNRESOLVED_ERROR = "project directory not found"
+#: The record the wake keeps, under a task's folder, while the provider session of a
+#: DONE or WONT-DO task is still running (team/scripts/lib/wake_done_linger.sh).
+DONE_LINGER_RECORD = "logs/done-linger.txt"
+#: Seconds past a linger record's ``stop_at`` after which it is read as left behind
+#: by a wake that was itself stopped: the stop and the drain after it each wait
+#: up to ``kill_grace_seconds`` (default 30) for the provider's group to empty.
+DONE_LINGER_RECORD_SLACK_SECONDS = 300
 
 _NO_PROVENANCE = ops_locks.NO_PROVENANCE
 _HOUSEKEEPING_DIRS = frozenset({"archive", "queues", "plans"})
 _NONTERMINAL_QUEUED = frozenset({"BACKLOG", "WAITING"})
+_TERMINAL_STATES = frozenset({"DONE", "WONT-DO"})
+_LINGER_FIELD_RE = re.compile(r"\s*([A-Za-z_]+)\s*=\s*(\S*)\s*")
 _BACKLOG_SUFFIX = "_backlog.md"
 _BUNDLE_RE = re.compile(r".*-(bugfix|priority)-bundle-.*\.md", re.DOTALL)
 _VERSION_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 _DIGITS_RE = re.compile(r"[0-9]+")
+# A ``## Prerequisites`` body: its ``<!-- -->`` comments, and the separators between ids.
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_PREREQ_SPLIT_RE = re.compile(r"[\s,]+")
 # POSIX [[:space:]] and the blanks xargs splits on.
 _SPACE = " \t\n\r\v\f"
 _XARGS_BLANKS = " \t"
 _QUEUE_LINE_RE = re.compile(r"[ \t\n\r\v\f]*-[ \t\n\r\v\f]*\[(.)\][ \t\n\r\v\f]+([^ \t\n\r\v\f]+)", re.DOTALL)
 _MARKER_LINE_RE = re.compile(r"([A-Za-z_]+):[ \t\n\r\v\f]*(.*)", re.DOTALL)
+# The ``decision: kind=... name=... source=<subject> result=...`` evidence
+# bullet the decision wake writes on every event it records.
+_DECISION_SUBJECT_RE = re.compile(r"\s*-?\s*decision:.*?\bsource=(\S+)")
+#: The lane the decision wake stamps on its events (overwatch.decision_executor).
+_DECISION_WAKE_LANE = "decision-wake"
+#: The value ``## Active RC`` and a decision's ``Version:`` hold when no RC is open.
+_NO_RC = "none"
+#: The operator stop file's name under the kanban root when ``[wake] stop_file``
+#: is not set, and its old place under the temp root (config_loader.sh's
+#: ``_config_wake_stop_file_resolve_into`` and wake_common.sh's
+#: ``wake_stop_file_present`` hold the same two).
+_STOP_FILE_DEFAULT_NAME = "STOP"
+_STOP_FILE_OLD_PLACE = "wakeup/stop"
+#: The ``set-version-ceiling.sh`` flag that sets each ceiling key.
+_CEILING_FLAGS = {"max_major": "--major", "max_minor": "--minor", "max_patch": "--patch"}
+#: The ``vX.Y.Z`` component (0 major, 1 minor, 2 patch) each ceiling key caps.
+_CEILING_COMPONENTS = {"max_major": 0, "max_minor": 1, "max_patch": 2}
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -250,9 +403,10 @@ class ProjectVerdict:
         remedy:           The runnable fix, or a "none needed ..." fragment.
         line:             ``<project>: <VERDICT> — ...``: verdict, cause and
                           remedy in the one sentence ``why.sh`` prints.
-        task_id:          The WORKING or BLOCKED task (RUNNING and BLOCKED only).
-        task_state:       ``WORKING`` or ``BLOCKED`` (RUNNING and BLOCKED only).
-        minutes_in_state: Whole minutes in WORKING (RUNNING only).
+        task_id:          The WORKING, BLOCKED or lingering task (RUNNING and BLOCKED only).
+        task_state:       ``WORKING`` or ``BLOCKED``, or ``DONE``/``WONT-DO`` for a
+                          task whose session still runs (RUNNING and BLOCKED only).
+        minutes_in_state: Whole minutes in that state (RUNNING only).
     """
 
     project: str
@@ -286,6 +440,11 @@ class UnresolvedProject:
             "check the project name against projects.cfg, or restore the missing project "
             "directory if it was deleted in error"
         )
+
+    @property
+    def line(self) -> str:
+        """Return the one line ``why.sh`` prints for this project in place of a verdict line."""
+        return f"{self.project}: unresolved — {self.error}; cause: {self.cause}; remedy: {self.remedy}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -401,11 +560,23 @@ class VerdictReport:
 
 @dataclasses.dataclass(frozen=True)
 class DecisionEvent:
-    """The last ``## OVERWATCH Decision`` event of release-state.md."""
+    """The last ``## OVERWATCH Decision`` event of release-state.md.
+
+    Attributes:
+        lane:      The ``Lane:`` value (``A``/``B``/``C`` or ``decision-wake``).
+        version:   The ``Version:`` value (``none`` when no RC was open).
+        outcome:   The ``Outcome:`` value.
+        timestamp: The ``Timestamp:`` value (``""`` when absent).
+        subject:   The ``source=`` of its ``decision:`` evidence line -- what
+                   a decision-wake event was about (``halt:<project>``, a
+                   task id, a project name); ``""`` when it carries none.
+    """
 
     lane: str
     version: str
     outcome: str
+    timestamp: str = ""
+    subject: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +745,16 @@ def _project_disabled(kanban_root: str, project: str) -> bool:
         return False
 
 
+@dataclasses.dataclass(frozen=True)
+class _Linger:
+    """A DONE or WONT-DO task whose provider session the wake still waits on."""
+
+    task_id: str
+    state: str
+    reached_at: int
+    stop_at: int
+
+
 @dataclasses.dataclass
 class _TaskScan:
     working_id: str = ""
@@ -581,6 +762,31 @@ class _TaskScan:
     blocked_id: str = ""
     blocked_mtime: int = 0
     nonterminal: int = 0
+    linger: _Linger | None = None
+
+
+def _done_linger(task_dir: str, task_id: str, state: str, now: int) -> _Linger | None:
+    """The task's linger record (:data:`DONE_LINGER_RECORD`) while it is in force, else None.
+
+    Lines are ``key=value``, blanks around either tolerated; a record without
+    whole-number ``reached_at`` and ``stop_at``, or whose ``stop_at`` is more
+    than :data:`DONE_LINGER_RECORD_SLACK_SECONDS` before *now*, is None.
+    *state* is the task's own ``## State``.
+    """
+    text = _read_text(f"{task_dir}/{DONE_LINGER_RECORD}")
+    if text is None:
+        return None
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        match = _LINGER_FIELD_RE.fullmatch(line)
+        if match:
+            fields[match.group(1)] = match.group(2)
+    reached, stop = fields.get("reached_at", ""), fields.get("stop_at", "")
+    if not (_DIGITS_RE.fullmatch(reached) and _DIGITS_RE.fullmatch(stop)):
+        return None
+    if now > int(stop) + DONE_LINGER_RECORD_SLACK_SECONDS:
+        return None
+    return _Linger(task_id, state, int(reached), int(stop))
 
 
 def _status_files(tasks_dir: str) -> list[str]:
@@ -614,12 +820,15 @@ def _status_files(tasks_dir: str) -> list[str]:
     return sorted(found)
 
 
-def _scan_tasks(project_root: str) -> _TaskScan:
+def _scan_tasks(project_root: str, now: int | None = None) -> _TaskScan:
     """The most recently modified WORKING and BLOCKED tasks and the non-terminal count.
 
     Housekeeping directories (archive, queues, plans) are skipped; a task
     with no state reads as BACKLOG; DONE, WONT-DO and anything unrecognised
-    are terminal. Equal mtimes keep the first task in path order.
+    are terminal. Equal mtimes keep the first task in path order. With
+    *now*, a DONE or WONT-DO task whose linger record is in force
+    (:func:`_done_linger`) is kept as ``linger``: the one with the latest
+    ``reached_at``.
     """
     scan = _TaskScan()
     tasks_dir = f"{project_root}/tasks"
@@ -643,7 +852,650 @@ def _scan_tasks(project_root: str) -> _TaskScan:
                 scan.blocked_id, scan.blocked_mtime = task_id, mtime
         elif state in _NONTERMINAL_QUEUED:
             scan.nonterminal += 1
+        elif now is not None and state in _TERMINAL_STATES:
+            linger = _done_linger(task_dir, task_id, state, now)
+            if linger is not None and (scan.linger is None or linger.reached_at > scan.linger.reached_at):
+                scan.linger = linger
     return scan
+
+
+@dataclasses.dataclass(frozen=True)
+class _GateWait:
+    """A queued task (*waiter*) whose prerequisites name approval gate *gate* of release *version*."""
+
+    waiter: str
+    gate: str
+    version: str
+
+
+def _prerequisite_tokens(readme: str) -> list[str]:
+    """Every token of the ``## Prerequisites`` section of *readme*, as the wake splits it.
+
+    ``<!-- -->`` comments are dropped; tokens are separated by commas and
+    whitespace, with list dashes, bullets and backticks stripped. A missing
+    or unreadable README has none.
+    """
+    text = _read_text(readme)
+    if text is None:
+        return []
+    body = _HTML_COMMENT_RE.sub("", read_section(text, "Prerequisites") or "")
+    return [token for raw in _PREREQ_SPLIT_RE.split(body) if (token := raw.strip("-*`"))]
+
+
+def _queued_gate_waits(project_root: str) -> Iterator[_GateWait]:
+    """Each approval-gate prerequisite of each queued task, as ``(waiter, gate, version)``.
+
+    Queued tasks (BACKLOG or WAITING; housekeeping directories skipped) are
+    read in path order and their prerequisites in the order listed; only
+    tokens of the approval-gate shape (``HUMAN-APPROVE-vX.Y.Z-NNN``,
+    :data:`GATE_ID_RE`) are yielded.
+    """
+    tasks_dir = f"{project_root}/tasks"
+    if not os.path.isdir(tasks_dir):
+        return
+    for status_file in _status_files(tasks_dir):
+        task_dir = status_file[: -len("/status.md")]
+        waiter = task_dir.rsplit("/", 1)[-1]
+        if waiter in _HOUSEKEEPING_DIRS or (task_state(status_file) or "BACKLOG") not in _NONTERMINAL_QUEUED:
+            continue
+        for token in _prerequisite_tokens(f"{task_dir}/README.md"):
+            match = GATE_ID_RE.match(token)
+            if match:
+                yield _GateWait(waiter, token, f"v{match.group('version')}")
+
+
+def _rejected_approval_gate(project_root: str) -> _GateWait | None:
+    """The first queued task waiting on an approval gate that was rejected, else None.
+
+    A queued (BACKLOG or WAITING) task whose ``## Prerequisites`` names an
+    approval gate (``HUMAN-APPROVE-vX.Y.Z-NNN``, :data:`GATE_ID_RE`) whose
+    ``## State`` is WONT-DO is held for good: the wake meets a gate only at
+    DONE, and WONT-DO is what rejecting it sets. Tasks are read in path
+    order and their prerequisites in the order listed. A gate that is still
+    pending, or has no live folder, is not a rejection; nor is one that does
+    not count under release.sh's per-cut rule (:func:`gate_standing` with
+    the project's release-state.md: a gate a cancel retired, or one of an
+    earlier cut of the open version).
+    """
+    tasks_dir = f"{project_root}/tasks"
+    standing: dict[str, str] = {}
+    for wait in _queued_gate_waits(project_root):
+        if task_state(f"{tasks_dir}/{wait.gate}/status.md").upper() != "WONT-DO":
+            continue
+        if wait.gate not in standing:
+            standing.update(gate_standing(tasks_dir, [wait.gate], f"{project_root}/release-state.md"))
+        if standing[wait.gate] == STANDING_COUNTED:
+            return wait
+    return None
+
+
+def _retired_approval_gate(project_root: str) -> _GateWait | None:
+    """The first queued task waiting on an approval gate a cancel retired, else None.
+
+    A retired gate (:func:`gate_standing` answers ``retired``, whatever its
+    State and whatever cut of its version is open) holds the task waiting on
+    it for good: that task belongs to the cancelled cut, and only retiring
+    the task itself (``wontdo.sh``) clears it. A gate with no live folder is
+    not one. Tasks are read in path order and their prerequisites in the
+    order listed.
+    """
+    tasks_dir = f"{project_root}/tasks"
+    standing: dict[str, str] = {}
+    for wait in _queued_gate_waits(project_root):
+        if wait.gate not in standing:
+            standing.update(gate_standing(tasks_dir, [wait.gate], f"{project_root}/release-state.md"))
+        if standing[wait.gate] == STANDING_RETIRED:
+            return wait
+    return None
+
+
+
+@dataclasses.dataclass(frozen=True)
+class _PendingGate:
+    gate: str
+    version: str
+
+
+def _prerequisites_met(tasks_dir: str, tokens: list[str]) -> bool:
+    """True when every prerequisite in *tokens* no longer holds its waiter, as the wake decides.
+
+    A task is met at DONE or WONT-DO, an approval gate (:data:`GATE_ID_RE`)
+    only at DONE; a token with no live folder is met when it is archived
+    (:func:`archived_task_ids`). ``none`` is skipped; anything else unread
+    or unnamed is unmet.
+    """
+    missing: list[str] = []
+    for token in tokens:
+        if token.lower() == "none":
+            continue
+        if "/" in token or token in (".", ".."):
+            return False
+        if not os.path.isdir(f"{tasks_dir}/{token}"):
+            missing.append(token)
+            continue
+        state = task_state(f"{tasks_dir}/{token}/status.md").upper()
+        met = ("DONE",) if GATE_ID_RE.match(token) else ("DONE", "WONT-DO")
+        if state not in met:
+            return False
+    return not missing or len(archived_task_ids(tasks_dir, missing)) == len(set(missing))
+
+
+def _pending_approval_gate(project_root: str) -> _PendingGate | None:
+    """The first approval gate that waits on a person, else None.
+
+    A ``HUMAN-APPROVE-vX.Y.Z-NNN`` task (:data:`GATE_ID_RE`) still queued
+    (BACKLOG or WAITING) whose own ``## Prerequisites`` are all met
+    (:func:`_prerequisites_met`) has nothing left to wait on but its
+    approval, and no wake advances a human task. Only a gate that counts
+    under release.sh's per-cut rule (:func:`gate_standing`) is one. Tasks
+    are read in path order.
+    """
+    tasks_dir = f"{project_root}/tasks"
+    if not os.path.isdir(tasks_dir):
+        return None
+    for status_file in _status_files(tasks_dir):
+        task_dir = status_file[: -len("/status.md")]
+        gate = task_dir.rsplit("/", 1)[-1]
+        match = GATE_ID_RE.match(gate)
+        if not match or (task_state(status_file) or "BACKLOG") not in _NONTERMINAL_QUEUED:
+            continue
+        if gate_standing(tasks_dir, [gate], f"{project_root}/release-state.md")[gate] != STANDING_COUNTED:
+            continue
+        if _prerequisites_met(tasks_dir, _prerequisite_tokens(f"{task_dir}/README.md")):
+            return _PendingGate(gate, f"v{match.group('version')}")
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _PendingIntake:
+    """Intake files no task exists for yet, as project-relative paths.
+
+    Attributes:
+        waiting:  Files the next PM wake's discovery pass picks up.
+        deferred: Bugs held back by the deferral rule.
+        level:    The resolved ``deferred_bug_level`` (``""`` when nothing is deferred).
+    """
+
+    waiting: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
+    level: str = ""
+
+
+def _pending_requirements(project_root: str) -> list[str]:
+    """``requirements/<name>`` for every requirements file whose ``## Status`` is ``open`` or absent.
+
+    The files intake routes to requirements/ (``v[0-9]*.md``), README.md
+    aside, read in name order; a status of ``running`` (PM has it),
+    ``done`` or any other state is not pending.
+    """
+    requirements = f"{project_root}/requirements"
+    if not os.path.isdir(requirements) or os.path.islink(requirements):
+        return []
+    try:
+        names = sorted(entry.name for entry in os.scandir(requirements) if entry.is_file())
+    except OSError:
+        return []
+    pending = []
+    for name in names:
+        if not INTAKE_REQUIREMENTS_RE.match(name):
+            continue
+        text = _read_text(f"{requirements}/{name}")
+        if text is None:
+            continue
+        tokens = section_value(_json_text(text), "Status").split()
+        if not tokens or tokens[0].strip("*").lower() == "open":
+            pending.append(f"requirements/{name}")
+    return pending
+
+
+def _intake_candidates(project_root: str, folder: str, prefix: str) -> list[str]:
+    """The discovery scan's bundling candidates in *folder* (:func:`scan_unhandled_items`), absolute.
+
+    Its narration is discarded and nothing is written; an unreadable
+    folder has none.
+    """
+    directory = pathlib.Path(project_root, folder)
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    try:
+        requirements = pathlib.Path(project_root, "requirements")
+        return scan_unhandled_items(directory, prefix, requirements_dir=requirements, err=io.StringIO())
+    except (OSError, UnicodeError):
+        return []
+
+
+def _pending_intake(kanban_root: str, project: str, project_root: str) -> _PendingIntake:
+    """What waits in the project's intake folders with no task for it yet. Read-only.
+
+    Requirements files as :func:`_pending_requirements` reads them, then
+    the bug and priority files discovery would bundle. A bug whose
+    ``**Severity:**`` the resolved deferral posture defers
+    (:func:`defer_posture.severity_defer_decision`) is listed as deferred;
+    a posture that refuses to resolve defers nothing here.
+    """
+    waiting = _pending_requirements(project_root)
+    deferred: list[str] = []
+    bugs = _intake_candidates(project_root, "bugs", "BUG-")
+    level = ""
+    if bugs:
+        try:
+            posture = defer_posture.resolve_defer_posture(kanban_root, project)
+        except defer_posture.DeferPostureError:
+            posture = None
+        if posture is not None and posture.deferring:
+            level = posture.deferred_bug_level.value
+    for path in bugs:
+        name = f"bugs/{os.path.basename(path)}"
+        try:
+            severity = bug_severity(path) if level else ""
+        except OSError:
+            severity = ""
+        if level and defer_posture.severity_defer_decision(severity, level) == "deferred":
+            deferred.append(name)
+        else:
+            waiting.append(name)
+    priority = _intake_candidates(project_root, "priority", "PRIORITY-")
+    waiting.extend(f"priority/{os.path.basename(path)}" for path in priority)
+    return _PendingIntake(tuple(waiting), tuple(deferred), level if deferred else "")
+
+
+def _folder_breakdown(paths: Sequence[str]) -> str:
+    """``a in bugs/, b in requirements/``: how many of *paths* each intake folder holds, in name order."""
+    folders: dict[str, int] = {}
+    for path in paths:
+        folder = path.split("/", 1)[0]
+        folders[folder] = folders.get(folder, 0) + 1
+    return ", ".join(f"{count} in {folder}/" for folder, count in sorted(folders.items()))
+
+
+def _intake_count(paths: Sequence[str]) -> str:
+    """``N files are waiting in intake (a in bugs/, b in requirements/)``: the folders in name order."""
+    return f"{len(paths)} files are waiting in intake ({_folder_breakdown(paths)})"
+
+
+@dataclasses.dataclass(frozen=True)
+class _CeilingHold:
+    """Intake files a version ceiling keeps discovery from bundling or queueing for PM.
+
+    Attributes:
+        held:     The held files, project-relative, in intake order.
+        key:      The ceiling key that refuses them (``max_patch``); ``""`` when a ceiling is unreadable.
+        limit:    That ceiling's value (None when a ceiling is unreadable).
+        version:  The version discovery would give them, which the ceiling refuses.
+        cfg_file: The project config file the ceiling is read from (``project.cfg`` when there is none).
+        error:    An unreadable ceiling's narrated line (:class:`CeilingValueError`); ``""`` otherwise.
+    """
+
+    held: tuple[str, ...]
+    key: str
+    limit: int | None
+    version: str
+    cfg_file: str
+    error: str = ""
+
+
+def _version_semantics(kanban_root: str, cfg_file: pathlib.Path | None) -> str:
+    """The project's ``version_semantics``, as discovery resolves it for requirements files.
+
+    The workflow type is ``[project] workflow_type`` (``release`` when absent),
+    and its semantics the ``[capabilities] version_semantics`` of
+    ``<kanban root>/workflows/<type>/workflow.cfg``; ``semver`` when either
+    cannot be read, the default discovery falls back to.
+    """
+    workflow_type = (ini.read_line_value(cfg_file, "project", "workflow_type") if cfg_file else None) or "release"
+    manifest = pathlib.Path(kanban_root, "workflows", workflow_type, "workflow.cfg")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", workflow_type) or not manifest.is_file():
+        return "semver"
+    return ini.read_line_value(manifest, "capabilities", "version_semantics") or "semver"
+
+
+def _next_patch_slot(project_root: str, last_released: str, exclude: str = "") -> str:
+    """The version discovery gives the next bug or priority bundle, or an ``auto`` requirements file.
+
+    One patch above *last_released*, moved past every slot a requirements
+    file already takes (``requirements/vX.Y.Z-*.md`` or ``vX.Y.Z.md``, the
+    *exclude* file aside), as ``discovery_compute_next_patch`` does. Its
+    release-tag check is left out: a release tag above the last released
+    version takes a slot the verdict does not see.
+    """
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", last_released)
+    major, minor, patch = (int(part) for part in match.groups()) if match else (0, 0, 0)
+    requirements = pathlib.Path(project_root, "requirements")
+    excluded = pathlib.Path(project_root, exclude) if exclude else None
+    while True:
+        patch += 1
+        candidate = f"v{major}.{minor}.{patch}"
+        taken = [*requirements.glob(f"{candidate}-*.md"), requirements / f"{candidate}.md"]
+        if not any(path.exists() and path != excluded for path in taken):
+            return candidate
+
+
+def _ceiling_holds(
+    kanban_root: str, project: str, project_root: str, waiting: Sequence[str]
+) -> tuple[_CeilingHold, ...]:
+    """The version ceilings that hold *waiting* intake files back, one per ceiling and refused version. Read-only.
+
+    Discovery checks the version it would give each file against the
+    project's ``max_major`` / ``max_minor`` / ``max_patch``
+    (:mod:`pgai_agent_kanban.lib.version_ceiling`): a bug or priority file
+    gets the next patch slot (:func:`_next_patch_slot`); a requirements file
+    on a semver project its explicit ``## Target Version``, or the next slot
+    when that is ``auto``, as :func:`list_eligible_requirements` reads it. A
+    file whose version exceeds a ceiling is held; an unreadable ceiling holds
+    every file. Empty when nothing is held.
+    """
+    if not waiting:
+        return ()
+    cfg = project_cfg_file(pathlib.Path(project_root))
+    cfg_path = str(cfg) if cfg is not None else f"{project_root}/project.cfg"
+    try:
+        ceilings = read_ceilings(cfg)
+    except CeilingValueError as exc:
+        return (_CeilingHold(tuple(waiting), "", None, "", cfg_path, str(exc)),)
+    limits = {key: ceiling.limit for key, ceiling in ceilings.items()}
+    if all(limit is None for limit in limits.values()):
+        return ()
+    last_released = last_released_version(kanban_root, project)
+    targets: dict[str, str] = {}
+    requirements = [path for path in waiting if path.startswith("requirements/")]
+    if requirements and _version_semantics(kanban_root, cfg) == "semver":
+        try:
+            listed = list_eligible_requirements(
+                pathlib.Path(project_root, "requirements"),
+                last_released,
+                limits["max_minor"],
+                limits["max_major"],
+                limits["max_patch"],
+                err=io.StringIO(),
+            )
+        except OSError:
+            listed = []
+        prefix = f"{project_root}/"
+        for line in listed:
+            path, _sep, suffix = line.partition(":")
+            relative = os.path.relpath(path, project_root) if path.startswith(prefix) else path
+            if relative not in requirements:
+                continue
+            if suffix == "auto":
+                targets[relative] = _next_patch_slot(project_root, last_released, exclude=relative)
+            elif suffix.startswith("ceiling-blocked:"):
+                targets[relative] = suffix.split(":")[1]
+    slot = ""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for path in waiting:
+        if path.startswith("requirements/"):
+            version = targets.get(path, "")
+        else:
+            slot = slot or _next_patch_slot(project_root, last_released)
+            version = slot
+        key = exceeded_ceiling(version, limits)
+        if key:
+            groups.setdefault((key, version), []).append(path)
+    return tuple(
+        _CeilingHold(tuple(paths), key, limits[key], version, cfg_path) for (key, version), paths in groups.items()
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _VersionMismatch:
+    """A waiting requirements file whose ``## Target Version`` and file name name different versions.
+
+    Attributes:
+        path:      The file, project-relative.
+        section:   The version its ``## Target Version`` names.
+        name:      The version its file name carries.
+        renamed:   The file renamed to *section*'s version, absolute.
+        absolute:  The file, absolute.
+    """
+
+    path: str
+    section: str
+    name: str
+    renamed: str
+    absolute: str
+
+
+def _version_mismatches(kanban_root: str, project_root: str, waiting: Sequence[str]) -> tuple[_VersionMismatch, ...]:
+    """The *waiting* requirements files discovery refuses as a version mismatch. Read-only.
+
+    On a semver project a ``vX.Y.Z-<slug>.md`` name carries the target
+    version; a dotted ``## Target Version`` naming another version is refused
+    (``lib.filename_contract.requirements_target``, the rule discovery and
+    intake apply). Empty when there is none.
+    """
+    requirements = [path for path in waiting if path.startswith("requirements/")]
+    if not requirements:
+        return ()
+    if _version_semantics(kanban_root, project_cfg_file(pathlib.Path(project_root))) != "semver":
+        return ()
+    found = []
+    for path in requirements:
+        absolute = f"{project_root}/{path}"
+        text = _read_text(absolute)
+        if text is None:
+            continue
+        name = os.path.basename(path)
+        target = requirements_target(name, section_value(_json_text(text), "Target Version"))
+        if target.kind == TARGET_MISMATCH:
+            renamed = os.path.join(os.path.dirname(absolute), renamed_for_target(name, target))
+            found.append(_VersionMismatch(path, target.version, target.name_version, renamed, absolute))
+    return tuple(found)
+
+
+@dataclasses.dataclass(frozen=True)
+class _StaleRequirement:
+    """A waiting requirements file whose version is at or below the last release.
+
+    Attributes:
+        path:          The file, project-relative.
+        version:       The version it is planned as (its ``## Target Version``, else its name's).
+        last_released: The project's last released version.
+        slot:          The next free version above the last release.
+        explicit:      True when its ``## Target Version`` names *version* (it must be changed too).
+        absolute:      The file, absolute.
+        renamed:       The file renamed to *slot*, absolute; ``""`` when its name carries no version.
+    """
+
+    path: str
+    version: str
+    last_released: str
+    slot: str
+    explicit: bool
+    absolute: str
+    renamed: str
+
+
+_LEADING_VERSION_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+", re.IGNORECASE)
+
+
+def _stale_requirements(
+    kanban_root: str, project: str, project_root: str, waiting: Sequence[str]
+) -> tuple[_StaleRequirement, ...]:
+    """The *waiting* requirements files discovery skips because their version is at or below the last release.
+
+    On a semver project a file planned as a version the project has already
+    released (``lib.filename_contract.requirements_target``: its
+    ``## Target Version``, else the version its name carries) is never
+    queued: discovery skips it on every pass. A file asking for the next
+    patch slot (``auto``) or for two versions is not one of these. Versions
+    are compared with ``lib.semver``. Read-only; empty when there is none.
+    """
+    requirements = [path for path in waiting if path.startswith("requirements/")]
+    if not requirements:
+        return ()
+    if _version_semantics(kanban_root, project_cfg_file(pathlib.Path(project_root))) != "semver":
+        return ()
+    last_released = last_released_version(kanban_root, project)
+    if semver.parse_version(last_released) is None:
+        return ()
+    found = []
+    slot = ""
+    for path in requirements:
+        absolute = f"{project_root}/{path}"
+        text = _read_text(absolute)
+        if text is None:
+            continue
+        name = os.path.basename(path)
+        target = requirements_target(name, section_value(_json_text(text), "Target Version"))
+        if target.kind in (TARGET_NEXT_PATCH, TARGET_MISMATCH) or semver.parse_version(target.version) is None:
+            continue
+        if not semver.le(target.version, last_released):
+            continue
+        slot = slot or _next_patch_slot(project_root, last_released)
+        renamed = ""
+        if _LEADING_VERSION_RE.match(name):
+            renamed = os.path.join(os.path.dirname(absolute), _LEADING_VERSION_RE.sub(slot, name, count=1))
+        found.append(
+            _StaleRequirement(
+                path, target.version, last_released, slot, target.kind == TARGET_EXPLICIT, absolute, renamed
+            )
+        )
+    return tuple(found)
+
+
+def _stale_clause(stale: _StaleRequirement) -> str:
+    """The cause clause naming *stale*'s file, its version and the last release."""
+    return (
+        f"{stale.path} is waiting in intake but held: its version {stale.version} is at or below the last "
+        f"release {stale.last_released}, so discovery skips it and no PM wake picks it up"
+    )
+
+
+def _stale_remedy(stale: _StaleRequirement) -> str:
+    """The fix for *stale*: file it again under the next free version (runnable rename)."""
+    steps = []
+    if stale.explicit:
+        steps.append(f"set ## Target Version in {stale.path} to {stale.slot}")
+    if stale.renamed:
+        steps.append("rename it: " + shlex.join(["mv", stale.absolute, stale.renamed]))
+    return f"file {stale.path} again under a version above {stale.last_released}: " + ", then ".join(steps)
+
+
+def _mismatch_clause(mismatch: _VersionMismatch) -> str:
+    """The cause clause naming *mismatch*'s file and both its versions."""
+    return (
+        f"{mismatch.path} is waiting in intake but asks for two versions: its ## Target Version is "
+        f"{mismatch.section} and its file name carries {mismatch.name}, so discovery refuses it "
+        "(requirements.target_version_mismatch) and no PM wake picks it up"
+    )
+
+
+def _mismatch_remedy(mismatch: _VersionMismatch) -> str:
+    """The fix for *mismatch*: set the section to the name's version, or rename the file (runnable)."""
+    return (
+        f"set ## Target Version in {mismatch.path} to {mismatch.name}, or rename it to the version it names: "
+        + shlex.join(["mv", mismatch.absolute, mismatch.renamed])
+    )
+
+
+def _ceiling_clause(hold: _CeilingHold) -> str:
+    """The cause clause naming what *hold* holds and why."""
+    if len(hold.held) == 1:
+        subject, verb, them = hold.held[0], "is", "it"
+    else:
+        subject, verb, them = f"{len(hold.held)} files ({_folder_breakdown(hold.held)})", "are", "them"
+    if hold.error:
+        return f"{subject} {verb} waiting in intake but held: {hold.error}"
+    return (
+        f"{subject} {verb} waiting in intake but held by the version ceiling {hold.key}={hold.limit} "
+        f"in {hold.cfg_file}: discovery refuses {hold.version}, the version it would give {them}, "
+        f"so no PM wake picks {them} up while that ceiling stands"
+    )
+
+
+def _ceiling_remedies(kanban_root: str, project: str, holds: Sequence[_CeilingHold]) -> list[str]:
+    """The runnable fixes for *holds*: per ceiling key, the command that admits every version it refuses.
+
+    Each ceiling is raised by ``set-version-ceiling.sh``; an unreadable
+    ceiling names the line to correct and the command that prints it.
+    """
+    cfg_file = holds[0].cfg_file
+    inspect = " ".join(
+        ["grep -n -E", shlex.quote("^[[:space:]]*max_(patch|minor|major)[[:space:]]*="), shlex.quote(cfg_file)]
+    )
+    needed: dict[str, tuple[int, str]] = {}
+    remedies = []
+    for hold in holds:
+        if hold.error:
+            remedies.append("correct the ceiling line it names")
+            continue
+        value = int(hold.version.lstrip("vV").split(".")[_CEILING_COMPONENTS[hold.key]])
+        if hold.key not in needed or value > needed[hold.key][0]:
+            needed[hold.key] = (value, hold.version)
+    for key, (value, version) in needed.items():
+        command = installed_script_command(
+            kanban_root, "set-version-ceiling.sh", "--project", project, _CEILING_FLAGS[key], value
+        )
+        remedies.append(f"raise {key} to admit {version}: {command}")
+    if any(hold.error for hold in holds):
+        remedies.append(f"this prints the ceiling lines: {inspect}")
+    return remedies
+
+
+def _intake_idle(
+    intake: _PendingIntake,
+    holds: Sequence[_CeilingHold] = (),
+    kanban_root: str = "",
+    project: str = "",
+    mismatches: Sequence[_VersionMismatch] = (),
+    stale: Sequence[_StaleRequirement] = (),
+) -> tuple[str, str]:
+    """``(cause, remedy)`` for an idle project with *intake* pending and no task yet.
+
+    A file a version ceiling holds (*holds*) is named with that ceiling, and
+    its remedy is the fix for the ceiling; a file discovery refuses as a
+    version mismatch (*mismatches*) is named with both versions, and its
+    remedy is the rename; a file whose version is at or below the last
+    release (*stale*) is named with both versions, and its remedy files it
+    again under a higher one; the rest read as before.
+    """
+    held = (
+        "a deferred bug never opens a release of its own: it is bundled when a bug above the level opens one, "
+        "a deferral bound is passed, or the hygiene sweep runs with nothing else queued."
+    )
+    deferred = ""
+    if intake.deferred:
+        if len(intake.deferred) == 1:
+            deferred = f"{intake.deferred[0]} is a deferred bug"
+        else:
+            deferred = f"{len(intake.deferred)} deferred bugs wait in bugs/"
+        deferred += f" (severity at or below deferred_bug_level={intake.level})"
+    if holds or mismatches or stale:
+        held_paths = (
+            {path for hold in holds for path in hold.held}
+            | {item.path for item in mismatches}
+            | {item.path for item in stale}
+        )
+        free = [path for path in intake.waiting if path not in held_paths]
+        parts = []
+        if free:
+            parts.append(f"{free[0]} is waiting in intake" if len(free) == 1 else _intake_count(free))
+        parts.extend(_ceiling_clause(hold) for hold in holds)
+        parts.extend(_mismatch_clause(item) for item in mismatches)
+        parts.extend(_stale_clause(item) for item in stale)
+        cause = "no task exists yet, but " + "; and ".join(parts)
+        remedies = _ceiling_remedies(kanban_root, project, holds) if holds else []
+        remedies.extend(_mismatch_remedy(item) for item in mismatches)
+        remedies.extend(_stale_remedy(item) for item in stale)
+        if free:
+            remedies.append(f"the next PM wake picks {'it' if len(free) == 1 else 'the rest'} up")
+        remedy = "; and ".join(remedies) + "."
+        if deferred:
+            cause += f"; {deferred}"
+            remedy += f" Meanwhile {held}"
+        return cause, remedy
+    if not intake.waiting:
+        return f"no task exists yet; {deferred}", f"none needed — {held}"
+    if len(intake.waiting) == 1:
+        cause = f"no task exists yet, but {intake.waiting[0]} is waiting in intake"
+        remedy = "none needed — the next PM wake picks it up."
+    else:
+        cause = f"no task exists yet, but {_intake_count(intake.waiting)}"
+        remedy = "none needed — the next PM wake picks them up."
+    if deferred:
+        cause += f"; {deferred}"
+        remedy += f" Meanwhile {held}"
+    return cause, remedy
 
 
 def _halt_reason(halt_file: str) -> str:
@@ -687,8 +1539,9 @@ def _last_decision(release_state_path: str) -> DecisionEvent | None:
     The block is read by :func:`task_status.read_section` with ``last=True``:
     it is the body of the last ``## OVERWATCH Decision`` heading and ends at
     the next level-2 heading. Within the block the last ``Lane:``,
-    ``Version:`` and ``Outcome:`` lines win. ``None`` when the file is
-    absent or unreadable or carries no decision block.
+    ``Version:``, ``Outcome:`` and ``Timestamp:`` lines win, and the subject
+    is the ``source=`` of the first ``decision:`` evidence line. ``None``
+    when the file is absent or unreadable or carries no decision block.
     """
     if not os.path.isfile(release_state_path):
         return None
@@ -698,13 +1551,17 @@ def _last_decision(release_state_path: str) -> DecisionEvent | None:
     block = read_section(text, "OVERWATCH Decision", last=True)
     if block is None:
         return None
-    last = {"Lane": "", "Version": "", "Outcome": ""}
+    last = {"Lane": "", "Version": "", "Outcome": "", "Timestamp": ""}
+    subject = ""
     for line in block.split("\n"):
         for key in last:
             if line.startswith(f"{key}:"):
                 last[key] = line[len(key) + 1 :].lstrip(" \t")
+        match = _DECISION_SUBJECT_RE.match(line)
+        if match and not subject:
+            subject = match.group(1)
     lane, version, outcome = _read_tab_fields(f"{last['Lane']}\t{last['Version']}\t{last['Outcome']}", 3)
-    return DecisionEvent(lane, version, outcome)
+    return DecisionEvent(lane, version, outcome, last["Timestamp"].strip(_SPACE), subject)
 
 
 def _guard_active_rc(release_state_path: str) -> str:
@@ -746,6 +1603,7 @@ class _StuckLock:
     liveness: str
     held: str
     orphan_held: bool = False
+    leftover: bool = False
 
 
 def _find_stuck_lock(kanban_root: str, project: str, now: int) -> _StuckLock | None:
@@ -753,7 +1611,9 @@ def _find_stuck_lock(kanban_root: str, project: str, now: int) -> _StuckLock | N
     threshold = ops_locks.project_stale_age_threshold(_lock_ctx(kanban_root), project).seconds
     for path in ops_locks.project_lock_files(f"{kanban_root}/locks", project):
         record = ops_locks.read_provenance(path)
-        liveness = ops_locks.pid_liveness_verdict(record)
+        # Counts the lock's flock: a record whose pid answers while nothing
+        # holds the lock is a dead holder's leftover, never a live holder.
+        liveness = ops_locks.lock_file_verdict(path, record)
         age = max(now - _mtime(path, now), 0)
         if liveness == "unparseable":
             reason = "no-provenance"
@@ -764,11 +1624,144 @@ def _find_stuck_lock(kanban_root: str, project: str, now: int) -> _StuckLock | N
         held = ops_locks.held_seconds(record, now)
         held_text = ops_locks.NO_ACQUIRED_AT if held is None else f"held {ops_locks.format_held_seconds(held)}"
         name = path.rsplit("/", 1)[-1][: -len(".lock")]
-        # A dead recorded holder whose flock is still held: an orphan the
-        # record does not name, which release-locks.sh lets go only with --force.
-        orphan_held = liveness == "stale" and ops_locks.flock_held(path)
-        return _StuckLock(path, reason, name, ops_locks.format_age_seconds(age), liveness, held_text, orphan_held)
+        # A recorded holder that is not running here while the lock's flock is
+        # still held: a holder in another pid namespace or an orphan the record
+        # does not name, which release-locks.sh lets go only with --force.
+        orphan_held = liveness == ops_locks.HELD_ELSEWHERE
+        leftover = liveness == "stale" and ops_locks.pid_liveness_verdict(record) == "held"
+        return _StuckLock(
+            path, reason, name, ops_locks.format_age_seconds(age), liveness, held_text, orphan_held, leftover
+        )
     return None
+
+
+def _wake_stop_file(kanban_root: str) -> tuple[str, str]:
+    """``(path, source)`` of the operator stop file the wake honours.
+
+    The rule of ``_config_wake_stop_file_resolve_into`` (config_loader.sh):
+    ``[wake] stop_file`` in ``<kanban root>/kanban.cfg`` when the key is
+    present (source ``key``; a blank value is an empty path, no stop file),
+    else ``<kanban root>/STOP`` (source ``default``). A ``STOP_FILE`` in
+    the environment wins (source ``environment``) unless
+    ``STOP_FILE_SOURCE`` says ``key`` or ``default`` and it equals what the
+    cfg gives -- a value an earlier config load exported, not an override.
+    """
+    value = ini.read_line_value(f"{kanban_root}/kanban.cfg", "wake", "stop_file")
+    if value is None:
+        path, source = f"{kanban_root.rstrip('/')}/{_STOP_FILE_DEFAULT_NAME}", "default"
+    else:
+        path, source = value, "key"
+    env_path = os.environ.get("STOP_FILE", "")
+    if env_path and not (os.environ.get("STOP_FILE_SOURCE", "") in ("key", "default") and env_path == path):
+        path, source = env_path, "environment"
+    return path, source
+
+
+def _stop_file_seen(kanban_root: str) -> tuple[str, str] | None:
+    """``(found, configured)`` while the operator stop file exists, else None.
+
+    *found* is the file present; *configured* is ``""`` when it is the
+    configured stop file itself, or that file's path when *found* is the old
+    place ``<temp root>/wakeup/stop`` -- honoured, as wake_common.sh's
+    ``wake_stop_file_present`` honours it, only while the stop file's source
+    is the default.
+    """
+    path, source = _wake_stop_file(kanban_root)
+    if path and os.path.isfile(path):
+        return path, ""
+    if source != "default" or not path:
+        return None
+    old = f"{resolve_temp_root(kanban_root).rstrip('/')}/{_STOP_FILE_OLD_PLACE}"
+    return (old, path) if os.path.isfile(old) else None
+
+
+def _provider_paused(kanban_root: str, now: int) -> tuple[str, provider_pause.PauseState] | None:
+    """``(provider, state)`` while the active provider's usage-limit pause is in force, else None.
+
+    The active provider is ``[providers] active`` in kanban.cfg, as the wake
+    reads it; the pause is the marker the wake's dispatch gate checks
+    (:mod:`pgai_agent_kanban.lib.provider_pause`), read without the removal
+    the gate makes once a pause has ended.
+    """
+    provider, _warning = active_provider.read_active_provider(kanban_root)
+    state = provider_pause.peek(kanban_root, provider, datetime.datetime.fromtimestamp(now, datetime.UTC))
+    return (provider, state) if state.state == "paused" else None
+
+
+def _dispatch_stops(kanban_root: str, now: int) -> list[tuple[str, str, str]]:
+    """``(scope, cause, remedy)`` for each fleet-wide stop the wake refuses dispatch on, besides HALT files.
+
+    The operator stop file, then the active provider's usage-limit pause:
+    the two stops wake_project.sh's ``wake_dispatch_stopped`` checks beside
+    the HALT files. *scope* names the stop where a joint remedy cites it.
+    """
+    stops: list[tuple[str, str, str]] = []
+    seen = _stop_file_seen(kanban_root)
+    if seen is not None:
+        found, configured = seen
+        where = f" (old location; move it to {configured})" if configured else ""
+        cause = f"the operator stop file {found} is present{where}, so no wake dispatches a task for any project"
+        remedy = f"the operator removes it to let dispatch resume: rm -f {shlex.quote(found)}"
+        stops.append(("the stop file", cause, remedy))
+    paused = _provider_paused(kanban_root, now)
+    if paused is not None:
+        provider, state = paused
+        until = state.fields.get("resumes_at", "")
+        signature = state.fields.get("signature", "") or "usage limit"
+        cause = (
+            f"provider {provider} is paused at its usage limit until {until} ({signature}), so no task is "
+            "dispatched to it for any role or project"
+        )
+        remedy = (
+            f"none needed -- dispatch resumes by itself at {until}; to resume sooner, once the provider's "
+            f"limit has reset, run: rm -f {shlex.quote(str(state.marker))}"
+        )
+        stops.append(("the provider pause", cause, remedy))
+    return stops
+
+
+def _workflow_git_mode(kanban_root: str, workflow: str) -> str:
+    """The ``[capabilities] git_mode`` of *workflow*'s installed plugin, ``rw`` when unreadable.
+
+    ``rw`` is the wake's conservative default (``_check_project_dev_tree``,
+    wake_project.sh): a plugin it cannot load still needs a dev tree.
+    """
+    manifest = os.path.join(kanban_root, "workflows", workflow, "workflow.cfg")
+    mode = (ini.read_line_value(manifest, "capabilities", "git_mode") or "").strip().lower()
+    return mode or "rw"
+
+
+def _dev_tree_stop(kanban_root: str, project_root: str) -> tuple[str, str, str] | None:
+    """``(scope, cause, remedy)`` when the wake skips the project at *project_root* for a missing dev tree, else None.
+
+    The wake's gate (``_check_project_dev_tree``, wake_project.sh) skips a
+    project whose workflow needs a repository (``git_mode`` not ``none``)
+    while ``[project] dev_tree_path`` in its project.cfg is blank or is not
+    a directory. Only a project.cfg that carries that key is judged; the
+    remedy is the one the wake's ``wake.dev_tree_missing`` refusal prints.
+    """
+    cfg = os.path.join(project_root, "project.cfg")
+    recorded = ini.read_line_value(cfg, "project", "dev_tree_path")
+    if recorded is None:
+        return None
+    workflow = (ini.read_line_value(cfg, "project", "workflow_type") or "").strip() or "release"
+    if _workflow_git_mode(kanban_root, workflow) == "none":
+        return None
+    tree = recorded.strip().strip("\"'").strip()
+    if tree and os.path.isdir(tree):
+        return None
+    repo_url = (ini.read_line_value(cfg, "project", "git_repo_url") or "").strip().strip("\"'").strip()
+    if not tree:
+        what = f"{cfg} sets no dev_tree_path"
+        remedy = f"set dev_tree_path in {cfg} to the project's checkout: ${{EDITOR:-vi}} {shlex.quote(cfg)}"
+    elif repo_url:
+        what = f"the dev tree {tree} is not a directory"
+        remedy = f"restore the checkout: git clone {shlex.quote(repo_url)} {shlex.quote(tree)}"
+    else:
+        what = f"the dev tree {tree} is not a directory"
+        remedy = f"restore the checkout, or point dev_tree_path at it: ${{EDITOR:-vi}} {shlex.quote(cfg)}"
+    cause = f"the project is held for a missing dev tree: {what}, so no wake runs its tasks"
+    return ("the missing dev tree", cause, f"{remedy} -- the next firing runs the project")
 
 
 # ---------------------------------------------------------------------------
@@ -790,8 +1783,33 @@ def _lock_provenance_sh(kanban_root: str) -> str:
     return f"{kanban_root}/scripts/lib/lock_provenance.sh"
 
 
-def _halted(kanban_root: str, project: str, project_root: str) -> ProjectVerdict:
-    """The HALTED verdict for *project*; its remedy names the installed unhalt.sh and SOP-core.md under *kanban_root*."""
+def _decision_explains_halt(decision: DecisionEvent, project: str, halt_file: str, active_rc: str) -> bool:
+    """True when *decision* is about the HALT now present at *halt_file*.
+
+    Every event must have been written no earlier than the HALT file's last
+    modification (its ``Timestamp:``; an event with no readable timestamp
+    explains nothing), so a decision about a HALT since cleared and written
+    again is never given as the cause of the later one. Beyond that, a
+    decision-wake event names its subject: it explains the HALT only when
+    that subject is ``halt:<project>``, so a decision about a task is never
+    the cause. A resolution-stage event (lanes A, B and C) is about the
+    project's ship-policy HALT for its release: it explains the HALT while
+    its version is the release still in ``## Active RC`` (*active_rc*), or
+    when that field cannot be read. ``none`` names no release, so it never
+    matches.
+    """
+    written = try_parse_iso(decision.timestamp)
+    if written is None or int(written.timestamp()) < _mtime(halt_file, 0):
+        return False
+    if decision.subject or decision.lane == _DECISION_WAKE_LANE:
+        return decision.subject == f"halt:{project}"
+    if decision.version == _NO_RC:
+        return False
+    return not active_rc or active_rc == decision.version
+
+
+def _project_halt(kanban_root: str, project: str, project_root: str) -> tuple[str, str]:
+    """``(cause, remedy)`` for *project*'s own HALT; the remedy names the installed unhalt.sh."""
     resolving = _resolving_marker(project_root)
     if resolving is not None:
         lane, attempt, version = resolving
@@ -800,36 +1818,96 @@ def _halted(kanban_root: str, project: str, project_root: str) -> ProjectVerdict
             "none needed -- OVERWATCH is attempting an autonomous recovery; re-run why.sh once it "
             "completes, or see the OVERWATCH Decision event in release-state.md."
         )
-        return ProjectVerdict(
-            project, VERDICT_HALTED, EXIT_HALTED, cause, remedy, f"{project}: HALTED — {cause}; remedy: {remedy}"
-        )
-
-    release_state = f"{project_root}/release-state.md"
-    decision = _last_decision(release_state)
-    if decision is not None:
-        active_rc = _guard_active_rc(release_state)
-        if not active_rc or active_rc == decision.version:
-            outcome = decision.outcome
-            if len(outcome) > DECISION_OUTCOME_LIMIT:
-                outcome = outcome[:DECISION_OUTCOME_LIMIT] + "…"
-            cause = f"OVERWATCH Decision recorded (lane {decision.lane}, {decision.version}): {outcome}"
-            remedy = (
-                "review the full ## OVERWATCH Decision event in release-state.md; if it does not "
-                f"resolve the block, a human resolves it as usual ({_sop_core(kanban_root)}, 'HALT Flags') — "
-                f"once the underlying issue is resolved, run: {unhalt_command(kanban_root, project)}"
-            )
-            return ProjectVerdict(
-                project, VERDICT_HALTED, EXIT_HALTED, cause, remedy, f"{project}: HALTED — {cause}; remedy: {remedy}"
-            )
+        return cause, remedy
 
     halt_file = f"{project_root}/HALT"
+    release_state = f"{project_root}/release-state.md"
+    decision = _last_decision(release_state)
+    if decision is not None and _decision_explains_halt(decision, project, halt_file, _guard_active_rc(release_state)):
+        outcome = decision.outcome
+        if len(outcome) > DECISION_OUTCOME_LIMIT:
+            outcome = outcome[:DECISION_OUTCOME_LIMIT] + "…"
+        cause = f"OVERWATCH Decision recorded (lane {decision.lane}, {decision.version}): {outcome}"
+        remedy = (
+            "review the full ## OVERWATCH Decision event in release-state.md; if it does not "
+            f"resolve the block, a human resolves it as usual ({_sop_core(kanban_root)}, 'HALT Flags') — "
+            f"once the underlying issue is resolved, run: {unhalt_command(kanban_root, project)}"
+        )
+        return cause, remedy
+
     cause = f"{halt_file} is present ({_halt_reason(halt_file)})"
     remedy = (
         f"only the operator may remove a HALT file ({_sop_core(kanban_root)}, 'HALT Flags') — once the "
         f"underlying issue is resolved, run: {unhalt_command(kanban_root, project)}"
     )
+    return cause, remedy
+
+
+def _halted(
+    kanban_root: str, project: str, project_root: str, stops: Sequence[tuple[str, str, str]] = ()
+) -> ProjectVerdict:
+    """The HALTED verdict for *project*, naming every stop that holds it.
+
+    The project's own HALT is explained as :func:`_project_halt` says; the
+    fleet-wide ``<kanban root>/HALT`` is named after it, then each of
+    *stops* (:func:`_dispatch_stops`: the operator stop file, the provider
+    pause; then :func:`_dev_tree_stop`), the first one present standing alone. Each HALT remedy names
+    the installed unhalt script for its scope and SOP-core.md under
+    *kanban_root*.
+    """
+    fleet_halt = f"{kanban_root}/HALT"
+    fleet_cause = f"the fleet-wide {fleet_halt} is present ({_halt_reason(fleet_halt)}), stopping every project"
+    unhalt_global = unhalt_global_command(kanban_root)
+    causes: list[str] = []
+    remedies: list[str] = []
+    if os.path.isfile(f"{project_root}/HALT"):
+        cause, remedy = _project_halt(kanban_root, project, project_root)
+        causes.append(cause)
+        remedies.append(remedy)
+    if os.path.isfile(fleet_halt):
+        causes.append(fleet_cause)
+        if remedies:
+            remedies.append(f"for the fleet-wide HALT, once its cause is resolved, run: {unhalt_global}")
+        else:
+            remedies.append(
+                f"only the operator may remove a HALT file ({_sop_core(kanban_root)}, 'HALT Flags') — once the "
+                f"underlying issue is resolved, run: {unhalt_global}"
+            )
+    for scope, cause, remedy in stops:
+        remedies.append(f"for {scope}, {remedy}" if remedies else remedy)
+        causes.append(cause)
+    cause = "; and ".join(causes)
+    remedy = "; and ".join(remedies)
     return ProjectVerdict(
         project, VERDICT_HALTED, EXIT_HALTED, cause, remedy, f"{project}: HALTED — {cause}; remedy: {remedy}"
+    )
+
+
+def _lingering(project: str, linger: _Linger, now: int) -> ProjectVerdict:
+    """The RUNNING verdict of a DONE or WONT-DO task whose session the wake still waits on."""
+    minutes = max(now - linger.reached_at, 0) // 60
+    stop_text = datetime.datetime.fromtimestamp(linger.stop_at, datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    left = linger.stop_at - now
+    cause = (
+        f"the task reached {linger.state} {minutes}m ago, but its agent session is still running and holds "
+        "the lane, so no other task of this project is dispatched until it ends"
+    )
+    if left > 0:
+        remedy = (
+            f"none needed — the wake stops that session at {stop_text} (in {left}s), [wake] done_linger_seconds "
+            f"after the terminal state, and keeps the task {linger.state}."
+        )
+    else:
+        remedy = (
+            f"none needed — the wake is stopping that session now (due at {stop_text}, {-left}s ago) and keeps "
+            f"the task {linger.state}."
+        )
+    line = (
+        f"{project}: RUNNING — task {linger.task_id} is {linger.state} but its agent session is still running; "
+        f"cause: {cause}; remedy: {remedy}"
+    )
+    return ProjectVerdict(
+        project, VERDICT_RUNNING, EXIT_RUNNING, cause, remedy, line, linger.task_id, linger.state, minutes
     )
 
 
@@ -857,11 +1935,15 @@ def resolve_project_verdict(kanban_root: PathLike, project: str, *, now: int | N
             project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, f"{project}: IDLE — cause: {cause}; remedy: {remedy}"
         )
 
-    if os.path.isfile(f"{project_root}/HALT"):
-        return _halted(root, project, project_root)
-
     current = _now(now)
-    scan = _scan_tasks(project_root)
+    stops = _dispatch_stops(root, current)
+    dev_tree_stop = _dev_tree_stop(root, project_root)
+    if dev_tree_stop is not None:
+        stops.append(dev_tree_stop)
+    if os.path.isfile(f"{project_root}/HALT") or os.path.isfile(f"{root}/HALT") or stops:
+        return _halted(root, project, project_root, stops)
+
+    scan = _scan_tasks(project_root, current)
 
     if scan.working_id:
         task_id = scan.working_id
@@ -885,12 +1967,28 @@ def resolve_project_verdict(kanban_root: PathLike, project: str, *, now: int | N
             code = EXIT_RUNNING
         return ProjectVerdict(project, VERDICT_RUNNING, code, cause, remedy, line, task_id, "WORKING", minutes)
 
+    if scan.linger is not None:
+        return _lingering(project, scan.linger, current)
+
     if scan.blocked_id:
         task_id = scan.blocked_id
         cause = f"see {task_id}/status.md's ## Blockers field for the named obstacle"
+        requeue = installed_script_command(
+            root,
+            "task-status.sh",
+            "--project",
+            project,
+            "--key",
+            task_id,
+            "--state",
+            "BACKLOG",
+            "--needs-human",
+            "no",
+        )
         remedy = (
-            "a human resolves that obstacle, then flips its State from BLOCKED back to BACKLOG "
-            f"({_sop_core(root)}, 'Standard Task States' — BLOCKED is returned to BACKLOG only by HUMAN)."
+            f"resolve that obstacle, then return the task to BACKLOG: {requeue} — OVERWATCH's block triage "
+            "may also requeue a block it classifies as recoverable, and the wake returns a Needs Human: no "
+            f"block once its blocker clears ({_sop_core(root)}, 'Standard Task States')."
         )
         line = f"{project}: BLOCKED — task {task_id} is in BLOCKED state and no task is WORKING; cause: {cause}; remedy: {remedy}"
         return ProjectVerdict(project, VERDICT_BLOCKED, EXIT_BLOCKED, cause, remedy, line, task_id, "BLOCKED")
@@ -918,9 +2016,17 @@ def resolve_project_verdict(kanban_root: PathLike, project: str, *, now: int | N
                     "that has stopped refreshing its lock this long is stuck, not working"
                 )
                 if stuck.orphan_held:
+                    container_shell = installed_script_command(root, "container-shell.sh")
                     cause += (
-                        "; its recorded holder is not running, yet a process the record does not name "
-                        "still holds its flock"
+                        f"; it is {ops_locks.HELD_ELSEWHERE_WORDING}: its recorded holder is not running here, "
+                        "yet a process the record does not name still holds its flock (another pid namespace, "
+                        "such as the kanban container -- run the remedy where the kanban runs, in the shell "
+                        f"{container_shell} opens)"
+                    )
+                elif stuck.leftover:
+                    cause += (
+                        "; nothing holds its flock, so the record is a leftover of a dead holder (the pid "
+                        "it names is running but is not its holder)"
                     )
             remedy = (
                 f"release it: {release} ({why_details} lists every "
@@ -928,11 +2034,53 @@ def resolve_project_verdict(kanban_root: PathLike, project: str, *, now: int | N
             )
             line = f"{project}: STUCK-LOCK — cause: {cause}; remedy: {remedy}"
             return ProjectVerdict(project, VERDICT_STUCK_LOCK, EXIT_STUCK_LOCK, cause, remedy, line)
+        rejected = _rejected_approval_gate(project_root)
+        if rejected is not None:
+            cancel = installed_script_command(root, "cm/cancel-rc.sh", "--project", project, "--key", rejected.version)
+            cause = (
+                f"{queued} task(s) are queued (BACKLOG/WAITING), but {rejected.waiter} waits on approval gate "
+                f"{rejected.gate}, which was rejected (WONT-DO), so the {rejected.version} release will not proceed"
+            )
+            remedy = f"the release was rejected at its approval gate; cancel the RC: {cancel}"
+            line = f"{project}: IDLE — no task is WORKING or BLOCKED; cause: {cause}; remedy: {remedy}"
+            return ProjectVerdict(project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, line)
+        pending = _pending_approval_gate(project_root)
+        if pending is not None:
+            approve = approve_command(project, pending.gate, kanban_root=root)
+            reject = reject_command(project, pending.gate, kanban_root=root)
+            cause = (
+                f"{queued} task(s) are queued (BACKLOG/WAITING), and the {pending.version} release waits on a "
+                f"person: approval gate {pending.gate} has its prerequisites met, and no wake advances a human task"
+            )
+            remedy = f"approve the release: {approve} — or reject it: {reject}"
+            line = f"{project}: IDLE — no task is WORKING or BLOCKED; cause: {cause}; remedy: {remedy}"
+            return ProjectVerdict(project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, line)
+        retired = _retired_approval_gate(project_root)
+        if retired is not None:
+            wontdo = installed_script_command(root, "wontdo.sh", "--project", project, "--key", retired.waiter)
+            cause = (
+                f"{queued} task(s) are queued (BACKLOG/WAITING), but {retired.waiter} waits on approval gate "
+                f"{retired.gate}, which was retired when a cut of {retired.version} was cancelled; the task "
+                "belongs to the cancelled cut and stays held whatever cut is open now"
+            )
+            remedy = f"retire the cancelled cut's task: {wontdo}"
+            line = f"{project}: IDLE — no task is WORKING or BLOCKED; cause: {cause}; remedy: {remedy}"
+            return ProjectVerdict(project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, line)
         cause = f"{queued} task(s) are queued (BACKLOG/WAITING) but not yet picked up"
         remedy = "none needed — the next scheduled wake firing for this project's agents will pick up queued work."
         line = f"{project}: IDLE — no task is WORKING or BLOCKED; cause: {cause}; remedy: {remedy}"
         return ProjectVerdict(project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, line)
 
+    intake = _pending_intake(root, project, project_root)
+    if intake.waiting or intake.deferred:
+        mismatches = _version_mismatches(root, project_root, intake.waiting)
+        stale = _stale_requirements(root, project, project_root, intake.waiting)
+        refused = {item.path for item in mismatches} | {item.path for item in stale}
+        unrefused = tuple(path for path in intake.waiting if path not in refused)
+        holds = _ceiling_holds(root, project, project_root, unrefused)
+        cause, remedy = _intake_idle(intake, holds, root, project, mismatches, stale)
+        line = f"{project}: IDLE — no non-terminal tasks remain for this project; cause: {cause}; remedy: {remedy}"
+        return ProjectVerdict(project, VERDICT_IDLE, EXIT_IDLE, cause, remedy, line)
     cause = "every task is DONE or WONT-DO, or none exist yet"
     remedy = (
         "none needed — queue new work (a requirements document, a priority file, or a bug report) "
@@ -1176,8 +2324,8 @@ def resolve_verdicts(
 
 
 def render_why_lines(report: VerdictReport) -> str:
-    """One verdict line per resolved project, newline-terminated."""
-    return "".join(f"{e.line}\n" for e in report.entries if isinstance(e, ProjectVerdict))
+    """One line per project, newline-terminated: its verdict line, or its unresolved line."""
+    return "".join(f"{e.line}\n" for e in report.entries)
 
 
 def _render_locks_text(details: ProjectDetails) -> str:
@@ -1188,9 +2336,17 @@ def _render_locks_text(details: ProjectDetails) -> str:
     for lock in details.locks:
         lines.append(f"lock: {lock.path}")
         lines.append(f"  {ops_locks.describe_held(lock.record, details.now)}")
-        verdict = ops_locks.held_verdict(lock.record, threshold.seconds, details.now)
+        liveness = ops_locks.lock_file_verdict(lock.path, lock.record)
+        verdict = ops_locks.held_verdict(lock.record, threshold.seconds, details.now, liveness=liveness)
         if verdict is not None:
             lines.append(f"  held verdict: {verdict}")
+        if liveness == ops_locks.HELD_ELSEWHERE:
+            lines.append(f"  note: {ops_locks.held_elsewhere_note(lock.record, details.kanban_root)}")
+        elif liveness == "stale" and ops_locks.pid_liveness_verdict(lock.record) == "held":
+            lines.append(
+                "  note: no process holds this lock; the record is a leftover of a dead holder "
+                f"(pid {ops_locks.lock_field(lock.record, 'pid')} is running but is not its holder)"
+            )
         lines.append(f"  provenance: {lock.provenance}")
         lines.append(
             f"  stale-age threshold: {ops_locks.format_age_seconds(threshold.seconds)} ({threshold.derivation})"
@@ -1546,7 +2702,11 @@ def _cli_why_details(root: str, report: VerdictReport) -> int:
     """Print the ``why.sh --details`` pane through the posture section."""
     from pgai_agent_kanban.ops.read import render_queues
 
-    project = report.entries[0].project
+    entry = report.entries[0]
+    if isinstance(entry, UnresolvedProject):
+        print(entry.line, file=sys.stderr)
+        return EXIT_REFUSED
+    project = entry.project
     try:
         pane = render_queues(OpsContext(kanban_root=pathlib.Path(root)), project, project, True)
     except OpsError as exc:
@@ -1603,16 +2763,15 @@ def _cli_main(argv: list[str] | None = None) -> int:
         print("verdict: --details takes exactly one project", file=sys.stderr)
         return EXIT_REFUSED
     why = opts.render == "why"
-    report = resolve_verdicts(
-        opts.kanban_root,
-        opts.projects,
-        details=opts.details,
-        unresolved_missing=not why,
-    )
+    report = resolve_verdicts(opts.kanban_root, opts.projects, details=opts.details)
     if why and opts.details:
         return _cli_why_details(opts.kanban_root, report)
     if why:
         _write_stdout(render_why_lines(report))
+        # A project with no directory reached no verdict: the walk refuses
+        # rather than folding it into the worst verdict code.
+        if any(isinstance(e, UnresolvedProject) for e in report.entries):
+            return EXIT_REFUSED
         return report.worst_exit_code
     _write_stdout(render_report_blocks(report))
     if report.details is not None and report.details.posture_error is not None:

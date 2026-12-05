@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # team/scripts/collect-reasoning-traces.sh
-# Collect and bundle reasoning-trace files from per-project training corpora.
+# Collect and bundle task-notes files from the per-project task-notes folders.
 #
 # Usage:
 #   collect-reasoning-traces.sh <agent-type> [--last N] [--project <name>]
@@ -29,10 +29,10 @@
 #       --project name, or missing required environment).
 #
 # Path resolution:
-#   Scans per-project training corpus directories:
+#   Scans the per-project task-notes folders:
 #     $KANBAN_ROOT/projects/<project>/logs/training/<agent-type>/
-#   Uses PGAI_AGENT_KANBAN_ROOT_PATH (default: $HOME/pgai_agent_kanban) and the
-#   pp_* helpers from lib/project_paths.sh to locate corpus directories.
+#   Uses PGAI_AGENT_KANBAN_ROOT_PATH (when unset, read from this install's shell-env) and the
+#   pp_* helpers from lib/project_paths.sh to locate them.
 #   projects_cfg_list (from lib/projects.sh) provides the project enumeration.
 
 set -euo pipefail

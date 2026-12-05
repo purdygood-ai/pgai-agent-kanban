@@ -84,8 +84,9 @@ Field meanings:
 - **`git_mode`** — `none` (no git worktree), `ro` (detached read-only
   worktree of the local dev tree at the ref named by the requirement), or
   `rw` (a writable feature-branch worktree, the classic release pattern).
-  Working agents never fetch, pull, or push regardless of git_mode; CM
-  remains the sole origin-toucher.
+  Under every git_mode, working agents' role files forbid fetch, pull and
+  push, and CM remains the sole origin-toucher; the `git` shim on their
+  PATH catches mistakes and is not a security boundary.
 - **`finalize`** — how the workflow completes. `tag` (git tag on main;
   release lifecycle), `publish` (write a versioned deliverable under
   `projects/<name>/artifacts/`; document lifecycle), `report` (write a

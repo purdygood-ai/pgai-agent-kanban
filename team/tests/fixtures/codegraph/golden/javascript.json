@@ -1,0 +1,182 @@
+{
+  "fixture": "javascript",
+  "state": "available",
+  "depth": 3,
+  "answers": {
+    "add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/mathx.mjs::add", "file": "src/mathx.mjs", "line": 3, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/mathx.mjs::scale", "file": "src/mathx.mjs", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/mathx.mjs::add"},
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "scale": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/mathx.mjs::scale", "file": "src/mathx.mjs", "line": 8, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/mathx.mjs::add", "file": "src/mathx.mjs", "line": 3, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/mathx.mjs::scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 10, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.js", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "src/tally.js::Tally.record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.record", "file": "src/tally.js", "line": 10, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/tally.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.js", "line": 12, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "describe": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.describe", "file": "src/tally.js", "line": 15, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.headline", "file": "src/tally.js", "line": 20, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/tally.js::Tally.describe"},
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"},
+        {"kind": "function", "qualified_name": "src/badge.jsx::TallyBadge", "file": "src/badge.jsx", "line": 5, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/report.cjs::printTotal", "file": "src/report.cjs", "line": 5, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 8, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": false, "via": "printTotal"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"}
+      ]}
+    },
+    "headline": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.headline", "file": "src/tally.js", "line": 19, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/badge.jsx::TallyBadge", "file": "src/badge.jsx", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/report.cjs::printTotal", "file": "src/report.cjs", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 8, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "printTotal"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.js::Tally.describe", "file": "src/tally.js", "line": 15, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/tally.js::Tally.headline"},
+        {"kind": "external", "qualified_name": "toUpperCase", "file": "src/tally.js", "line": 20, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.js::Tally.headline"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "TallyBadge": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/badge.jsx::TallyBadge", "file": "src/badge.jsx", "line": 4, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "headline", "file": "src/badge.jsx", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/badge.jsx::TallyBadge"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "printTotal": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.cjs::printTotal", "file": "src/report.cjs", "line": 4, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "printTotal"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "format", "file": "src/report.cjs", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.cjs::printTotal"},
+        {"kind": "external", "qualified_name": "headline", "file": "src/report.cjs", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.cjs::printTotal"},
+        {"kind": "external", "qualified_name": "log", "file": "src/report.cjs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.cjs::printTotal"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "main": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Tally", "file": "src/main.js", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.js::main"},
+        {"kind": "external", "qualified_name": "record", "file": "src/main.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.js::main"},
+        {"kind": "external", "qualified_name": "printTotal", "file": "src/main.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.js::main"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "recordAddsTheScaledValue": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally.test.js::recordAddsTheScaledValue", "file": "tests/tally.test.js", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "Tally", "file": "tests/tally.test.js", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally.test.js::recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "record", "file": "tests/tally.test.js", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally.test.js::recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "describe", "file": "tests/tally.test.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally.test.js::recordAddsTheScaledValue"},
+        {"kind": "external", "qualified_name": "equal", "file": "tests/tally.test.js", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally.test.js::recordAddsTheScaledValue"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "log": {
+      "where": {"outcome": "not_indexed", "hits": []},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.cjs::printTotal", "file": "src/report.cjs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "log"},
+        {"kind": "function", "qualified_name": "src/main.js::main", "file": "src/main.js", "line": 8, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "printTotal"},
+        {"kind": "file", "qualified_name": "src/main.js", "file": "src/main.js", "line": 11, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": true, "via": "src/main.js::main"}
+      ]},
+      "callees": {"outcome": "not_indexed", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    }
+  },
+  "imports": [
+    {"file": "src/badge.jsx", "source": "src/badge.jsx", "target": "./tally.js", "line": 2, "resolved": false},
+    {"file": "src/main.js", "source": "src/main.js", "target": "./tally.js", "line": 2, "resolved": false},
+    {"file": "src/main.js", "source": "src/main.js", "target": "./report.cjs", "line": 3, "resolved": false},
+    {"file": "src/report.cjs", "source": "src/report.cjs", "target": "node:util", "line": 2, "resolved": false},
+    {"file": "src/tally.js", "source": "src/tally.js", "target": "./mathx.mjs", "line": 2, "resolved": false},
+    {"file": "tests/tally.test.js", "source": "tests/tally.test.js", "target": "node:assert/strict", "line": 1, "resolved": false},
+    {"file": "tests/tally.test.js", "source": "tests/tally.test.js", "target": "node:test", "line": 2, "resolved": false},
+    {"file": "tests/tally.test.js", "source": "tests/tally.test.js", "target": "../src/tally.js", "line": 3, "resolved": false}
+  ]
+}

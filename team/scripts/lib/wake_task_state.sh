@@ -66,11 +66,12 @@
 #                                  wake_task_id_gate.sh below), render
 #                                  (section rewrites, blank-line collapse,
 #                                  ## Model upsert)
-#   pgai_agent_kanban.ops          render_marker / get_markers (queue
-#                                  markers), scan_queue (the three scans)
+#   pgai_agent_kanban.ops          render_marker / get_markers (queue markers); the
+#                                  scans read the queue snapshot (wake_queue_snapshot.sh)
 #   pgai_agent_kanban.overwatch.block_record / .block_evidence
-#                                  (block_task_with_record's
-#                                  ## Block Record, through block_record.sh)
+#                                  (block_task_with_record's ## Block
+#                                  Record and promote_blocked_to_backlog's
+#                                  requeue count, through block_record.sh)
 # python3 must be on PATH.
 # Sourced by wake_common.sh immediately after wake_bootstrap.sh.
 #
@@ -82,23 +83,26 @@
 # recheck_blocked_tasks) call the sibling stage file wake_task_id_gate.sh
 # for that refusal, and check_prerequisites lives there outright — it is a
 # task-id reader end to end (sourced below, so callers see no difference).
+# Each scan first asks the gate's queue_has_open_entry: a queue whose every
+# entry is a well-formed done line is answered in bash, with the same log
+# lines, and starts no Python.
 #
-# Atomic writes: every status.md and queue-file writer in this file
-# (ensure_status_file, normalize_status_file, set_state, set_block,
-# stamp_model_field, mark_backlog, both promote_*) replaces its target
-# through atomic_write.sh's pgai_atomic_write — same-directory scratch file
-# plus rename — so a concurrent reader (API, dashboard) sees the complete
-# old bytes or the complete new bytes, never an empty or half-written file,
-# and the file keeps its own mode. The module call (task_status render,
-# ops render_marker) prints the whole new file to stdout and writes
-# nothing itself; a call that exits non-zero leaves the target untouched
-# and no scratch file behind.
-# The promote_* writers validate the queue entry, commit status.md, then
-# rewrite the marker through mark_backlog (see _promote_mark_pending).
-# atomic_write.sh and pp_run_ops.sh are self-sourced below so these writers
-# work whether this file is loaded through wake_common.sh or on its own.
+# Atomic writes: every status.md and queue-file writer in this file (ensure_status_file,
+# normalize_status_file, set_state, set_block, stamp_model_field, mark_backlog, both
+# promote_*) replaces its target through atomic_write.sh's pgai_atomic_write —
+# same-directory scratch file plus rename — so a concurrent reader (API, dashboard) sees the
+# complete old bytes or the complete new bytes, never an empty or half-written file, and the
+# file keeps its own mode. The module call (task_status render, ops render_marker) prints
+# the whole new file to stdout and writes nothing itself; a call that exits non-zero leaves
+# the target untouched and no scratch file behind.
+# The promote_* writers validate the queue entry, commit status.md, then rewrite the marker
+# through mark_backlog (see _promote_mark_pending). path_builtins.sh, atomic_write.sh and
+# pp_run_ops.sh are self-sourced below so these writers work whether this file is loaded
+# through wake_common.sh or on its own.
 
-_WAKE_TASK_STATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ "${BASH_SOURCE[0]}" == */* ]] && _WAKE_TASK_STATE_LIB_DIR="${BASH_SOURCE[0]%/*}" || _WAKE_TASK_STATE_LIB_DIR="."
+source "${_WAKE_TASK_STATE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WAKE_TASK_STATE_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=atomic_write.sh
 source "${_WAKE_TASK_STATE_LIB_DIR}/atomic_write.sh"
 # A caller's own pp_run_ops (wake_bootstrap.sh's, or a test stub) wins.
@@ -169,8 +173,9 @@ _read_status_section() {
 }
 
 # Serves the first [ ]/[B] entry whose ## State reads BACKLOG. A task with no
-# status.md, no ## State, or an empty ## State is served too, so the prep
-# stage's own state check blocks it (block_task_with_unreadable_state)
+# status.md, no ## State, an empty ## State, or one that is none of the six
+# states is served too, so the wake blocks it (block_task_with_unreadable_state,
+# through wd_block_task_without_status or the prep stage's own state check)
 # instead of the scan skipping it. Returns 1 when nothing is pending, and
 # also -- logging the scan's exit code -- when the scan itself fails.
 # OVERWATCH is served nothing: it keeps no queue and never dispatches a
@@ -178,10 +183,11 @@ _read_status_section() {
 # overwatch-sweep.sh), so a leftover OVERWATCH queue file is never read.
 get_first_pending_task() {
   [[ "${AGENT:-}" != "overwatch" ]] || return 1
+  queue_has_open_entry "$BACKLOG" || return 1  # every line done: nothing to serve
   _narrate_malformed_queue_task_ids "$BACKLOG" ' B' "pending-task scan"
   local task_id scan_exit=0
-  task_id="$(pp_run_ops pgai_agent_kanban.ops scan_queue \
-    "$BACKLOG" "$TASKS_ROOT" "$(kanban_task_id_pattern)" 1 ' B=,BACKLOG')" || scan_exit=$?
+  # The first [ ]/[B] key whose ## State is BACKLOG or unusable (rule ' B=,BACKLOG', limit 1).
+  wake_queue_snapshot_scan task_id pending "$BACKLOG" "$TASKS_ROOT" || scan_exit=$?
   if [[ $scan_exit -ne 0 ]]; then
     log "WARNING: pending-task scan of ${BACKLOG} failed (exit ${scan_exit}; its error is above); no task dispatched from this queue this wake"
     return 1
@@ -191,11 +197,12 @@ get_first_pending_task() {
 }
 
 
-# Prints the ## State value uppercased (empty for an empty body); returns 1
-# with a message on stderr when status.md has no ## State heading.
+# Prints the ## State body uppercased, HTML comments removed (empty for an
+# empty body); returns 1 with a message on stderr when status.md has no
+# ## State heading.
 get_state() {
   local state
-  state="$(_read_status_section "$1" 'State')" \
+  state="$(read_md_field --drop-comments "$1" State)" \
     || { echo "Could not parse ## State block in $1" >&2; return 1; }
   printf '%s\n' "${state^^}"
 }
@@ -275,11 +282,14 @@ block_task_with_record() {
 
 # block_task_with_unreadable_state <task_id> <status_file> <read_state> [owner_candidate...]
 #   The BLOCKED write for a task whose ## State does not read as one of the
-#   six task states: the heading is absent, its body is empty, or it holds
-#   an unrecognised word. <read_state> is what get_state printed (empty when
-#   it failed). Blocks through block_task_with_record with ## Blockers
-#   naming the fault and the Block Record reason invalid_state (owner role:
-#   the first candidate that is an owner role, else the README's ## Role).
+#   six task states: status.md is missing or empty, the heading is absent,
+#   its body is empty, or it holds an unrecognised word. <read_state> is
+#   what get_state printed (empty when it failed). A missing or empty
+#   status.md is first given a ## Task heading naming <task_id>, so the
+#   writes below have a file to land in. Blocks through
+#   block_task_with_record with ## Blockers naming the fault and the Block
+#   Record reason invalid_state (owner role: the first candidate that is an
+#   owner role, else the README's ## Role).
 #   Same marker contract and return codes as block_task_with_record.
 block_task_with_unreadable_state() {
   local task_id="$1" status_file="$2" read_state="$3"
@@ -287,6 +297,10 @@ block_task_with_unreadable_state() {
   local fault
   if [[ -n "$read_state" ]]; then
     fault="Invalid task state detected: ${read_state}"
+  elif [[ ! -e "$status_file" || ! -s "$status_file" ]]; then
+    fault="Invalid task state detected: ${status_file} is $([[ -e "$status_file" ]] && echo empty || echo missing)"
+    pgai_atomic_write "$status_file" printf '# Status\n\n## Task\n%s\n' "$task_id" \
+      || log "task ${task_id}: WARNING: could not create ${status_file}"
   elif _read_status_section "$status_file" 'State' >/dev/null 2>&1; then
     fault="Invalid task state detected: ## State is empty in ${status_file}"
   else
@@ -361,8 +375,8 @@ wake_queue_write() {
 # promote_waiting_to_backlog <task_id> <status_file> — requires a [W] or
 # [ ] $BACKLOG line for <task_id> (refusing "Could not find [W] or [ ] queue
 # entry for <task_id>", writing nothing, otherwise); sets ## State BACKLOG,
-# ## Blockers none and the promotion ## Summary (each required), cuts
-# blank-line runs to one, then derives the [ ] marker.
+# ## Blockers none and a promotion note below ## Summary (render --wake-note;
+# each required), cuts blank-line runs to one, then derives the [ ] marker.
 promote_waiting_to_backlog() {
   local task_id="$1"
   local task_status="$2"
@@ -376,7 +390,7 @@ promote_waiting_to_backlog() {
   if ! pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
       --section=State --body=BACKLOG \
       --section=Blockers --body=none \
-      --section=Summary --body="Promoted from WAITING to BACKLOG by wake script: prerequisites satisfied." \
+      --wake-note="Promoted from WAITING to BACKLOG by wake script: prerequisites satisfied." \
       --collapse-blank-lines
   then
     return 1
@@ -384,19 +398,19 @@ promote_waiting_to_backlog() {
   _promote_mark_pending "$task_id" "$task_status"
 }
 
-# promote_blocked_to_backlog <task_id> <status_file> <cleared_reason> —
-# requires a [B] $BACKLOG line for <task_id> (refusing "Could not find [B]
-# queue entry for <task_id>" otherwise); resets ## State, ## Blockers,
-# ## Blocked By Agent, ## Blocked Reason, ## Needs Human and ## Summary
-# (each only where present), cuts blank-line runs to one, then derives the
-# [ ] marker. Every other section is left as written — the durable
-# ## Transient Retry, ## Zero Progress and ## Block Record records included,
-# so a retry count, a zero-progress count and a block's triage history all
-# survive the return to BACKLOG.
+# promote_blocked_to_backlog <task_id> <status_file> <cleared_reason> [requeue_reason_code]
+# — requires a [B] $BACKLOG line for <task_id> (refusing "Could not find [B] queue
+# entry for <task_id>" otherwise); resets ## State, ## Blockers, ## Blocked By Agent,
+# ## Blocked Reason, ## Needs Human and a note below ## Summary (each only where present), cuts
+# blank-line runs to one, then derives the [ ] marker. Every other section is left as
+# written — the durable ## Transient Retry, ## Zero Progress and ## Block Record
+# records included, so a retry count, a zero-progress count and a block's triage
+# history all survive the return to BACKLOG. Once status.md is written the task's
+# open blocked-ledger block is closed (block_ledger_close, reason_code
+# promoted_to_backlog). [requeue_reason_code] also counts the return as a Block
+# Record requeue, so the runaway detector reads the next block as a retry.
 promote_blocked_to_backlog() {
-  local task_id="$1"
-  local task_status="$2"
-  local cleared_reason="$3"
+  local task_id="$1" task_status="$2" cleared_reason="$3" requeue_code="${4:-}"
   local queue_markers markers_exit=0
   queue_markers="$(pp_run_ops pgai_agent_kanban.ops get_markers "$BACKLOG" "$task_id")" || markers_exit=$?
   [[ "$markers_exit" == 0 || "$markers_exit" == 3 ]] || return 1
@@ -410,19 +424,32 @@ promote_blocked_to_backlog() {
       --section="Blocked By Agent" --body=none \
       --section="Blocked Reason" --body=none \
       --section="Needs Human" --body=no \
-      --section=Summary --body="Promoted from BLOCKED to BACKLOG by wake script: blocker cleared (${cleared_reason})." \
+      --wake-note="Promoted from BLOCKED to BACKLOG by wake script: blocker cleared (${cleared_reason})." \
       --skip-missing --collapse-blank-lines
   then
     return 1
   fi
+  ! declare -F block_ledger_close >/dev/null || block_ledger_close "$task_status" promoted_to_backlog
+  [[ -z "$requeue_code" ]] || block_record_update "$task_status" --record-requeue "$requeue_code" \
+    || log "WARNING: ${task_id} returned to BACKLOG, but its Block Record did not count the requeue"
   _promote_mark_pending "$task_id" "$task_status"
 }
 
 # --- BLOCKED-task blocker-check dispatch table ---
 
+# _blocked_check_active_rc <task_id> — return 0 (cleared) when no RC is
+# open: release-state.md does not exist, or reads ## Active RC as none or
+# empty. A file that exists but cannot be read, or has no ## Active RC
+# heading, fails closed: one WARNING naming it, and 1 (still blocked).
 _blocked_check_active_rc() {
-  local active_rc
-  active_rc="$(get_release_state_field "Active RC" 2>/dev/null || true)"
+  local active_rc release_state=""
+  ! declare -F pp_release_state >/dev/null \
+    || release_state="$(pp_release_state "${_CURRENT_PROJECT:-}" 2>/dev/null)" || release_state=""
+  [[ -z "$release_state" || -e "$release_state" ]] || return 0  # no release-state.md: no RC is open
+  if ! active_rc="$(get_release_state_field "Active RC" 2>/dev/null)"; then
+    log "WARNING: BLOCKED task ${1:-}: could not read ## Active RC from ${release_state:-release-state.md} (unreadable, or no such heading); leaving it BLOCKED"
+    return 1
+  fi
   if [[ -z "$active_rc" || "$active_rc" == "none" ]]; then
     return 0  # cleared
   fi
@@ -432,12 +459,17 @@ _blocked_check_active_rc() {
 recheck_waiting_tasks() {
   log "re-checking WAITING tasks for satisfied prerequisites..."
 
+  # A queue with no open entry holds no WAITING task: no scan is started.
+  if ! queue_has_open_entry "$BACKLOG"; then
+    log "no WAITING tasks to re-check"
+    return 0
+  fi
   _narrate_malformed_queue_task_ids "$BACKLOG" 'W ' "WAITING scan"
   # Every [W] line, and every [ ] or [] line whose ## State reads WAITING.
   # A failing scan is logged and ends this re-check only: the wake goes on.
   local waiting_ids scan_exit=0
-  waiting_ids=$(pp_run_ops pgai_agent_kanban.ops scan_queue \
-    "$BACKLOG" "$TASKS_ROOT" "$(kanban_task_id_pattern)" 0 'W=*' ' []=WAITING') || scan_exit=$?
+  # (rules 'W=*' ' []=WAITING', from the pass's kept queue snapshot).
+  wake_queue_snapshot_scan waiting_ids waiting "$BACKLOG" "$TASKS_ROOT" || scan_exit=$?
   if [[ $scan_exit -ne 0 ]]; then
     log "WARNING: WAITING scan of ${BACKLOG} failed (exit ${scan_exit}; its error is above); no WAITING task re-checked this pass"
     return 0
@@ -489,12 +521,17 @@ recheck_waiting_tasks() {
 recheck_blocked_tasks() {
   log "re-checking BLOCKED tasks for cleared blockers..."
 
+  # A queue with no open entry holds no BLOCKED task: no scan is started.
+  if ! queue_has_open_entry "$BACKLOG"; then
+    log "no BLOCKED tasks to re-check"
+    return 0
+  fi
   _narrate_malformed_queue_task_ids "$BACKLOG" 'B' "BLOCKED scan"
   # Every [B] line whose ## State reads BLOCKED.
   # A failing scan is logged and ends this re-check only: the wake goes on.
   local blocked_ids scan_exit=0
-  blocked_ids=$(pp_run_ops pgai_agent_kanban.ops scan_queue \
-    "$BACKLOG" "$TASKS_ROOT" "$(kanban_task_id_pattern)" 0 'B=BLOCKED') || scan_exit=$?
+  # (rule 'B=BLOCKED', from the pass's kept queue snapshot).
+  wake_queue_snapshot_scan blocked_ids blocked "$BACKLOG" "$TASKS_ROOT" || scan_exit=$?
   if [[ $scan_exit -ne 0 ]]; then
     log "WARNING: BLOCKED scan of ${BACKLOG} failed (exit ${scan_exit}; its error is above); no BLOCKED task re-checked this pass"
     return 0
@@ -505,7 +542,18 @@ recheck_blocked_tasks() {
     return 0
   fi
 
+  # Needs Human and Blocked Reason of every task with both files, in one read
+  # (four elements per status.md, found by _rb_at). A status.md that read
+  # could not use is read alone below, printing its error as before.
   local promoted=0
+  local -a _rb_files=() _rb_fields=()
+  local -A _rb_at=()
+  while IFS= read -r task_id; do
+    [[ -n "$task_id" && -f "${TASKS_ROOT}/${task_id}/README.md" && -f "${TASKS_ROOT}/${task_id}/status.md" ]] || continue
+    _rb_at["$task_id"]=$((4 * ${#_rb_files[@]})); _rb_files+=("${TASKS_ROOT}/${task_id}/status.md")
+  done <<< "$blocked_ids"
+  [[ ${#_rb_files[@]} -eq 0 ]] || read_md_fields _rb_fields --section='Needs Human' --section='Blocked Reason' \
+    -- "${_rb_files[@]}" 2>/dev/null || _rb_fields=()
   while IFS= read -r task_id; do
     [[ -z "$task_id" ]] && continue
     local task_dir="${TASKS_ROOT}/${task_id}"
@@ -517,10 +565,14 @@ recheck_blocked_tasks() {
       continue
     fi
 
-    local needs_human
+    local needs_human="" blocked_reason="" nh_rc=1 br_rc=1 _rb_at_task="${_rb_at[$task_id]:--1}"
+    if [[ $_rb_at_task -ge 0 && ${#_rb_fields[@]} -gt $_rb_at_task ]]; then
+      nh_rc="${_rb_fields[_rb_at_task]}" needs_human="${_rb_fields[_rb_at_task + 1]}"
+      br_rc="${_rb_fields[_rb_at_task + 2]}" blocked_reason="${_rb_fields[_rb_at_task + 3]}"
+    fi
     # An absent or empty ## Needs Human reads as "yes": never auto-resolve a
     # task whose human flag is unrecorded.
-    needs_human="$(_read_status_section "$task_status" 'Needs Human')" || needs_human=""
+    [[ $nh_rc -ne 1 ]] || needs_human="$(_read_status_section "$task_status" 'Needs Human')" || needs_human=""
     needs_human="${needs_human,,}"
     [[ -n "$needs_human" ]] || needs_human="yes"
     if [[ "$needs_human" == "yes" ]]; then
@@ -528,11 +580,9 @@ recheck_blocked_tasks() {
       continue
     fi
 
-    local blocked_reason
-    blocked_reason="$(_read_status_section "$task_status" 'Blocked Reason')" || blocked_reason=""
+    [[ $br_rc -ne 1 ]] || blocked_reason="$(_read_status_section "$task_status" 'Blocked Reason')" || blocked_reason=""
 
-    local cleared=false
-    local cleared_desc=""
+    local cleared=false cleared_desc="" requeue_code=""
 
     if grep -qi "active rc" <<< "$blocked_reason"; then
       local check_exit=0
@@ -559,10 +609,16 @@ recheck_blocked_tasks() {
     # handle_working_after_exit's exactly, so the two paths can never
     # disagree; this branch is a safety double-check for TRANSIENT_RETRY_CAP
     # having been lowered between the record's write and this recheck.
+    # The task's current ## Block Record must name the transient block too:
+    # the retry record outlives the block it counted, so a later block for
+    # another reason is never retried as a transient one.
     if [[ "$cleared" == "false" ]]; then
-      local _retry_reason_code
+      local _retry_reason_code _block_reason_code=""
       _retry_reason_code="$(transient_retry_field "$task_status" "reason_code" "")"
       if [[ "$_retry_reason_code" == "transient_api_error" ]]; then
+        _block_reason_code="$(block_record_field "$task_status" reason_code "" 2>/dev/null)" || _block_reason_code=""
+      fi
+      if [[ "$_block_reason_code" == "transient_api_error" ]]; then
         local _transient_cap
         _transient_cap="$(transient_retry_field "$task_status" "retry_limit" "")"
         [[ "$_transient_cap" =~ ^[0-9]+$ ]] || _transient_cap="$(transient_retry_limit)"
@@ -578,7 +634,7 @@ recheck_blocked_tasks() {
             && ! _not_before="$(transient_backoff_due "$task_status")"; then
           log "BLOCKED task ${task_id}: transient API error — auto-retry (attempt ${_retry_count}/${_transient_cap}) waits for its backoff window, not before ${_not_before}"
         elif [[ "$_retry_count" -lt "$_transient_cap" ]]; then
-          cleared=true
+          cleared=true requeue_code=transient_api_error  # a retry, not a repeat, to the runaway detector
           cleared_desc="transient API error auto-retry (attempt ${_retry_count}/${_transient_cap})"
           log "BLOCKED task ${task_id}: transient API error — scheduling auto-retry (attempt ${_retry_count}/${_transient_cap})"
         else
@@ -592,7 +648,7 @@ recheck_blocked_tasks() {
       local promote_exit=0
       set +e
       wake_queue_write "$task_id" "BLOCKED promotion of ${task_id}" \
-        promote_blocked_to_backlog "$task_id" "$task_status" "$cleared_desc"
+        promote_blocked_to_backlog "$task_id" "$task_status" "$cleared_desc" "$requeue_code"
       promote_exit=$?
       set -e
       [[ $promote_exit -ne 75 ]] || continue  # not written: the repo lock was unavailable

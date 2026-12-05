@@ -25,6 +25,18 @@ fail, not just pass) case:
    real file under the installed root. This is the same defect shape as
    dimension 1, one variable substitution over: a governance file naming a
    path that does not exist once the tree is flattened onto a live root.
+4. **Relative markdown links in delivered documents.** Every relative
+   ``[text](target)`` link (and ``[label]: target`` reference definition)
+   in every ``docs/**/*.md`` page a fresh install delivers resolves to a
+   file or directory under that installed root. A link that works in a
+   repository checkout — ``../HOW_TO.md``, ``../team/roles/CM.md``, a
+   sibling page the docs manifest does not deliver — is dead on an
+   install, so a delivered page names such a target in plain text
+   instead. Links with a scheme (``https:``, ``mailto:``), same-page
+   ``#anchor`` links, and links inside fenced code blocks or inline code
+   spans are not checked; a ``#fragment`` or ``?query`` is stripped
+   before the target is resolved against the linking page's own
+   directory.
 
 SCOPE CHOICE — how far each walk reaches
 -----------------------------------------
@@ -101,15 +113,16 @@ lays down the way a hand-curated subset of libraries could.
 
 COST (measure this if either fixture shape changes)
 -----------------------------------------------------
-Seven real subprocess invocations run across the module's six test
-functions: five ``install.sh`` runs (dimension 1's green and red cases,
-dimension 2's green and red cases, dimension 3's red case) and two
-``upgrade.sh`` runs (dimension 2's green and red cases); dimension 3's
-green case and the repository-relative-reference check add no subprocess
-at all (the former reuses dimension 1's install, the latter is a bare
-regex assertion). Measured on this host: the full module completes in
-about 12 seconds wall-clock (``pytest``'s own "6 passed in 11.16s", ~13s
-including interpreter startup). That is proportionate for a check that
+Eight real subprocess invocations run across the module's eight test
+functions: six ``install.sh`` runs (dimension 1's green and red cases,
+dimension 2's green and red cases, dimension 3's red case, dimension 4's
+red case) and two ``upgrade.sh`` runs (dimension 2's green and red
+cases); the green cases of dimensions 3 and 4, the
+repository-relative-reference check and the link-pattern check add no
+subprocess at all (the first two reuse dimension 1's install, the last
+two are bare pattern assertions). Measured on this host: the full module
+completes in about 32 seconds wall-clock (``pytest``'s own "8 passed in
+31.50s"). That is proportionate for a check that
 runs once per RC alongside hundreds of other unit tests; it is not run
 per-file or in a loop.
 
@@ -151,6 +164,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from dataclasses import dataclass, field
 
 import pytest
@@ -297,6 +311,90 @@ def _find_unreachable_root_variable_paths(
     return report
 
 
+# An inline markdown link or image: ``[text](target)`` with an optional
+# ``<target>`` wrapper and an optional quoted title. Loose by design — it
+# reads prose, so it favours seeing a link over missing one.
+_MARKDOWN_INLINE_LINK_RE = re.compile(r"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'(][^)]*)?\s*\)")
+# A reference-style link definition on its own line: ``[label]: target``.
+_MARKDOWN_REFERENCE_DEF_RE = re.compile(r"^\s{0,3}\[[^\]\n]+\]:\s*<?([^\s>]+)>?")
+# An inline code span; replaced with a placeholder before links are read,
+# so link syntax quoted as code is not taken for a link while a link whose
+# text is code (``[`name.md`](name.md)``) still is.
+_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+# A target carrying a URI scheme (``https:``, ``mailto:``) is not relative.
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+@dataclass
+class _RelativeLinkReport:
+    """What the relative-link check verified, so a reader never sees a
+    bare pass/fail."""
+
+    scanned_files: list[str] = field(default_factory=list)
+    links_checked: int = 0
+    unresolved: list[tuple[str, int, str]] = field(default_factory=list)
+
+    def describe(self) -> str:
+        lines = [
+            f"Scanned {len(self.scanned_files)} delivered document(s) under docs/ "
+            f"for relative markdown links: {', '.join(sorted(self.scanned_files))}",
+            f"Checked {self.links_checked} relative link(s) for resolution under the installed root.",
+        ]
+        if self.unresolved:
+            lines.append(f"{len(self.unresolved)} link(s) did NOT resolve:")
+            for source, line, target in self.unresolved:
+                lines.append(f"  - {source}:{line} links {target!r}, which an install does not carry")
+        else:
+            lines.append("Every relative link resolved to a path under the installed root.")
+        return "\n".join(lines)
+
+
+def _relative_link_targets(text: str) -> list[tuple[int, str]]:
+    """Return ``(line number, target)`` for every relative link in *text*,
+    outside fenced code blocks and inline code spans, with any
+    ``#fragment`` or ``?query`` stripped. Scheme-bearing, absolute and
+    same-page anchor targets are left out."""
+    found: list[tuple[int, str]] = []
+    in_fence = False
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        line = _INLINE_CODE_SPAN_RE.sub("code", line)
+        targets = [m.group(1) for m in _MARKDOWN_INLINE_LINK_RE.finditer(line)]
+        definition = _MARKDOWN_REFERENCE_DEF_RE.match(line)
+        if definition:
+            targets.append(definition.group(1))
+        for raw in targets:
+            target = re.split(r"[#?]", raw, maxsplit=1)[0]
+            if not target or target.startswith("/") or _URI_SCHEME_RE.match(target):
+                continue
+            found.append((line_no, urllib.parse.unquote(target)))
+    return found
+
+
+def _find_unresolved_relative_links(kanban_root: pathlib.Path) -> _RelativeLinkReport:
+    """Read every markdown page under *kanban_root*/docs — the set the docs
+    manifest delivers — and report each relative link whose target,
+    resolved against the linking page's directory, is not a file or
+    directory inside *kanban_root*."""
+    report = _RelativeLinkReport()
+    root = kanban_root.resolve()
+    for page in sorted((kanban_root / "docs").rglob("*.md")):
+        rel = str(page.relative_to(kanban_root))
+        report.scanned_files.append(rel)
+        for line_no, target in _relative_link_targets(page.read_text(encoding="utf-8", errors="replace")):
+            report.links_checked += 1
+            resolved = (page.parent / target).resolve()
+            inside = resolved == root or root in resolved.parents
+            if not inside or not resolved.exists():
+                report.unresolved.append((rel, line_no, target))
+    return report
+
+
 # ---------------------------------------------------------------------------
 # Shared install / upgrade invocation
 # ---------------------------------------------------------------------------
@@ -418,7 +516,8 @@ def test_every_installed_governance_docs_citation_resolves_under_fresh_install(
     files and roles/*.md resolves to a real file under a freshly installed
     root, and every $PGAI_AGENT_KANBAN_ROOT_PATH/... or $KANBAN_ROOT/...
     command path those same files name resolves there too. Both properties
-    are checked against the one install this test performs — see this
+    are checked against the one install this test performs, as is every
+    relative markdown link in the delivered docs/ pages — see this
     module's header for why splitting them into separate fresh installs
     would cost a second real install run for no added coverage."""
     kanban_root = tmp_path / "kanban_root"
@@ -457,6 +556,21 @@ def test_every_installed_governance_docs_citation_resolves_under_fresh_install(
         "Expected at least one root-variable command path among the "
         "installed governance files; found zero — the seed file list or the "
         "root-variable regex is broken."
+    )
+
+    link_report = _find_unresolved_relative_links(kanban_root)
+    print(link_report.describe())
+
+    assert not link_report.unresolved, (
+        "The following relative markdown link(s) in a delivered document do "
+        "not resolve under the freshly installed root — a reader following "
+        "them from an install opens nothing. Deliver the target through "
+        "team/config/docs-manifest.txt, or name it in plain text instead of "
+        "linking it:\n" + link_report.describe()
+    )
+    assert link_report.links_checked > 0, (
+        "Expected at least one relative link among the delivered docs/ "
+        "pages; found zero — the docs deposit or the link pattern is broken."
     )
 
 
@@ -627,6 +741,96 @@ def test_root_variable_command_path_to_undelivered_file_is_reported_as_unreachab
         f"Expected the unreachable path to be attributed to roles/TESTER.md "
         f"(where the fixture injected it), got: {unreachable_sources}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Dimension 4, red case — a delivered document links a page the installer
+# does not deliver.
+# ---------------------------------------------------------------------------
+
+
+def _build_source_copy_with_undelivered_page_link(
+    tmp_path: pathlib.Path,
+) -> tuple[pathlib.Path, str]:
+    """Copy this dev tree to a throwaway root, then append to the delivered
+    docs/dashboard.md a relative markdown link to a sibling page that
+    exists in the checkout but is not on the docs manifest. Returns
+    (copied repo root, the link target added).
+
+    The target is chosen from the copy itself — the first docs/ page the
+    manifest does not name — so the fixture never goes stale when a page
+    is added to or dropped from the delivery list.
+    """
+    repo = tmp_path / "source_repo_with_undelivered_page_link"
+    shutil.copytree(_REPO_ROOT, repo, ignore=_SOURCE_COPY_IGNORE)
+
+    manifest = repo / "team" / "config" / "docs-manifest.txt"
+    delivered = {
+        line.strip()
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    undelivered = sorted(
+        page.name for page in (repo / "docs").glob("*.md") if page.name not in delivered
+    )
+    assert undelivered, "Setup: the checkout's docs/ must hold at least one page the manifest does not deliver."
+    target = undelivered[0]
+
+    with (repo / "docs" / "dashboard.md").open("a", encoding="utf-8") as fh:
+        fh.write(f"\nSee [the undelivered page]({target}#a-section) for detail.\n")
+
+    return repo, target
+
+
+@pytest.mark.skipif(
+    not _REAL_INSTALL_SH.exists(),
+    reason=f"Real install.sh not found at {_REAL_INSTALL_SH}; skipping.",
+)
+def test_relative_link_to_undelivered_page_is_reported_as_unresolved(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A delivered page that gains a relative link to a docs/ page the
+    installer does not deliver makes the relative-link check report exactly
+    that link, attributed to the page that carries it — proving the check
+    can fail, not just pass."""
+    repo, target = _build_source_copy_with_undelivered_page_link(tmp_path)
+
+    kanban_root = tmp_path / "kanban_root_with_undelivered_page_link"
+    home = tmp_path / "home_with_undelivered_page_link"
+
+    result = _run_install(repo / "install.sh", kanban_root=kanban_root, home=home)
+    assert result.returncode == 0, (
+        f"Setup: the fixture install itself must succeed (the injected link "
+        f"is prose, so install.sh is unaffected by it).\n{_combined_output(result)}"
+    )
+
+    report = _find_unresolved_relative_links(kanban_root)
+    print(report.describe())
+
+    assert ("docs/dashboard.md", target) in {(source, linked) for source, _line, linked in report.unresolved}, (
+        f"Expected the injected link to {target!r} in docs/dashboard.md to be "
+        f"reported as unresolved; it was not.\n{report.describe()}"
+    )
+    assert len(report.unresolved) == 1, (
+        f"Expected exactly the one injected link to be unresolved, got:\n{report.describe()}"
+    )
+
+
+def test_relative_link_scan_skips_code_urls_and_anchors() -> None:
+    """Only a relative link outside code is read: a URL, a same-page
+    anchor, link syntax quoted in an inline code span or a fenced block,
+    and an absolute path are not, while a link whose text is code and a
+    reference definition are, each with its fragment stripped."""
+    text = (
+        "[site](https://example.com/x.md) [mail](mailto:a@b.c) [here](#top)\n"
+        "Quoted `[a](quoted.md)` stays code. [abs](/etc/hosts)\n"
+        "```\n"
+        "[fenced](fenced.md)\n"
+        "```\n"
+        "[`page.md`](page.md#part) and ![img](img/a%20b.png \"title\")\n"
+        "[ref]: ../other.md?x=1\n"
+    )
+    assert _relative_link_targets(text) == [(6, "page.md"), (6, "img/a b.png"), (7, "../other.md")]
 
 
 # ---------------------------------------------------------------------------

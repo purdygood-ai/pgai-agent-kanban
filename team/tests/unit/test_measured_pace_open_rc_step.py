@@ -13,7 +13,9 @@ Behaviors locked in:
      the blocks in a scratch repository, the step re-renders README.md and
      HOW_TO.md, after which ``generate_measured_pace_docs.py --freshness``
      reports no stale block, and the result is committed on the RC branch
-     (so the next RC inherits it) while main is left alone.
+     (so the next RC inherits it) while main is left alone. The commit
+     carries the script-commit trailer, so OVERWATCH's RC-lineage check
+     does not read it as an operator commit.
   2. A scratch project whose README.md carries no measured-pace markers
      changes no file, makes no commit, and the caller keeps running.
   3. A generator that exits non-zero narrates, leaves both docs at HEAD,
@@ -47,6 +49,7 @@ import sys
 
 import pytest
 
+from pgai_agent_kanban.overwatch.resolution_matrix import SCRIPT_COMMIT_TRAILER_KEY, operator_commit_in_rc_lineage
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
@@ -276,6 +279,21 @@ def test_step_regenerates_stale_blocks_and_commits_them_on_the_rc_branch(stale_s
         committed = _git(sb.repo, "show", f"{_RC_BRANCH}:{doc}")
         assert f"({_OLD_ROLLUP['rc']} .. {_NEW_ROLLUP['rc']})" in committed, committed
         assert "Trailing prose." in committed, "prose outside the markers must survive"
+
+
+def test_refresh_commit_is_marked_as_a_script_commit_and_reads_as_no_operator_commit(stale_sandbox):
+    sb = stale_sandbox
+    assert operator_commit_in_rc_lineage(str(sb.repo), _RC_BRANCH, "main") is False
+
+    result = sb.run_step()
+
+    assert result.returncode == 0, result.stderr
+    trailer = _git(sb.repo, "log", "-1", f"--format=%(trailers:key={SCRIPT_COMMIT_TRAILER_KEY},valueonly)", _RC_BRANCH)
+    assert trailer == "measured-pace-refresh"
+    assert _git(sb.repo, "log", "-1", "--format=%s", _RC_BRANCH) == (
+        "Regenerate the measured-pace blocks from the shipped rollups"
+    )
+    assert operator_commit_in_rc_lineage(str(sb.repo), _RC_BRANCH, "main") is False
 
 
 def test_step_makes_no_commit_when_blocks_are_already_current(stale_sandbox):

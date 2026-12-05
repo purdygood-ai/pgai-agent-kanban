@@ -205,6 +205,51 @@ def test_real_entry_point_rewrites_bare_runner_acceptance_on_coder_ticket(
     assert "Targeted-test policy:" not in tester_readme
 
 
+def test_real_entry_point_keeps_runner_prohibitions_in_constraints_as_written(
+    tmp_path: pathlib.Path,
+) -> None:
+    team_root = _write_runner_cfg(tmp_path / "team_root")
+    prohibitions = [
+        "Do not run `run-unit-tests.sh` (the full suite) on this ticket.",
+        "Do not modify `team/scripts/run-integration-tests.sh`.",
+        "Never run run-integration-tests.sh on this ticket: it needs Docker.",
+    ]
+    full_run_constraint = "Before merging, run bash team/scripts/run-unit-tests.sh --coverage"
+    plan = {
+        "workflow_type": "release",
+        "target_version": "v1.0.0",
+        "test_required": "true",
+        "human_approval_required": "auto",
+        "project_name": "acceptance-policy-fixture",
+        "tasks": [
+            _plan_task(1, "keep-prohibitions", "CODER", ["The thing works."], constraints=prohibitions),
+            _plan_task(2, "rewrite-request", "WRITER", ["The guide explains it."], constraints=[full_run_constraint]),
+        ],
+    }
+
+    result = _run_materialize(plan, team_root, tmp_path)
+    assert result.returncode == 0, f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}"
+
+    coder_dir = _only_folder(team_root / "tasks", "CODER")
+    readme = (coder_dir / "README.md").read_text()
+    bullets = [line[2:] for line in _section(readme, "Constraints").splitlines() if line.startswith("- ")]
+    # The plan's three constraints, as written and in order, followed only by
+    # the targeted-run constraint every CODER and WRITER ticket carries.
+    assert bullets == prohibitions + [TARGETED_RUN_CONSTRAINT], readme
+    assert TARGETED_RUN_CRITERION not in _section(readme, "Constraints")
+    assert "Targeted-test policy:" not in _section(readme, "Notes")
+    assert not [line for line in result.stderr.splitlines() if "acceptance-policy:" in line and coder_dir.name in line]
+
+    # A constraint that asks for a full run becomes the targeted-run
+    # constraint, never the acceptance criterion.
+    writer_dir = _only_folder(team_root / "tasks", "WRITER")
+    writer_readme = (writer_dir / "README.md").read_text()
+    writer_constraints = _section(writer_readme, "Constraints")
+    assert [line[2:] for line in writer_constraints.splitlines() if line.startswith("- ")] == [TARGETED_RUN_CONSTRAINT]
+    assert TARGETED_RUN_CRITERION not in writer_constraints
+    assert full_run_constraint in _section(writer_readme, "Notes")
+
+
 def test_real_entry_point_closes_coder_and_writer_criteria_with_pre_merge(
     tmp_path: pathlib.Path,
 ) -> None:

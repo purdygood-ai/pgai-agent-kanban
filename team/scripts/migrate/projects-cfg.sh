@@ -30,13 +30,25 @@
 #
 # Exit codes:
 #   0 — success (migrated, or already INI — nothing to do)
-#   1 — usage error or internal error
+#   1 — usage error, internal error, or no kanban root resolved (the shared
+#       bootstrap error from lib/env_bootstrap.sh: PGAI_AGENT_KANBAN_ROOT_PATH
+#       unset and no <root>/shell-env exporting it)
 #   2 — backup already exists and --force not given
-#   3 — kanban root not found
+#   3 — the resolved kanban root is not a directory
+#
+# The kanban root is PGAI_AGENT_KANBAN_ROOT_PATH when set, else the root this
+# script is installed in (<root>/scripts/migrate/), read from <root>/shell-env.
 
 set -euo pipefail
+# -h/--help prints the header comment above and exits 0 before anything
+# else runs: no kanban root is resolved and no file is read or written.
+# shellcheck source=../lib/header_help.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
+header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+# shellcheck source=../lib/env_bootstrap.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
 if [[ ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
@@ -47,8 +59,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/projects.sh
 source "${SCRIPT_DIR}/../lib/projects.sh"
-# shellcheck source=../lib/header_help.sh
-source "${SCRIPT_DIR}/../lib/header_help.sh"
 
 FORCE="false"
 DRY_RUN="false"

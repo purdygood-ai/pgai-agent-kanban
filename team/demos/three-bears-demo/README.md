@@ -14,6 +14,9 @@ real editing goes (you try something, change your mind, restore it).
 
 ## Setup (once)
 
+This demo needs no pytest: the document workflow builds no code and runs no
+tests.
+
 Create the project as a **document**-workflow project:
 
 <!-- doc-lint: skip — scripts/ is a relative path requiring $KANBAN_ROOT as cwd; harness runs from an ephemeral tempdir where scripts/ does not exist -->
@@ -29,6 +32,46 @@ remote):
 ```bash
 $EDITOR projects/pgai-three-bears/project.cfg
 #   set:  push_to_remote = false
+```
+
+Then fill in the project README. `create-project.sh` wrote
+`projects/pgai-three-bears/README.md` with `<...>` placeholders. Every agent
+reads that file on every task, and OVERWATCH writes an operator-inbox entry
+while a placeholder is left in it. Replace it with this project's facts:
+
+<!-- doc-lint: skip — multi-line heredoc; the harness executes fenced commands one line at a time, and the target is a live project directory -->
+```bash
+cat > projects/pgai-three-bears/README.md <<'EOF'
+# Project: pgai-three-bears
+
+The Three Bears demo project: a children's bedtime story revised across versions. Agents read this after their role file and before the task README.
+
+## Identity
+
+| Setting | Value |
+|---|---|
+| Dev tree | none — the document workflow needs no repository |
+| Branch prefix | none used — this workflow creates no branches or tags |
+| Remote | none — `push_to_remote = false` |
+| Workflow | `document` |
+| Orientation | the requirement documents under `projects/pgai-three-bears/requirements/` |
+
+## Tests
+
+- **Targeted run (CODER/WRITER):** none — the project has no code and no tests.
+- **Certification (TESTER):** none — a TESTER task, when the plan has one, checks the draft against its outline.
+- **Never:** run code or reach the network.
+
+## Coding standard and checks
+
+- **Coding standard:** none — prose only; follow the requirement's notes on tone and length.
+- **Pre-merge checks:** none.
+- **Contracts:** CM publishes each version under `projects/pgai-three-bears/artifacts/`.
+
+## Release notes
+
+None — each version's published document is its record.
+EOF
 ```
 
 That's the whole setup — document projects need no code dev tree and no git repo.

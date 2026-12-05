@@ -228,6 +228,64 @@ def test_a_block_written_after_the_budget_stop_decides_the_next_resume_mode(tmp_
     _assert_branch_recreated_from_rc(sb)
 
 
+def _budget_stops_at_one_tip(stops: int) -> str:
+    """Bash for *stops* consecutive budget stops at the feature branch's
+    unchanged tip, each after a redispatch (State back to WORKING) and each
+    followed by the finalize teardown, then the operator returning the task
+    to BACKLOG. Prints the state the last stop left and the record's resume
+    as it read before the return."""
+    return textwrap.dedent(f"""\
+        export ZERO_PROGRESS_CAP=3
+        for _stop in $(seq 1 {stops}); do
+          set_state "$task_status" WORKING
+          requeue_after_budget_stop "$task_id" "$task_status" "$LOG_FILE" {_BUDGET_ARMED} {_MAX_TASK} CODER "" \\
+            '{_FEATURE_BRANCH}' "$_canonical_dev_tree_path"
+          teardown_task_worktree "$task_id" "$_canonical_dev_tree_path" >/dev/null 2>&1 || true
+        done
+        echo "STATE=$(get_state "$task_status")"
+        echo "RESUME=$(block_record_field "$task_status" resume none)"
+        transition_task_state "$task_id" "$task_status" BACKLOG
+        """)
+
+
+def test_budget_stops_at_one_tip_block_with_resume_branch_and_the_requeue_keeps_the_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    sb = _make_sandbox(tmp_path, feature_commits=1)
+    _dispatched(sb)
+    tip_before = _git(sb.repo, "rev-parse", _FEATURE_BRANCH)
+
+    # Stop 1 requeues and records ## Resume Mode branch; stops 2-4 at the
+    # same tip are zero-progress cycles 1-3, and the third reaches the cap.
+    result = _budget_stop_then_prep(sb, budget_stop=False, between=_budget_stops_at_one_tip(4))
+
+    assert result.returncode == 0 and "STATE=BLOCKED" in result.stdout, _explain(result)
+    assert "RESUME=branch" in result.stdout, _explain(result)
+    record = load_block_record(sb.status)
+    text = sb.status.read_text(encoding="utf-8")
+    # The record is the one the budget-stop rewrite left, and it kept branch.
+    assert record is not None and record.reason_code == "zero_progress", text
+    assert "budget_stops=4" in record.evidence and record.resume == "branch", text
+    # Returned to BACKLOG, the next worktree attaches the branch at its tip.
+    assert "FINAL=[]" in result.stdout and f"PATH_OUT=[{sb.worktree}]" in result.stdout, _explain(result)
+    assert _git(sb.worktree, "rev-parse", "HEAD") == tip_before, _explain(result)
+    assert _git(sb.repo, "rev-list", "--count", f"{_RC_BRANCH}..{_FEATURE_BRANCH}") == "1", "commits were lost"
+    _assert_no_branch_delete_or_create(sb)
+
+
+def test_budget_stops_at_one_tip_with_no_commit_of_its_own_block_with_resume_fresh(tmp_path: pathlib.Path) -> None:
+    sb = _make_sandbox(tmp_path, feature_commits=0)
+    _git(sb.repo, "branch", _FEATURE_BRANCH, _RC_BRANCH)
+    _dispatched(sb)
+
+    result = _budget_stop_then_prep(sb, budget_stop=False, between=_budget_stops_at_one_tip(4))
+
+    assert result.returncode == 0 and "STATE=BLOCKED" in result.stdout, _explain(result)
+    assert "RESUME=fresh" in result.stdout, _explain(result)
+    assert "FINAL=[]" in result.stdout, _explain(result)
+    _assert_branch_recreated_from_rc(sb)
+
+
 # ---------------------------------------------------------------------------
 # A per-task timeout after committed work keeps the branch
 # ---------------------------------------------------------------------------

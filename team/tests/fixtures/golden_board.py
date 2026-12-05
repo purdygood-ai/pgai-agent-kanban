@@ -364,7 +364,26 @@ def build_synthetic_board(
     kanban_root.mkdir(parents=True, exist_ok=True)
     _link_real_scripts(kanban_root)
     _write_projects_cfg(kanban_root, project)
+    return seed_board_content(kanban_root, project, with_queues=with_queues)
 
+
+def seed_board_content(
+    kanban_root: pathlib.Path,
+    project: str = PROJECT_NAME,
+    *,
+    with_queues: bool = False,
+) -> pathlib.Path:
+    """Seed one project of an existing kanban root with the golden board's content.
+
+    Writes the tasks, bugs, closed bundle and DEFER-LOW-BUGS campaign file
+    ``build_synthetic_board`` describes (and, with *with_queues*, the CODER
+    queue) under ``kanban_root / "projects" / project``. Unlike
+    ``build_synthetic_board`` it neither rewrites ``projects.cfg`` nor links
+    ``scripts/``, so a caller that built its own root (two registered
+    projects, say) keeps that root's registry and layout.
+
+    Returns the project directory.
+    """
     project_dir = kanban_root / "projects" / project
     project_dir.mkdir(parents=True, exist_ok=True)
 

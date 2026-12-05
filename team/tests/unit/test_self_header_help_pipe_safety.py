@@ -31,25 +31,24 @@ Test groups
 Group 1 -- Repaired-script sweep: a deterministic static check that no
 covered script pipes the extraction directly into `head -N` (the race
 condition itself, catchable on inspection with no timing involved), paired
-with every covered script driven through repeated plain invocations with
-output redirected to a file, never a pipe a reader could close early. The
-static check is the reliable regression lock -- the race this repair
-closes fires on roughly one invocation in a hundred, so a bounded repeat
-count alone would only probabilistically catch a script that regressed
-back to the pre-repair shape.
+with one plain invocation of every covered script's --help, output
+redirected to a file, never a pipe a reader could close early. The static
+check is the regression lock for the race; the invocation pins the exit
+status and the printed text, which the repaired extraction makes
+deterministic, so one run of each script proves them.
 
 Group 2 -- Negative proof: a synthetic script reproducing the PRE-repair
-three-stage pipeline (extraction piped straight into `head -N`, with a
-header long enough relative to `N` to make the race land reliably) is
-driven the same way and must show at least one non-zero exit across
-repeated attempts -- confirming this test's own harness would have caught
-every one of the twenty scripts before they were repaired, not just after.
+three-stage pipeline (extraction piped straight into `head -N`) is driven
+once against a header several times larger than a pipe's buffer, so the
+upstream stage is still writing when `head` exits whatever the scheduling,
+and must exit 141 -- confirming the shape the static check rejects is the
+one that fails.
 
 Group 3 -- Repair-shape proof: the same synthetic long header, extracted
 through the mapfile-and-printf shape this repair uses instead of a raw
-`head -N` pipe stage, must exit 0 on every attempt -- confirming the shape
-generalizes to header sizes larger than any single shipped script carries
-today, not merely to the twenty specific line counts this repair covers.
+`head -N` pipe stage, must exit 0 -- confirming the shape generalizes to
+header sizes larger than any single shipped script carries today, not
+merely to the twenty specific line counts this repair covers.
 
 No tmux and no docker are required -- every `--help` branch covered here
 returns before its script reaches any tmux or container invocation.
@@ -62,6 +61,8 @@ import pathlib
 import re
 import subprocess
 import sys
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # Path resolution -- anchored to this file's location, matching every other
@@ -104,19 +105,10 @@ _NEW_MAPFILE_LIMIT = re.compile(r"mapfile -t __help_lines <")
 # no-shebang properties the sweep checks.
 _HEADER_HELP_PRINT_CALL = re.compile(r"^(?![ \t]*#)[^\n]*\bheader_help_(?:print|exit_if_requested)\b", re.MULTILINE)
 
-# Repeat count for the repaired-script sweep (Group 1). The fix removed the
-# scheduling race entirely -- the extraction now always drains to EOF before
-# anything reads it, so a repaired script's exit status is no longer
-# probabilistic -- but the repeat still guards against a future edit that
-# reintroduces a `head -N` (or similar early-closing reader) downstream of
-# the extraction in any one of the covered scripts.
-_SWEEP_REPEAT_COUNT = 30
-
-# Repeat count for the synthetic negative/positive proofs (Groups 2 and 3).
-# Chosen large enough that Group 2's failure (empirically ~100% at these
-# parameters -- a 5000-line header against a `head -1` limit) is not a
-# fluke of one run, while staying cheap.
-_SYNTHETIC_REPEAT_COUNT = 20
+# The synthetic header (Groups 2 and 3): this many lines of about 35 bytes is
+# several times a Linux pipe's default 64 KiB buffer, so the extraction
+# cannot have written all of it into the pipe before `head -1` exits.
+_SYNTHETIC_HEADER_LINES = 20000
 
 
 def _discover_self_header_help_scripts() -> list[pathlib.Path]:
@@ -197,55 +189,44 @@ def test_no_covered_script_pipes_extraction_directly_into_head() -> None:
     )
 
 
-def test_covered_scripts_help_exits_zero_across_repeated_invocations(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Every script whose --help branch extracts its own header must exit 0
-    on every one of a repeated run of plain (non-piped) invocations. Output
-    goes to a file, never a pipe a reader could close early, isolating the
-    INTERNAL extraction-and-limit assembly from any external reader
-    effect."""
-    failures: dict[str, list[int]] = {}
+@pytest.fixture(scope="module")
+def help_runs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[int, str]]:
+    """Runs every covered script's --help once, output to a file, never a
+    pipe a reader could close early, isolating the INTERNAL
+    extraction-and-limit assembly from any external reader effect.
+
+    Maps each script's path to its exit code and its printed text (stdout
+    and stderr together)."""
+    sink_dir = tmp_path_factory.mktemp("help_runs")
+    runs: dict[str, tuple[int, str]] = {}
     for script in _COVERED_SCRIPTS:
-        rc_list: list[int] = []
-        for attempt in range(_SWEEP_REPEAT_COUNT):
-            sink_path = tmp_path / f"{script.name}.{attempt}.out"
-            with open(sink_path, "wb") as sink:
-                result = subprocess.run(
-                    ["bash", str(script), "--help"],
-                    stdout=sink,
-                    stderr=subprocess.STDOUT,
-                    env=_run_env(),
-                    cwd=str(tmp_path),
-                    timeout=20,
-                )
-            if result.returncode != 0:
-                rc_list.append(result.returncode)
-        if rc_list:
-            failures[str(script)] = rc_list
-
-    assert not failures, (
-        f"--help exited non-zero on at least one of {_SWEEP_REPEAT_COUNT} "
-        f"repeated invocations for these scripts (exit 141 is SIGPIPE, "
-        f"128+13): {failures}"
-    )
+        sink_path = sink_dir / f"{script.parent.name}.{script.name}.out"
+        with open(sink_path, "wb") as sink:
+            result = subprocess.run(
+                ["bash", str(script), "--help"],
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+                env=_run_env(),
+                cwd=str(sink_dir),
+                timeout=20,
+            )
+        runs[str(script)] = (result.returncode, sink_path.read_text(encoding="utf-8", errors="replace"))
+    return runs
 
 
-def test_covered_scripts_help_omits_the_shebang(tmp_path: pathlib.Path) -> None:
+def test_covered_scripts_help_exits_zero(help_runs: dict[str, tuple[int, str]]) -> None:
+    """Every script whose --help branch extracts its own header exits 0."""
+    failures = {script: rc for script, (rc, _text) in help_runs.items() if rc != 0}
+
+    assert not failures, f"--help exited non-zero for these scripts (exit 141 is SIGPIPE, 128+13): {failures}"
+
+
+def test_covered_scripts_help_omits_the_shebang(help_runs: dict[str, tuple[int, str]]) -> None:
     """The header extraction reads every '#' line, the shebang included;
     --help must still never print `!/usr/bin/env bash` as a help line."""
-    printed_shebang = []
-    for script in _COVERED_SCRIPTS:
-        result = subprocess.run(
-            ["bash", str(script), "--help"],
-            capture_output=True,
-            text=True,
-            env=_run_env(),
-            cwd=str(tmp_path),
-            timeout=20,
-        )
-        if any(line.startswith("!/") for line in result.stdout.splitlines()):
-            printed_shebang.append(str(script))
+    printed_shebang = [
+        script for script, (_rc, text) in help_runs.items() if any(line.startswith("!/") for line in text.splitlines())
+    ]
 
     assert not printed_shebang, (
         f"--help prints the shebang as a help line for: {printed_shebang}. "
@@ -256,14 +237,17 @@ def test_covered_scripts_help_omits_the_shebang(tmp_path: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 # Synthetic fixture shared by Groups 2 and 3
 # ---------------------------------------------------------------------------
-def _write_synthetic_header_script(path: pathlib.Path, *, extraction_body: str, header_line_count: int = 5000) -> None:
+def _write_synthetic_header_script(
+    path: pathlib.Path, *, extraction_body: str, header_line_count: int = _SYNTHETIC_HEADER_LINES
+) -> None:
     """Writes a standalone script whose --help branch is built from
     `extraction_body`, preceded by a `header_line_count`-line comment
     block. The header is made deliberately far longer than any real
     script's own header so the line-count limit inside `extraction_body`
-    is always exceeded, whatever limit that body uses -- this is what
-    makes Group 2's race land reliably instead of the ~1% rate observed
-    on the shipped scripts."""
+    is always exceeded, whatever limit that body uses, and so the upstream
+    stages still hold unwritten output when a `head -N` reader exits --
+    this is what makes Group 2's failure certain rather than the ~1% rate
+    observed on the shipped scripts."""
     header_lines = [f"# synthetic header padding line {i}" for i in range(header_line_count)]
     script = "\n".join(
         [
@@ -286,57 +270,44 @@ def _write_synthetic_header_script(path: pathlib.Path, *, extraction_body: str, 
 # ---------------------------------------------------------------------------
 # Group 2 -- Negative proof: the pre-repair shape still fails
 # ---------------------------------------------------------------------------
-def test_pre_repair_extraction_shape_fails_intermittently(tmp_path: pathlib.Path) -> None:
+def test_pre_repair_extraction_shape_exits_on_sigpipe(tmp_path: pathlib.Path) -> None:
     """Reproduces the PRE-repair shape directly -- the self-header
-    extraction piped straight into `head -N` -- against a header long
-    enough that `head` always closes before `grep`/`sed` finish writing.
-    At least one repeated attempt must exit non-zero, proving this
-    module's own sweep mechanism (Group 1) would have failed against
-    every one of the covered scripts before they were repaired, not only
-    that it happens to pass now."""
+    extraction piped straight into `head -N` -- against a header several
+    times a pipe's buffer, so `grep`/`sed` are still writing when `head`
+    exits. The run must exit 141, proving the shape the static check
+    rejects is the one that fails, so the static check guards a real
+    defect."""
     script = tmp_path / "pre_repair_help.sh"
     _write_synthetic_header_script(
         script,
         extraction_body="    grep '^#' \"$0\" | sed 's/^# \\{0,1\\}//' | head -1",
     )
-    failures = []
-    for attempt in range(_SYNTHETIC_REPEAT_COUNT):
-        result = subprocess.run(
-            ["bash", str(script), "--help"],
-            capture_output=True,
-            env=_run_env(),
-            cwd=str(tmp_path),
-            timeout=20,
-            text=True,
-        )
-        if result.returncode != 0:
-            failures.append((attempt, result.returncode))
-
-    assert failures, (
-        f"expected the pre-repair grep|sed|head shape to fail on at least "
-        f"one of {_SYNTHETIC_REPEAT_COUNT} attempts against a header far "
-        f"longer than its head -N limit; every attempt exited 0, which "
-        f"means this harness could not have caught the defect it exists "
-        f"to guard against"
+    result = subprocess.run(
+        ["bash", str(script), "--help"],
+        capture_output=True,
+        env=_run_env(),
+        cwd=str(tmp_path),
+        timeout=20,
+        text=True,
     )
-    non_zero = [rc for _, rc in failures]
-    assert all(rc == 141 for rc in non_zero), (
-        f"expected every non-zero exit to be 141 (SIGPIPE, 128+13); saw " f"{non_zero}"
+
+    assert result.returncode == 141, (
+        f"expected the pre-repair grep|sed|head shape to exit 141 (SIGPIPE, 128+13) against a header far "
+        f"longer than a pipe's buffer; it exited {result.returncode}, so this harness could not catch the "
+        f"defect it exists to guard against\n{_diagnostic(result)}"
     )
 
 
 # ---------------------------------------------------------------------------
 # Group 3 -- Repair-shape proof: the fix generalizes past the shipped sizes
 # ---------------------------------------------------------------------------
-def test_repaired_extraction_shape_exits_zero_across_repeated_invocations(
-    tmp_path: pathlib.Path,
-) -> None:
+def test_repaired_extraction_shape_exits_zero(tmp_path: pathlib.Path) -> None:
     """The same oversized header as Group 2, this time extracted through
     the mapfile-and-printf shape the repair uses in place of a raw
-    `head -N` pipe stage, must exit 0 on every attempt -- proving the safety
-    is a property of the extraction shape itself, not an artifact of the
-    twenty shipped scripts' particular header lengths staying within some
-    margin."""
+    `head -N` pipe stage, must exit 0 and print exactly the first line --
+    proving the safety is a property of the extraction shape itself, not an
+    artifact of the twenty shipped scripts' particular header lengths
+    staying within some margin."""
     script = tmp_path / "repaired_help.sh"
     _write_synthetic_header_script(
         script,
@@ -345,24 +316,19 @@ def test_repaired_extraction_shape_exits_zero_across_repeated_invocations(
             "    printf '%s\\n' \"${__help_lines[@]:0:1}\""
         ),
     )
-    failures = []
-    for attempt in range(_SYNTHETIC_REPEAT_COUNT):
-        result = subprocess.run(
-            ["bash", str(script), "--help"],
-            capture_output=True,
-            env=_run_env(),
-            cwd=str(tmp_path),
-            timeout=20,
-            text=True,
-        )
-        if result.returncode != 0:
-            failures.append((attempt, result.returncode, _diagnostic(result)))
-
-    assert not failures, (
-        f"repaired extraction shape exited non-zero on "
-        f"{len(failures)}/{_SYNTHETIC_REPEAT_COUNT} attempts against an "
-        f"oversized header: {failures}"
+    result = subprocess.run(
+        ["bash", str(script), "--help"],
+        capture_output=True,
+        env=_run_env(),
+        cwd=str(tmp_path),
+        timeout=20,
+        text=True,
     )
+
+    assert result.returncode == 0, (
+        f"repaired extraction shape exited {result.returncode} against an oversized header\n{_diagnostic(result)}"
+    )
+    assert result.stdout == "!/usr/bin/env bash\n", _diagnostic(result)
 
 
 if __name__ == "__main__":  # pragma: no cover - manual debug entry point

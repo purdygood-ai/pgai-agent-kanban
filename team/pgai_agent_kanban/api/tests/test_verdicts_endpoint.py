@@ -7,7 +7,9 @@ Covers:
   3. Priority order — verdicts array follows projects.cfg priority order.
   4. Field presence — a resolved entry carries verdict/exit_code/cause/
      remedy/line; RUNNING additionally carries task_id/task_state/
-     minutes_in_state; IDLE/HALTED carry none of those three.
+     minutes_in_state; IDLE/HALTED carry none of those three. An IDLE
+     entry names a requirement at or below the last release as held, with
+     the rename that files it again.
   5. Registered-but-unresolvable project directory — 200 with an "error"
      entry, never a 500 and never silently dropped.
   6. project= filter — narrows to one project; unregistered name returns 422.
@@ -248,6 +250,31 @@ class TestVerdictsFieldPresence:
         assert entry["exit_code"] == 5
         assert "task_id" not in entry
         assert "minutes_in_state" not in entry
+
+    def test_idle_entry_names_a_requirement_at_or_below_the_last_release_as_held(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_projects_cfg(tmp_path, [("demo", 1, True)])
+        project_dir = _make_project_dir(tmp_path, "demo")
+        (project_dir / "release-state.md").write_text(
+            "# Release State\n\n## Active RC\nnone\n\n## Last Released\nv0.1.0\n\n"
+            "## RC Opened At\nnone\n\n## RC Opened By Task\nnone\n",
+            encoding="utf-8",
+        )
+        (project_dir / "requirements").mkdir()
+        (project_dir / "requirements" / "v0.0.5-old.md").write_text("# Old\n\n## Status\nopen\n", encoding="utf-8")
+
+        with _make_client(tmp_path, monkeypatch) as client:
+            resp = client.get("/verdicts")
+
+        entry = resp.json()["verdicts"][0]
+        assert entry["verdict"] == "IDLE"
+        assert "requirements/v0.0.5-old.md is waiting in intake but held: its version v0.0.5" in entry["cause"]
+        assert "at or below the last release v0.1.0" in entry["cause"]
+        assert entry["remedy"].startswith("file requirements/v0.0.5-old.md again under a version above v0.1.0: ")
+        assert entry["remedy"].endswith(f"{project_dir / 'requirements' / 'v0.1.1-old.md'}.")
 
 
 # ---------------------------------------------------------------------------

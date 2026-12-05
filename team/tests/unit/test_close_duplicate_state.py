@@ -14,6 +14,10 @@ test_close_duplicate_state.py
     other existing item -- is refused dual-channel with exit 1 and nothing
     written.
   - ``close.sh --help`` lists duplicate.
+  - close.sh on an agent task: ``--state wont-do`` writes WONT-DO, no
+    ``--state`` or ``--state done`` writes DONE; the note is stored and the
+    printed line names the state written.
+  - close.sh on a requirement with no ``## Status`` creates the section.
 
 close.sh runs as a subprocess against a sandbox kanban root under pytest's
 ``tmp_path`` with every root variable pointed at it and the pre-resolved
@@ -189,3 +193,49 @@ def test_help_lists_duplicate(root, tmp_path):
     assert result.returncode == 0, _diagnostic(result)
     assert "done|wont-do|duplicate" in result.stdout
     assert re.search(r"(?m)^\s+duplicate\s+—", result.stdout), result.stdout
+
+
+# ---------------------------------------------------------------------------
+# close.sh on an agent task and on a requirement with no ## Status
+# ---------------------------------------------------------------------------
+
+_TASK = "CODER-20260101-004-retire"
+
+
+def _task(root: pathlib.Path) -> pathlib.Path:
+    folder = root / "projects" / _PROJECT / "tasks" / _TASK
+    folder.mkdir(parents=True)
+    (folder / "status.md").write_text("# Status\n\n## State\nBACKLOG\n\n## Blockers\nnone\n", encoding="utf-8")
+    (root / "projects" / _PROJECT / "tasks" / "queues" / "coder_backlog.md").write_text(
+        f"- [ ] {_TASK}\n", encoding="utf-8"
+    )
+    return folder / "status.md"
+
+
+@pytest.mark.parametrize(
+    ("state_args", "written"),
+    [(("--state", "wont-do"), "WONT-DO"), ((), "DONE"), (("--state", "done"), "DONE")],
+    ids=["wont-do", "no-state", "done"],
+)
+def test_close_on_a_task_writes_and_prints_the_state_and_stores_the_note(root, tmp_path, state_args, written):
+    status = _task(root)
+
+    result = _close(root, tmp_path, "--project", _PROJECT, "--key", _TASK, *state_args, "--note", "why")
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout == f"close: {_TASK} closed (status: {written})\n", _diagnostic(result)
+    assert _section(status, "State") == written
+    assert _section(status, "Close Note") == "why"
+
+
+def test_close_on_a_requirement_with_no_status_creates_it(root, tmp_path):
+    requirement = root / "projects" / _PROJECT / "requirements" / "v0.3.0-new-thing.md"
+    requirement.parent.mkdir(parents=True)
+    requirement.write_text("# Requirements: v0.3.0 — new thing\n\n## Target Version\nv0.3.0\n", encoding="utf-8")
+
+    result = _close(root, tmp_path, "--project", _PROJECT, "--key", "v0.3.0", "--state", "wont-do", "--note", "n")
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout == "close: v0.3.0 closed (status: wont-do)\n", _diagnostic(result)
+    assert _section(requirement, "Status") == "wont-do"
+    assert _section(requirement, "Close Note") == "n"

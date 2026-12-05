@@ -726,7 +726,7 @@ def test_pre_existing_tmp_entry_not_flagged(tmp_path: pathlib.Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("pattern", ["systemd-private-test", "tmux-42-test", "pytest-of-rocky"])
+@pytest.mark.parametrize("pattern", ["systemd-private-test", "tmux-42-test", "pytest-of-op"])
 def test_allowlist_entries_not_flagged(tmp_path: pathlib.Path, pattern: str) -> None:
     """
     Fixture (5): entries matching the allowlist (systemd-*, tmux-*, pytest-of-*)

@@ -16,6 +16,10 @@ How it works:
 A missing docs/api/icd.json is reported as stale, and a regeneration that
 fails is reported as a finding too (freshness could not be checked).
 
+The check writes nothing outside its temp folder: it never syncs the
+package-data ICD_VERSION copy, so a drift between the two copies is
+reported by the parity test rather than repaired before it runs.
+
 CONVERT (quality class, team/SOP-core.md "Gates and Refusals"): a stale ICD
 is documentation drift with zero runtime-failure risk.  Every finding is
 printed and, with --findings-file, written as a JSON array (the shape
@@ -151,7 +155,10 @@ def _regenerate_to_temp(
     tmp_path = pathlib.Path(tmp_str)
 
     try:
-        generate_icd(output_path=tmp_path, icd_version_file=version_file)
+        # package_version_file=None: a check writes nothing outside its temp
+        # folder, so a drift between the two ICD_VERSION copies is left for
+        # the parity test to report instead of being repaired here.
+        generate_icd(output_path=tmp_path, icd_version_file=version_file, package_version_file=None)
     except SystemExit:
         # generate_icd calls sys.exit(1) on failure; it already printed the error.
         tmp_path.unlink(missing_ok=True)

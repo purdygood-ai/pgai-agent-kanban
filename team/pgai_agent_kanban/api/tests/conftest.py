@@ -15,7 +15,9 @@ Two jobs:
    redirects every kanban root name to a per-test temp root,
    ``_sandbox_crontab``, which shadows the crontab binary, and
    ``_loopback_test_client_host``, which points every TestClient at a
-   loopback base_url so the API's Host allow-list admits it -- do not reach
+   loopback base_url so the API's Host allow-list admits it, and
+   ``_no_real_provider_tools``, which keeps the provider report off the
+   real provider CLIs -- do not reach
    these tests on their own.  Importing the fixture functions into this
    module's namespace registers them here, the same re-export idiom
    team/tests/integration/conftest.py uses, so a test in this package that
@@ -52,3 +54,4 @@ if _team_dir_str not in sys.path:
 from tests.conftest import _block_live_kanban_writes  # noqa: E402,F401
 from tests.conftest import _sandbox_crontab  # noqa: E402,F401
 from tests.conftest import _loopback_test_client_host  # noqa: E402,F401
+from tests.conftest import _no_real_provider_tools  # noqa: E402,F401

@@ -11,6 +11,12 @@
 #                    state: running, stopped or absent
 #   image            the image it runs
 #   uptime           how long it has run (running only)
+#   temp root        the kanban's temp root (PGAI_AGENT_KANBAN_TEMP_DIR, else
+#                    the kanban root's kanban.cfg [paths], else
+#                    the default temp root) and whether the container mounts
+#                    it, read from the inspect output's Mounts list: mounted,
+#                    not mounted (it is on the container's own writable
+#                    layer), or unknown when there is no container
 #   scheduler        whether the in-container pseudocron runs, with its pid
 #   last heartbeat   the age of the last "fired (minute=NN)" line in
 #                    <kanban root>/logs/pseudocron.log (read even when the
@@ -21,7 +27,8 @@
 #                    lines, with an ERROR line when it does while the
 #                    container runs (two schedulers would drive one board)
 #
-# --json prints the same report as one JSON object for machine use. The
+# --json prints the same report as one JSON object for machine use; the
+# temp root is its "temp_root" object (path, mounted, and the mount found). The
 # crontab's wake lines are counted, never echoed: a crontab line may carry
 # an operator's environment assignments.
 #
@@ -75,10 +82,11 @@ _USAGE_TEXT="$(cat <<EOF
 Usage: ${_SCRIPT_NAME} [OPTIONS]
 
 Show the kanban container's status in one block: container state (running,
-stopped or absent), image, uptime, whether the scheduler runs, the age of
-its last heartbeat, the agent sessions running in it (role and task ID),
-and whether the host crontab carries kanban wake lines -- an ERROR line
-when it does while the container runs.
+stopped or absent), image, uptime, the kanban's temp root and whether the
+container mounts it, whether the scheduler runs, the age of its last
+heartbeat, the agent sessions running in it (role and task ID), and whether
+the host crontab carries kanban wake lines -- an ERROR line when it does
+while the container runs.
 
 Options:
   --json        Print the report as one JSON object instead of the block.
@@ -88,8 +96,10 @@ Options:
 
 The heartbeat is read from \$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log
 and the agent sessions from \$PGAI_AGENT_KANBAN_ROOT_PATH/locks/task-liveness/,
-so the kanban root must be the one the container mounts. The crontab is the
-invoking user's ("crontab -l"); its wake lines are counted, never printed.
+so the kanban root must be the one the container mounts. The temp root is
+PGAI_AGENT_KANBAN_TEMP_DIR when set, else that root's kanban.cfg [paths]
+tmp_root/tmp_subdir. The crontab is the invoking user's ("crontab -l"); its
+wake lines are counted, never printed.
 
 Read-only: starts, stops, builds and removes nothing, and runs anywhere,
 inside an agent wake included. The engine is kanban.cfg [docker]
@@ -253,7 +263,7 @@ pp_run_ops "${_MODULE}" status --format "${FORMAT}" --name "${NAME}" \
 
 if [[ "${_report_rc}" -ne 0 && "${_report_rc}" -ne 3 ]]; then
     _message="${_SCRIPT_NAME}: the status report for container '${NAME}' could not be assembled (${_MODULE} status exited ${_report_rc}): $(container_first_line "${_WORK}/report.err" || true). Nothing was changed."
-    _remedy="$(printf 'PYTHONPATH=%q python3 -m %s status --help' "$(pp_pythonpath)" "${_MODULE}")"
+    _remedy="$(printf 'PYTHONPATH=%q python3 -P -m %s status --help' "$(pp_pythonpath)" "${_MODULE}")"
     # BLOCK-WORTHY: verification unable to run -- the report cannot be built.
     pgai_emit_error_contract "container_status.report_failed" "${_message}" "${_remedy}"
     # CENSUS-ANCHOR: container-status-report-failed-01

@@ -43,7 +43,7 @@ retention policy above, this bounds growth to: (number of currently failing
 tests) * (artifacts per test), regardless of how many consecutive suite
 runs occur.
 
-The post-suite pgai_temp_cleanup_all call in run-*.sh handles any remaining
+The post-suite pgai_temp_cleanup_tests call in run-*.sh handles any remaining
 artifacts after a successful session.
 
 Loopback test-client host
@@ -66,6 +66,16 @@ listing gained an entry that was not there at start and that the root's
 projects.cfg does not register. Pre-existing entries and projects registered
 while the suite runs are never reported. See the section's own comment
 below.
+
+Slow-tier deselection count
+---------------------------
+When PGAI_SLOW_TIER_DESELECTED_FILE names a file (run-gated-suites.sh sets
+it for the integration child at level standard), each session that collects
+appends one line to it: the number of tests its -m selection left out
+because they are marked ``slow`` and would otherwise have run. The variable
+is taken out of the environment at configure time, so a pytest session a
+test starts never appends to it; pytest-xdist workers get it through their
+workerinput and only gw0 writes. See the section's own comment below.
 
 Crontab sandbox (an earlier defect)
 ---------------------------
@@ -95,6 +105,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 
 import pytest
 
@@ -125,11 +136,18 @@ def _resolve_pgai_temp_via_shell() -> str:
     returns empty or '/'.
     """
     try:
+        # Without the override: this answers for a session that started with
+        # it unset, so the per-test value _block_live_kanban_writes sets
+        # never leaks into the answer. PGAI_TEST_TEMP_PARENT is kept, so a
+        # session the unit runner started answers under its scratch root
+        # rather than the live default root.
+        env = {k: v for k, v in os.environ.items() if k != _PGAI_TEMP_ENV_VAR}
         result = subprocess.run(
             ["bash", "-c", f"source {str(_TEMP_SH)!r} && pgai_temp_dir"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=env,
         )
         resolved = result.stdout.strip()
         if resolved and resolved != "/":
@@ -150,7 +168,32 @@ def _resolve_pgai_temp() -> str | None:
     return os.environ.get(_PGAI_TEMP_ENV_VAR)
 
 
-def pytest_configure(config):  # noqa: ARG001
+#: PGAI_AGENT_KANBAN_TEMP_DIR as this process inherited it, read when the
+#: conftest is imported -- before _block_live_kanban_writes repoints it for
+#: each test. Test-owned scratch (pgai_mkdtemp, pgai_tests_temp_dir) stays
+#: under this session root. Its length is the host's choice, so a tmux
+#: socket directory comes from the short_tmux_tmpdir fixture instead.
+_SESSION_PGAI_TEMP = _resolve_pgai_temp()
+
+#: The git boundary guard's evidence sink as this process inherited it --
+#: under a wake, the running task's own logs/git-boundary-guard.jsonl.
+#: _block_live_kanban_writes repoints it for each test so a remote verb a
+#: test runs is never recorded there.
+_SESSION_GUARD_EVIDENCE_FILE = os.environ.get("PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE")
+
+#: The test run's scratch root (PGAI_TEST_TEMP_PARENT) as this process
+#: inherited it: the temp resolvers rebase the default temp root under it.
+#: _block_live_kanban_writes sets it back for each test, so a test that
+#: removed it from os.environ cannot take it from the tests after it.
+_TEST_TEMP_PARENT_ENV_VAR = "PGAI_TEST_TEMP_PARENT"
+_SESSION_TEST_TEMP_PARENT = os.environ.get(_TEST_TEMP_PARENT_ENV_VAR, "").strip()
+
+#: The guard variable that names one more fixture-local root
+#: (team/scripts/lib/git_boundary_guard.sh, "Configuration").
+_GUARD_FIXTURE_ROOT_ENV_VAR = "PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT"
+
+
+def pytest_configure(config):
     """
     Resolve the framework temp root and redirect pytest's tmp_path base directory.
 
@@ -188,6 +231,7 @@ def pytest_configure(config):  # noqa: ARG001
     The guard is intentionally skipped when PGAI_AGENT_KANBAN_TEMP_DIR is not
     set so that ad-hoc local runs without the framework env are unaffected.
     """
+    _slow_tier_count_configure(config)
     pgai_temp = _resolve_pgai_temp()
     if pgai_temp:
         tests_temp = pathlib.Path(pgai_temp) / _PGAI_TESTS_SUBDIR
@@ -293,11 +337,14 @@ def pgai_mkdtemp(suffix: str = "") -> str:
     """
     Create a temporary directory that respects PGAI_AGENT_KANBAN_TEMP_DIR.
 
-    When PGAI_AGENT_KANBAN_TEMP_DIR is set, the directory is created under
-    $PGAI_AGENT_KANBAN_TEMP_DIR/tests.  When the env var is not set,
+    When PGAI_AGENT_KANBAN_TEMP_DIR was set when the session started, the
+    directory is created under $PGAI_AGENT_KANBAN_TEMP_DIR/tests (the
+    session's value, not the per-test one _block_live_kanban_writes sets).
+    When the env var was not set,
     the function calls the shell resolver (pgai_temp_dir in temp.sh) to
     get the configured root — this avoids inlining the default path literal
-    here and ensures the configured location from kanban.cfg is honored.
+    here and ensures the configured location from kanban.cfg is honored
+    (under the run's scratch root when PGAI_TEST_TEMP_PARENT is set).
     The returned path always lives under the framework root — no code path
     may return a bare /tmp path.
 
@@ -307,7 +354,7 @@ def pgai_mkdtemp(suffix: str = "") -> str:
     such as context-manager-based setup code that predates the fixture
     model.
     """
-    pgai_temp = _resolve_pgai_temp() or _resolve_pgai_temp_via_shell()
+    pgai_temp = _SESSION_PGAI_TEMP or _resolve_pgai_temp_via_shell()
     parent = pathlib.Path(pgai_temp) / _PGAI_TESTS_SUBDIR
     parent.mkdir(parents=True, exist_ok=True)
     return tempfile.mkdtemp(suffix=suffix, dir=str(parent))
@@ -318,20 +365,36 @@ def pgai_tests_temp_dir() -> pathlib.Path:
     """
     Pytest fixture: return the base directory for test temp files.
 
-    When PGAI_AGENT_KANBAN_TEMP_DIR is set, returns
-    $PGAI_AGENT_KANBAN_TEMP_DIR/tests (creating it if needed).
+    When PGAI_AGENT_KANBAN_TEMP_DIR was set when the session started,
+    returns $PGAI_AGENT_KANBAN_TEMP_DIR/tests (creating it if needed) -- the
+    session's value, not the per-test one _block_live_kanban_writes sets.
     Otherwise returns pathlib.Path(tempfile.gettempdir()).
 
     Tests that need an explicit temp base directory (e.g. code that
     calls tempfile.TemporaryDirectory(dir=...)) can request this fixture
     instead of hard-coding /tmp or tempfile.gettempdir().
     """
-    pgai_temp = _resolve_pgai_temp()
+    pgai_temp = _SESSION_PGAI_TEMP
     if pgai_temp:
         base = pathlib.Path(pgai_temp) / _PGAI_TESTS_SUBDIR
         base.mkdir(parents=True, exist_ok=True)
         return base
     return pathlib.Path(tempfile.gettempdir())
+
+
+@pytest.fixture(name="short_tmux_tmpdir")
+def _short_tmux_tmpdir() -> Iterator[pathlib.Path]:
+    """
+    Pytest fixture: a fresh private directory for a test's TMUX_TMPDIR, at a
+    fixed short path whatever PGAI_AGENT_KANBAN_TEMP_DIR is, so the tmux
+    socket under it stays inside the unix-socket path limit. Teardown stops
+    any server still listening in it and removes it
+    (tests.fixtures.binary_guard.short_tmux_tmpdir).
+    """
+    from tests.fixtures.binary_guard import short_tmux_tmpdir
+
+    with short_tmux_tmpdir() as directory:
+        yield directory
 
 
 # Agents that have backlog queue files
@@ -514,6 +577,43 @@ def _block_live_kanban_writes(monkeypatch, tmp_path):
     script that needs a dev tree to read it from the sandbox's own config. A
     test that exercises dev-tree resolution sets its own throwaway path with
     monkeypatch.setenv or a subprocess env, on top of this removal.
+
+    PGAI_AGENT_KANBAN_TEMP_DIR: repointed at tmp_path's parent, the session's
+    own pytest temp directory (per worker under xdist). The runner exports
+    the live temp root, and code that deletes under the temp root -- a
+    forced project removal deletes <temp root>/projects/<name> -- would
+    otherwise reach the live one. The parent rather than a folder inside
+    tmp_path, so tmp_path stays at or below the temp root: the git boundary
+    guard treats a destination there as fixture-local, and nothing the code
+    under test writes to the temp root lands among the test's own files.
+    When PYTEST_DEBUG_TEMPROOT is set it is repointed at the new root's
+    tests/ too, so a child pytest run's conftest guard still finds its
+    temproot inside its temp root. The runner's own outputs (exit files,
+    lint/*.json) and this session's basetemp are fixed before any test
+    runs and stay where they are. A test that sets its own value with
+    monkeypatch.setenv or a subprocess env still gets it. Test-owned scratch
+    from pgai_mkdtemp and pgai_tests_temp_dir stays under the session's
+    value.
+
+    PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT: set to the session's tests/
+    scratch root when the session inherited a temp root, so the git
+    boundary guard treats a fixture remote made with pgai_mkdtemp or
+    pgai_tests_temp_dir as fixture-local even though the per-test temp root
+    above does not contain it.
+
+    PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE: repointed into safe_root when the
+    session inherited one. A wake exports it as the running task's own
+    logs/git-boundary-guard.jsonl, and a remote verb a test runs through the
+    guard -- refused on purpose or not -- must never be recorded there. It
+    is repointed rather than removed so the guard still refuses: with no
+    evidence sink it fails open. PGAI_AGENT_ROLE and PGAI_TASK_ID are left
+    as inherited; they only label the record.
+
+    PGAI_TEST_TEMP_PARENT: set to the session's value when the session
+    inherited one (the unit runner's scratch root), so every subprocess a
+    test starts carries it and its temp resolvers answer under the scratch
+    root wherever they would otherwise give the live default root. A test
+    that needs it unset sets it blank or deletes it with monkeypatch.
     """
     safe_root = tmp_path / "_default_kanban_safe_root"
     safe_root.mkdir(parents=True, exist_ok=True)
@@ -534,6 +634,18 @@ def _block_live_kanban_writes(monkeypatch, tmp_path):
     monkeypatch.delenv("PGAI_RELEASE_STATE_PATH", raising=False)
     monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
     monkeypatch.delenv("PGAI_DEV_TREE_PATH", raising=False)
+    safe_temp = tmp_path.parent
+    monkeypatch.setenv(_PGAI_TEMP_ENV_VAR, str(safe_temp))
+    if os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(safe_temp / _PGAI_TESTS_SUBDIR))
+    if _SESSION_PGAI_TEMP:
+        monkeypatch.setenv(_GUARD_FIXTURE_ROOT_ENV_VAR, str(pathlib.Path(_SESSION_PGAI_TEMP) / _PGAI_TESTS_SUBDIR))
+    if _SESSION_GUARD_EVIDENCE_FILE:
+        monkeypatch.setenv(
+            "PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE", str(safe_root / "logs" / "git-boundary-guard.jsonl")
+        )
+    if _SESSION_TEST_TEMP_PARENT:
+        monkeypatch.setenv(_TEST_TEMP_PARENT_ENV_VAR, _SESSION_TEST_TEMP_PARENT)
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +771,92 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):  # noqa: ARG0
 
 
 # ---------------------------------------------------------------------------
+# Slow-tier deselection count
+# ---------------------------------------------------------------------------
+#
+# The integration level record (run-gated-suites.sh, gated_suites.py
+# "The integration level") reports how many tests a standard run left out
+# for the slow tier, taken from the run itself: each collecting session
+# appends that number, one line, to the file PGAI_SLOW_TIER_DESELECTED_FILE
+# names. A test counts when the session deselected it, it is marked slow,
+# and the session's -m expression would have selected it without that mark
+# -- so a slow test a lane left out for another reason (its serial mark, a
+# quarantine mark) is counted once, by the lane that would have run it.
+
+_SLOW_TIER_COUNT_ENV_VAR = "PGAI_SLOW_TIER_DESELECTED_FILE"
+_SLOW_TIER_WORKERINPUT_KEY = "pgai_slow_tier_deselected_file"
+_SLOW_MARKER = "slow"
+_SLOW_TIER_FILE_KEY = pytest.StashKey[str]()
+_SLOW_TIER_COUNT_KEY = pytest.StashKey[int]()
+
+
+def _slow_tier_count_configure(config) -> None:
+    """Take the count file from the environment (or, in an xdist worker,
+    from workerinput) and start this session's count at 0."""
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is None:
+        path = os.environ.pop(_SLOW_TIER_COUNT_ENV_VAR, "").strip()
+    elif workerinput.get("workerid") == "gw0":
+        path = str(workerinput.get(_SLOW_TIER_WORKERINPUT_KEY, ""))
+    else:
+        path = ""  # every worker collects the same tests; one writes
+    config.stash[_SLOW_TIER_FILE_KEY] = path
+    config.stash[_SLOW_TIER_COUNT_KEY] = 0
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """Hand the count file to each pytest-xdist worker (the controller took
+    it out of the environment the workers inherit)."""
+    path = node.config.stash.get(_SLOW_TIER_FILE_KEY, "")
+    if path:
+        node.workerinput[_SLOW_TIER_WORKERINPUT_KEY] = path
+
+
+def deselected_for_slow(marker_names: set[str], markexpr: str) -> bool:
+    """Whether a deselected test carrying *marker_names* was left out for the
+    slow tier: it is marked slow and *markexpr* selects it once that mark is
+    ignored. Falls back to "slow and not quarantine" if pytest's marker
+    expression parser cannot be used."""
+    if _SLOW_MARKER not in marker_names or not markexpr.strip():
+        return False
+    others = marker_names - {_SLOW_MARKER}
+    try:
+        from _pytest.mark.expression import Expression
+
+        return bool(Expression.compile(markexpr).evaluate(lambda name, /, **_kwargs: name in others))
+    except Exception:  # noqa: BLE001 - a private parser that moved must not break the session
+        return "quarantine" not in marker_names
+
+
+def pytest_deselected(items):
+    """Add the tests this deselection left out for the slow tier to the count."""
+    if not items:
+        return
+    config = items[0].config
+    if not config.stash.get(_SLOW_TIER_FILE_KEY, ""):
+        return
+    markexpr = config.getoption("markexpr", "") or ""
+    counted = sum(
+        1 for item in items if deselected_for_slow({mark.name for mark in item.iter_markers()}, markexpr)
+    )
+    config.stash[_SLOW_TIER_COUNT_KEY] = config.stash.get(_SLOW_TIER_COUNT_KEY, 0) + counted
+
+
+def pytest_collection_finish(session):
+    """Append this session's slow-tier deselection count to the count file."""
+    path = session.config.stash.get(_SLOW_TIER_FILE_KEY, "")
+    if not path:
+        return
+    count = session.config.stash.get(_SLOW_TIER_COUNT_KEY, 0)
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{count}\n")
+    except OSError as exc:
+        sys.stderr.write(f"[conftest] could not append the slow-tier deselection count to {path}: {exc}\n")
+
+
+# ---------------------------------------------------------------------------
 # Crontab sandbox (crontab-clobber defense)
 # ---------------------------------------------------------------------------
 
@@ -774,6 +972,37 @@ def _sandbox_crontab(monkeypatch, tmp_path):
     # _run_crontab() calls the stub directly, bypassing PATH resolution.
     # This is the default seam engagement that was missing before an earlier defect.
     monkeypatch.setenv("PGAI_CRONTAB_CMD", str(stub_path))
+
+
+# ---------------------------------------------------------------------------
+# No real provider tool: autouse fixture
+# ---------------------------------------------------------------------------
+
+#: The provider report's tool-lookup override
+#: (pgai_agent_kanban.ops.provider_status.TOOL_PATH_ENV).
+_PROVIDER_TOOL_PATH_ENV = "PGAI_PROVIDER_TOOL_PATH"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_provider_tools(monkeypatch, tmp_path):
+    """
+    Autouse fixture: the provider report finds no provider CLI unless a test
+    gives it one.
+
+    ``provider-status.sh``, ``why.sh --details`` (its ``== providers ==``
+    section) and ``GET /providers`` ask each provider CLI on the wake's PATH
+    for its version and login status. A test that runs any of them with an
+    environment built from ``os.environ`` -- or from ``build_scrubbed_env``,
+    which carries this name as one of the test run's own -- would otherwise
+    reach the operator's real ``claude`` or ``codex``. Pointing
+    ``PGAI_PROVIDER_TOOL_PATH`` at an empty directory makes every provider
+    read as not installed. A test that means to exercise provider tools
+    sets it to its own stub directory, or passes it blank to look the stubs
+    up on the PATH its sandbox root's shell-env sets.
+    """
+    empty = tmp_path / "_no_provider_tools"
+    empty.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv(_PROVIDER_TOOL_PATH_ENV, str(empty))
 
 
 # ---------------------------------------------------------------------------

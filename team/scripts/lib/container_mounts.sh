@@ -11,10 +11,20 @@
 #     existing directory and resolved with realpath, bind-mounted at the
 #     SAME path inside the container, so no path needs translating on
 #     either side of the mount.
+#   - The kanban's temp root, the third standard mount: the path
+#     pgai_temp_dir (lib/temp.sh) resolves for that kanban root --
+#     PGAI_AGENT_KANBAN_TEMP_DIR when set, else the root's kanban.cfg
+#     [paths] tmp_root / tmp_subdir, else the default temp root -- created
+#     on the host with mode 700 when absent (an existing one is used as
+#     found), resolved with realpath and bind-mounted at the same path, so
+#     task worktrees and wake records live on the host's filesystem rather
+#     than the container's own writable layer, and outlive the container.
 #   - HOME exported as the mounted host home (the entrypoint's login bash
 #     then sources the operator's real dotfiles, not the image-baked
-#     user's), and PGAI_AGENT_KANBAN_ROOT_PATH exported as the mounted
-#     kanban root (docker/entrypoint.sh verifies it and cd's there).
+#     user's), PGAI_AGENT_KANBAN_ROOT_PATH exported as the mounted
+#     kanban root (docker/entrypoint.sh verifies it and cd's there), and
+#     PGAI_AGENT_KANBAN_TEMP_DIR exported as the mounted temp root, so
+#     host and container resolve the same temp root.
 #   - Each extra "<host-path>:<container-path>" mount the caller was given
 #     (the --mount flag), as one more bind mount after the standard ones.
 #
@@ -38,27 +48,37 @@
 #   1. kanban root   missing / not a directory      -> return 1
 #   2. $HOME         missing / not a directory      -> return 1
 #   3. extra mounts  a value without ':'            -> return 2
+#   4. temp root     cannot be made a directory     -> return 1
 # Every check is local to the arguments and the filesystem, so a caller
 # runs this BEFORE resolving its container engine: a malformed --mount is
 # then a usage error (exit 2) on every host, including one with no engine
-# installed, rather than being masked by an unrelated engine failure.
+# installed, rather than being masked by an unrelated engine failure. The
+# temp root is created only after every argument check has passed, so a
+# refused call creates nothing.
 #
 # Public API
 # ----------
 #   container_mounts_assemble <caller-name> <kanban-root> <home> [<host:container> ...]
-#       Validates and resolves the two standard mount sources and the
+#       Validates and resolves the three standard mount sources and the
 #       extra mounts, then sets, in the caller's shell:
 #         CONTAINER_MOUNTS_KANBAN_ROOT  the realpath'd kanban root
 #         CONTAINER_MOUNTS_HOME         the realpath'd home directory
+#         CONTAINER_MOUNTS_TEMP_ROOT    the realpath'd temp root
 #         CONTAINER_MOUNTS_ARGS         array, in this order:
 #             [--userns=keep-id]          (podman only, see above)
-#             -v HOME:HOME -v ROOT:ROOT
+#             -v HOME:HOME -v ROOT:ROOT -v TEMP:TEMP
 #             -e HOME=HOME -e PGAI_AGENT_KANBAN_ROOT_PATH=ROOT
+#             -e PGAI_AGENT_KANBAN_TEMP_DIR=TEMP
 #             [-v EXTRA ...]
-#       Returns 0 on success; 1 when the kanban root or home is missing;
-#       2 when an extra mount is malformed. On failure one line goes to
-#       stderr, prefixed "<caller-name>: " and naming the offending value,
-#       and the three variables are left empty. The function returns
+#       Each argument is one array element, so a path holding a space
+#       reaches the engine as one argument.
+#       Returns 0 on success; 1 when the kanban root or home is missing, or
+#       the temp root cannot be made a directory; 2 when an extra mount is
+#       malformed. A missing path or malformed mount puts one line on
+#       stderr, prefixed "<caller-name>: " and naming the offending value;
+#       a temp root that cannot be made puts the dual-channel block
+#       container_mounts.temp_root_unavailable there. On failure the four
+#       variables are left empty. The function returns
 #       rather than exits, so callers map the status to their own exit:
 #
 #           container_mounts_assemble "${_SCRIPT_NAME}" \
@@ -81,8 +101,18 @@ _PGAI_CONTAINER_MOUNTS_SH_LOADED=1
 # file was named by a relative path.
 _CONTAINER_MOUNTS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _CONTAINER_MOUNTS_LIB_DIR=""
 
+# The temp-root resolver every other reader uses (pgai_temp_dir), and the
+# dual-channel emitter for the temp-root refusal.
+# shellcheck source=temp.sh
+source "${_CONTAINER_MOUNTS_LIB_DIR}/temp.sh"
+if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
+    # shellcheck source=error_contract.sh
+    source "${_CONTAINER_MOUNTS_LIB_DIR}/error_contract.sh"
+fi
+
 CONTAINER_MOUNTS_KANBAN_ROOT=""
 CONTAINER_MOUNTS_HOME=""
+CONTAINER_MOUNTS_TEMP_ROOT=""
 CONTAINER_MOUNTS_ARGS=()
 
 container_mounts_engine_flags() {
@@ -108,6 +138,7 @@ container_mounts_assemble() {
 
     CONTAINER_MOUNTS_KANBAN_ROOT=""
     CONTAINER_MOUNTS_HOME=""
+    CONTAINER_MOUNTS_TEMP_ROOT=""
     CONTAINER_MOUNTS_ARGS=()
 
     if [[ -z "${kanban_root}" || ! -d "${kanban_root}" ]]; then
@@ -131,18 +162,103 @@ container_mounts_assemble() {
         extra_flags+=(-v "${mount_spec}")
     done
 
+    local temp_root
+    temp_root="$(_container_mounts_temp_root "${caller}" "${kanban_root}" "${home}")" || return 1
+
     local engine_flags=()
     mapfile -t engine_flags < <(container_mounts_engine_flags "${kanban_root}")
 
     CONTAINER_MOUNTS_KANBAN_ROOT="${kanban_root}"
     CONTAINER_MOUNTS_HOME="${home}"
+    CONTAINER_MOUNTS_TEMP_ROOT="${temp_root}"
     CONTAINER_MOUNTS_ARGS=(
         "${engine_flags[@]}"
         -v "${home}:${home}"
         -v "${kanban_root}:${kanban_root}"
+        -v "${temp_root}:${temp_root}"
         -e "HOME=${home}"
         -e "PGAI_AGENT_KANBAN_ROOT_PATH=${kanban_root}"
+        -e "PGAI_AGENT_KANBAN_TEMP_DIR=${temp_root}"
         "${extra_flags[@]}"
     )
     return 0
+}
+
+# _container_mounts_temp_root <caller-name> <kanban-root> <home>
+# Print the realpath'd temp root of <kanban-root>, resolved by pgai_temp_dir
+# against that root's kanban.cfg (PGAI_AGENT_KANBAN_TEMP_DIR still wins) and
+# created with mode 700 when absent -- pgai_temp_dir's mkdir -p runs under
+# umask 077 -- while an existing one keeps its mode. Returns 1, printing the
+# dual-channel refusal on stderr, when the path is not a directory after
+# that (a file is in the way, or this user cannot create it). Repeating the
+# mkdir fails the same way in both cases, so the remedy instead points
+# PGAI_AGENT_KANBAN_TEMP_DIR -- which outranks kanban.cfg, so it clears
+# either cause -- at another location and says to rerun the caller from the
+# same shell. The remedy is the first of these that applies:
+#   1. a candidate under <home> this user can create or use
+#      (_container_mounts_creatable_temp_root): export that path;
+#   2. else, when ${TMPDIR:-/tmp} is a directory this user can write and
+#      search: export the output of mktemp -d there, which creates a new
+#      private (mode 700) directory when the remedy is run;
+#   3. else no usable location is known: the remedy lists the home and
+#      ${TMPDIR:-/tmp} with ls -ld, states that no temp root this user can
+#      create was found, and names what the operator must provide -- a
+#      directory this user can write, exported as PGAI_AGENT_KANBAN_TEMP_DIR.
+#      It names no path as creatable.
+_container_mounts_temp_root() {
+    local caller="$1" kanban_root="$2" home="$3" temp_root resolved
+    temp_root="$(umask 077 && pgai_temp_dir "${kanban_root}/kanban.cfg")"
+    if [[ -n "${temp_root}" && -d "${temp_root}" ]] && resolved="$(realpath -- "${temp_root}")"; then
+        printf '%s\n' "${resolved}"
+        return 0
+    fi
+    local message remedy alternative scratch_dir="${TMPDIR:-/tmp}"
+    message="${caller} refused: the kanban temp root '${temp_root}' (PGAI_AGENT_KANBAN_TEMP_DIR, else ${kanban_root}/kanban.cfg [paths] tmp_root / tmp_subdir) is not a directory and could not be created, so it cannot be bind-mounted into the container. Nothing was started."
+    if alternative="$(_container_mounts_creatable_temp_root "${temp_root}" "${home}")"; then
+        remedy="$(printf 'export PGAI_AGENT_KANBAN_TEMP_DIR=%q  # a temp root this user can create; then run %s again from this shell' \
+            "${alternative}" "${caller}")"
+    elif [[ -d "${scratch_dir}" && -w "${scratch_dir}" && -x "${scratch_dir}" ]]; then
+        # anti-pattern-allowlist: 2 (justification: printed remedy text run by the reader; this script creates
+        # nothing, and the mktemp template it prints sits under ${TMPDIR:-/tmp}, filled in by %q below)
+        # shellcheck disable=SC2016  # the $(mktemp ...) is remedy text, run by the reader
+        remedy="$(printf 'export PGAI_AGENT_KANBAN_TEMP_DIR="$(mktemp -d %q)"  # no temp root under %q is usable, so this creates a new private one in %q; then run %s again from this shell' \
+            "${scratch_dir%/}/pgai_kanban_tmp.XXXXXX" "${home}" "${scratch_dir}" "${caller}")"
+    else
+        remedy="$(printf 'ls -ld -- %q %q  # no temp root this user can create was found under either; provide a directory this user can write, export PGAI_AGENT_KANBAN_TEMP_DIR naming it, then run %s again from this shell' \
+            "${home}" "${scratch_dir}" "${caller}")"
+    fi
+    # BLOCK-WORTHY: the container's temp root would sit on its own image layer, apart from the host's; nothing starts.
+    pgai_emit_error_contract "container_mounts.temp_root_unavailable" "${message}" "${remedy}"
+    # CENSUS-ANCHOR: container-mounts-temp-root-01
+    return 1
+}
+
+# _container_mounts_creatable_temp_root <failed-temp-root> <home>
+# Print the first candidate temp root under <home> -- ~/.cache/pgai_kanban_tmp,
+# then ~/pgai_kanban_tmp -- that is not <failed-temp-root> and that this user
+# can use: an existing writable directory, or an absent path whose nearest
+# existing ancestor is a writable, searchable directory (so a later
+# mkdir -p of it succeeds), and return 0. When neither qualifies (the home
+# is not writable by this user, say, or both paths are files) print nothing
+# and return 1, so the caller never names an unusable path as creatable.
+# Creates nothing.
+_container_mounts_creatable_temp_root() {
+    local failed="$1" home="$2" candidate ancestor failed_canon
+    failed_canon="$(realpath -m -- "${failed}" 2>/dev/null || printf '%s' "${failed}")"
+    local candidates=("${home}/.cache/pgai_kanban_tmp" "${home}/pgai_kanban_tmp")
+    for candidate in "${candidates[@]}"; do
+        [[ "$(realpath -m -- "${candidate}" 2>/dev/null)" == "${failed_canon}" ]] && continue
+        if [[ -e "${candidate}" ]]; then
+            [[ -d "${candidate}" && -w "${candidate}" && -x "${candidate}" ]] || continue
+        else
+            ancestor="${candidate%/*}"
+            while [[ -n "${ancestor}" && ! -e "${ancestor}" ]]; do
+                ancestor="${ancestor%/*}"
+            done
+            [[ -d "${ancestor:-/}" && -w "${ancestor:-/}" && -x "${ancestor:-/}" ]] || continue
+        fi
+        printf '%s\n' "${candidate}"
+        return 0
+    done
+    return 1
 }

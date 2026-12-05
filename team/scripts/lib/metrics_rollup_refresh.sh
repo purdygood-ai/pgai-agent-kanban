@@ -31,13 +31,23 @@
 #      The existing rollup's own "workflow_type" is read and passed back
 #      through --workflow-type so a document-workflow rollup is not flipped
 #      to the aggregator's "release" default by the refresh.
+#   4. The token-usage roll-up the cost report reads,
+#      <kanban_root>/projects/<project_name>/usage/rc/<version>-tokens.json,
+#      gets the same treatment before step 2: present, it is rebuilt by
+#      aggregate_tokens.py --rc <version>, so cost-report.sh --rc and
+#      metrics-report.sh --rc count the same tasks. Absent, nothing is done.
+#      It is checked on its own, whether or not the metrics rollup exists.
 #
-# The aggregator invoked is the copy beside this file
-# ("$(dirname "${BASH_SOURCE[0]}")/metrics_aggregator.py") -- each tree
-# finds itself; the live install and a dev tree each run their own copy.
+# The aggregators invoked are the copies in this file's own tree
+# ("${_METRICS_ROLLUP_REFRESH_LIB_DIR}/metrics_aggregator.py" and
+# "<tree>/pm-agent/aggregate_tokens.py", two levels above this file) -- each
+# tree finds itself; the live install and a dev tree each run their own copy.
 #
-# Always returns 0. A failed refresh -- the aggregator missing from beside
-# this file, or exiting non-zero -- narrates one "[metrics] WARNING" line
+# Always returns 0. A failed token-usage refresh narrates one
+# "[metrics] WARNING" line naming the roll-up and the by-hand command, and
+# leaves that roll-up as it was. A failed metrics refresh -- the aggregator
+# missing from beside this file, or exiting non-zero -- narrates one
+# "[metrics] WARNING" line
 # on stderr, leaves one operator inbox entry naming the rollup, the cause
 # (a missing aggregator's path included) and the command that re-runs the
 # refresh by hand (operator_inbox_notice, --once: a re-run meeting the same
@@ -62,19 +72,29 @@
 # (operator_inbox_notice.sh) for the failed-refresh entry, all self-sourced
 # below; safe to source standalone.
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it, which names the files
+# sourced from beside it.
+_METRICS_ROLLUP_REFRESH_SOURCE_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_METRICS_ROLLUP_REFRESH_SOURCE_DIR}" == "${BASH_SOURCE[0]}" ]] && _METRICS_ROLLUP_REFRESH_SOURCE_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_METRICS_ROLLUP_REFRESH_SOURCE_DIR}/path_builtins.sh"
+path_dirname_into _METRICS_ROLLUP_REFRESH_SOURCE_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
   # shellcheck source=pp_run_ops.sh
-  source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+  source "${_METRICS_ROLLUP_REFRESH_SOURCE_DIR}/pp_run_ops.sh"
 fi
 # shellcheck source=md_field.sh
-source "$(dirname "${BASH_SOURCE[0]}")/md_field.sh"
+source "${_METRICS_ROLLUP_REFRESH_SOURCE_DIR}/md_field.sh"
 # shellcheck source=operator_inbox_notice.sh
-source "$(dirname "${BASH_SOURCE[0]}")/operator_inbox_notice.sh"
+source "${_METRICS_ROLLUP_REFRESH_SOURCE_DIR}/operator_inbox_notice.sh"
+unset _METRICS_ROLLUP_REFRESH_SOURCE_DIR
 
-# This file's directory, as an absolute path resolved once at load: no
-# function depends on the caller's current directory or on whether this
-# file was named by a relative path.
-_METRICS_ROLLUP_REFRESH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _METRICS_ROLLUP_REFRESH_LIB_DIR=""
+# This file's directory, as an absolute path resolved once at load (empty
+# when it cannot be entered): no function depends on the caller's current
+# directory or on whether this file was named by a relative path.
+path_abs_dir_into _METRICS_ROLLUP_REFRESH_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _METRICS_ROLLUP_REFRESH_LIB_DIR=""
 
 # ---------------------------------------------------------------------------
 # _metrics_rollup_read_release_version <readme_path>
@@ -118,6 +138,47 @@ _metrics_rollup_inbox_notice() {
 }
 
 # ---------------------------------------------------------------------------
+# _metrics_rollup_refresh_usage <task_dir> <kanban_root> <project_name> <version>
+#
+# Step 4 of the file header: rebuilds usage/rc/<version>-tokens.json with
+# aggregate_tokens.py when that roll-up exists. Narrates on stderr only;
+# always returns 0.
+# ---------------------------------------------------------------------------
+_metrics_rollup_refresh_usage() {
+  local task_dir="$1" kanban_root="$2" project_name="$3" version="$4"
+  local usage_rollup="${kanban_root}/projects/${project_name}/usage/rc/${version}-tokens.json"
+  [[ -f "$usage_rollup" ]] || return 0
+
+  local aggregator="${_METRICS_ROLLUP_REFRESH_LIB_DIR%/*/*}/pm-agent/aggregate_tokens.py"
+  local by_hand
+  by_hand="python3 $(printf '%q' "$aggregator") --project $(printf '%q' "$project_name") --rc $(printf '%q' "$version") --kanban-root $(printf '%q' "$kanban_root")"
+  if [[ -z "$_METRICS_ROLLUP_REFRESH_LIB_DIR" || ! -f "$aggregator" ]]; then
+    # CENSUS CLASS: CONVERT (docs/blocking-site-census.md) -- the token-usage
+    # roll-up keeps its earlier contents; the task's result is unaffected.
+    echo "[metrics] WARNING: usage roll-up refresh for ${version} skipped: aggregate_tokens.py not found at ${aggregator}; ${usage_rollup} keeps its earlier contents" >&2
+    return 0
+  fi
+
+  echo "[metrics] usage roll-up refresh: $(basename "$task_dir") landed tokens.json for ${version}; recomputing ${usage_rollup}" >&2
+  local refresh_rc=0
+  (
+    set +e
+    python3 "$aggregator" \
+      --project     "$project_name" \
+      --rc          "$version" \
+      --kanban-root "$kanban_root" \
+      2>&1 | sed 's/^/[metrics] /' >&2
+    exit "${PIPESTATUS[0]}"
+  ) || refresh_rc=$?
+  if [[ $refresh_rc -ne 0 ]]; then
+    # CENSUS CLASS: CONVERT (docs/blocking-site-census.md) -- a failed
+    # refresh is a metrics-quality finding; the earlier roll-up stays.
+    echo "[metrics] WARNING: usage roll-up refresh for ${version} exited with code ${refresh_rc}; ${usage_rollup} keeps its earlier contents. Re-run by hand: ${by_hand}" >&2
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # metrics_rollup_refresh_for_task <task_dir> <kanban_root> <project_name>
 #
 # See the file header for the contract. Prints narration to stderr only;
@@ -142,6 +203,8 @@ metrics_rollup_refresh_for_task() {
     return 0
   fi
   [[ "$version" == v* ]] || version="v${version}"
+
+  _metrics_rollup_refresh_usage "$task_dir" "$kanban_root" "$project_name" "$version"
 
   local rollup="${kanban_root}/projects/${project_name}/metrics/rc/${version}.json"
   [[ -f "$rollup" ]] || return 0

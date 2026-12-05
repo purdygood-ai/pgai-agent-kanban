@@ -23,6 +23,8 @@ now exercises:
     source) via config_loader.sh's resolve_role_effort(), mirroring the
     existing model-resolution block, and passes both through to the
     provider interface.
+  - provider_dispatch's warning for a missing agent definition names a
+    deploy command that accepts the arguments it prints.
 
 Tests source the REAL production provider_claude.sh and wake_driver_invoke.sh
 and invoke the real provider_dispatch / _wd_run_provider_and_capture_tokens
@@ -44,6 +46,7 @@ import pathlib
 import stat
 import subprocess
 
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 # ---------------------------------------------------------------------------
 # Paths (relative to this file: team/tests/unit/ -> team/ -> repo root)
@@ -90,9 +93,11 @@ def _invoke_provider(
     model_source: str = "test model source",
     selected_effort: str = "",
     effort_source: str = "",
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess, pathlib.Path, pathlib.Path]:
     """Invoke the real provider_dispatch function via a bash subprocess.
 
+    *extra_env* is layered over the inherited environment last.
     Returns (result, argv_capture_file, log_file).
     """
     bin_dir = tmp_path / "bin"
@@ -129,6 +134,7 @@ echo "PROVIDER_AGENT_EXIT_CODE=${{PROVIDER_AGENT_EXIT_CODE}}"
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["ARGV_CAPTURE_FILE"] = str(argv_capture_file)
+    env.update(extra_env or {})
 
     result = subprocess.run(
         ["bash", "-c", harness],
@@ -197,6 +203,7 @@ selected_effort={selected_effort!r}
 effort_source={effort_source!r}
 task_id="TASK-EFFORT-TEST"
 task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
 SUBAGENT="coder"
 LOG_FILE={str(log_file)!r}
 
@@ -348,6 +355,43 @@ def test_wake_log_has_no_effort_narration_when_absent(tmp_path: pathlib.Path) ->
 
 
 # ---------------------------------------------------------------------------
+# A missing agent definition is warned about, naming a command that works.
+# ---------------------------------------------------------------------------
+
+
+def test_missing_agent_definition_warning_names_install_agents_with_its_provider(tmp_path: pathlib.Path) -> None:
+    """The warning names scripts/install-agents.sh --provider claude under the
+    root, and that command's --help lists --provider with claude."""
+    claude_home = tmp_path / "claude-config"
+    (claude_home / "agents").mkdir(parents=True)
+    root = tmp_path / "kanban-root"
+    result, _argv, log_file = _invoke_provider(
+        tmp_path,
+        extra_env={"CLAUDE_CONFIG_DIR": str(claude_home), "PGAI_AGENT_KANBAN_ROOT_PATH": str(root)},
+    )
+    assert result.returncode == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+
+    warnings = [line for line in log_file.read_text(encoding="utf-8").splitlines() if "agent definition" in line]
+    assert len(warnings) == 1, warnings
+    assert f"{claude_home}/agents/coder.md is not installed" in warnings[0], warnings
+    assert f"(deploy it with {root}/scripts/install-agents.sh --provider claude)" in warnings[0], warnings
+    assert "install.sh --add-claude-agents" not in warnings[0], warnings
+
+    home = tmp_path / "home"
+    home.mkdir()
+    help_result = subprocess.run(
+        ["bash", str(_TEAM_DIR / "scripts" / "install-agents.sh"), "--help"],
+        capture_output=True,
+        text=True,
+        env=build_scrubbed_env(home_dir=home),
+        timeout=30,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    provider_line = next(line for line in help_result.stdout.splitlines() if line.strip().startswith("--provider"))
+    assert "claude" in provider_line, provider_line
+
+
+# ---------------------------------------------------------------------------
 # (5) Cost artifact: the resolved effort reaches tokens.json.
 # ---------------------------------------------------------------------------
 
@@ -407,16 +451,19 @@ def test_claude_sh_passes_effort_to_provider_invoke_agent() -> None:
     passes the resolved effort value and source through as positional
     arguments at every downstream call site: both provider_dispatch calls
     (the token-capture-available branch and the no-temp-file fallback
-    branch) and both token_capture_merge_into_task_artifacts calls (the
-    parse-success and parse-failure branches) — four occurrences total, all
-    inside the one function that both of wd_invoke_task's invocation paths
-    (the MAX_TASK_SECONDS watchdog wrapper and the direct call) share."""
+    branch) and the one token_capture_merge_into_task_artifacts call, which
+    parse successes and failures share, all inside the one function that
+    both of wd_invoke_task's invocation paths (the MAX_TASK_SECONDS watchdog
+    wrapper and the direct call) share."""
     content = (_TEAM_DIR / "scripts" / "lib" / "wake_driver_invoke.sh").read_text(encoding="utf-8")
     call_count = content.count('"${selected_effort:-}" \\')
-    assert call_count == 4, (
-        "Expected all four selected_effort-threading call sites in "
+    assert call_count == 2, (
+        "Expected both provider_dispatch selected_effort-threading call sites in "
         f"wake_driver_invoke.sh; found {call_count} occurrence(s)."
     )
+    assert (
+        content.count('"${selected_effort:-}" "$_tc_session_id"') == 1
+    ), "Expected the tokens.json merge in wake_driver_invoke.sh to pass selected_effort."
     assert content.count('"${effort_source:-}" \\') == 2, (
         "Expected both provider_dispatch call sites in wake_driver_invoke.sh " "to pass effort_source."
     )

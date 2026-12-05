@@ -3,7 +3,7 @@
 pm_status.py — Quick dashboard of all tasks and their states.
 
 Usage:
-    python3 pm_status.py [--team-root /path/to/kanban] [--filter STATE] [--verbose]
+    python3 pm_status.py [--team-root /path/to/kanban] [--project NAME] [--filter STATE] [--verbose]
     python3 pm_status.py --queues  (show per-agent queue backlogs)
     python3 pm_status.py --check-desync  (detect queue marker vs status.md state mismatches)
 """
@@ -22,7 +22,14 @@ from lib.config import get_config
 # The pgai_agent_kanban package sits one level up from pm-agent/ in the same
 # tree (the pm_materialize.py idiom); status.md is read through task_status.
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from pgai_agent_kanban.env import no_root_line, root_from_environment  # noqa: E402
+from pgai_agent_kanban.lib.ini import is_project_name  # noqa: E402
 from pgai_agent_kanban.task_status import read_section, read_state  # noqa: E402
+
+# Folders under tasks/ that are never tasks: the agent queues, cleanup's
+# default archive, and plans. The dashboard and ops scanners skip the same
+# names.
+_NON_TASK_DIRS = frozenset({"archive", "queues", "plans"})
 
 STATE_EMOJI = {
     "BACKLOG": "⬜",
@@ -227,13 +234,22 @@ def print_queue_dashboard(tasks_dir, team_root):
 def main():
     """Run the status CLI: print the kanban's task table, or its queues.
 
-    ``[--team-root ROOT] [--filter STATE] [--verbose] [--owner PREFIX]
-    [--queues] [--check-desync]``. Exit codes: 0 printed (with
+    ``[--team-root ROOT] [--project NAME] [--filter STATE] [--verbose]
+    [--owner PREFIX] [--queues] [--check-desync]``. With ``--project`` the
+    tasks are the project's own, ``<root>/projects/<name>/tasks``; without it
+    they are ``<root>/tasks``. Exit codes: 0 printed (with
     ``--check-desync``: no marker/state mismatch); 1 the tasks directory is
-    missing, or ``--check-desync`` found a mismatch; 2 usage error (argparse).
+    missing, or ``--check-desync`` found a mismatch; 2 usage error (argparse),
+    or no kanban root named -- no ``--team-root`` and neither root variable
+    -- which prints one line naming ``--team-root``.
     """
     parser = argparse.ArgumentParser(description="Kanban status dashboard")
     parser.add_argument("--team-root", default=None, help="Kanban root path")
+    parser.add_argument(
+        "--project",
+        default=None,
+        help="Show this project's tasks (<root>/projects/NAME/tasks) instead of <root>/tasks",
+    )
     parser.add_argument("--filter", default=None, help="Filter by state (e.g., WORKING, BLOCKED)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show full status details")
     parser.add_argument("--owner", default=None, help="Filter by owner prefix (e.g., CLAUDE)")
@@ -251,6 +267,22 @@ def main():
         ),
     )
     args = parser.parse_args()
+    if args.project is not None and not is_project_name(args.project):
+        parser.error(
+            f"--project {args.project!r} is not a project name: use lowercase letters, digits "
+            "and '-', starting with a letter or digit (for example --project my-project)"
+        )
+    # The root comes from --team-root, else the root variables; without
+    # --project a wake's PGAI_PROJECT_ROOT names it too (the branches below).
+    names_root = args.team_root is not None or bool(root_from_environment())
+    if not names_root and args.project is None:
+        names_root = bool(os.environ.get("PGAI_PROJECT_ROOT"))
+    if not names_root:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): with no root named there
+        # is no tasks directory to read; a usage error, one line naming
+        # --team-root, exit 2.
+        # CENSUS-ANCHOR: pm-status-no-root-01
+        parser.exit(2, no_root_line(parser.prog, "--team-root"))
 
     if args.team_root is not None:
         # --team-root explicitly provided: all path lookups must derive from it
@@ -258,6 +290,11 @@ def main():
         # other env var so that test subprocesses using a synthetic kanban tree
         # do not accidentally see the operator-live queues.
         team_root = str(Path(args.team_root).resolve())
+        tasks_dir = Path(team_root) / "tasks"
+    elif args.project is not None:
+        # A named project lives under the kanban root itself, so the root is
+        # PGAI_AGENT_KANBAN_ROOT_PATH; a wake's PGAI_PROJECT_ROOT is not read.
+        team_root = str(get_config()["KANBAN_ROOT"])
         tasks_dir = Path(team_root) / "tasks"
     else:
         # No explicit --team-root: use config with standard env-var precedence.
@@ -267,8 +304,16 @@ def main():
         cfg = get_config(kanban_root=cli_root)
         team_root = cfg["KANBAN_ROOT"]
         tasks_dir = Path(cfg["PGAI_TASKS_DIR"])
+    if args.project is not None:
+        tasks_dir = Path(team_root) / "projects" / args.project / "tasks"
     if not tasks_dir.is_dir():
         print(f"ERROR: Tasks directory not found: {tasks_dir}", file=sys.stderr)
+        if args.project is not None:
+            print(
+                f"No project {args.project!r} under {team_root}/projects; create it with: "
+                f"{team_root}/scripts/create-project.sh --project {args.project}",
+                file=sys.stderr,
+            )
         sys.exit(1)
 
     if args.queues:
@@ -284,7 +329,7 @@ def main():
     for task_dir in sorted(tasks_dir.iterdir()):
         if not task_dir.is_dir():
             continue
-        if task_dir.name.startswith("TASK-") or task_dir.name == "queues":
+        if task_dir.name.startswith("TASK-") or task_dir.name in _NON_TASK_DIRS:
             continue
         if args.owner and not task_dir.name.startswith(args.owner):
             continue

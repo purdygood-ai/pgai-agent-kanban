@@ -33,7 +33,7 @@ HTTP status:
 
   200  : always returned on successful validation (regardless of whether the file
          exists on disk — file-not-found is not a 404, it is a 200 with exit_code 1).
-  422  : validation failure — missing required param, unknown kind, traversal detected,
+  422  : validation failure — missing required param, traversal detected,
          invalid agent value, or invalid tail value.
   404  : unknown kind (returned as a JSON object, not a detail string).
 

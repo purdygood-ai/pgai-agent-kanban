@@ -61,7 +61,11 @@
 #   3. Increment retry_count in the durable ## Transient Retry record via
 #      transient_retry_write (append the record if absent).
 #   4. Append "TRANSIENT" to ## Labels in status.md (append field if absent).
-#   5. Log action via overwatch_log_action.
+#   5. Count one requeue on the ## Block Record (requeues plus one,
+#      transient_api_error appended to requeue_reasons), as the wake's
+#      auto-retry does, so the runaway detector reads the next block as a
+#      retry; a task with no Block Record is left without one.
+#   6. Log action via overwatch_log_action.
 #
 # Ceiling path (retry_count already >= transient_retry_limit):
 #   1. File a bug report through intake (overwatch_deposit_bug). Intake
@@ -101,8 +105,8 @@
 #   KANBAN_ROOT       — absolute path to the kanban root
 #   OVERWATCH_PROJECT — project name (e.g. "pgai-agent-kanban")
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to the single registered project (errors on multi).
 #
 # Usage:
@@ -450,7 +454,10 @@ _ctae_render_requeue() {
 #      SAME record and ceiling wake_common.sh's handle_working_after_exit uses
 #      (one record, one ceiling, no independent OVERWATCH counter).
 #   3. Reset State -> BACKLOG, add TRANSIENT label, clear Blockers/Needs Human
-#   4. Log the action
+#   4. Close the task's open blocked-ledger block (reason_code
+#      transient_api_requeue)
+#   5. Count one requeue on the task's ## Block Record, when it has one
+#   6. Log the action
 # ---------------------------------------------------------------------------
 _ctae_do_requeue() {
     local task_id="${_CTAE_TASK_ID}"
@@ -487,6 +494,18 @@ _ctae_do_requeue() {
     if (( edit_exit != 0 )); then
         echo "check-transient-api-error: status update failed for ${task_id}" >&2
         return 1
+    fi
+
+    # The task left BLOCKED: close its open blocked-ledger block
+    # (block_record.sh, loaded by _ctae_render_requeue; best-effort).
+    ! declare -F block_ledger_close >/dev/null || block_ledger_close "${status_file}" transient_api_requeue
+
+    # Count the return as a requeue on the ## Block Record, as the wake's
+    # auto-retry does, so the runaway detector reads the next block as a
+    # retry rather than a repeat. Best-effort: the task is already requeued.
+    if [[ -n "$(block_record_field "${status_file}" reason_code "" 2>/dev/null)" ]]; then
+        block_record_update "${status_file}" --record-requeue transient_api_error \
+            || echo "check-transient-api-error: ${task_id}: returned to BACKLOG, but its Block Record did not count the requeue" >&2
     fi
 
     # Log the action

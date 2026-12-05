@@ -144,8 +144,11 @@ class _Kanban:
         cfg = f"[project]\nproject_name = {name}\n"
         if dev_tree:
             # A full sweep runs every check: the repository-facing ones read
-            # this throwaway dev tree, and push_to_remote = false keeps the
-            # push-lag check off any remote.
+            # this throwaway dev tree, push_to_remote = false keeps the
+            # push-lag check off any remote, and verify_project = false keeps
+            # the project-README check from opening an inbox entry of its own
+            # for the fixture's unfilled README, so the inbox holds only what
+            # the decision wake parks there.
             tree = self.tmp_path / f"dev-tree-{name}"
             git = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
             subprocess.run([*git, "init", "-q", "-b", "main", str(tree)], check=True, capture_output=True)
@@ -154,7 +157,7 @@ class _Kanban:
                 check=True,
                 capture_output=True,
             )
-            cfg += f"dev_tree_path = {tree}\npush_to_remote = false\n"
+            cfg += f"dev_tree_path = {tree}\npush_to_remote = false\nverify_project = false\n"
         (project.dir / "project.cfg").write_text(cfg, encoding="utf-8")
         if release_state:
             project.release_state.write_text(

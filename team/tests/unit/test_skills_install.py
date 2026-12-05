@@ -14,12 +14,23 @@ Coverage:
   - Install copies whole directories, writes nothing on a second run, leaves a
     changed copy unless forced, and never removes what exists only in a home.
   - A flat source is accepted for exactly one provider and installs there only.
+  - A source beneath a directory that cannot be searched, or holding a
+    provider directory that cannot be searched or read, is refused with
+    skills_install.source_unsearchable with and without missing_ok, in
+    process and through the command line, with no traceback.
+  - Any other OSError inside the listing -- injected, or from a provider
+    home beneath a locked directory, a locked installed skill or a staging
+    directory that cannot be read -- is skills_install.path_unreadable
+    naming the reported path (the staging path when none is reported), with
+    no traceback, for list and install.
   - The JSON and text lists are pinned by goldens, in process and through the
     command line run by file path.
   - The skill-home resolver for claude (with and without CLAUDE_CONFIG_DIR)
     and codex.
   - The command line's exit codes, its changed-skill remedy, and the
     missing-CLI skip.
+  - For a source beneath a directory whose name is not valid UTF-8, the
+    source_missing and changed-skill remedies run as printed in bash.
 
 Every test builds its sources and provider homes under tmp_path; nothing
 reads or writes a real ~/.claude, ~/.codex or kanban root.
@@ -27,6 +38,7 @@ reads or writes a real ~/.claude, ~/.codex or kanban root.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -422,6 +434,69 @@ def test_missing_ok_still_refuses_a_source_that_is_not_a_directory(tmp_path):
     assert caught.value.error == "skills_install.source_missing"
 
 
+@pytest.fixture
+def locked_dirs():
+    """Directories a test locks with chmod; each is made searchable again at
+    teardown so tmp_path can be removed."""
+    locked: list[pathlib.Path] = []
+    yield locked
+    for path in locked:
+        path.chmod(0o700)
+
+
+def _unsearchable_source(
+    tmp_path: pathlib.Path, shape: str, locked: list[pathlib.Path]
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Build a source the list cannot probe in *shape*; return it and the
+    directory the refusal's message and remedy name. A directory the shape
+    locks is appended to *locked*."""
+    if shape == "beneath-unsearchable":
+        blocker = tmp_path / "locked"
+        (blocker / "inner").mkdir(parents=True)
+        source, mode = blocker / "inner", 0
+    else:
+        source = tmp_path / "staging"
+        blocker = source / "claude"
+        _make_skill(blocker, "alpha")
+        # Readable but not searchable: its entries are listed, none stat'ed.
+        mode = 0o600 if shape == "provider-dir-unsearchable" else 0
+    locked.append(blocker)
+    blocker.chmod(mode)
+    return source, blocker
+
+
+_UNSEARCHABLE_SHAPES = [
+    pytest.param(
+        shape,
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root searches a locked directory"),
+    )
+    for shape in ("beneath-unsearchable", "provider-dir-unsearchable", "provider-dir-locked")
+]
+
+
+@pytest.mark.parametrize("missing_ok", [False, True], ids=["strict", "missing-ok"])
+@pytest.mark.parametrize("shape", _UNSEARCHABLE_SHAPES)
+def test_unsearchable_source_is_a_usage_error(tmp_path, locked_dirs, shape, missing_ok):
+    source, blocker = _unsearchable_source(tmp_path, shape, locked_dirs)
+    with pytest.raises(si.SkillsUsageError) as caught:
+        si.list_skills(source, homes=_homes(tmp_path), missing_ok=missing_ok)
+    assert caught.value.error == "skills_install.source_unsearchable"
+    assert str(source) in caught.value.message and str(blocker) in caught.value.message
+    assert caught.value.remedy == f"ls -ld {shlex.quote(str(blocker))}"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches a mode-000 directory")
+def test_missing_ok_shipped_manifest_beneath_an_unsearchable_directory_is_refused(tmp_path, locked_dirs):
+    blocker = tmp_path / "locked"
+    blocker.mkdir()
+    locked_dirs.append(blocker)
+    blocker.chmod(0)
+    with pytest.raises(si.SkillsUsageError) as caught:
+        si.read_shipped_manifest(blocker / si.SHIPPED_MANIFEST, missing_ok=True)
+    assert caught.value.error == "skills_install.shipped_manifest_unreadable"
+    assert caught.value.remedy == f"ls -ld {shlex.quote(str(blocker))}"
+
+
 # ---------------------------------------------------------------------------
 # Shipped set
 # ---------------------------------------------------------------------------
@@ -509,8 +584,9 @@ def test_list_without_a_shipped_set_carries_no_origin(tmp_path):
         ("claude", {"HOME": "/h"}, "/h/.claude/skills"),
         ("claude", {"HOME": "/h", "CLAUDE_CONFIG_DIR": ""}, "/h/.claude/skills"),
         ("codex", {"HOME": "/h", "CLAUDE_CONFIG_DIR": "/cfg/claude"}, "/h/.codex/skills"),
+        ("codex", {"HOME": "/h", "CODEX_HOME": "/cfg/codex"}, "/cfg/codex/skills"),
     ],
-    ids=["claude-config-dir", "claude-default", "claude-config-dir-empty", "codex"],
+    ids=["claude-config-dir", "claude-default", "claude-config-dir-empty", "codex", "codex-home"],
 )
 def test_skill_home_resolver(provider, env, expected):
     assert si.provider_skills_home(provider, env) == pathlib.Path(expected)
@@ -519,6 +595,7 @@ def test_skill_home_resolver(provider, env, expected):
 def test_skill_home_resolver_reads_the_process_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     assert si.provider_skills_home("claude") == tmp_path / ".claude" / "skills"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
     assert si.provider_skills_home("claude") == tmp_path / "cfg" / "skills"
@@ -530,21 +607,40 @@ def test_skill_home_resolver_reads_the_process_environment(tmp_path, monkeypatch
 # ---------------------------------------------------------------------------
 
 
-def _run(tmp_path: pathlib.Path, *args: str, path_dirs=None) -> subprocess.CompletedProcess:
+def _cli_env(tmp_path: pathlib.Path, path_dirs=None) -> dict:
     home = tmp_path / "user-home"
     home.mkdir(exist_ok=True)
     extra_env = {"PGAI_AGENT_KANBAN_ROOT_PATH": str(tmp_path / "kanban")}
     if path_dirs is not None:
         extra_env["PATH"] = os.pathsep.join(str(d) for d in path_dirs)
-    env = build_scrubbed_env(home_dir=home, extra_env=extra_env)
+    return build_scrubbed_env(home_dir=home, extra_env=extra_env)
+
+
+def _run(tmp_path: pathlib.Path, *args: str, path_dirs=None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(_MODULE_FILE), *args],
         cwd=tmp_path,
-        env=env,
+        env=_cli_env(tmp_path, path_dirs),
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def _run_remedy_in_bash(tmp_path: pathlib.Path, remedy: str) -> subprocess.CompletedProcess:
+    """Run a printed remedy exactly as printed, in bash, with the CLI's environment."""
+    return subprocess.run(["bash", "-c", remedy], cwd=tmp_path, env=_cli_env(tmp_path), capture_output=True, timeout=60)
+
+
+def _non_utf8_dir(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A directory under *tmp_path* whose name holds the byte 0xff; skips
+    where the file system refuses a name that is not valid UTF-8."""
+    raw = os.path.join(os.fsencode(tmp_path), b"bad\xff")
+    try:
+        os.mkdir(raw)
+    except OSError as exc:
+        pytest.skip(f"this file system refuses a file name that is not valid UTF-8 ({exc.strerror})")
+    return pathlib.Path(os.fsdecode(raw))
 
 
 def _home_args(homes: dict) -> list[str]:
@@ -582,6 +678,31 @@ def test_cli_install_exit_codes_and_changed_skill_remedy(tmp_path):
     assert remedy[0] == "python3" and remedy[-1] == "--force", contract["remedy"]
     forced = _run(tmp_path, *remedy[2:])
     assert forced.returncode == 0, diagnostic(forced)
+    assert edited.read_bytes() == (staging / "claude" / "pgai-agent-kanban" / "SKILL.md").read_bytes()
+
+
+def test_cli_remedies_for_a_non_utf8_source_run_as_printed_in_bash(tmp_path):
+    bad = _non_utf8_dir(tmp_path)
+    (bad / "file").write_text("x\n", encoding="utf-8")
+    missing = _run(tmp_path, "list", "--dir", str(bad / "file"))
+    assert missing.returncode == 2, diagnostic(missing)
+    contract = parse_error_contract(missing.stderr)
+    assert contract["error"] == "skills_install.source_missing", diagnostic(missing)
+    assert "\\udcff" not in contract["remedy"], contract["remedy"]
+    listed = _run_remedy_in_bash(tmp_path, contract["remedy"])
+    assert listed.returncode == 0 and os.fsencode(bad / "file") in listed.stdout, listed.stderr
+
+    staging, homes = _staging(bad), _homes(tmp_path)
+    _install(staging, homes)
+    edited = homes["claude"] / "pgai-agent-kanban" / "SKILL.md"
+    edited.write_text("operator edit\n", encoding="utf-8")
+    left = _run(tmp_path, "install", "--dir", str(staging), *_home_args(homes))
+    assert left.returncode == 3, diagnostic(left)
+    contract = parse_error_contract(left.stderr)
+    assert contract["error"] == "skills_install.changed_left", diagnostic(left)
+    assert "\\udcff" not in contract["remedy"], contract["remedy"]
+    forced = _run_remedy_in_bash(tmp_path, contract["remedy"])
+    assert forced.returncode == 0, forced.stderr
     assert edited.read_bytes() == (staging / "claude" / "pgai-agent-kanban" / "SKILL.md").read_bytes()
 
 
@@ -644,6 +765,89 @@ def test_cli_missing_ok_reads_absent_source_and_manifest_as_empty(tmp_path):
     refused = _run(tmp_path, "list", "--dir", str(staging), absent[2], absent[3])
     assert refused.returncode == 2, diagnostic(refused)
     assert parse_error_contract(refused.stderr)["error"] == "skills_install.shipped_manifest_unreadable"
+
+
+@pytest.mark.parametrize("missing_ok", [[], ["--missing-ok"]], ids=["strict", "missing-ok"])
+@pytest.mark.parametrize("shape", _UNSEARCHABLE_SHAPES)
+def test_cli_list_of_an_unsearchable_source_refuses_with_the_contract_and_no_traceback(
+    tmp_path, locked_dirs, shape, missing_ok
+):
+    source, blocker = _unsearchable_source(tmp_path, shape, locked_dirs)
+    result = _run(tmp_path, "list", "--dir", str(source), *_home_args(_homes(tmp_path)), *missing_ok)
+    assert result.returncode == 2, diagnostic(result)
+    assert "Traceback" not in result.stderr, diagnostic(result)
+    contract = parse_error_contract(result.stderr)
+    assert contract is not None and contract["error"] == "skills_install.source_unsearchable", diagnostic(result)
+    assert contract["remedy"] == f"ls -ld {shlex.quote(str(blocker))}"
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize("reported", ["path", "none"])
+def test_any_oserror_inside_the_listing_is_the_path_unreadable_refusal(tmp_path, monkeypatch, reported):
+    staging = _staging(tmp_path)
+    failing = tmp_path / "home copy's" / "pgai-agent-kanban"
+
+    def compare_raising(source, installed):
+        if reported == "none":
+            raise OSError(errno.EIO, "Input/output error")
+        raise OSError(errno.EIO, "Input/output error", str(failing))
+
+    monkeypatch.setattr(si, "compare_skill_dir", compare_raising)
+    named = failing if reported == "path" else staging
+    with pytest.raises(si.SkillsUsageError) as caught:
+        si.list_skills(staging, homes=_homes(tmp_path))
+    assert caught.value.error == "skills_install.path_unreadable"
+    assert str(named) in caught.value.message and "Input/output error" in caught.value.message
+    assert caught.value.remedy == f"ls -ld {shlex.quote(str(named))}"
+
+
+def _unreadable_listing(tmp_path: pathlib.Path, shape: str, locked: list[pathlib.Path]) -> tuple[pathlib.Path, dict]:
+    """Build a staging directory and homes the list cannot read in *shape*;
+    return them. Each path the shape locks is appended to *locked*."""
+    staging = _staging(tmp_path)
+    homes = _homes(tmp_path)
+    if shape == "home-beneath-locked":
+        homes["claude"] = tmp_path / "locked" / "claude"
+        homes["claude"].mkdir(parents=True)
+        locked.append(tmp_path / "locked")
+        (tmp_path / "locked").chmod(0)
+    elif shape == "installed-skill-locked":
+        installed = _make_skill(homes["claude"], "pgai-agent-kanban")
+        locked.append(installed)
+        installed.chmod(0)
+    else:
+        # Searchable but not readable: probes succeed, listing it fails.
+        locked.append(staging)
+        staging.chmod(0o300)
+    return staging, homes
+
+
+_UNREADABLE_LISTING_SHAPES = [
+    pytest.param(
+        shape,
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a locked path"),
+    )
+    for shape in ("home-beneath-locked", "installed-skill-locked", "staging-not-readable")
+]
+
+
+@pytest.mark.parametrize("verb", ["list", "install"])
+@pytest.mark.parametrize("shape", _UNREADABLE_LISTING_SHAPES)
+def test_cli_listing_a_path_that_cannot_be_read_refuses_with_the_contract_and_no_traceback(
+    tmp_path, locked_dirs, shape, verb
+):
+    staging, homes = _unreadable_listing(tmp_path, shape, locked_dirs)
+    named = {"home-beneath-locked": homes["claude"], "staging-not-readable": staging}.get(
+        shape, homes["claude"] / "pgai-agent-kanban"
+    )
+    result = _run(tmp_path, verb, "--dir", str(staging), *_home_args(homes))
+    assert result.returncode == 2, diagnostic(result)
+    assert "Traceback" not in result.stderr, diagnostic(result)
+    contract = parse_error_contract(result.stderr)
+    assert contract is not None and contract["error"] == "skills_install.path_unreadable", diagnostic(result)
+    assert str(named) in contract["message"]
+    assert contract["remedy"].startswith(f"ls -ld {shlex.quote(str(named))}")
+    assert result.stdout == ""
 
 
 def test_cli_default_source_is_the_kanban_root_skills_directory(tmp_path):

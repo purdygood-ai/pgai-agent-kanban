@@ -69,6 +69,11 @@
 #   pp_pre_merge_command [name] — echoes [testing] pre_merge_command, the command
 #                               behind a ticket's pre-merge criterion;
 #                               default '' (no criterion) when absent
+#   pp_integration_tests [name] — echoes the integration test level from [testing]
+#                               integration_tests: off, standard or full;
+#                               default 'standard' when absent; any other value
+#                               or an unreadable file reads 'standard' with one
+#                               warning line; never fails
 #   pp_workflow_type  [name]  — echoes the workflow type string from [project] workflow_type;
 #                               default 'release' when absent or empty
 #   pp_branch_prefix  [name]  — optional branch name prefix from [project] branch_prefix;
@@ -154,6 +159,15 @@
 #                               dual-channel — but absent, blank, or
 #                               unreadable in both files resolves to
 #                               "true", the shipped default.
+#   pp_verify_project [name]  — whether OVERWATCH still checks this
+#                               project's README: project.cfg [project]
+#                               verify_project, per-project only (no
+#                               kanban.cfg tier). Line 1 of stdout is
+#                               "true" or "false": false reads false;
+#                               absent, blank or any other value reads
+#                               true. An unrecognized value adds a line 2,
+#                               a warning clause naming it. Never refuses:
+#                               status 0 unless no project is named.
 #   pp_stale_lock_reap_after_wake_periods [name]  — the stale-lock reap
 #                               threshold, in wake periods: project.cfg
 #                               [locks] stale_lock_reap_after_wake_periods
@@ -165,15 +179,14 @@
 #   pp_ship_posture [name]  — the project's ship posture, exactly "matrix"
 #                               or "always": project.cfg [release]
 #                               ship_posture override when present, else
-#                               kanban.cfg [release] ship_posture, else
-#                               "always". An unrecognized value resolves to
-#                               "matrix" with one stderr warning line. On a
-#                               push_to_remote = true lane, "always" also
-#                               needs [release] ship_posture_confirm_remote
-#                               = true (same chain), else "matrix" — with
-#                               one warning line when a cfg file set
-#                               "always", silently when it is only the
-#                               built-in default. Never a refusal: status 0.
+#                               kanban.cfg [release] ship_posture. No
+#                               built-in value: absent or unrecognized
+#                               resolves to "matrix" with one stderr
+#                               warning line and one operator inbox entry
+#                               per project. The retired
+#                               ship_posture_confirm_remote draws one NOTE
+#                               line and changes nothing. Never a refusal:
+#                               status 0.
 #   pp_resolve_tiered_cfg_value [--with-tier] [--no-legacy] <kanban_root>
 #                               <project_root> <section> <key> [default]
 #                               — [section] key from the project's config,
@@ -187,21 +200,24 @@
 # is a DISTINCT key set from team/scripts/lib/config_loader.sh's own Key
 # Registry, which speaks only for kanban.cfg — see that block's own header
 # note for why the two are not merged into one file. [release], [locks],
-# [overwatch] and [archive] are the sections genuinely shared by both cfg
-# files (a project.cfg override of a kanban.cfg-wide default); each is
-# declared once, in config_loader.sh's registry, not duplicated here — see
+# [overwatch], [archive] and [codegraph] are the sections genuinely shared
+# by both cfg files (a project.cfg override of a kanban.cfg-wide default);
+# each is declared once, in config_loader.sh's registry, not duplicated here — see
 # pp_max_rc_retries, pp_deep_verify_offhours_window,
-# pp_overwatch_resolve, and pp_ship_posture (ship_posture and
-# ship_posture_confirm_remote) above for the five [release] keys,
+# pp_overwatch_resolve, and pp_ship_posture (ship_posture) above for the
+# four [release] keys,
 # pp_stale_lock_reap_after_wake_periods above for the one [locks] key,
 # pp_block_triage above for [overwatch] block_triage,
 # resolve_requeue_budget() in team/pgai_agent_kanban/overwatch/
 # block_requeue.py for [overwatch] requeue_budget,
 # resolve_thresholds() and resolve_halt_after_auto_resume() in
 # team/pgai_agent_kanban/overwatch/runaway.py for the four [overwatch]
-# runaway_* thresholds and halt_after_auto_resume, and
+# runaway_* thresholds and halt_after_auto_resume,
 # resolve_archive_count() in team/pgai_agent_kanban/archive/config.py for
-# the one [archive] key (the last three read in Python; no pp_* accessor).
+# the one [archive] key, and resolve_settings(), resolve_budgets() and
+# resolve_doc_links() in team/pgai_agent_kanban/codegraph/census.py for
+# the eight [codegraph] keys (all eight read in Python; no pp_*
+# accessor).
 # The whole read set, shared sections included, is PROJECT_CFG_KEYS in
 # team/pgai_agent_kanban/ops/projects.py; the project.cfg template
 # (team/config/project.cfg_example) documents every key in it, and every
@@ -239,6 +255,9 @@
 #                                           resolves to projects/<project_name>
 #                                           under the framework temp root,
 #                                           itself installation-specific)
+#   verify_project          OPTIONAL  true (pp_verify_project; OVERWATCH
+#                                           writes false once the README
+#                                           passes its check)
 #
 # [versioning]
 #   max_patch               OPTIONAL  21
@@ -256,12 +275,18 @@
 #   max_priorities_per_run  OPTIONAL  1
 #
 # [hooks]
+#   allow_in_repo_hooks                  OPTIONAL  false
 #   cm_release_pre_squash_hook           OPTIONAL  ""
 #   cm_release_pre_squash_hook_required  OPTIONAL  false
 #   cm_release_pre_tag_hook              OPTIONAL  ""
 #   cm_release_pre_tag_hook_required     OPTIONAL  false
 #   cm_release_post_tag_hook             OPTIONAL  ""
 #   cm_release_post_tag_hook_required    OPTIONAL  false
+#   deep_verify_hook                     OPTIONAL  ""  (read by
+#                                        cm_release_hooks.sh for the
+#                                        deep-verify phase)
+#   deep_verify_hook_timeout_seconds     OPTIONAL  3600
+#   deep_verify_scheduled_args           OPTIONAL  ""
 #
 # [debug]
 #   verbose_mode            OPTIONAL  false
@@ -269,20 +294,37 @@
 #
 # [training]
 #   reasoning_trace         OPTIONAL  false
-#   training_agents         OPTIONAL  ""
+#   training_agents         OPTIONAL  N/A  (pp_training_agents' own absent-key
+#                                           fallback is "" — no roles — but
+#                                           create-project.sh scaffolds every
+#                                           new project.cfg with
+#                                           pm,coder,writer,tester,cm; not
+#                                           default-checked, as for
+#                                           branch_prefix)
 #
 # [testing]
 #   targeted_test_command   OPTIONAL  ""
 #   pre_merge_command       OPTIONAL  ""
-#                           (the project's own runner commands; kanban.cfg's
-#                            [testing] keys are a different, kanban-wide set
-#                            and neither file overrides the other's)
+#   integration_tests       OPTIONAL  standard
+#                           (the project's own runner commands and its
+#                            integration test level -- off, standard or full,
+#                            held once in pgai_agent_kanban.lib.integration_level;
+#                            kanban.cfg's [testing] keys are a different,
+#                            kanban-wide set and neither file overrides the
+#                            other's)
 
 # ---------------------------------------------------------------------------
 # Source the INI parser (read_ini) once when this library is loaded.
 # Safe to source multiple times — functions are idempotent redefinitions.
+# The path helpers (path_builtins.sh) come first, from this file's own
+# directory -- BASH_SOURCE[0] by parameter expansion, since the helpers are
+# not defined yet -- then that directory as an absolute path.
 # ---------------------------------------------------------------------------
-_PP_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_PP_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PP_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PP_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PP_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _PP_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=ini_parser.sh
 source "${_PP_LIB_DIR}/ini_parser.sh"
 # shellcheck source=git_remote_default.sh
@@ -301,12 +343,13 @@ fi
 # root name is set.
 #
 # Resolution order (first non-empty wins):
-#   1. $KANBAN_ROOT                  -- always wins when set, even when
-#                                       PGAI_AGENT_KANBAN_ROOT_PATH names a
-#                                       different root (callers that must
-#                                       refuse a disagreement, such as
-#                                       cleanup.sh's root_mismatch guard,
-#                                       check it themselves).
+#   1. $KANBAN_ROOT                  -- always wins when set. An entry
+#                                       point's env_bootstrap.sh has already
+#                                       pointed it at the root its stated
+#                                       order chose, so the two agree there;
+#                                       only a caller that sources this file
+#                                       without the prelude can see them
+#                                       differ.
 #   2. $PGAI_AGENT_KANBAN_ROOT_PATH  -- the name env_bootstrap.sh resolves
 #                                       and exports for every entry point,
 #                                       so a verb run from a plain shell
@@ -545,10 +588,14 @@ pp_dev_tree_path() {
 # pp_dev_tree_path instead. The Python twin is
 # pgai_agent_kanban.lib.dev_tree.resolve_dev_tree.
 #
+# A fallback to the global tier is reported on stderr, once per shell for
+# each project (a $(...) caller's subshell reports its own), so a project
+# with a blank dev_tree_path never borrows another repository silently.
+#
 # Returns 1 when pp_dev_tree_path cannot resolve the project.
 # ---------------------------------------------------------------------------
 pp_resolve_dev_tree() {
-    local value root
+    local value root name
     value="$(pp_dev_tree_path "${1:-}")" || return 1
     if [[ -z "$value" ]]; then
         if ! declare -F resolve_global_dev_tree >/dev/null 2>&1; then
@@ -557,6 +604,12 @@ pp_resolve_dev_tree() {
         fi
         root="$(_pp_kanban_root)" || return 1
         value="$(resolve_global_dev_tree "${root}/kanban.cfg")"
+        name="$(pp_require_project_context "${1:-}" 2>/dev/null)" || name="${1:-}"
+        if [[ -n "$value" && "${_PP_DEV_TREE_FALLBACKS_REPORTED:-}" != *"|${name}|"* ]]; then
+            _PP_DEV_TREE_FALLBACKS_REPORTED="${_PP_DEV_TREE_FALLBACKS_REPORTED:-|}${name}|"
+            printf "dev_tree: project %s sets no dev_tree_path; using the global dev tree %s (PGAI_DEV_TREE_PATH, else kanban.cfg [paths] dev_tree_path), which may be another project's repository\n" \
+                "$name" "$value" >&2
+        fi
     fi
     printf '%s\n' "$value"
 }
@@ -908,9 +961,83 @@ pp_agent_role_is_non_cm() {
     [[ -n "$_role_lc" && "$_role_lc" != "cm" ]]
 }
 
-# pp_last_released_version [name]
+# ---------------------------------------------------------------------------
+# pp_agent_role_may_contact_remote <prefix> <command>
+# True (exit 0), printing nothing, when this process may ask the remote --
+# PGAI_AGENT_ROLE is cm, unset or empty (pp_agent_role_is_non_cm is false).
+# Under any other role it prints one line on stdout and returns 1:
+#   <prefix> PGAI_AGENT_ROLE=<role> — skipping <command> (only the cm role
+#   touches the remote; its answer is treated as unknown).
+# An empty <prefix> drops the leading word and its space.
+#
+# The gate every CM-script remote probe (git ls-remote) sits behind, so a
+# non-CM run neither contacts the remote nor spends a boundary-guard
+# evidence record. The caller decides what "unknown" means at its site
+# (open-rc's branch-exists check passes, a release's remote delete is not
+# run); the gate only answers and narrates.
+#
+# Usage:
+#   if pp_agent_role_may_contact_remote "[Step 3]" "git ls-remote --heads origin rc/v1.2.3" &&
+#      git -C "$repo" ls-remote --exit-code --heads origin rc/v1.2.3 >/dev/null 2>&1; then
+#       echo "on the remote"
+#   fi
+pp_agent_role_may_contact_remote() {
+    pp_agent_role_is_non_cm || return 0
+    local _prefix="${1:-}"
+    printf '%sPGAI_AGENT_ROLE=%s — skipping %s %s\n' "${_prefix:+${_prefix} }" "$PGAI_AGENT_ROLE" \
+        "${2:-git ls-remote}" "(only the cm role touches the remote; its answer is treated as unknown)."
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# pp_git_remote_contact <git args...>
+# Runs one git command that contacts a remote (fetch, ls-remote): stdout
+# passes through, stderr is discarded, and git's exit status is returned.
+#
+# Inside the wake's own pass -- PGAI_WAKE_OWN_PASS non-empty, a shell
+# variable wd_run_pm_discovery (wake_driver_discovery.sh) sets for the
+# length of PM discovery and never exports, so a dispatched agent, a CM
+# script and an operator's shell never see it -- the command is bounded by
+# REMOTE_TIMEOUT_SECONDS ([wake] remote_timeout_seconds, default 30; 0 = no
+# bound). A command still running at the bound is stopped by timeout(1)
+# (SIGTERM to its process group, SIGKILL 5 seconds later), one line naming
+# the command and the bound is logged (log() when defined, else stderr),
+# and the function returns 124: a failed contact, which every caller
+# already tolerates. Outside the wake's own pass, or with no timeout(1) on
+# PATH, the command runs unbounded.
+#
+# Example:
+#   out="$(pp_git_remote_contact -C "$repo" ls-remote --tags origin refs/tags/v1.2.3)" || out=""
+# ---------------------------------------------------------------------------
+pp_git_remote_contact() {
+    local _secs="${REMOTE_TIMEOUT_SECONDS:-30}"
+    [[ "$_secs" =~ ^[0-9]+$ ]] || _secs=30
+    if [[ -z "${PGAI_WAKE_OWN_PASS:-}" ]] || (( 10#$_secs == 0 )) || ! command -v timeout >/dev/null 2>&1; then
+        git "$@" 2>/dev/null
+        return
+    fi
+    local _rc=0
+    timeout -k 5 "$_secs" git "$@" 2>/dev/null || _rc=$?
+    if [[ "$_rc" -eq 124 || "$_rc" -eq 137 ]]; then
+        local _line="remote contact gave up after ${_secs}s: 'git $*' did not answer; treated as a failed contact"
+        _line+=" (raise [wake] remote_timeout_seconds if the remote is only slow)"
+        if declare -F log >/dev/null 2>&1; then
+            log "$_line"
+        else
+            printf '%s\n' "$_line" >&2
+        fi
+        return 124
+    fi
+    return "$_rc"
+}
+
+# pp_last_released_version [--minting] [name]
 # Echoes the highest bare semver tag (vX.Y.Z) reachable in the project's dev
 # tree, after stripping the configured branch_prefix from candidate tags.
+#
+# --minting: the caller is about to mint a release version from the answer
+# (discovery_compute_next_patch). It matters only inside the wake's own
+# pass (step 3); everywhere else it changes nothing.
 #
 # When branch_prefix is non-empty (e.g. "ai_"), the preferred source is the
 # local "${prefix}main" branch (e.g. "ai_main") for merged-tag lookups.
@@ -945,17 +1072,28 @@ pp_agent_role_is_non_cm() {
 #      its fetch is not guaranteed to be refused. Either skip leaves local
 #      tags authoritative and resolution proceeds straight to step 4 using
 #      whatever refs are already on disk.
-#   4. Tries to list git tags merged into <remote>/<main_branch> (e.g. origin/ai_main).
+#      Inside the wake's own pass (PGAI_WAKE_OWN_PASS, set unexported by
+#      wd_run_pm_discovery) the fetch also needs --minting or FETCH_EVERY_PASS
+#      = true ([wake] fetch_every_pass), and runs through
+#      pp_git_remote_contact, bounded by [wake] remote_timeout_seconds; a
+#      timed-out fetch is logged once and ignored like any failed fetch. CM
+#      scripts and an operator's shell never carry that variable, so their
+#      fetch runs on every call, unbounded.
+#   4. Lists git tags merged into <remote>/<main_branch> (e.g. origin/ai_main).
 #      When prefix is non-empty: filters to tags starting with PREFIX followed
 #      by 'v'; strips the prefix from each candidate before semver comparison.
 #      Tags from a different prefix (e.g. human_v0.31.0 when prefix=ai_) are
 #      excluded.
 #      When prefix is empty: filters to bare ^v[0-9]+\.[0-9]+\.[0-9]+$ tags.
-#      Sorts stripped candidates with sort -V, returns the highest as bare vX.Y.Z.
-#   5. When <remote>/<main_branch> is unavailable (remote not configured, not yet
-#      pushed, or air-gapped), retries the same tag scan against the local
-#      <main_branch> ref (e.g. ai_main) instead of <remote>/<main_branch>.
-#   6. When neither the remote ref nor local <main_branch> is available, falls back to
+#      Sorts stripped candidates with sort -V; the highest is the remote floor.
+#   5. Runs the same tag scan against the local <main_branch> ref (e.g.
+#      ai_main) and returns the higher of the two floors (semver_gt), as bare
+#      vX.Y.Z. A release tag on local main that never reached the remote (a
+#      refused push, or push_to_remote = false beside a remote) therefore
+#      still counts; with the remote-tracking ref level with or ahead of
+#      local main the remote floor is the answer, and with no remote ref
+#      (remote not configured, not yet pushed, or air-gapped) the local one.
+#   6. When neither scan finds a matching tag, falls back to
 #      scanning ALL local tags in the repo that match the prefix pattern, and
 #      returns the highest.  This covers a repo that has real release tags but
 #      whose main branch is absent locally (e.g. a shallow clone or a
@@ -990,6 +1128,11 @@ pp_agent_role_is_non_cm() {
 #   # -> v3.5.0   (from release-state.md ## Last Released when the repo has no ai_v* tag)
 # ---------------------------------------------------------------------------
 pp_last_released_version() {
+    local _plrv_minting=""
+    if [[ "${1:-}" == "--minting" ]]; then
+        _plrv_minting=1
+        shift
+    fi
     local name
     name="$(pp_require_project_context "${1:-}")" || {
         echo "v0.0.0"
@@ -1144,9 +1287,16 @@ pp_last_released_version() {
     # resolution continues from the local refs.
     local remote=""
     remote="$(pp_git_remote_name --quiet "$name")" || remote=""
+    # Inside the wake's own pass (PGAI_WAKE_OWN_PASS) the fetch runs only for
+    # a --minting lookup, or on every lookup under [wake] fetch_every_pass =
+    # true, and pp_git_remote_contact bounds it by remote_timeout_seconds.
+    local _plrv_fetch_due=1
+    if [[ -n "${PGAI_WAKE_OWN_PASS:-}" && -z "$_plrv_minting" && "${FETCH_EVERY_PASS:-false}" != "true" ]]; then
+        _plrv_fetch_due=0
+    fi
     if [[ -z "${PGAI_GIT_LOCAL_ONLY:-}" && ( -z "$_plrv_role_lc" || "$_plrv_role_lc" == "cm" ) ]]; then
-        if [[ -n "$remote" ]]; then
-            git -C "$dev_tree" fetch "$remote" --tags --quiet 2>/dev/null || true
+        if [[ -n "$remote" && "$_plrv_fetch_due" -eq 1 ]]; then
+            pp_git_remote_contact -C "$dev_tree" fetch "$remote" --tags --quiet || true
         fi
     fi
 
@@ -1157,17 +1307,27 @@ pp_last_released_version() {
     local main_branch
     main_branch="${prefix}main"
 
-    local highest=""
+    local highest="" _plrv_local_floor=""
 
     # --- Tier 1: tags merged into <remote>/<main_branch> ---
     if [[ -n "$remote" ]] && git -C "$dev_tree" rev-parse --verify "${remote}/${main_branch}" &>/dev/null 2>&1; then
         highest="$(_pp_scan_tags_from_ref "$dev_tree" "${remote}/${main_branch}" "$prefix")"
     fi
 
-    # --- Tier 2: tags merged into local <main_branch> (when the remote ref is unavailable) ---
-    if [[ -z "$highest" ]]; then
-        if git -C "$dev_tree" rev-parse --verify "${main_branch}" &>/dev/null 2>&1; then
-            highest="$(_pp_scan_tags_from_ref "$dev_tree" "${main_branch}" "$prefix")"
+    # --- Tier 2: tags merged into local <main_branch>; the higher of the two floors wins ---
+    # A release tag on local main that has not reached the remote (a refused
+    # push, or push_to_remote = false beside a remote the operator pushes by
+    # hand) is still the last release, so it is never read below it.
+    if git -C "$dev_tree" rev-parse --verify "${main_branch}" &>/dev/null 2>&1; then
+        _plrv_local_floor="$(_pp_scan_tags_from_ref "$dev_tree" "${main_branch}" "$prefix")"
+    fi
+    if [[ -n "$_plrv_local_floor" ]]; then
+        if ! declare -F semver_gt >/dev/null 2>&1; then
+            # shellcheck source=semver.sh
+            source "${_PP_LIB_DIR}/semver.sh"
+        fi
+        if [[ -z "$highest" ]] || semver_gt "$_plrv_local_floor" "$highest"; then
+            highest="$_plrv_local_floor"
         fi
     fi
 
@@ -1198,7 +1358,8 @@ pp_last_released_version() {
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
 #
 # What each accessor echoes (exit 0 unless noted):
-#   - the configured non-negative whole number (0 is a real ceiling: only
+#   - the configured non-negative whole number, as a plain decimal with
+#     any leading zeros dropped ("08" echoes 8; 0 is a real ceiling: only
 #     component value 0 is allowed);
 #   - the documented default when the key is absent or empty, or the project
 #     has no project.cfg at all: 21 for max_patch, 13 for max_minor, 0 for
@@ -1255,7 +1416,10 @@ _pp_version_ceiling() {
         return 1
     fi
 
-    echo "$raw"
+    # A plain decimal number: leading zeros dropped without arithmetic, so
+    # "08" is 8 and never an invalid octal number to a caller's (( )).
+    raw="${raw#"${raw%%[!0]*}"}"
+    echo "${raw:-0}"
 }
 
 # _pp_version_ceiling_default <key> — echo the documented default for one
@@ -1271,6 +1435,29 @@ _pp_version_ceiling_default() {
 pp_max_patch() { _pp_version_ceiling pp_max_patch max_patch "${1:-}"; }
 pp_max_minor() { _pp_version_ceiling pp_max_minor max_minor "${1:-}"; }
 pp_max_major() { _pp_version_ceiling pp_max_major max_major "${1:-}"; }
+
+# ---------------------------------------------------------------------------
+# pp_version_ceiling_inspect_command [name]
+# Echo one shell command, quoted to paste as printed, that shows every
+# version-ceiling line (max_patch, max_minor, max_major) in the named
+# project's config with its line number -- the remedy a caller prints when a
+# ceiling is unreadable. set-version-ceiling.sh --show marks a malformed
+# value invalid; this command shows all three lines as written. Names project.cfg when neither config file exists.
+#
+# Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
+#
+# Example:
+#   pp_version_ceiling_inspect_command "pgai-agent-kanban"
+#   # -> grep -n -E '^[[:space:]]*max_(patch|minor|major)[[:space:]]*=' /home/user/pgai_agent_kanban/projects/pgai-agent-kanban/project.cfg
+# ---------------------------------------------------------------------------
+pp_version_ceiling_inspect_command() {
+    local name project_root cfg_file
+    name="$(pp_require_project_context "${1:-}")" || return 1
+    project_root="$(pp_project_root "$name")" || return 1
+    cfg_file="$(_pp_project_cfg_file "$project_root")"
+    [[ -n "$cfg_file" ]] || cfg_file="${project_root}/project.cfg"
+    printf "grep -n -E '^[[:space:]]*max_(patch|minor|major)[[:space:]]*=' %q\n" "$cfg_file"
+}
 
 # ---------------------------------------------------------------------------
 # pp_max_priorities_per_run [name]
@@ -1569,6 +1756,59 @@ pp_block_triage() {
 }
 
 # ---------------------------------------------------------------------------
+# pp_verify_project [name]
+# Whether OVERWATCH's project-README check still runs for the named project:
+# project.cfg [project] verify_project (or the bare key in a legacy
+# PROJECT.cfg). The key is per-project only; kanban.cfg is never read.
+#
+# Output (stdout):
+#   line 1  "true" or "false". Only the exact value false reads false;
+#           absent, blank, no project.cfg at all, or any other value reads
+#           true, so a project is checked until its README has passed.
+#   line 2  present only for a value other than true or false: one warning
+#           clause naming the value, the file and the accepted set, which
+#           the caller appends to its own sweep line.
+#
+# Never refuses a value: the check this flag drives only reports, so a bad
+# value is narrated rather than stopping anything. Returns 0 always, except
+# 1 when no project name can be resolved (pp_require_project_context).
+#
+# Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
+#
+# Example:
+#   pp_verify_project "pgai-agent-kanban"   # -> 'true'  (key absent)
+#   pp_verify_project "checked-project"     # -> 'false' (verify_project = false)
+#   { read -r flag; read -r warning; } < <(pp_verify_project "$name")
+# ---------------------------------------------------------------------------
+pp_verify_project() {
+    local name
+    name="$(pp_require_project_context "${1:-}")" || return 1
+
+    local kroot
+    kroot="$(_pp_kanban_root)" || return 1
+
+    local cfg_file raw=""
+    cfg_file="$(_pp_project_cfg_file "${kroot}/projects/${name}")"
+    if [[ -n "$cfg_file" ]]; then
+        raw="$(_pp_read_cfg_key "$cfg_file" project verify_project "")"
+    fi
+
+    case "$raw" in
+        false)
+            echo "false"
+            ;;
+        ""|true)
+            echo "true"
+            ;;
+        *)
+            echo "true"
+            echo "verify_project = '${raw}' in ${cfg_file} is not true|false; read as true"
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # pp_stale_lock_reap_after_wake_periods [name]
 # Echoes the effective stale-lock reap threshold, in wake periods, for the
 # named project: the per-project override from project.cfg [locks]
@@ -1672,7 +1912,7 @@ _pp_release_key_chain() {
 }
 
 # ---------------------------------------------------------------------------
-# pp_ship_posture [name]
+# pp_ship_posture [--no-inbox] [name]
 # Echoes the named project's resolved ship posture, exactly "matrix" or
 # "always": how CM answers a ship-policy trigger that would otherwise HALT.
 # "matrix" applies the ship-policy matrix as written; "always" ships through
@@ -1685,108 +1925,112 @@ _pp_release_key_chain() {
 # Source (first non-blank wins), the same chain as pp_max_rc_retries:
 #   1. project.cfg [release] ship_posture  (or bare key in legacy PROJECT.cfg)
 #   2. kanban.cfg  [release] ship_posture  (kanban root, shipped value always)
-#   3. "always", the built-in default, when both are absent or blank
 #
-# Accepted values: matrix | always, matched exactly. Any other value
-# resolves to "matrix" and prints ONE warning line on stderr naming the file
-# and the raw value. This is a fallback, not a refusal: the return status is
-# 0 and the caller carries on under "matrix".
+# Accepted values: matrix | always, matched exactly, each taking effect as
+# set and silently, whatever the project's push_to_remote. The key has no
+# built-in value: absent or blank in both files, or any other value,
+# resolves to "matrix", prints ONE warning line on stderr naming the file(s)
+# and the accepted values, and leaves one operator inbox entry for the
+# project through resolution_matrix.py's ship-posture-inbox command
+# (written once: a second resolution adds no entry). An inbox write that
+# fails prints one more warning line naming why; the answer is still
+# "matrix". --no-inbox prints the same warning but writes no entry, for a
+# caller that promises to write nothing (cm/release.sh --decide-only).
 #
-# Remote-lane guard. On a lane whose project.cfg does not set
-# push_to_remote = false (_pp_push_to_remote_configured reports "true" -- the
-# configured intent, deliberately not the resolver's answer, so the guard
-# fails safe and agrees with the Python resolver),
-# "always" takes effect only when [release] ship_posture_confirm_remote is
-# exactly "true", read through the same project.cfg-then-kanban.cfg chain.
-# This holds for the built-in default too. Anything short of that (absent,
-# blank, "false", a typo) resolves to "matrix" — the guard fails safe, so a
-# lane that publishes to origin never drifts into "always" by accident.
-# When a cfg file set "always" the guard prints ONE warning line on stderr,
-# since an operator asked for a posture the lane does not get; when
-# "always" is only the built-in default it resolves to "matrix" silently,
-# because nobody chose anything for the warning to correct. Like the
-# unrecognized-value fallback, it is not a HALT and not a refusal: return
-# status 0. On a push_to_remote = false lane the confirm key is not
-# consulted.
+# A cfg file still carrying the retired [release] ship_posture_confirm_remote
+# draws ONE NOTE line on stderr naming each such file; its value changes
+# nothing.
+#
+# Never a refusal and never a HALT: return status 0 with a posture on
+# stdout. Every stderr line after its "project_paths.sh: pp_ship_posture: "
+# prefix is the same text the Python resolver prints after its own prefix.
 #
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then
 # error (the only non-zero return, alongside an unresolvable kanban root --
 # see _pp_kanban_root).
 #
 # Example:
-#   pp_ship_posture "local-only-project"     # -> always (key unset anywhere,
-#                                            #    push_to_remote = false)
+#   pp_ship_posture "checkpoint-project"     # -> always (ship_posture = always
+#                                            #    in its project.cfg or kanban.cfg)
 #   pp_ship_posture "checked-project"        # -> matrix (ship_posture = matrix
 #                                            #    in its project.cfg)
-#   pp_ship_posture "published-project"      # -> matrix, silent (key unset,
-#                                            #    push_to_remote = true, no confirm)
-#   pp_ship_posture "opted-in-project"       # -> matrix + warning (always set,
-#                                            #    push_to_remote = true, no confirm)
+#   pp_ship_posture "unset-project"          # -> matrix + warning + one inbox
+#                                            #    entry (key absent from both)
 # ---------------------------------------------------------------------------
 pp_ship_posture() {
+    local write_inbox="true"
+    if [[ "${1:-}" == "--no-inbox" ]]; then
+        write_inbox="false"
+        shift
+    fi
     local name
     name="$(pp_require_project_context "${1:-}")" || return 1
 
     local kroot
     kroot="$(_pp_kanban_root)" || return 1
     local kanban_cfg="${kroot}/kanban.cfg"
+    local prefix="project_paths.sh: pp_ship_posture: "
 
     local project_root cfg_file
     project_root="${kroot}/projects/${name}"
     cfg_file="$(_pp_project_cfg_file "$project_root")"
 
-    local -a chain
+    # Each file still carrying the retired key, project tier first.
+    local -a chain carriers=()
+    local tier_cfg
+    for tier_cfg in "$cfg_file" ""; do
+        mapfile -t chain < <(_pp_release_key_chain "$tier_cfg" "$kanban_cfg" ship_posture_confirm_remote)
+        [[ -n "${chain[0]:-}" ]] || continue
+        [[ ${#carriers[@]} -gt 0 && "${carriers[0]}" == "${chain[1]}" ]] && continue
+        carriers+=("${chain[1]}")
+    done
+    if (( ${#carriers[@]} > 0 )); then
+        local files="${carriers[0]}"
+        (( ${#carriers[@]} > 1 )) && files+=" and ${carriers[1]}"
+        echo "${prefix}NOTE: [release] ship_posture_confirm_remote in ${files} is retired and no longer read; [release] ship_posture alone sets the ship posture of project '${name}'. Delete the line from ${files}." >&2
+    fi
+
     local raw source_file
     mapfile -t chain < <(_pp_release_key_chain "$cfg_file" "$kanban_cfg" ship_posture)
     raw="${chain[0]:-}"
     source_file="${chain[1]:-}"
 
     case "$raw" in
-        matrix)
-            echo "matrix"
+        matrix|always)
+            echo "$raw"
             return 0
             ;;
-        ""|always)
+        "")
+            local shown="${cfg_file:-${project_root}/project.cfg}"
+            echo "${prefix}WARNING: [release] ship_posture is not set for project '${name}' (absent from ${shown} and ${kanban_cfg}; accepted: matrix|always); resolving to 'matrix'. Set ship_posture under [release] in ${shown}, or in ${kanban_cfg} for every project." >&2
             ;;
         *)
-            echo "project_paths.sh: pp_ship_posture: WARNING: unrecognized value '${raw}' for project '${name}' in ${source_file} [release] ship_posture (accepted: matrix|always); resolving to 'matrix'." >&2
-            echo "matrix"
-            return 0
+            echo "${prefix}WARNING: unrecognized value '${raw}' for project '${name}' in ${source_file} [release] ship_posture (accepted: matrix|always); resolving to 'matrix'." >&2
             ;;
     esac
 
-    if [[ "$(_pp_push_to_remote_configured "$name")" != "true" ]]; then
-        echo "always"
-        return 0
-    fi
-
-    local confirm_raw confirm_source
-    mapfile -t chain < <(_pp_release_key_chain "$cfg_file" "$kanban_cfg" ship_posture_confirm_remote)
-    confirm_raw="${chain[0]:-}"
-    confirm_source="${chain[1]:-}"
-    if [[ "$confirm_raw" == "true" ]]; then
-        echo "always"
-        return 0
-    fi
-
-    # "always" came from the built-in default, not a cfg file: the guard
-    # still keeps the remote lane on matrix, with nothing to warn about.
-    if [[ -z "$source_file" ]]; then
+    if [[ "$write_inbox" != "true" ]]; then
         echo "matrix"
         return 0
     fi
 
-    # The remedy names the file whose confirm value wins the chain: the one
-    # already carrying a non-true value, else the one that set "always".
-    local confirm_desc confirm_target
-    if [[ -n "$confirm_raw" ]]; then
-        confirm_desc="'${confirm_raw}' in ${confirm_source}"
-        confirm_target="$confirm_source"
-    else
-        confirm_desc="absent from ${cfg_file:-${project_root}/project.cfg} and ${kanban_cfg}"
-        confirm_target="$source_file"
+    # The entry text lives in one place, resolution_matrix.py, so both
+    # resolvers write the same entry and the inbox's once-match keeps one.
+    if ! declare -F pp_run_ops >/dev/null 2>&1; then
+        # shellcheck source=pp_run_ops.sh
+        source "${_PP_LIB_DIR}/pp_run_ops.sh"
     fi
-    echo "project_paths.sh: pp_ship_posture: WARNING: ship_posture 'always' for project '${name}' in ${source_file} is not confirmed for a push_to_remote = true lane ([release] ship_posture_confirm_remote is ${confirm_desc}); resolving to 'matrix'. Set ship_posture_confirm_remote = true under [release] in ${confirm_target} to confirm." >&2
+    local out rc=0
+    out="$(pp_run_ops pgai_agent_kanban.overwatch.resolution_matrix ship-posture-inbox \
+        --kanban-root "$kroot" --project "$name" --raw="$raw" --source="$source_file" 2>&1)" || rc=$?
+    if (( rc != 0 )); then
+        # CONVERT: the question is not parked, but the posture is already the
+        # fail-safe matrix and the caller carries on; the warning above still
+        # names the fix, and the next resolution tries the write again.
+        local detail
+        read -r -a detail <<< "${out//$'\n'/ }"
+        echo "${prefix}WARNING: could not write the operator inbox entry for project '${name}' (${detail[*]}); resolving to 'matrix' regardless." >&2
+    fi
     echo "matrix"
     return 0
 }
@@ -1993,7 +2237,9 @@ pp_training_agents() {
 # (team/pm-agent/lib/acceptance_policy.py has the template rules: {files}
 # marks the test file list, several runners join with &&). Empty means the
 # project's tickets get no targeted-run criterion and no rewrite; nothing
-# falls back to kanban.cfg or to another project's value.
+# falls back to kanban.cfg or to another project's value. A
+# {tests_for_changes} in it is resolved at coder and writer dispatch
+# (wake_driver_codegraph.sh, pgai_agent_kanban.codegraph.targeted).
 #
 # Project name resolution: explicit argument, then PGAI_PROJECT_NAME, then error.
 #
@@ -2053,6 +2299,65 @@ pp_pre_merge_command() {
     # Source: project.cfg [testing] pre_merge_command
     _pp_read_cfg_key "$cfg_file" testing pre_merge_command ""
     echo
+}
+
+# ---------------------------------------------------------------------------
+# pp_integration_tests [name]
+# Echoes the project's integration test level from [testing]
+# integration_tests in project.cfg: off (unit tests only), standard (the
+# integration suite without the slow tier) or full (everything, the level
+# for the verification before a public release).
+#
+# Never refuses and always returns 0:
+#   - absent key, blank value or no project.cfg: 'standard', nothing on stderr;
+#   - off, standard or full (blanks and one pair of quotes trimmed, any
+#     case): that level;
+#   - any other value, or a project.cfg that cannot be read: 'standard' and
+#     exactly one warning line on stderr;
+#   - no project name, no kanban root, or the classifier unavailable:
+#     'standard' and a warning line naming the cause.
+#
+# The accepted set, the default and the fallback rule live once, in
+# pgai_agent_kanban.lib.integration_level (run here through pp_run_ops, from
+# this file's own tree, so a copy sourced from a worktree's team/scripts/lib
+# reads the project.cfg of whichever kanban root KANBAN_ROOT /
+# PGAI_AGENT_KANBAN_ROOT_PATH names). The level is reported, never enforced.
+#
+# Project name resolution: explicit argument, then PGAI_PROJECT_NAME.
+#
+# Default when absent or empty: 'standard'.
+#
+# Source in project.cfg: [testing] integration_tests
+# Python twin: read_project_level in team/pgai_agent_kanban/lib/integration_level.py.
+#
+# Example:
+#   pp_integration_tests "my-project"
+#   # -> 'standard' (absent or configured), 'off' or 'full'
+# ---------------------------------------------------------------------------
+pp_integration_tests() {
+    local name project_root level
+    if ! name="$(pp_require_project_context "${1:-}" 2>/dev/null)"; then
+        echo "project_paths.sh: pp_integration_tests: no project named (pass it as an argument or set PGAI_PROJECT_NAME); reading standard" >&2
+        echo "standard"
+        return 0
+    fi
+    if ! project_root="$(pp_project_root "$name" 2>/dev/null)"; then
+        echo "project_paths.sh: pp_integration_tests: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset, so project '${name}' has no project.cfg to read; reading standard" >&2
+        echo "standard"
+        return 0
+    fi
+    if ! declare -F pp_run_ops >/dev/null 2>&1; then
+        # shellcheck source=pp_run_ops.sh
+        source "${_PP_LIB_DIR}/pp_run_ops.sh"
+    fi
+    # Source: project.cfg [testing] integration_tests, read and classified by
+    # the shared module; it prints the level and at most one warning line.
+    if ! level="$(pp_run_ops pgai_agent_kanban.lib.integration_level read "$project_root")" || [[ -z "$level" ]]; then
+        echo "project_paths.sh: pp_integration_tests: could not run pgai_agent_kanban.lib.integration_level from ${_PP_LIB_DIR}; reading standard for project '${name}'" >&2
+        level="standard"
+    fi
+    echo "$level"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -2239,44 +2544,6 @@ pp_push_policy() {
         echo "${tag:+${tag} }${PP_PUSH_STATUS_LINE}"
     fi
     return 0
-}
-
-# ---------------------------------------------------------------------------
-# Internal: _pp_push_to_remote_configured [name]
-# The push intent a project's own config states, without the resolver's
-# registration and dev-tree checks: 'false' only for the exact value 'false'
-# in [project] push_to_remote (one surrounding double quote stripped from
-# each side); 'true' for an absent key or config file. Used by
-# pp_ship_posture's remote-lane guard, which must fail safe (treat anything
-# short of an explicit 'false' as a publishing lane) and agrees with the
-# Python resolver (resolution_matrix._project_pushes_to_remote). Never use
-# it to decide whether to push -- that is pp_push_to_remote.
-# ---------------------------------------------------------------------------
-_pp_push_to_remote_configured() {
-    local name
-    name="$(pp_require_project_context "${1:-}")" || { echo "true"; return 0; }
-    local project_root cfg_file
-    project_root="$(pp_project_root "$name" 2>/dev/null)" || { echo "true"; return 0; }
-    cfg_file="$(_pp_project_cfg_file "$project_root")"
-
-    [[ -n "$cfg_file" ]] || { echo "true"; return 0; }
-
-    # Source: project.cfg [project] push_to_remote (or bare key in legacy PROJECT.cfg)
-    local raw
-    raw="$(_pp_read_cfg_key "$cfg_file" project push_to_remote "")"
-
-    # Strip surrounding double-quotes so that `push_to_remote = ""` is treated
-    # as absent rather than as the 2-char string "".
-    raw="${raw%\"}"
-    raw="${raw#\"}"
-
-    # Only the exact string 'false' opts out of remote pushes; everything else
-    # (absent, blank, 'true', malformed) defaults to 'true'.
-    if [[ "$raw" == "false" ]]; then
-        echo "false"
-    else
-        echo "true"
-    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2526,15 +2793,15 @@ pp_version_within_ceiling() {
     max_minor="$(pp_max_minor "$name")" || return 1
     max_patch="$(pp_max_patch "$name")" || return 1
 
-    if [[ -n "$max_major" ]] && (( major > max_major )); then
+    if [[ -n "$max_major" ]] && (( 10#$major > 10#$max_major )); then
         return 1
     fi
 
-    if [[ -n "$max_minor" ]] && (( minor > max_minor )); then
+    if [[ -n "$max_minor" ]] && (( 10#$minor > 10#$max_minor )); then
         return 1
     fi
 
-    if [[ -n "$max_patch" ]] && (( patch > max_patch )); then
+    if [[ -n "$max_patch" ]] && (( 10#$patch > 10#$max_patch )); then
         return 1
     fi
 
@@ -2737,6 +3004,9 @@ pp_load_config() {
     if [[ -f "$new_cfg" ]]; then
         # --- INI path (project.cfg) ---
         # Read each known field from [project] section; source: project.cfg [project] <key>
+        # Every read below, pp_git_remote_name's included, answers from one
+        # load scope on the file: one awk for project.cfg instead of one per key.
+        ini_scope_open "$new_cfg"
         export PP_project_name="$(read_ini "$new_cfg" project project_name "")"
         export PP_dev_tree_path="$(read_ini "$new_cfg" project dev_tree_path "")"
         export PP_git_repo_url="$(read_ini "$new_cfg" project git_repo_url "")"
@@ -2758,6 +3028,7 @@ pp_load_config() {
         export PP_cm_release_pre_squash_hook="$(read_ini "$new_cfg" hooks cm_release_pre_squash_hook "")"
         export PP_cm_release_pre_tag_hook="$(read_ini "$new_cfg" hooks cm_release_pre_tag_hook "")"
         export PP_cm_release_post_tag_hook="$(read_ini "$new_cfg" hooks cm_release_post_tag_hook "")"
+        ini_scope_close "$new_cfg"
         return 0
 
     elif [[ -f "$old_cfg" ]]; then
@@ -2994,8 +3265,10 @@ pp_repo_lock_path() {
     local root
     root="$(_pp_kanban_root)" || return 1
 
-    local repo_id
-    repo_id="$(printf '%s' "$name" | tr '/' '_' | tr -cd '[:alnum:]_-')"
+    # Slashes become underscores, then every byte but an ASCII letter, digit,
+    # '_' or '-' is dropped -- what tr '/' '_' | tr -cd '[:alnum:]_-' keeps.
+    local repo_id="${name//\//_}"
+    repo_id="${repo_id//[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]/}"
 
     echo "${root}/locks/repo-wake-${repo_id}.lock"
 }

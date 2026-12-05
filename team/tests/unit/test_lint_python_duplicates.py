@@ -203,7 +203,7 @@ _DENY_CASES = [
     ("traversal", "_has_traversal", f"{_PKG}/api/validation.py"),
     ("version-parse", "_parse_version", f"{_PKG}/lib/semver.py"),
     ("iso-parse", "_parse_iso", f"{_PKG}/lib/timeutil.py"),
-    ("read-section", "read_section", f"{_PKG}/task_status.py"),
+    ("read-section", "read_section", f"{_PKG}/lib/md_sections.py"),
 ]
 
 

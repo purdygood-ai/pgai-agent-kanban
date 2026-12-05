@@ -49,6 +49,8 @@ import pathlib
 import re
 import subprocess
 
+from tests.fixtures.upgrade_sandbox import UpgradeSandbox, diagnostic
+
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
 _RUNNER_SCRIPT = _TEAM_DIR / "scripts" / "migrations" / "run-migrations.sh"
 _UPGRADE_SCRIPT = _TEAM_DIR / "scripts" / "upgrade.sh"
@@ -62,9 +64,13 @@ workflow_type = release
 some_other_key = value
 """
 
+# push_to_remote = false keeps the ship-posture migration from writing this
+# file on an upgrade path that crosses it, so the byte-for-byte checks below
+# stay about overwatch_resolve alone.
 _CFG_WITH_OPERATOR_SET_TRUE = """\
 [project]
 project_name = {name}
+push_to_remote = false
 
 [release]
 overwatch_resolve = true
@@ -400,3 +406,49 @@ class TestUpgradePhase2AppliesMigrationsAutomatically:
             f"Expected pp_overwatch_resolve to resolve to 'false' after the "
             f"upgrade path seeded the key.\nstdout: {resolve_result.stdout}"
         )
+
+
+class TestUpgradeStampsVersionOnlyAfterMigrationsPass:
+    """A failed migration leaves VERSION at the installed version, so the
+    re-run the error names selects that migration again and stamps VERSION
+    only once it passes. Runs in UpgradeSandbox: HOME, the temp dir and the
+    crontab are inside tmp_path."""
+
+    def test_rerun_after_a_failed_migration_runs_it_again(self, tmp_path: pathlib.Path) -> None:
+        sandbox = UpgradeSandbox(tmp_path)
+        sandbox.version_file.write_text("v2.22.5\n", encoding="utf-8")
+        cfg_text = sandbox.project_cfg.read_text(encoding="utf-8")
+        # The first shipped migration exits non-zero for a registered project
+        # with no project.cfg.
+        sandbox.project_cfg.unlink()
+
+        failed = sandbox.run_upgrade_phase2()
+
+        assert failed.returncode != 0, "a failed migration must fail the upgrade\n" + diagnostic(failed)
+        assert sandbox.version_file.read_text(encoding="utf-8") == "v2.22.5\n", (
+            "VERSION was stamped although a migration failed\n" + diagnostic(failed)
+        )
+        assert "Upgrade complete!" not in failed.stdout, diagnostic(failed)
+        rerun = re.search(r"cause, re-run: (.+)", failed.stderr)
+        assert rerun, "the failure names no re-run command\n" + diagnostic(failed)
+
+        sandbox.project_cfg.write_text(cfg_text, encoding="utf-8")
+        second = sandbox.run(["bash", "-c", rerun.group(1)])
+
+        assert second.returncode == 0, diagnostic(second)
+        assert "migrate_v2.22.5_to_v2.23.0.sh" in second.stdout, (
+            "the re-run did not run the migration that failed\n" + diagnostic(second)
+        )
+        assert _count_key_occurrences(sandbox.project_cfg.read_text(encoding="utf-8")) == 1, diagnostic(second)
+        tree_version = (_TEAM_DIR.parent / "VERSION").read_text(encoding="utf-8")
+        assert sandbox.version_file.read_text(encoding="utf-8") == tree_version, diagnostic(second)
+
+    def test_upgrade_whose_migrations_pass_stamps_version(self, tmp_path: pathlib.Path) -> None:
+        sandbox = UpgradeSandbox(tmp_path)
+        sandbox.version_file.write_text("v2.22.5\n", encoding="utf-8")
+
+        result = sandbox.run_upgrade_phase2()
+
+        assert result.returncode == 0, diagnostic(result)
+        tree_version = (_TEAM_DIR.parent / "VERSION").read_text(encoding="utf-8")
+        assert sandbox.version_file.read_text(encoding="utf-8") == tree_version, diagnostic(result)

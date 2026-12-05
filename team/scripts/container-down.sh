@@ -41,10 +41,11 @@
 # by pgai_agent_kanban.container.lifecycle (through pp_run_ops); every engine
 # call goes through pgai_docker (lib/docker_use.sh) inside one docker-use
 # session, so the docker-use log records the run. Stopping a container is
-# container-tier work and operator-only (lib/container_tier.sh): inside an
-# agent wake, or without PGAI_CONTAINER_TIER=1 / --operator-approved, it
-# prints one SKIPPED line and exits 0 having touched nothing. A HALT file is
-# never read, written or removed here.
+# container-tier work and operator-only (lib/container_tier.sh): typing the
+# command is the authorization, and inside an agent wake it prints one
+# SKIPPED line and exits 0 having touched nothing. PGAI_CONTAINER_TIER=1 and
+# --operator-approved are accepted and change nothing. A HALT file is never
+# read, written or removed here.
 #
 # Usage:
 #   container-down.sh [--now] [--name NAME] [--progress-interval SECONDS]
@@ -54,7 +55,7 @@
 # Exit codes:
 #   0  the container was stopped and removed (after the wait, after the
 #      timeout, or at once with --now); it did not exist; or the run was
-#      SKIPPED (not authorized)
+#      SKIPPED (inside an agent wake)
 #   1  the kanban root is missing; the engine is not on PATH or one of its
 #      commands failed (the container is left as it was at that point)
 #   2  usage error (unknown option, missing or malformed value) or a
@@ -121,7 +122,8 @@ Options:
   --progress-interval SECONDS Seconds between progress lines while waiting
                               (whole seconds, at least 1). Default:
                               ${_DEFAULT_PROGRESS_INTERVAL}.
-  --operator-approved         Authorize this run without PGAI_CONTAINER_TIER=1.
+  --operator-approved         Accepted and ignored: running the command from
+                              your own shell is the authorization.
   -h, --help                  Print this usage and exit 0.
 
 Agent sessions are the liveness records under
@@ -130,9 +132,8 @@ container; wake drivers are the wake scripts' processes in the container's
 process table. A HALT file is never written or removed.
 
 The engine is kanban.cfg [docker] docker_exe (docker by default, podman
-when configured). Operator-only: inside an agent wake, or without
-PGAI_CONTAINER_TIER=1 or --operator-approved, it prints one SKIPPED line
-and exits 0.
+when configured). Operator-only: run it from your own shell; inside an
+agent wake it prints one SKIPPED line and exits 0.
 
 Exit codes: 0 stopped and removed, absent, or skipped; 1 refused (kanban
 root missing, engine missing or an engine command failed); 2 usage error
@@ -218,9 +219,9 @@ fi
 PROGRESS_INTERVAL=$((10#${PROGRESS_INTERVAL}))
 
 # ---------------------------------------------------------------------------
-# Operator-only: prints SKIPPED and exits 0 when not authorized (agent wake).
+# Operator-only: prints SKIPPED and exits 0 inside an agent wake.
 # ---------------------------------------------------------------------------
-container_tier_require_operator "${_SCRIPT_PATH}" ${_ORIGINAL_ARGS[@]+"${_ORIGINAL_ARGS[@]}"}
+container_tier_require_outside_wake "${_SCRIPT_PATH}" ${_ORIGINAL_ARGS[@]+"${_ORIGINAL_ARGS[@]}"}
 
 # ---------------------------------------------------------------------------
 # Kanban root and configuration
@@ -292,7 +293,7 @@ _list_processes() {
 # from the last process table.
 _parse_scheduler() {
     local prc=0 parsed
-    parsed="$(pp_run_ops "${_MODULE}" scheduler --input "${_WORK}/ps.out" 2>"${_WORK}/sched.err")" || prc=$?
+    parsed="$(pp_run_ops "${_MODULE}" scheduler --kanban-root "${_KANBAN_ROOT}" --input "${_WORK}/ps.out" 2>"${_WORK}/sched.err")" || prc=$?
     if [[ "${prc}" -ne 0 && "${prc}" -ne 3 ]]; then
         _refuse_engine "reading the process table of container '${NAME}' (to find its scheduler)" \
             "$(container_first_line "${_WORK}/sched.err")" "$(printf '%q exec %q ps -eo pid=,args=' "${ENGINE}" "${NAME}")"
@@ -315,7 +316,7 @@ _parse_sessions() {
     if [[ "${prc}" -ne 0 && "${prc}" -ne 3 ]]; then
         _refuse_engine "listing the agent sessions in container '${NAME}'" \
             "$(container_first_line "${_WORK}/sessions.err")" \
-            "$(printf 'PYTHONPATH=%q python3 -m %s sessions --help' "$(pp_pythonpath)" "${_MODULE}")"
+            "$(printf 'PYTHONPATH=%q python3 -P -m %s sessions --help' "$(pp_pythonpath)" "${_MODULE}")"
     fi
     _SESSION_COUNT=0
     _SESSION_TASKS=""

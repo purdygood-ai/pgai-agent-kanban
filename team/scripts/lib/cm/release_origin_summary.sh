@@ -4,10 +4,10 @@
 # CM release closing-summary formatter: the lines of the "Local release
 # preparation complete" summary that describe the tag, the RC branch and the
 # best-effort auto-push. A pure formatter: it reads variables the finalize
-# stage has already set and prints; it runs no git command and changes no
+# and close stages have already set and prints; it runs no git command and changes no
 # state. Sourced by team/scripts/cm/release.sh beside the other
-# lib/cm/release_*.sh stages; called by cm_release_finalize
-# (release_finalize.sh) when it prints the closing summary.
+# lib/cm/release_*.sh stages; called by cm_release_close
+# (release_close.sh) when it prints the closing summary.
 #
 # Public entry point
 # -------------------
@@ -19,7 +19,7 @@
 #   Only its REMOTE argument (the remote cm_release_finalize resolved
 #   through pp_git_remote_name) and the variables it reads: RELEASE_TAG,
 #   RC_BRANCH, MAIN_BRANCH, _CM_PUSH_TO_REMOTE (release_preflight.sh) and
-#   the four _CM_*_OUTCOME values cm_release_finalize initialises and its
+#   the four _CM_*_OUTCOME values cm_release_close initialises and its
 #   Steps 10, 11 and 14 record. It needs to exist by call time only.
 
 # Guard against double-sourcing.
@@ -39,7 +39,7 @@ fi
 #                  name it resolved through pp_git_remote_name)
 #
 # Reads RELEASE_TAG, RC_BRANCH, MAIN_BRANCH, _CM_PUSH_TO_REMOTE and the four
-# _CM_*_OUTCOME values cm_release_finalize initialises. In local-only mode
+# _CM_*_OUTCOME values cm_release_close initialises. In local-only mode
 # (push_to_remote=false) no line claims a push to, or deletion from, the remote.
 _cm_release_print_origin_summary_lines() {
   local _which="$1"

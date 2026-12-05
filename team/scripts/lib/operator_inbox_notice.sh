@@ -27,6 +27,14 @@
 #     echo "Operator inbox: ${entry} records the failure."
 #   fi
 #
+#   operator_inbox_project <kanban_root>
+#
+# Prints the project whose inbox takes an entry that belongs to no one
+# project: the project the caller is working (PGAI_PROJECT_NAME, else
+# PGAI_WAKE_BATCH_PROJECT) when its directory exists under
+# <kanban_root>/projects, else the first such directory by name whose name
+# is a project name. Prints nothing (and returns 0) when there is none.
+#
 # Dependency: pp_run_ops (pp_run_ops.sh beside this file, sourced on first
 # use when the caller has not loaded it). No inline Python.
 
@@ -36,8 +44,34 @@ if declare -F operator_inbox_notice >/dev/null 2>&1; then
 fi
 
 # This file's directory, as an absolute path resolved once at load: no
-# function depends on the caller's current directory.
-_OPERATOR_INBOX_NOTICE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || _OPERATOR_INBOX_NOTICE_LIB_DIR=""
+# function depends on the caller's current directory. The path helpers
+# (path_builtins.sh) are found from BASH_SOURCE[0] by parameter expansion,
+# since they are not defined yet.
+_OPERATOR_INBOX_NOTICE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_OPERATOR_INBOX_NOTICE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _OPERATOR_INBOX_NOTICE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_OPERATOR_INBOX_NOTICE_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _OPERATOR_INBOX_NOTICE_LIB_DIR "${BASH_SOURCE[0]}" 2>/dev/null || _OPERATOR_INBOX_NOTICE_LIB_DIR=""
+
+operator_inbox_project() {
+  local root="$1" name dir
+  local name_re='^[a-z0-9][a-z0-9-]*$'
+  for name in "${PGAI_PROJECT_NAME:-}" "${PGAI_WAKE_BATCH_PROJECT:-}"; do
+    if [[ "$name" =~ $name_re && -d "${root}/projects/${name}" ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  done
+  for dir in "${root}/projects"/*/; do
+    name="${dir%/}"
+    name="${name##*/}"
+    if [[ -d "$dir" && "$name" =~ $name_re ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  done
+  return 0
+}
 
 operator_inbox_notice() {
   local kanban_root="${1:-}" project="${2:-}" source="${3:-}"

@@ -38,15 +38,17 @@ import os
 import pathlib
 import stat
 
+import pytest
+
 from tests.unit.shell_harness import run_bash
 
 _LAUNCHER = "scripts/container-shell.sh"
 
-# The launcher's zero-flag default tag. Matches the tag the documented
-# `docker build -f docker/debian/Dockerfile -t ... .` command actually
-# produces (docs/docker.md), so the out-of-the-box invocation asks the
-# engine for an image a real build command produces.
-_DEFAULT_IMAGE_TAG = "pgai-agent-kanban-debian:latest"
+# The launcher's zero-flag default tag when kanban.cfg [docker] image is
+# unset: the tag docker/build.sh puts on every flavor it builds, so the
+# out-of-the-box invocation asks the engine for an image a real build
+# produces.
+_DEFAULT_IMAGE_TAG = "pgai-kanban:latest"
 
 
 # ---------------------------------------------------------------------------
@@ -57,14 +59,19 @@ _DEFAULT_IMAGE_TAG = "pgai-agent-kanban-debian:latest"
 def _make_fake_engine(bin_dir: pathlib.Path, name: str) -> None:
     """Create an executable stub named *name* that echoes its own argv and exits 0.
 
-    Because the launcher execs the resolved engine binary, the stub's output
-    becomes the subprocess's final observable output — a lightweight
-    substitute for a real docker/podman invocation.
+    The launcher's run is its last engine call, so the stub's output becomes
+    the subprocess's final observable output — a lightweight substitute for
+    a real docker/podman invocation. The managed-container lookup before it
+    ("container inspect") is answered "no such container", so every launch
+    here starts a temporary container.
     """
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / name
     script.write_text(
-        "#!/bin/sh\n" f'echo "FAKE_ENGINE={name}"\n' 'for arg in "$@"; do printf "ARG:%s\\n" "$arg"; done\n',
+        "#!/bin/sh\n"
+        'if [ "$1" = container ] && [ "$2" = inspect ]; then echo "Error: No such container: $3" >&2; exit 1; fi\n'
+        f'echo "FAKE_ENGINE={name}"\n'
+        'for arg in "$@"; do printf "ARG:%s\\n" "$arg"; done\n',
         encoding="utf-8",
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
@@ -156,13 +163,13 @@ def test_mount_value_without_colon_exits_two(tmp_path: pathlib.Path) -> None:
 
 
 def test_missing_kanban_root_exits_one_naming_the_variable(tmp_path: pathlib.Path) -> None:
-    """No PGAI_AGENT_KANBAN_ROOT_PATH and no --kanban-root -> exit 1, variable named."""
+    """No PGAI_AGENT_KANBAN_ROOT_PATH, no KANBAN_ROOT and no --kanban-root -> exit 1, variable named."""
     home = tmp_path / "home"
     home.mkdir()
 
     result = run_bash(
         tmp_path,
-        _unset_script("PGAI_AGENT_KANBAN_ROOT_PATH") + f"bash {_LAUNCHER}",
+        _unset_script("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT") + f"bash {_LAUNCHER}",
         extra_env={"HOME": str(home)},
     )
     assert result.returncode == 1, f"expected exit 1; got {result.returncode}\nstderr: {result.stderr!r}"
@@ -426,6 +433,38 @@ def test_zero_flag_launch_uses_the_corrected_default_tag(tmp_path: pathlib.Path)
     ), f"zero-flag launch did not resolve the kanban root as a mount:\n{result.stdout!r}"
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ("", "pgai-kanban:rocky9"),
+        ("--image-tag pgai-kanban:debian", "pgai-kanban:debian"),
+    ],
+)
+def test_configured_image_is_the_default_and_image_tag_overrides_it(
+    tmp_path: pathlib.Path, flags: str, expected: str
+) -> None:
+    """kanban.cfg [docker] image names the image run when no --image-tag is
+    given, as container-up.sh reads it; --image-tag wins over the config.
+    """
+    kanban_root = tmp_path / "root"
+    kanban_root.mkdir()
+    (kanban_root / "kanban.cfg").write_text("[docker]\nimage = pgai-kanban:rocky9\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fakebin"
+    _make_fake_engine(fake_bin, "docker")
+
+    result = run_bash(
+        tmp_path,
+        f"bash {_LAUNCHER} {flags}",
+        extra_env=_base_env(tmp_path, kanban_root=kanban_root, home=home, fake_bin_dir=fake_bin),
+    )
+
+    assert result.returncode == 0, f"expected exit 0; got {result.returncode}\nstderr: {result.stderr!r}"
+    images = [line for line in result.stdout.splitlines() if line.startswith("ARG:pgai-kanban:")]
+    assert images == [f"ARG:{expected}"], f"launcher ran {images!r}, expected {expected!r}:\n{result.stdout!r}"
+
+
 def test_assembled_invocation_carries_the_rm_flag(tmp_path: pathlib.Path) -> None:
     """The run invocation always carries --rm — the disposability contract this
     launcher depends on to keep the container itself stateless.
@@ -456,8 +495,9 @@ def test_relaunch_against_same_kanban_root_presents_the_same_board(
     """Two launches against the same kanban root assemble identical mount and env
     flags. This is the behavioral contract disposability depends on: the
     container is disposed of with --rm precisely because all durable state
-    lives on the two bind-mounted paths, so relaunching against the same
-    kanban root must present the same board both times.
+    lives on the three standard bind mounts ($HOME, the kanban root and the
+    kanban's temp root), so relaunching against the same kanban root must
+    present the same board both times.
     """
     kanban_root = tmp_path / "root"
     kanban_root.mkdir()

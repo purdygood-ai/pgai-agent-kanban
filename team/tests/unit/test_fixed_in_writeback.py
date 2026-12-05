@@ -40,6 +40,7 @@ from tests.unit.shell_harness import run_bash
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _PP_RUN_OPS_SH = _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh"
 _RELEASE_FINALIZE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_finalize.sh"
+_RELEASE_CLOSE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_close.sh"
 
 _FIXED_IN_TEMPLATE = "## Fixed In\n<!-- Written by the release engine at the fixing release. -->\n"
 
@@ -249,7 +250,7 @@ class TestReleaseFinalizeHelpers:
 
 
 # ---------------------------------------------------------------------------
-# Step 16b as release_finalize.sh runs it, from the kanban root's parent
+# Step 16b as release_close.sh runs it, from the kanban root's parent
 # ---------------------------------------------------------------------------
 
 
@@ -260,7 +261,7 @@ def _step_16b_block() -> str:
     step's marker (``--- Step 16c``, the archive), so the test runs whatever
     form the step currently takes rather than a copy of the helper call.
     """
-    text = _RELEASE_FINALIZE_SH.read_text(encoding="utf-8")
+    text = _RELEASE_CLOSE_SH.read_text(encoding="utf-8")
     start = text.index("# --- Step 16b")
     end = text.index("# --- Step 16c", start)
     return text[start:end]

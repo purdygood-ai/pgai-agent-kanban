@@ -40,6 +40,11 @@ Test coverage:
   5. A create.sh with no CENSUS-EXEMPT-PANES markers at all is a parse
      failure (exit 2), distinct from zero violations (exit 0).
   6. main()'s exit codes and --help integration.
+  7. Every non-stream cadence-loop.sh call site passes the --redraw class
+     its census pane declares: a missing or mismatched --redraw, a
+     --redraw on a stream pane, an unsent aggregate command off periodic,
+     census panes one shared command cannot satisfy, and a census refresh
+     pane with no redraw value are each reported, naming the pane.
 
 Test naming (roles/TESTER.md anti-pattern 6): names describe behavior,
 never bug IDs, scaffolding labels, or version strings.
@@ -111,11 +116,11 @@ def test_check_mode_passes_against_checked_in_tree() -> None:
 # ---------------------------------------------------------------------------
 
 _WRAPPED_STATUS_ASSIGNMENT = (
-    'SCHED_STATUS_CMD="${SCRIPT_DIR}/cadence-loop.sh --interval '
-    "${REFRESH_INTERVAL} -- ${SCRIPT_DIR}/status-band.sh --kanban-root "
-    '${KANBAN_ROOT}"'
+    'SCHED_STATUS_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval '
+    "${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/status-band.sh --kanban-root "
+    '${Q_KANBAN_ROOT}"'
 )
-_BARE_STATUS_ASSIGNMENT = 'SCHED_STATUS_CMD="${SCRIPT_DIR}/status-band.sh --kanban-root ${KANBAN_ROOT}"'
+_BARE_STATUS_ASSIGNMENT = 'SCHED_STATUS_CMD="${Q_SCRIPT_DIR}/status-band.sh --kanban-root ${Q_KANBAN_ROOT}"'
 
 
 def test_seeded_bare_renderer_pane_is_caught_and_clears_on_revert(
@@ -142,7 +147,7 @@ def test_seeded_bare_renderer_pane_is_caught_and_clears_on_revert(
 
     violations = _lint.find_violations(bad_copy.read_text(encoding="utf-8"))
     assert violations == [
-        ("schedule.0", "${SCRIPT_DIR}/status-band.sh --kanban-root ${KANBAN_ROOT}")
+        ("schedule.0", "${Q_SCRIPT_DIR}/status-band.sh --kanban-root ${Q_KANBAN_ROOT}")
     ], f"expected exactly the seeded schedule.0 violation, got: {violations}"
 
     # main() surfaces the same finding as a non-zero exit with the pane
@@ -392,3 +397,142 @@ def test_unknown_declaration_and_cadence_are_reported(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stdout + result.stderr
     assert "declares cadence 'sometimes'" in result.stderr
     assert "declares when_hidden 'slow'" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# 7 -- every create.sh call site passes its census pane's --redraw
+# ---------------------------------------------------------------------------
+
+
+def _create_sh_variant(tmp_path: Path, old: str, new: str) -> Path:
+    text = _REAL_CREATE_SH.read_text(encoding="utf-8")
+    assert text.count(old) == 1, f"fixture literal {old!r} is not in the shipped create.sh exactly once"
+    path = tmp_path / "create.sh"
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    return path
+
+
+def _run_lint(create_sh: Path | None = None, census: Path | None = None) -> subprocess.CompletedProcess:
+    args = [sys.executable, str(_LINT_SCRIPT)]
+    if create_sh is not None:
+        args += ["--create-sh", str(create_sh)]
+    if census is not None:
+        args += ["--census", str(census)]
+    return subprocess.run(args, capture_output=True, text=True, timeout=30)
+
+
+def test_checked_in_create_sh_redraw_matches_the_census() -> None:
+    text = _REAL_CREATE_SH.read_text(encoding="utf-8")
+    assert _lint.find_redraw_mismatches(text, _REAL_CENSUS) == []
+
+
+def test_every_non_stream_call_site_maps_to_a_census_pane() -> None:
+    """The match is made against real census values: every non-stream
+    call site the shipped create.sh sends maps to at least one census pane,
+    so none passes only through the periodic fallback for unmapped sites."""
+    from pgai_agent_kanban.dashboard.window_census import load_census
+
+    text = _REAL_CREATE_SH.read_text(encoding="utf-8")
+    assignments = dict(_lint._ASSIGNMENT_RE.findall(text))
+    panes_by_window: dict = {}
+    for window in load_census(_REAL_CENSUS):
+        panes_by_window.setdefault(window.name, []).extend(window.panes)
+    unmapped = []
+    for target, raw in _lint._SEND_KEYS_RE.findall(text):
+        command = _lint._resolve_command(raw, assignments)
+        options = _lint._loop_options(command)
+        if options is None or "--stream" in options.split():
+            continue
+        if not _lint._census_panes_for(target, command, text, assignments, panes_by_window):
+            unmapped.append((target, raw))
+    assert unmapped == []
+
+
+@pytest.mark.parametrize(
+    "old,new,expected",
+    [
+        pytest.param(
+            "--interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/status-band.sh",
+            "--interval ${REFRESH_INTERVAL} -- ${Q_SCRIPT_DIR}/status-band.sh",
+            "create.sh pane 'schedule.0' (${SCHED_STATUS_CMD}) passes no --redraw; "
+            "it maps to census pane(s) (4, -, 0), which declare 'change+slow'",
+            id="missing",
+        ),
+        pytest.param(
+            "--interval 10 --redraw change -- ${Q_SCRIPT_DIR}/git-recent-tags.sh",
+            "--interval 10 --redraw periodic -- ${Q_SCRIPT_DIR}/git-recent-tags.sh",
+            "create.sh pane 'git.1' (${GIT_RECENT_TAGS_CMD}) passes --redraw periodic; "
+            "it maps to census pane(s) (5, -, 1), which declare 'change'",
+            id="mismatched",
+        ),
+        pytest.param(
+            "--interval ${REFRESH_INTERVAL} --redraw change+slow -- ${Q_SCRIPT_DIR}/show-header.sh",
+            "--interval ${REFRESH_INTERVAL} --redraw change -- ${Q_SCRIPT_DIR}/show-header.sh",
+            "create.sh pane '${_DRILL_WIN}.0' (${_DRILL_HEADER_CMD}) passes --redraw change; "
+            "it maps to census pane(s) (14, release, 0), which declare 'change+slow'",
+            id="mismatched-drill",
+        ),
+        pytest.param(
+            "--interval 30 --redraw change -- env PGAI_REASONING_TRACE",
+            "--interval 30 -- env PGAI_REASONING_TRACE",
+            "create.sh pane 'training-logs.0'",
+            id="missing-literal-command",
+        ),
+        pytest.param(
+            'LOGS_PANE_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} --',
+            'LOGS_PANE_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --stream --interval ${REFRESH_INTERVAL} --redraw change --',
+            "create.sh pane 'main.1' (${LOGS_PANE_CMD}) is a --stream pane but passes --redraw change",
+            id="stream-with-redraw",
+        ),
+        pytest.param(
+            'OP_VIS_LEFT_AGG_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw periodic --',
+            'OP_VIS_LEFT_AGG_CMD="${Q_SCRIPT_DIR}/cadence-loop.sh --interval ${REFRESH_INTERVAL} --redraw change --',
+            "create.sh OP_VIS_LEFT_AGG_CMD is sent to no pane, so it maps to no census pane and takes "
+            "'periodic', but passes --redraw change",
+            id="unsent-aggregate",
+        ),
+    ],
+)
+def test_call_site_with_wrong_redraw_is_reported_and_clears_on_revert(
+    tmp_path: Path, old: str, new: str, expected: str
+) -> None:
+    bad = _create_sh_variant(tmp_path, old, new)
+    findings = _lint.find_redraw_mismatches(bad.read_text(encoding="utf-8"), _REAL_CENSUS)
+    assert len(findings) == 1 and findings[0].startswith(expected), findings
+
+    result = _run_lint(create_sh=bad)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"lint_pane_refresh_cadence: REDRAW -- {expected}" in result.stderr
+    assert "error:   dashboard.pane-refresh-cadence-violation" in result.stderr
+    assert "remedy:" in result.stderr
+
+    bad.write_text(_REAL_CREATE_SH.read_text(encoding="utf-8"), encoding="utf-8")
+    assert _run_lint(create_sh=bad).returncode == 0
+
+
+def test_shared_board_command_with_disagreeing_census_panes_is_reported(tmp_path: Path) -> None:
+    """The board dispatcher sends one BUGS command to the operator and the
+    visibility windows; census panes that declare different classes for it
+    cannot both be met, and the lint says so."""
+
+    def visibility_bugs_slow(lines: list[str]) -> list[str]:
+        bugs = "C\t2\t-\t0\trefresh\tpause\t"
+        return [bugs + "change+slow" if line == bugs + "change" else line for line in lines]
+
+    result = _run_lint(census=_census_variant(tmp_path, visibility_bugs_slow))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "create.sh pane '${board_win}.0' (${VIS_BUGS_CMD}) maps to census pane(s)" in result.stderr
+    assert "different redraw values ['change', 'change+slow']" in result.stderr
+
+
+def test_census_refresh_pane_with_no_redraw_value_is_reported(tmp_path: Path) -> None:
+    def drop_attention_redraw(lines: list[str]) -> list[str]:
+        return ["C\t3\t-\t0\trefresh\tpause" if line.startswith("C\t3\t-\t0\t") else line for line in lines]
+
+    result = _run_lint(census=_census_variant(tmp_path, drop_attention_redraw))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (
+        "lint_pane_refresh_cadence: CENSUS -- window attention (index 3, variant -) pane 0 has no redraw value"
+        in result.stderr
+    )
+    assert "REDRAW --" not in result.stderr, "a pane with no census redraw value is reported once, by the census check"

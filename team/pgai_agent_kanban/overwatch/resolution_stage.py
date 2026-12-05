@@ -33,8 +33,8 @@ halt_provenance (the HALT body, else the sentinel-writes log):
       halt-after-promotion  a completed drain. With ``[overwatch]
                             halt_after_auto_resume = true`` it is cleared and
                             an inbox entry reads "stopped after rc:vX.Y.Z as
-                            armed; resume with unhalt"; false (the default)
-                            leaves it for the operator.
+                            armed; the chain was resumed, nothing to do";
+                            false (the default) leaves it for the operator.
       zero-progress-cap     cleared once the task its reason names is reset.
       overwatch-runaway     never cleared here: it stops the project until the
                             operator answers its inbox entry.
@@ -302,9 +302,13 @@ def log_action(
     Mirrors overwatch_log_action's record format exactly: tab-separated
     timestamp, name, target, action, backup_path, reason, ended by one LF.
     Every call appends exactly one line of exactly six fields, whatever the
-    arguments hold: any field holding a tab, carriage return or newline is
-    flattened with ``one_line`` first, as the bash writer does, and a field
-    without one is written unchanged. An empty backup_path (before or after
+    arguments hold. The rule is per field, the one the bash builder
+    ``overwatch_action_record`` applies, so both write the same bytes for the
+    same values: name, action and reason are always flattened with
+    ``one_line``; target and backup_path are file-system paths, written byte
+    for byte so overwatch-revert.sh finds the file they name, and flattened
+    with ``one_line`` only when they hold a tab, CR or LF, which a one-line
+    tab-separated record cannot store. An empty backup_path (before or after
     flattening) is written as ``none``; an empty reason is written as an
     empty sixth field. Creates the
     project's overwatch/ state directory if it does not yet exist (the
@@ -315,22 +319,30 @@ def log_action(
     os.makedirs(state_dir, exist_ok=True)
     log_file = os.path.join(state_dir, "actions.log")
     timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    name, target, action, backup_path, reason = (
-        _action_log_field(value) for value in (name, target, action, backup_path, reason)
-    )
+    name, action, reason = (_action_log_field(value) for value in (name, action, reason))
+    target, backup_path = (_action_log_path_field(value) for value in (target, backup_path))
     line = "\t".join([timestamp, name, target, action, backup_path or "none", reason])
     with open(log_file, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
 
 
 def _action_log_field(value: str | None) -> str:
-    """*value* as one action-log field: flattened with ``one_line`` when it
-    holds a tab, carriage return or newline, unchanged otherwise; ``None``
+    """*value* as one action-log field, flattened with ``one_line``; ``None``
     reads as ``""``."""
-    value = value or ""
-    if any(char in value for char in "\t\r\n"):
-        return one_line(value)
-    return value
+    return one_line(value or "")
+
+
+#: The characters a one-line, tab-separated action-log record cannot hold.
+_RECORD_BREAKS = frozenset("\t\r\n")
+
+
+def _action_log_path_field(value: str | None) -> str:
+    """*value* as an action-log path field (target, backup_path): kept
+    exactly as given, every space included, unless it holds a tab, CR or LF,
+    in which case it is flattened whole with ``one_line``. ``None`` reads as
+    ``""``."""
+    text = str(value or "")
+    return one_line(text) if _RECORD_BREAKS.intersection(text) else text
 
 
 def _utc_stamp() -> str:

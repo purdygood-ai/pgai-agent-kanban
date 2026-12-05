@@ -11,7 +11,10 @@ repository whose ``origin`` is a bare repository under pytest's ``tmp_path``
 (inside the framework temp root, so a fixture push stays local). Only the
 finalizer's collaborators that live in other stage files are stubbed: the
 hook-step callbacks, ``git_step``, ``cm_halt``, the campaign/HALT-AFTER spend
-helpers and the project-path lookups. The ship-posture stage is sourced as
+helpers and the project-path lookups, which override the copies
+``project_paths.sh`` defines; that library is sourced so every other helper
+the close steps call resolves, and the finalizer runs as the cm role, as a
+release does. The ship-posture stage is sourced as
 shipped, so its Auto-Ship Event append runs with no event recorded, as it
 does on every release that shipped without the posture waving a stop
 through. Every git step, the release-state rewrite and the summary itself
@@ -126,6 +129,10 @@ def _run_finalizer(tmp_path: pathlib.Path, push_to_remote: str):
 set -euo pipefail
 unset PYTHONPATH
 export KANBAN_ROOT={root}
+# The finalizer is a CM step: run it as the cm role so its remote steps run
+# whatever role the test process inherits.
+export PGAI_AGENT_ROLE=cm
+source {root / 'scripts' / 'lib' / 'project_paths.sh'}
 source {root / 'scripts' / 'lib' / 'pp_run_ops.sh'}
 source {_RELEASE_ORIGIN_SUMMARY_SH}
 source {_RELEASE_SHIP_POSTURE_SH}
@@ -184,6 +191,7 @@ class TestLocalOnlyReleaseSummary:
         result, repo, origin = _run_finalizer(tmp_path, "false")
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
+        assert "command not found" not in output, output
 
         summary = _summary_block(result.stdout)
         assert "pushed to origin" not in summary, summary
@@ -212,6 +220,7 @@ class TestRemoteBackedReleaseSummary:
         result, repo, origin = _run_finalizer(tmp_path, "true")
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
+        assert "command not found" not in output, output
 
         summary = _summary_block(result.stdout)
         assert f"Tag {_VERSION} created locally and pushed to origin" in summary, summary

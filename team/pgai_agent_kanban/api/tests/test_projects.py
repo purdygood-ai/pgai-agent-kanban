@@ -743,6 +743,12 @@ def test_halt_matches_the_dashboard_halt_pair(
             "HALT",
             id="kanban-wide-halt-beats-kanban-wide-halt-after",
         ),
+        pytest.param(
+            {"HALT": "halted\n", f"projects/{_PROJECT_NAME}/HALT-AFTER": "rc\n"},
+            True,
+            "HALT, HALT-AFTER rc",
+            id="kanban-wide-halt-halts-a-draining-project",
+        ),
         pytest.param({"HALT-AFTER": "not a token\n"}, False, "", id="invalid-kanban-wide-halt-after"),
     ],
 )

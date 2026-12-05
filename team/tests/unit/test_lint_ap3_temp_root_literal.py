@@ -318,12 +318,14 @@ def test_temp_sh_and_wake_driver_invoke_are_ap3_clean_without_the_whitelist(tmp_
 
 def test_temp_sh_last_resort_root_is_the_joined_per_key_defaults(tmp_path: Path) -> None:
     """With no override and no readable kanban.cfg the bash resolver still
-    answers the documented last-resort root."""
+    answers the documented last-resort root. The test run's scratch root
+    (PGAI_TEST_TEMP_PARENT) is blanked: under it the answer is rebased."""
     temp_sh = _TEAM_DIR / "scripts" / "lib" / "temp.sh"
     result = run_bash(
         tmp_path,
         f"source {shlex.quote(str(temp_sh))}\n"
         f'printf "%s\\n" "$_PGAI_TEMP_FALLBACK_ROOT" "$(pgai_configured_temp_root /nonexistent/kanban.cfg)"\n',
+        extra_env={"PGAI_TEST_TEMP_PARENT": ""},
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [_LITERAL, _LITERAL]

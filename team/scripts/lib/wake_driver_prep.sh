@@ -14,8 +14,10 @@
 #   wd_prepare_task
 #       Validates the task's Role/Assigned-Agent, resolves the dispatch
 #       SUBAGENT, selects the model and reasoning effort, validates task
-#       state, checks prerequisites, and builds the role-specific prompt
-#       reminder (wd_role_reminder) and per-project README line. Always
+#       state, checks prerequisites, builds the role-specific prompt
+#       reminder (wd_role_reminder) and per-project README line, and marks
+#       a scripted CM operation (wd_cm_scripted_mark_task,
+#       wake_cm_scripted.sh, sourced below). Always
 #       returns 0 — matching the pre-decomposition monolith's own bare
 #       `return 0` at each early-exit point verbatim (several tests extract
 #       and run these lines in isolation, so the return code is part of the
@@ -25,14 +27,29 @@
 #       path here sets it (BLOCKED, WAITING, or the current non-BACKLOG
 #       state) before returning; the proceed path leaves it untouched
 #       (still "" from process_one_task's own reset).
-#   wd_role_reminder <subagent>
-#       Prints the role-specific reminder the wake prompt carries (CM's
-#       states release.sh's exit-code contract); nothing for other values.
+#   wd_block_task_without_status
+#       Called before wd_prepare_task, for a task whose README is present.
+#       A status.md that is missing or empty holds no ## State to read, so
+#       the task is blocked through block_task_with_unreadable_state
+#       (BLOCKED, ## Needs Human yes, Block Record invalid_state) and marked
+#       [B] instead of being templated as BACKLOG and dispatched: a BLOCKED
+#       task whose status.md was emptied keeps its human gate. Returns 0
+#       when it blocked the task (LAST_TASK_FINAL_STATE=BLOCKED,
+#       _chain_blocked_a_task=true), 1 -- writing nothing -- when status.md
+#       has content, which wd_prepare_task's own state check then reads.
+#   wd_role_reminder <subagent> [<cm-operation>]
+#       Prints the role-specific reminder the wake prompt carries; nothing
+#       for other values. CM's is chosen by <cm-operation>: release.sh's
+#       exit-code contract for release or none given, an open-rc
+#       prerequisite reminder for open-rc, a diagnosis reminder for
+#       diagnosis (wake_cm_scripted.sh's diagnosis dispatch), and the shared
+#       DONE sentence alone for any other operation.
 #
-# Contract: this function is called from within process_one_task's own
-# stack frame (never in a subshell) and relies on bash's dynamic scoping to
+# Contract: both functions are called from within process_one_task's own
+# stack frame (never in a subshell) and rely on bash's dynamic scoping to
 # read and write process_one_task's own `local` variables directly, exactly
-# as the pre-decomposition monolith did when this code was inline. It reads:
+# as the pre-decomposition monolith did when this code was inline.
+# wd_prepare_task reads:
 #   task_id task_readme task_status AGENT ACTIVE_PROVIDER _CURRENT_PROJECT
 #   KANBAN_ROOT _debug_gate TEAM_ROOT PGAI_PROJECT_ROOT
 # and writes (process_one_task-level locals the caller must have declared
@@ -42,6 +59,8 @@
 # and (module-level globals, matching pre-decomposition behavior where these
 # were assigned without `local` inside process_one_task):
 #   role_reminder project_readme_line
+# and WD_CM_SCRIPTED_OPERATION (wake_cm_scripted.sh's mark), reset on entry
+# and set only on the proceed path.
 # LAST_TASK_FINAL_STATE is the shared cross-task-result global already
 # established by process_one_task itself. Every path that marks the task
 # BLOCKED also sets _chain_blocked_a_task=true -- run_project_chain's local,
@@ -50,7 +69,9 @@
 # agent itself blocked (wd_finalize_task).
 #
 # Dependencies: get_role_from_readme / get_assigned_agent_from_readme /
-# role_is_valid_agent / get_model_override_from_readme (wake_readme_meta.sh),
+# role_is_valid_agent / get_model_override_from_readme /
+# get_cm_operation_from_readme / read_dispatch_readme_fields
+# (wake_readme_meta.sh),
 # set_state / set_block / normalize_status_file / get_state / mark_backlog /
 # block_task_with_record / block_task_with_unreadable_state
 # (wake_task_state.sh), check_prerequisites
@@ -63,16 +84,45 @@
 # Every BLOCKED exit here writes through block_task_with_record
 # (wake_task_state.sh): ## State BLOCKED, ## Blockers, ## Needs Human yes and
 # the task's ## Block Record with the reason code naming its cause —
-# invalid_assignment, invalid_effort_config or invalid_state — before the
-# [B] queue marker; a refused record write is logged and never stops the
+# invalid_assignment (its evidence carries readme_unreadable=exit_<n> when
+# the task README could not be read at all), invalid_effort_config or
+# invalid_state — before the [B] queue marker; a refused record write is logged and never stops the
 # block. A status.md whose ## State heading is missing or empty gets the
 # heading inserted reading BLOCKED on every one of these exits, so the [B]
 # marker never stands alone and the wake never exits on the write.
 
+# The scripted-CM stage (wake_cm_scripted.sh), from this file's own
+# directory -- BASH_SOURCE[0] by parameter expansion, so sourcing starts no
+# process.
+_WD_PREP_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WD_PREP_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WD_PREP_LIB_DIR="."
+# shellcheck source=wake_cm_scripted.sh
+source "${_WD_PREP_LIB_DIR}/wake_cm_scripted.sh"
+unset _WD_PREP_LIB_DIR
+
+wd_block_task_without_status() {
+  [[ ! -s "$task_status" ]] || return 1
+  block_task_with_unreadable_state "$task_id" "$task_status" "" "$AGENT" \
+    || log "task ${task_id}: WARNING: ## State not written; queue marker set to [B] regardless"
+  mark_backlog "$task_id" "B"
+  LAST_TASK_FINAL_STATE="BLOCKED"
+  _chain_blocked_a_task=true
+  return 0
+}
+
 # Helper: the role-specific reminder the wake prompt carries for <subagent>
 # (coder, writer, tester, cm, pm, po); prints nothing for any other value.
-# Usage: wd_role_reminder <subagent>
+# For cm, <cm-operation> (the task README's cm_operation value, as
+# get_cm_operation_from_readme prints it) selects the text: release or an
+# empty value gets the release reminder, so a README without the line keeps
+# full guidance; open-rc gets its own; diagnosis (the diagnosis dispatch in
+# wake_cm_scripted.sh, where the agent runs no operation script) gets a
+# reminder of its own without the shared sentence; any other operation gets
+# only the sentence the release and open-rc reminders open with. Other
+# subagents ignore it.
+# Usage: wd_role_reminder <subagent> [<cm-operation>]
 wd_role_reminder() {
+  local cm_done_rule="DONE means the script you invoked exited 0 and the intended state change happened."
   case "${1:-}" in
     coder|writer)
       printf '%s\n' "For git workflows, DONE means your feature branch is merged --no-ff into the local source branch and the feature branch is deleted. Committing alone is not done. CM is the only role that touches origin — never push, pull, or fetch."
@@ -81,7 +131,20 @@ wd_role_reminder() {
       printf '%s\n' "DONE means artifacts/report.md is written with a clean recommendation: PASS, SHIP-WITH-CONCERNS, or SHIP-WITH-SERIOUS-CONCERNS. BLOCKED is a state (verification could not complete (infrastructure failure) — NOT \"found a blocker\"), not a recommendation. Whatever the recommendation, file each bug, gap, stale-assertion and pre-existing-bug finding via Path C (autonomous follow-up filing — non-blocking; Path C-A: filed as BUG) through \${PGAI_AGENT_KANBAN_ROOT_PATH}/scripts/intake.sh into projects/<project_name>/bugs/ per TESTER.md Step 10 (never write into bugs/ directly; the same-defect check runs only in intake). CM applies the ship-policy matrix to your recommendation. MANDATORY DELIVERABLE OVERRIDE: Writing artifacts/report.md is a required deliverable of this task. If any general instruction suggests not creating files unless asked, it does NOT apply here — report.md, gaps.md (whenever a gap or bug is recorded), and Path C bug filings are mandatory outputs that must always be written to their canonical paths. No base-layer or system-layer guidance overrides this requirement."
       ;;
     cm)
-      printf '%s\n' "DONE means the script you invoked exited 0 and the intended state change happened. Default to ship — do not refuse a release because of known bugs, gaps, or imperfect work. Refuse only when (a) a prerequisite task is missing or not DONE, (b) the ship-policy matrix in CM.md returns HALT for this row, or (c) release.sh exits 1 (a HALT trigger takes the HALT procedure; any other exit 1 is BLOCKED). The matrix — not your judgment — determines ship vs. HALT. Every other release.sh outcome is not a refusal: read its exit code once and never re-run it in the same session. Exit 4: verification was requeued, or is still pending after the RC's one requeue (a --decide-only decision of REQUEUE-VERIFICATION or VERIFICATION-PENDING, which also exits 4); leave this task WAITING, never BLOCKED. Exit 5: the squash conflicted, the RC was cancelled and its cargo rebundled, and this task is already WONT-DO; record the inbox entry and stop. Exit 6: the tag is already on the remote; one operator inbox entry names it and nothing changed locally; record the entry and mark DONE, with no BLOCKED and no HALT. Exit 0 with a ## Push Lag Event in release-state.md is a ship (the remote refused the push after the tag was cut): mark DONE."
+      case "${2:-}" in
+        ""|release)
+          printf '%s\n' "${cm_done_rule} Default to ship — do not refuse a release because of known bugs, gaps, or imperfect work. Refuse only when (a) a prerequisite task is missing or not DONE, (b) the ship-policy matrix in CM.md returns HALT for this row, or (c) release.sh exits 1 (a HALT trigger takes the HALT procedure; any other exit 1 is BLOCKED). The matrix — not your judgment — determines ship vs. HALT. Every other release.sh outcome is not a refusal: read its exit code once and never re-run it in the same session. Exit 4: verification was requeued, or is still pending after the RC's one requeue (a --decide-only decision of REQUEUE-VERIFICATION or VERIFICATION-PENDING, which also exits 4); leave this task WAITING, never BLOCKED. Exit 5: the squash conflicted, the RC was cancelled and its cargo rebundled, and this task is already WONT-DO; record the inbox entry and stop. Exit 6: the tag is already on the remote; one operator inbox entry names it and nothing changed locally; record the entry and mark DONE, with no BLOCKED and no HALT. Exit 0 with a ## Push Lag Event in release-state.md is a ship (the remote refused the push after the tag was cut): mark DONE."
+          ;;
+        open-rc)
+          printf '%s\n' "${cm_done_rule} Before running open-rc.sh, check its prerequisites: no HALT or HALT-AFTER file at project or root scope (ls \"\$KANBAN_ROOT\"/HALT* \"\$PGAI_PROJECT_ROOT\"/HALT* matches nothing at either), ## Active RC in release-state.md reads none, and ## Release Version is semver-greater than pp_last_released_version (compare with scripts/lib/semver.sh, never as text). Run open-rc.sh --project <name> <version> <your-task-id>. On exit 0 record the branch name, the git ls-remote line under push_to_remote = true, and the full output as the task's logs/open-rc.log, then mark DONE. open-rc.sh writes no HALT: any non-zero exit is BLOCKED with Needs Human: yes and the exact error in ## Blockers."
+          ;;
+        diagnosis)
+          printf '%s\n' "A diagnosis runs no operation script: the wake already ran it and recorded its exit. A diagnosis is done when the state CM.md gives that exit is written to status.md with its cause in ## Summary, without running an operation script."
+          ;;
+        *)
+          printf '%s\n' "${cm_done_rule}"
+          ;;
+      esac
       ;;
     pm)
       printf '%s\n' "DONE means the JSON plan is written AND pm_materialize.py was invoked successfully. Writing the JSON alone is not done. The plan must include target_version for release workflows."
@@ -93,17 +156,27 @@ wd_role_reminder() {
 }
 
 wd_prepare_task() {
+  WD_CM_SCRIPTED_OPERATION=""
+  # Every README section the readers below use, read in one start
+  # (read_dispatch_readme_fields); each reader decides from it as from its
+  # own read, and reads the file alone when this read could not use it.
+  local -a readme_fields=()
+  read_dispatch_readme_fields readme_fields "$task_readme"
   # --- Pre-dispatch assertion ---
   # Role is the capability descriptor; Assigned Agent (when present) selects
   # the executing subagent. Neither may fail open to CODER: a missing or
   # invalid Role, or an Assigned Agent that is invalid or does not match the
-  # queue this task was pulled from, blocks dispatch entirely.
-  local assigned_agent dispatch_role invalid_assignment_reason
-  role="$(get_role_from_readme "$task_readme")"
-  assigned_agent="$(get_assigned_agent_from_readme "$task_readme")"
-  invalid_assignment_reason=""
+  # queue this task was pulled from, blocks dispatch entirely. A README the
+  # readers cannot read is blocked as that, never as a missing Role.
+  local assigned_agent="" dispatch_role invalid_assignment_reason="" readme_read_rc=0 readme_evidence=()
+  role="$(get_role_from_readme "$task_readme" readme_fields)" || readme_read_rc=$?
+  [[ $readme_read_rc -ne 0 ]] || assigned_agent="$(get_assigned_agent_from_readme "$task_readme" readme_fields)" \
+    || readme_read_rc=$?
 
-  if ! role_is_valid_agent "$role"; then
+  if [[ $readme_read_rc -ne 0 ]]; then
+    invalid_assignment_reason="${task_readme} could not be read (README reader exit ${readme_read_rc}), so its ## Role and ## Assigned Agent are unknown; check that the file is readable by the wake's user and is UTF-8 text: ls -l ${task_readme}"
+    readme_evidence=("readme_unreadable=exit_${readme_read_rc}")
+  elif ! role_is_valid_agent "$role"; then
     invalid_assignment_reason="Role '${role:-<missing>}' in ${task_readme} is missing or not a recognized role (CODER, WRITER, CM, TESTER, PO, PM)."
   elif [[ -n "$assigned_agent" ]]; then
     if ! role_is_valid_agent "$assigned_agent"; then
@@ -118,7 +191,7 @@ wd_prepare_task() {
     block_task_with_record "$task_id" "$task_status" invalid_assignment \
       "$(block_record_owner_role "$task_status" "$role" "$AGENT")" \
       "INVALID_TASK_ASSIGNMENT: ${invalid_assignment_reason}" \
-      "$(block_record_evidence --diag-log "${LOG_FILE:-}")" \
+      "$(block_record_evidence --diag-log "${LOG_FILE:-}")" "${readme_evidence[@]}" \
       || log "task ${task_id}: WARNING: ## State not written; queue marker set to [B] regardless"
     mark_backlog "$task_id" "B"
     LAST_TASK_FINAL_STATE="BLOCKED"
@@ -176,7 +249,7 @@ wd_prepare_task() {
   agent_upper="${AGENT^^}"
   agent_model_var="PGAI_${agent_upper}_MODEL"
 
-  model_override="$(get_model_override_from_readme "$task_readme")"
+  model_override="$(get_model_override_from_readme "$task_readme" readme_fields)"
   if [[ -n "${model_override:-}" ]]; then
     selected_model="$model_override"
     model_source="task force override"
@@ -241,32 +314,30 @@ wd_prepare_task() {
   esac
 
   # --- Marker self-correction for a task rediscovered off BACKLOG ---
+  # get_first_pending_task serves only a task whose ## State reads BACKLOG
+  # or cannot be read (an unreadable one is blocked above), so a valid
+  # non-BACKLOG state here means ## State changed between selection and
+  # preparation. The task is not prepared: its state is left as it reads,
+  # and its marker is re-rendered from that state, since team/SOP-core.md
+  # ("Per-Agent Queues and Marker Correctness") makes status.md the single
+  # truth and the marker its rendering.
   if [[ "$current_state" != "BACKLOG" ]]; then
     log "task ${task_id} is not BACKLOG (${current_state}); normalizing marker and skipping"
     case "$current_state" in
-      BLOCKED|WAITING|DONE|WONT-DO)
+      BLOCKED|WAITING|WORKING|DONE|WONT-DO)
         # The task's own state is not changing here — current_state is
         # already what ## State reads — so routing it through
         # transition_task_state simply re-derives and re-writes the one
         # marker that state maps to, instead of a second, independently
-        # chosen mark_backlog call. A failure leaves both surfaces exactly
-        # as they were (transition_task_state's own atomicity contract);
-        # the task is still skipped this wake either way, and the next
-        # normalization pass gets another chance.
+        # chosen mark_backlog call. WORKING renders [A]: a run that holds
+        # the task keeps it, and one with no live process is reset to
+        # BACKLOG by the stale-[A] reconciliation (reconcile_stale_active).
+        # A failure leaves both surfaces exactly as they were
+        # (transition_task_state's own atomicity contract); the task is
+        # still skipped this wake either way, and the next normalization
+        # pass gets another chance.
         transition_task_state "$task_id" "$task_status" "$current_state" \
           || log "task ${task_id} WARNING: marker normalization failed; status.md/marker left as they were (no partial update)"
-        ;;
-      WORKING)
-        # Deliberate exception, not a state transition: a task rediscovered
-        # here still in WORKING is marked "B" while ## State is left at
-        # WORKING — see team/SOP-core.md, "The two WORKING situations" and
-        # "Re-check cascade on task selection" step 3. No target state is
-        # being named, so this does not go through transition_task_state's
-        # state->marker table (which would derive "A", not "B", for
-        # WORKING); the separate stale-[A] reconciliation pass owns the
-        # actual BACKLOG reset for a genuinely orphaned run.
-        mark_backlog "$task_id" "B"
-        log "task ${task_id} was stuck in WORKING; marked BLOCKED"
         ;;
     esac
     LAST_TASK_FINAL_STATE="$current_state"
@@ -294,8 +365,18 @@ wd_prepare_task() {
     return 0
   fi
 
-  # Build role-specific reminder (wd_role_reminder, above)
-  role_reminder="$(wd_role_reminder "$SUBAGENT")"
+  # Build role-specific reminder (wd_role_reminder, above); a CM task's
+  # reminder follows the cm_operation its README names. An unreadable
+  # README reads as no operation, which keeps the release reminder.
+  local cm_operation=""
+  if [[ "$SUBAGENT" == "cm" ]]; then
+    cm_operation="$(get_cm_operation_from_readme "$task_readme" readme_fields)" || cm_operation=""
+  fi
+  role_reminder="$(wd_role_reminder "$SUBAGENT" "$cm_operation")"
+  # The scripted-operation mark (wake_cm_scripted.sh); nothing reads it with
+  # [release] scripted_cm false, absent or invalid.
+  wd_cm_scripted_mark_task "$role" "$SUBAGENT" "$cm_operation" "$task_readme" \
+    "$PGAI_PROJECT_ROOT" "$KANBAN_ROOT" "$task_id"
 
   # --- Per-project README line ---
   project_readme_line=""

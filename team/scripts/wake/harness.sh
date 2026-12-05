@@ -8,8 +8,10 @@
 # real LLM provider.
 #
 # It should NEVER be used in production or set as the active provider in a live
-# install.  It is placed under wake/ so that wake-batch.sh can dispatch to it
-# via kanban.cfg [providers] active = harness (only when set in a temp fixture).
+# install.  wake-batch.sh never dispatches to it: read_active_provider
+# (lib/active_provider.sh) does not recognise 'harness' and maps it to claude.
+# Tests run this script directly, against a temp fixture whose kanban.cfg sets
+# [providers] active = harness -- the guard below exits 0 for any other value.
 #
 # This harness is designed to surface the class of log line shaped like:
 #   [YYYY-MM-DDTHH:MM:SS+00:00] wake(tester): task
@@ -22,9 +24,10 @@
 # wake substrate so that any regression in the census-based closure logic is
 # caught end-to-end in subprocess, not in a Python simulation.
 #
-# Usage (always via wake-batch.sh with kanban.cfg [providers] active = harness):
+# Usage (run directly, against a temp root whose kanban.cfg sets
+# [providers] active = harness):
 #   PGAI_AGENT_KANBAN_ROOT_PATH=/path/to/temp/root \
-#     bash team/scripts/wake-batch.sh --agent=tester --max-tasks=N
+#     bash team/scripts/wake/harness.sh --agent=tester --max-tasks=N
 #
 # Behaviour:
 #   For each BACKLOG TESTER task the harness finds:
@@ -116,9 +119,24 @@ if [[ -z "$AGENT" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Resolve kanban root
+# Resolve kanban root: the temp root the test names. With
+# PGAI_AGENT_KANBAN_ROOT_PATH unset there is no default path; the harness
+# refuses and touches nothing.
 # ---------------------------------------------------------------------------
-TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+if [[ -z "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
+  _harness_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../lib" && pwd)"
+  # BLOCK-WORTHY: with no kanban root named there is no fixture to run
+  # against, and any guessed path would be a real install.
+  # shellcheck source=../lib/error_contract.sh
+  ( source "${_harness_lib_dir}/error_contract.sh"
+    unset PGAI_PROJECT_NAME
+    pgai_emit_error_contract "wake_harness.kanban_root_unset" \
+      "$(basename "$0"): PGAI_AGENT_KANBAN_ROOT_PATH is unset, so there is no fixture kanban root to run against; no default path is assumed and nothing was dispatched." \
+      "PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "${_harness_lib_dir%/scripts/lib}") bash $(printf '%q' "$0") --agent=${AGENT}" ) || true
+  # CENSUS-ANCHOR: wake-harness-kanban-root-unset-01
+  exit 1
+fi
+TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
 if [[ ! -d "$TEAM_ROOT" ]]; then
   echo "ERROR: kanban root not found: $TEAM_ROOT" >&2
@@ -366,8 +384,9 @@ teardown_task_worktree() {
 #
 # We read kanban.cfg's raw [providers] active value (read_ini, lower-cased)
 # rather than using read_active_provider() because
-# read_active_provider() only recognises claude|codex|gemini and defaults to
-# "claude" for any other value, which would cause this guard to always exit.
+# read_active_provider() only recognises the providers with a wake script
+# (claude|codex) and defaults to "claude" for any other value, which would
+# cause this guard to always exit.
 # ---------------------------------------------------------------------------
 _raw_active_provider="$(read_ini "${TEAM_ROOT}/kanban.cfg" providers active "" 2>/dev/null || true)"
 _raw_active_provider="${_raw_active_provider,,}"

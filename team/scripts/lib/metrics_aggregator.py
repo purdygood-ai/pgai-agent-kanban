@@ -2,8 +2,8 @@
 """
 metrics_aggregator.py -- Per-RC and per-day metrics rollup aggregator.
 
-Provides aggregate_rc() and aggregate_day() as importable functions and as a
-stand-alone CLI.
+Provides aggregate_rc(), aggregate_day() and day_rollup() (the day payload,
+written nowhere) as importable functions and as a stand-alone CLI.
 
 OUTPUT SCHEMA
 =============
@@ -32,7 +32,7 @@ Per-RC rollup (projects/<name>/metrics/rc/<v>.json):
         "invocations": <int>
       },
       "by_model": {
-        "claude-opus-4-8": {
+        "claude-sonnet-5-5": {
           "input": <int>, "output": <int>,
           "cache_read": <int>, "cache_write": <int>,
           "invocations": <int>
@@ -61,7 +61,18 @@ Per-RC rollup (projects/<name>/metrics/rc/<v>.json):
     },
     "bugs_filed_during_verification": [],
     "operator_interventions": [],
-    "input_files": {}
+    "input_files": {},
+    "codegraph_queries": {        -- present only when a task of this RC
+      "total": <int>,             -- counted a code-graph verb run; absent
+      "by_subcommand": {          -- otherwise (see CODE-GRAPH QUERIES)
+        "where": <int>, "callers": <int>, "callees": <int>, "file": <int>,
+        "tests-for": <int>, "impact": <int>, "status": <int>, "refresh": <int>,
+        "rebuild": <int>
+      },
+      "by_agent": {               -- each agent whose tasks counted a run
+        "coder": <int>, ...
+      }
+    }
   }
 
 Per-day rollup (projects/<name>/metrics/day/<YYYY-MM-DD>.json):
@@ -69,13 +80,39 @@ Per-day rollup (projects/<name>/metrics/day/<YYYY-MM-DD>.json):
   {
     "date": "2026-05-17",
     "project": "pgai-agent-kanban",
-    "rcs_included": ["v0.24.7"],
+    "rcs_included": ["v0.24.7"],  -- the RCs the day's tasks belong to
+    "rcs_shipped": ["v0.24.6"],   -- the RCs whose release-state/<v>.json
+                                  -- reads "outcome": "shipped" with a
+                                  -- "closed_at" on this UTC day
+    "tasks": {
+      "total": <int>,
+      "by_agent": { "coder": <int>, ... }
+    },
     "tokens": {
       "total": { "input": ..., "output": ..., "cache_read": ..., "cache_write": ..., "invocations": ... },
       "by_model": { ... },
       "by_agent": { ... }
+    },
+    "wall": {
+      "seconds": <number>,        -- sum of elapsed_seconds across the day's
+                                  -- tasks (the per-RC "wall" block's source)
+      "task_count": <int>         -- the day's tasks that carried a usable
+                                  -- elapsed_seconds; 0 means no duration
     }
   }
+
+CODE-GRAPH QUERIES
+==================
+
+"codegraph_queries" totals the code-graph verb runs counted in each task's
+artifacts/codegraph_queries.json (pgai_agent_kanban.metrics.codegraph_queries,
+which documents that record) over the same tasks "tasks" counts: "total" is
+every run, "by_subcommand" names all fourteen subcommands, and "by_agent"
+names each agent whose tasks counted a run with its share of the total, the
+agent "tasks.by_agent" counts the task under. An RC none of whose
+tasks counted a run carries no "codegraph_queries" key at all, so its rollup
+is byte-identical to one written before the field existed. The per-day
+rollup does not carry the field.
 
 READ-TIME CANONICALIZATION
 ==========================
@@ -89,6 +126,10 @@ read time to canonical model IDs.  Existing tokens.json files are NOT modified.
 
 Any model string not in the shortname map and not starting with "claude-" or a
 known provider prefix is left unchanged (and a single warning is emitted).
+
+Every "by_agent" key is an agent name normalised by
+pgai_agent_kanban.lib.agent_metrics.normalise_agent_name(): a recorded agent
+field of "- agent: tester" is written as "tester".
 
 ARCHIVED TASKS
 ==============
@@ -153,7 +194,7 @@ ONE-RELEASE LAG BETWEEN A FIELD MERGING HERE AND IT APPEARING IN ROLLUPS
 
 This aggregator is invoked at release-finalize time from the LIVE INSTALL
 copy of this file (the finalize steps in
-team/scripts/lib/cm/release_finalize.sh and team/scripts/cm/finalize.sh both
+team/scripts/lib/cm/release_close.sh and team/scripts/cm/finalize.sh both
 shell out to "$KANBAN_ROOT/scripts/lib/metrics_aggregator.py", never to the
 dev-tree copy), so a field added or changed here does not take effect the
 moment the change merges to an RC branch. It takes effect once the LIVE
@@ -232,7 +273,8 @@ tail. No manual backfill step exists or is planned.
 IDEMPOTENCY
 ===========
 
-The rollup is fully recomputed from source tokens.json files on each call.
+The rollup is fully recomputed from source tokens.json (and
+codegraph_queries.json) files on each call.
 Writing is done atomically: the payload is serialised with deterministic key
 ordering (sort_keys=True) and written through the shared atomic writer
 (pgai_agent_kanban.lib.atomic_write: a same-directory temp file, fsync, then
@@ -246,15 +288,19 @@ USAGE (CLI)
 
   python3 metrics_aggregator.py --project pgai-agent-kanban --rc v0.24.7
   python3 metrics_aggregator.py --project pgai-agent-kanban --day 2026-05-17
+  python3 metrics_aggregator.py --project pgai-agent-kanban --day 2026-05-17 --print
   python3 metrics_aggregator.py --project pgai-agent-kanban --all
 
   Optional:
-    --kanban-root PATH   Override PGAI_AGENT_KANBAN_ROOT_PATH
-                         (default: ~/pgai_agent_kanban)
+    --kanban-root PATH   Override PGAI_AGENT_KANBAN_ROOT_PATH; with neither
+                         set the run refuses (no default root)
+    --print              With --day only: print the day rollup as one JSON
+                         line on stdout and write no file
 
   Exit codes:
     0 -- success (warnings may be emitted to stderr)
-    1 -- usage error or unrecoverable configuration failure
+    1 -- a missing project directory, or a --day that is not YYYY-MM-DD
+    2 -- usage error, including no kanban root: one line naming --kanban-root
 """
 
 from __future__ import annotations
@@ -264,7 +310,7 @@ import json
 import pathlib
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 # Import the blocked-interval ledger reader from the pgai_agent_kanban
@@ -284,12 +330,16 @@ from pgai_agent_kanban.metrics.blocked_ledger import (  # noqa: E402
     blocked_minutes as read_blocked_minutes,
     ledger_path_for_project,
 )
-from pgai_agent_kanban.env import resolve_kanban_root  # noqa: E402
+from pgai_agent_kanban.env import no_root_line, resolve_kanban_root  # noqa: E402
+from pgai_agent_kanban.lib.agent_metrics import normalise_agent_name  # noqa: E402
 from pgai_agent_kanban.lib.atomic_write import atomic_write  # noqa: E402
+from pgai_agent_kanban.lib.provider_usage import SCRIPT_PROVIDER, record_fresh_input_tokens  # noqa: E402
+from pgai_agent_kanban.metrics.codegraph_queries import rollup_query_counts  # noqa: E402
 from pgai_agent_kanban.metrics.task_tokens import (  # noqa: E402
     README_MD,
     all_days,
     all_rc_versions,
+    is_scripted,
     load_tokens_json,
     normalise_version,
     read_agent,
@@ -303,6 +353,9 @@ from pgai_agent_kanban.metrics.task_tokens import (  # noqa: E402
 # ---------------------------------------------------------------------------
 # Canonical model ID map (shortname -> canonical)
 # Applied at read time; existing tokens.json files are NOT modified.
+# Each target is the model a recorded shortname stood for, so a record's
+# tokens land in that model's by_model bucket. They are not the current
+# defaults (kanban.cfg [models.<provider>] default) and do not follow them.
 # ---------------------------------------------------------------------------
 SHORTNAME_TO_CANONICAL: dict[str, str] = {
     "opus": "claude-opus-4-8",
@@ -423,6 +476,17 @@ def _add_tokens(
     target["invocations"] += invocations
 
 
+def _record_model(tok: dict[str, Any]) -> str:
+    """The canonical model of a record with no model_usage entry: its top-level ``model``.
+
+    A scripted run's record (``task_tokens.is_scripted``) made no model call
+    and names none; it counts under ``script``, never canonicalized or warned about.
+    """
+    if is_scripted(tok):
+        return SCRIPT_PROVIDER
+    return canonicalize_model(str(tok.get("model", "unknown")))
+
+
 def _extract_token_counts(tok: dict[str, Any]) -> tuple[str, int, int, int, int, int]:
     """Extract and canonicalize token counts from a tokens.json record.
 
@@ -433,7 +497,15 @@ def _extract_token_counts(tok: dict[str, Any]) -> tuple[str, int, int, int, int,
       Read-time canonicalization is applied to each model key.
 
     Legacy schema (has top-level model/input_tokens/etc. fields):
-      Read-time canonicalization is applied to the 'model' field.
+      Read-time canonicalization is applied to the 'model' field. A scripted
+      run's record (provider 'script', no tokens) counts under model 'script'.
+      The input count is the part not served from cache: a codex record's
+      input_tokens less its cache_read_input_tokens (record_fresh_input_tokens).
+
+    Only the top-level totals are read, in both the old shape and the
+    dispatch shape (a ``dispatches`` list beside the same totals, which
+    already sum every call); the entries are never added on top, and a
+    ``captured: false`` latest call leaves the totals counted.
 
     Returns:
       (canonical_model, input_tok, output_tok, cache_read, cache_write, invocations)
@@ -464,10 +536,9 @@ def _extract_token_counts(tok: dict[str, Any]) -> tuple[str, int, int, int, int,
             total_cache_write += int(mu.get("cache_creation_input_tokens", 0) or 0)
         return (first_model, total_input, total_output, total_cache_read, total_cache_write, invocations)
     else:
-        # Legacy schema
-        raw_model = str(tok.get("model", "unknown"))
-        canonical = canonicalize_model(raw_model)
-        input_tok = int(tok.get("input_tokens", 0) or 0)
+        # Legacy schema (or a scripted run's record, which names no model)
+        canonical = _record_model(tok)
+        input_tok = record_fresh_input_tokens(tok)
         output_tok = int(tok.get("output_tokens", 0) or 0)
         cache_read = int(tok.get("cache_read_input_tokens", 0) or 0)
         cache_write = int(tok.get("cache_creation_input_tokens", 0) or 0)
@@ -481,7 +552,8 @@ def _extract_model_usage_entries(
     """Return a list of (canonical_model, input, output, cache_read, cache_write, invocations)
     for each model in this record, for populating the by_model breakdown.
 
-    For legacy schema, returns a single entry with the top-level model.
+    For legacy schema, returns a single entry with the top-level model and
+    the record's uncached input count (record_fresh_input_tokens).
     For new schema, returns one entry per model in model_usage.
     """
     model_usage: dict[str, Any] | None = tok.get("model_usage")
@@ -503,12 +575,11 @@ def _extract_model_usage_entries(
             )
         return entries
     else:
-        raw_model = str(tok.get("model", "unknown"))
-        canonical = canonicalize_model(raw_model)
+        canonical = _record_model(tok)
         return [
             (
                 canonical,
-                int(tok.get("input_tokens", 0) or 0),
+                record_fresh_input_tokens(tok),
                 int(tok.get("output_tokens", 0) or 0),
                 int(tok.get("cache_read_input_tokens", 0) or 0),
                 int(tok.get("cache_creation_input_tokens", 0) or 0),
@@ -622,7 +693,7 @@ def aggregate_rc(
 
     Applies read-time canonicalization to model shortnames so legacy
     tokens.json files (e.g., model='opus') contribute to the same by_model
-    bucket as canonical-ID files (e.g., model='claude-opus-4-7').
+    bucket as canonical-ID files (e.g., model='claude-opus-4-8').
 
     Idempotent: running twice on the same input produces byte-identical output.
 
@@ -638,7 +709,7 @@ def aggregate_rc(
     Returns:
       The absolute Path of the written JSON file.
     """
-    root = kanban_root or resolve_kanban_root(home_default=True)
+    root = kanban_root or resolve_kanban_root()
     project_dir = resolve_project_dir(root, project)
     tasks_dir = project_dir / "tasks"
     out_dir = project_dir / "metrics" / "rc"
@@ -660,7 +731,7 @@ def aggregate_rc(
 
     for r in matching:
         tok = r["tokens"]
-        agent = r["agent"]
+        agent = normalise_agent_name(r["agent"])
         invocations = int(tok.get("invocations", 1) or 1)
 
         # Accumulate task count by agent
@@ -774,6 +845,10 @@ def aggregate_rc(
         "operator_interventions": [],
         "input_files": {},
     }
+    # Absent, not zero, for an RC with no counted query (CODE-GRAPH QUERIES above).
+    codegraph_queries = rollup_query_counts(r["task_dir"] for r in matching)
+    if codegraph_queries is not None:
+        payload["codegraph_queries"] = codegraph_queries
 
     out_path = out_dir / f"{rc_version}.json"
     _write_rollup_json(out_path, payload)
@@ -786,21 +861,49 @@ def aggregate_rc(
 # ---------------------------------------------------------------------------
 
 
-def aggregate_day(
+def _rcs_shipped_on(project_dir: pathlib.Path, day_obj: date) -> list[str]:
+    """Return the sorted RCs of *project_dir* that shipped on the UTC day *day_obj*.
+
+    An RC shipped that day when its ``release-state/<version>.json`` reads
+    ``"outcome": "shipped"`` and its ``closed_at`` falls on the day. A
+    record that cannot be read or parsed is skipped; a missing
+    ``release-state/`` directory reads as none shipped.
+    """
+    state_dir = project_dir / "release-state"
+    try:
+        paths = sorted(state_dir.glob("*.json"))
+    except OSError:
+        return []
+    shipped: set[str] = set()
+    for path in paths:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        if str(state.get("outcome") or "").strip().lower() != "shipped":
+            continue
+        if ts_in_day(state.get("closed_at"), day_obj):
+            shipped.add(normalise_version(str(state.get("rc") or path.stem)))
+    return sorted(shipped)
+
+
+def day_rollup(
     project: str,
     day: str,
     kanban_root: pathlib.Path | None = None,
-) -> pathlib.Path:
-    """Produce a per-day JSON rollup at projects/<project>/metrics/day/<day>.json.
+) -> dict[str, Any]:
+    """Return the per-day rollup payload for *project* on the UTC *day*, writing nothing.
 
     Includes all tasks whose tokens.json 'timestamp' falls within the named
-    UTC day (YYYY-MM-DD format).  Also includes tasks from per-RC rollups
-    whose RC closed_at falls on this day (if such rollup files exist and
-    have closed_at populated).
-
-    Currently reads directly from tokens.json files (same as aggregate_rc),
-    using the timestamp field for day attribution.  Per-RC rollup files are
-    referenced in rcs_included for informational completeness.
+    UTC day (YYYY-MM-DD format), read directly from the tokens.json files
+    (same as aggregate_rc), with the RC of each counted task listed in
+    rcs_included, the RCs that shipped that day in rcs_shipped, and the
+    tasks' summed elapsed_seconds in wall. This is the computation
+    aggregate_day() writes to
+    metrics/day/<day>.json; the dashboard Metrics pane reads it through
+    ``--day DAY --print`` so it can show the day without writing a file.
 
     Args:
       project:     Project name under projects/ in the kanban root.
@@ -808,12 +911,14 @@ def aggregate_day(
       kanban_root: Override the kanban root path (default: auto-resolve).
 
     Returns:
-      The absolute Path of the written JSON file.
+      The payload dict: date, project, rcs_included, rcs_shipped, tasks,
+      tokens, wall. Exits 1
+      (as the CLI does) when the project directory is missing or *day* is
+      not YYYY-MM-DD.
     """
-    root = kanban_root or resolve_kanban_root(home_default=True)
+    root = kanban_root or resolve_kanban_root()
     project_dir = resolve_project_dir(root, project)
     tasks_dir = project_dir / "tasks"
-    out_dir = project_dir / "metrics" / "day"
 
     try:
         day_obj = datetime.strptime(day, "%Y-%m-%d").date()
@@ -824,15 +929,26 @@ def aggregate_day(
     records = scan_tasks(tasks_dir)
     matching = [r for r in records if ts_in_day(record_timestamp(r), day_obj)]
 
+    tasks_by_agent: dict[str, int] = {}
     total_tok = _zero_token_entry()
     by_model: dict[str, dict[str, Any]] = {}
     by_agent: dict[str, dict[str, Any]] = {}
     rcs_seen: set[str] = set()
+    wall_seconds: int | float = 0
+    wall_task_count = 0
 
     for r in matching:
         tok = r["tokens"]
-        agent = r["agent"]
+        agent = normalise_agent_name(r["agent"])
         invocations = int(tok.get("invocations", 1) or 1)
+        tasks_by_agent[agent] = tasks_by_agent.get(agent, 0) + 1
+
+        # The same per-task elapsed_seconds the per-RC "wall" block sums; a
+        # task without a usable value adds nothing to the sum or the count.
+        elapsed = _extract_elapsed_seconds(tok)
+        if elapsed is not None:
+            wall_seconds += elapsed
+            wall_task_count += 1
 
         rc_ver = r.get("rc_version")
         if rc_ver:
@@ -854,18 +970,48 @@ def aggregate_day(
                 by_model[canonical_model] = _zero_token_entry()
             _add_tokens(by_model[canonical_model], m_inp, m_out, m_cr, m_cw, m_inv)
 
-    payload: dict[str, Any] = {
+    return {
         "date": day,
         "project": project,
         "rcs_included": sorted(rcs_seen),
+        "rcs_shipped": _rcs_shipped_on(project_dir, day_obj),
+        "tasks": {
+            "total": len(matching),
+            "by_agent": tasks_by_agent,
+        },
         "tokens": {
             "total": total_tok,
             "by_model": by_model,
             "by_agent": by_agent,
         },
+        "wall": {
+            "seconds": wall_seconds,
+            "task_count": wall_task_count,
+        },
     }
 
-    out_path = out_dir / f"{day}.json"
+
+def aggregate_day(
+    project: str,
+    day: str,
+    kanban_root: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Write the per-day JSON rollup at projects/<project>/metrics/day/<day>.json.
+
+    The payload is day_rollup()'s: every task whose tokens.json 'timestamp'
+    falls within the named UTC day (YYYY-MM-DD format).
+
+    Args:
+      project:     Project name under projects/ in the kanban root.
+      day:         UTC day string in YYYY-MM-DD format.
+      kanban_root: Override the kanban root path (default: auto-resolve).
+
+    Returns:
+      The absolute Path of the written JSON file.
+    """
+    root = kanban_root or resolve_kanban_root()
+    payload = day_rollup(project, day, kanban_root=root)
+    out_path = resolve_project_dir(root, project) / "metrics" / "day" / f"{day}.json"
     _write_rollup_json(out_path, payload)
     print(f"[metrics_aggregator] Day rollup written: {out_path}", file=sys.stderr)
     return out_path
@@ -880,10 +1026,12 @@ def main() -> None:
     """Run the metrics aggregator CLI: build per-RC and per-day metrics roll-ups.
 
     ``--project NAME`` with at least one of ``--rc VERSION``, ``--day DATE`` or
-    ``--all`` (``--kanban-root`` and ``--workflow-type`` optional). Exit codes:
-    0 success, warnings possibly on stderr; 1 the kanban root or project
-    directory is missing, or ``--day`` is not YYYY-MM-DD; 2 usage error
-    (argparse, including none of --rc/--day/--all).
+    ``--all`` (``--kanban-root`` and ``--workflow-type`` optional);
+    ``--day DATE --print`` prints that day's rollup as one JSON line instead
+    of writing it. Exit codes: 0 success, warnings possibly on stderr; 1 the
+    project directory is missing, or ``--day`` is not YYYY-MM-DD; 2 usage
+    error (argparse, including none of --rc/--day/--all, --print with --rc or
+    --all, or no kanban root named -- one line naming ``--kanban-root``).
     """
     parser = argparse.ArgumentParser(
         description=(
@@ -907,6 +1055,15 @@ def main() -> None:
         "--day",
         metavar="YYYY-MM-DD",
         help="Produce a per-day rollup for the named UTC day.",
+    )
+    parser.add_argument(
+        "--print",
+        action="store_true",
+        dest="print_only",
+        help=(
+            "With --day: print the day rollup as one JSON line on stdout and write no file "
+            "(what the dashboard Metrics pane shows as Today)."
+        ),
     )
     parser.add_argument(
         "--all",
@@ -935,11 +1092,22 @@ def main() -> None:
 
     if not args.rc and not args.day and not args.all_rollups:
         parser.error("at least one of --rc, --day, or --all is required")
+    if args.print_only and (args.rc or args.all_rollups or not args.day):
+        parser.error("--print goes with --day alone (it prints one day rollup and writes nothing)")
 
-    kanban_root = resolve_kanban_root(args.kanban_root, home_default=True)
+    try:
+        kanban_root = resolve_kanban_root(args.kanban_root)
+    except RuntimeError:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): with no root named there
+        # is no task data to read and nowhere to write a rollup; a usage error,
+        # one line naming --kanban-root, exit 2.
+        # CENSUS-ANCHOR: metrics-aggregator-no-root-01
+        parser.exit(2, no_root_line(parser.prog))
     project = args.project
 
-    if args.all_rollups:
+    if args.print_only:
+        print(json.dumps(day_rollup(project, args.day, kanban_root=kanban_root), sort_keys=True))
+    elif args.all_rollups:
         project_dir = resolve_project_dir(kanban_root, project)
         tasks_dir = project_dir / "tasks"
         records = scan_tasks(tasks_dir)

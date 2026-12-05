@@ -2,14 +2,18 @@
 test_cleanup_cfg_tunables.py
 ============================
 Behavioral unit tests for how team/scripts/cleanup/cleanup.sh resolves its
-three kanban.cfg [cleanup] tunables through config_loader.sh's
+kanban.cfg [cleanup] tunables through config_loader.sh's
 config_cleanup_tunables:
 
-  - [cleanup] retention_days, trivial_log_bytes and trivial_log_hours in
-    the sandbox kanban.cfg are the values a --dry-run reports and applies,
-    with no PGAI_CLEANUP_* variable set.
+  - [cleanup] retention_days, trivial_log_bytes, trivial_log_hours and
+    scratch_max_days in the sandbox kanban.cfg are the values a --dry-run
+    reports and applies, with no PGAI_CLEANUP_* variable set.
   - A PGAI_CLEANUP_* variable set in the environment wins over the cfg.
-  - With none of them anywhere, the documented defaults 30 / 1700 / 6 apply.
+  - With none of them anywhere, the documented defaults 30 / 1700 / 6 / 7
+    apply.
+  - The resolver on its own resolves cleanup_logs.sh's [cleanup]
+    cron_log_max_bytes, cron_log_keep and batch_log_keep the same way:
+    cfg value, environment winning, defaults 52428800 / 4 / 20000.
   - The deprecated [paths] cleanup_retention_days is used when
     [cleanup] retention_days is absent, and ignored when it is present;
     either way the run narrates exactly one deprecation warning, including
@@ -97,6 +101,7 @@ _KEYS = [
     pytest.param("trivial_log_bytes", "PGAI_CLEANUP_TRIVIAL_LOG_BYTES", "8192", "4096", id="trivial_log_bytes"),
     pytest.param("retention_days", "PGAI_CLEANUP_RETENTION_DAYS", "45", "60", id="retention_days"),
     pytest.param("trivial_log_hours", "PGAI_CLEANUP_TRIVIAL_LOG_HOURS", "12", "3", id="trivial_log_hours"),
+    pytest.param("scratch_max_days", "PGAI_CLEANUP_SCRATCH_MAX_DAYS", "14", "0", id="scratch_max_days"),
 ]
 
 
@@ -120,15 +125,21 @@ def test_environment_value_wins_over_cfg_value(
     assert _summary_value(result.stdout, key) == env_value, _diag(result)
 
 
-@pytest.mark.parametrize("cfg_text", [None, "[cleanup]\n", "[cleanup]\nretention_days =\ntrivial_log_bytes =\n"])
+@pytest.mark.parametrize(
+    "cfg_text", [None, "[cleanup]\n", "[cleanup]\nretention_days =\ntrivial_log_bytes =\nscratch_max_days =\n"]
+)
 def test_absent_blank_or_missing_cfg_takes_documented_defaults(tmp_path: pathlib.Path, cfg_text: str | None) -> None:
     root = _sandbox(tmp_path, cfg_text)
     result = _dry_run(tmp_path, root, "--project", _PROJECT)
     assert result.returncode == 0, _diag(result)
-    resolved = {
-        k: _summary_value(result.stdout, k) for k in ("retention_days", "trivial_log_bytes", "trivial_log_hours")
-    }
-    assert resolved == {"retention_days": "30", "trivial_log_bytes": "1700", "trivial_log_hours": "6"}, _diag(result)
+    keys = ("retention_days", "trivial_log_bytes", "trivial_log_hours", "scratch_max_days")
+    resolved = {k: _summary_value(result.stdout, k) for k in keys}
+    assert resolved == {
+        "retention_days": "30",
+        "trivial_log_bytes": "1700",
+        "trivial_log_hours": "6",
+        "scratch_max_days": "7",
+    }, _diag(result)
     assert _DEPRECATION not in result.stdout + result.stderr, _diag(result)
 
 
@@ -212,3 +223,32 @@ def test_resolver_defaults_to_the_cfg_load_config_recorded(tmp_path: pathlib.Pat
     result = run_bash(tmp_path, script, base_env=_env(tmp_path, root))
     assert result.returncode == 0, _diag(result)
     assert "hours=9" in result.stdout, _diag(result)
+
+
+_LOG_BOUND_KEYS = [
+    pytest.param("cron_log_max_bytes", "PGAI_CLEANUP_CRON_LOG_MAX_BYTES", "52428800", id="cron_log_max_bytes"),
+    pytest.param("cron_log_keep", "PGAI_CLEANUP_CRON_LOG_KEEP", "4", id="cron_log_keep"),
+    pytest.param("batch_log_keep", "PGAI_CLEANUP_BATCH_LOG_KEEP", "20000", id="batch_log_keep"),
+]
+
+
+def _resolve(tmp_path: pathlib.Path, root: pathlib.Path, env_name: str, **env: str):
+    script = (
+        f"source {_CONFIG_LOADER} && config_cleanup_tunables {str(root / 'kanban.cfg')!r} && "
+        f'echo "value=${{{env_name}}}"'
+    )
+    return run_bash(tmp_path, script, base_env=_env(tmp_path, root, **env))
+
+
+@pytest.mark.parametrize("key, env_name, default", _LOG_BOUND_KEYS)
+def test_resolver_reads_the_log_bound_keys_with_the_environment_winning(
+    tmp_path: pathlib.Path, key: str, env_name: str, default: str
+) -> None:
+    root = _sandbox(tmp_path, f"[cleanup]\n{key} = 17\n")
+    from_cfg = _resolve(tmp_path, root, env_name)
+    assert from_cfg.returncode == 0 and "value=17" in from_cfg.stdout, _diag(from_cfg)
+    from_env = _resolve(tmp_path, root, env_name, **{env_name: "23"})
+    assert from_env.returncode == 0 and "value=23" in from_env.stdout, _diag(from_env)
+    blank = _sandbox(tmp_path / "blank", f"[cleanup]\n{key} =\n")
+    defaulted = _resolve(tmp_path, blank, env_name)
+    assert defaulted.returncode == 0 and f"value={default}" in defaulted.stdout, _diag(defaulted)

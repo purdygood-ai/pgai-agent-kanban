@@ -35,13 +35,16 @@
 #   operator_commits_in_lineage   — bool. True when the RC branch's
 #                                   first-parent history (since it diverged
 #                                   from its base branch) contains any
-#                                   non-merge commit — i.e. something landed
-#                                   directly on the RC branch outside the
+#                                   non-merge commit that carries no
+#                                   Kanban-Script-Commit trailer — i.e.
+#                                   something landed directly on the RC
+#                                   branch outside the
 #                                   feature-branch-and---no-ff-merge
 #                                   convention every CODER/WRITER task
-#                                   follows. A non-merge commit on that
-#                                   mainline is the deterministic signal of
-#                                   a hand-placed (operator) commit.
+#                                   follows, and no kanban script made it.
+#                                   Such a commit on that mainline is the
+#                                   deterministic signal of a hand-placed
+#                                   (operator) commit.
 #   attempts_below_ceiling        — bool. True when the bundle family's
 #                                   attempt count (see
 #                                   pgai_agent_kanban.cm.bundle_family) is

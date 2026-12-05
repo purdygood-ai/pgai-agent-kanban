@@ -24,6 +24,8 @@
 #   Global:      $KANBAN_ROOT/HALT and $KANBAN_ROOT/HALT-AFTER
 #   Per-project: $KANBAN_ROOT/projects/<name>/HALT and HALT-AFTER (every
 #                registered project, not just one)
+#   A scope whose probe failed renders its own "HALT <scope>: unknown"
+#   segment ("[HALT <scope>: unknown]" under NO_COLOR), never "HALT:off".
 #
 # Approval detection: scans $KANBAN_ROOT/projects/*/tasks/HUMAN-APPROVE-*/status.md
 #   for tasks whose State field is WAITING or BACKLOG (pending approval gate).
@@ -57,7 +59,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 KANBAN_ROOT="${1:-${PGAI_AGENT_KANBAN_ROOT_PATH}}"
 
@@ -65,7 +67,7 @@ KANBAN_ROOT="${1:-${PGAI_AGENT_KANBAN_ROOT_PATH}}"
 _SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/project_paths.sh
 source "${_SCRIPT_DIR}/../lib/project_paths.sh"
-# Source shared Python-helper resolver (live-install anchor first — D3 fix).
+# Source shared Python-helper resolver (the install's own copy only).
 # halt_scope.sh also sources this; guard against double-sourcing via sentinel.
 # shellcheck source=lib/helper_resolver.sh
 source "${_SCRIPT_DIR}/lib/helper_resolver.sh"
@@ -185,7 +187,16 @@ while IFS=$'\t' read -r _sr_hs_state _sr_hs_scope _sr_hs_event; do
     [[ -z "$_sr_hs_scope" ]] && continue
 
     _sr_hs_text=""
-    if [[ "$_sr_hs_state" == "halted" ]]; then
+    if [[ "$_sr_hs_state" == "unknown" ]]; then
+        # A scope whose probe failed: its own segment, never read as off.
+        _sr_hs_text="$(dashboard_halt_row_text unknown "$_sr_hs_scope" "")"
+        if [[ "$_SR_USE_COLOR" == "true" ]]; then
+            _SR_HALT_DISPLAYS+=("${_SR_C_HALT_ACTIVE}${GLYPH_HALT_AFTER} ${_sr_hs_text}${_SR_C_RESET}")
+        else
+            _SR_HALT_DISPLAYS+=("[${_sr_hs_text}]")
+        fi
+        continue
+    elif [[ "$_sr_hs_state" == "halted" ]]; then
         _sr_hs_text="HALT ${_sr_hs_scope}"
     else
         _sr_hs_described=""

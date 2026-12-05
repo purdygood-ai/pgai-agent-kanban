@@ -13,8 +13,9 @@ them in-process. What is proven here:
      resolved ship posture and the resolver's warning kept off stderr until
      rendered), the rendered summary in plain text and in colour (colour
      names from ``PGAI_DASHBOARD_COLOR_*``), the RC and working-task age
-     labels, an empty project refused with exit 1, and an unknown project
-     read as empty with nothing created.
+     labels, an empty project refused with exit 1, an unregistered project
+     refused with ``project_resolve.not_found`` and nothing created, and a
+     registered project with no directory read as empty.
   2. ``lib.released_version``: the framework version tiers (kanban-root
      VERSION, repository VERSION, unknown, the caller's last released) and the
      last released version from release-state.md, from a dev tree's prefixed
@@ -60,6 +61,7 @@ from pgai_agent_kanban.ops import locks as ops_locks
 from pgai_agent_kanban.ops import read as ops_read
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.ops.errors import CliRefusal
+from pgai_agent_kanban.overwatch import inbox as operator_inbox
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
 _PROJECT = "alpha"
@@ -101,6 +103,8 @@ def board(tmp_path: pathlib.Path) -> pathlib.Path:
     """A kanban root with one populated project and one bare registered project."""
     root = tmp_path / "board"
     _write(root / "VERSION", "v9.1.0\n")
+    # The posture is set, so a read resolves it silently; the posture tests override it.
+    _write(root / "kanban.cfg", "[release]\nship_posture = matrix\n")
     _write(root / "projects.cfg", f"[project:{_PROJECT}]\npriority = 1\n[project:bare]\npriority = 2\n")
     project = root / "projects" / _PROJECT
     _write(
@@ -307,14 +311,10 @@ def _set_project_cfg(board: pathlib.Path, text: str) -> None:
         ("[project]\npush_to_remote = false\n\n[release]\nship_posture = always\n", None, "always"),
         ("[project]\npush_to_remote = false\n\n[release]\nship_posture = matrix\n", None, "matrix"),
         ("[project]\npush_to_remote = false\n", "[release]\nship_posture = always\n", "always"),
-        (
-            "[project]\npush_to_remote = true\n\n[release]\nship_posture = always\n"
-            "ship_posture_confirm_remote = true\n",
-            None,
-            "always",
-        ),
+        ("[project]\npush_to_remote = true\n\n[release]\nship_posture = always\n", None, "always"),
+        ("[project]\npush_to_remote = true\n", "[release]\nship_posture = always\n", "always"),
     ],
-    ids=["project-always", "project-matrix", "kanban-cfg-always", "remote-confirmed-always"],
+    ids=["project-always", "project-matrix", "kanban-cfg-always", "remote-lane-always", "remote-lane-kanban-always"],
 )
 def test_get_status_reads_the_resolved_ship_posture(
     ctx: OpsContext, board: pathlib.Path, project_cfg_text: str, kanban_cfg_text: str | None, expected: str
@@ -331,21 +331,36 @@ def test_get_status_reads_the_resolved_ship_posture(
     assert output.stdout.endswith(f"Quarantined: 2\nShip posture: {expected}\n")
 
 
-def test_unconfirmed_always_on_a_remote_lane_reads_matrix_with_the_warning_on_stderr(
+def test_an_unset_ship_posture_reads_matrix_with_the_warning_on_stderr_and_one_inbox_entry(
     ctx: OpsContext, board: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _set_project_cfg(board, "[project]\npush_to_remote = true\n\n[release]\nship_posture = always\n")
+    _set_project_cfg(board, "[project]\npush_to_remote = true\n")
+    (board / "kanban.cfg").unlink()
 
     snapshot = ops_read.get_status(ctx, _PROJECT)
     output = ops_read.render_status(ctx, _PROJECT, environ=_PLAIN_ENV, now=_NOW)
 
     assert snapshot.ship_posture == "matrix"
     assert snapshot.ship_posture_notice.count("\n") == 1
-    assert "not confirmed for a push_to_remote = true lane" in snapshot.ship_posture_notice
+    assert "[release] ship_posture is not set" in snapshot.ship_posture_notice
     assert output.exit_code == 0
     assert output.stderr == snapshot.ship_posture_notice
     assert output.stdout.endswith("Ship posture: matrix\n")
     assert capsys.readouterr().err == ""  # kept on the snapshot, never written by the read itself
+    entries = operator_inbox.list_open(ctx, _PROJECT)
+    assert len(entries) == 1 and f"'{_PROJECT}'" in entries[0].question
+
+
+def test_the_retired_confirm_key_changes_nothing_and_is_noted_on_stderr(ctx: OpsContext, board: pathlib.Path) -> None:
+    _set_project_cfg(
+        board, "[project]\npush_to_remote = true\n\n[release]\nship_posture = always\nship_posture_confirm_remote = false\n"
+    )
+
+    output = ops_read.render_status(ctx, _PROJECT, environ=_PLAIN_ENV, now=_NOW)
+
+    assert output.exit_code == 0 and output.stdout.endswith("Ship posture: always\n")
+    assert "ship_posture_confirm_remote" in output.stderr and "is retired" in output.stderr
+    assert output.stderr.count("\n") == 1
 
 
 def test_an_unrecognized_ship_posture_reads_matrix_with_the_warning_on_stderr(
@@ -368,13 +383,33 @@ def test_read_status_returns_the_rendered_output_and_its_snapshot(ctx: OpsContex
     assert refused.snapshot is None and refused.output.exit_code == 1
 
 
-def test_unknown_project_reads_as_empty_and_creates_nothing(ctx: OpsContext, board: pathlib.Path) -> None:
+def test_unregistered_project_is_refused_and_creates_nothing(ctx: OpsContext, board: pathlib.Path) -> None:
+    """A name projects.cfg does not register is refused with the resolver's own block, listing the names."""
+    before = sorted(str(path) for path in board.rglob("*"))
+    with pytest.raises(CliRefusal) as caught:
+        ops_read.get_status(ctx, "nosuch")
     output = ops_read.render_status(ctx, "nosuch", environ=_PLAIN_ENV, now=_NOW)
+
+    assert caught.value.error == "project_resolve.not_found"
+    assert output == ops_read.ReadOutput(
+        1,
+        "",
+        "error:   project_resolve.not_found\n"
+        f"message: pp_resolve_project_name: no project matches 'nosuch' in {board / 'projects.cfg'}.\n"
+        f"remedy:  Check the project name against projects.cfg (registered: {_PROJECT}, bare).\n",
+    )
+    assert sorted(str(path) for path in board.rglob("*")) == before
+
+
+def test_a_registered_project_with_no_directory_reads_as_empty(ctx: OpsContext, board: pathlib.Path) -> None:
+    with (board / "projects.cfg").open("a", encoding="utf-8") as cfg:
+        cfg.write("[project:nodir]\npriority = 3\n")
+    output = ops_read.render_status(ctx, "nodir", environ=_PLAIN_ENV, now=_NOW)
 
     assert output.exit_code == 0
     assert output.stdout.splitlines()[0] == "pgai-kanban v9.1.0    RC: none    Last: v0.0.0"
     assert "  coder:  0/0" in output.stdout and output.stdout.endswith("Quarantined: 0\nShip posture: matrix\n")
-    assert not (board / "projects" / "nosuch").exists()
+    assert not (board / "projects" / "nodir").exists()
 
 
 def test_count_quarantined_skips_sidecars_symlinks_and_directories(tmp_path: pathlib.Path) -> None:
@@ -490,6 +525,31 @@ def test_version_key_reads_the_latest_verify_task(ctx: OpsContext, board: pathli
     assert report.task == "TESTER-20260102-007-verify-1-2-0"
     assert report.text == "# Report 007\r\nCRLF\r\n"
     assert (report.notice, report.exit_code) == ("", 0)
+
+
+@pytest.mark.parametrize(
+    ("version", "task"),
+    [
+        ("v0.93.1", "TESTER-20260201-001-verify-0-93-1"),
+        ("v0.93.10", "TESTER-20260202-002-verify-0-93-10"),
+        ("v0.93.11", "TESTER-20260203-003-verify-0-93-11-hotfix"),
+    ],
+)
+def test_version_key_matches_the_version_exactly(
+    ctx: OpsContext, board: pathlib.Path, version: str, task: str
+) -> None:
+    """-verify-0-93-1 is not a prefix match for -verify-0-93-10 or -verify-0-93-11-hotfix."""
+    project = _project_dir(board)
+    for name in (
+        "TESTER-20260201-001-verify-0-93-1",
+        "TESTER-20260202-002-verify-0-93-10",
+        "TESTER-20260203-003-verify-0-93-11-hotfix",
+    ):
+        _task(project, name, "DONE", role="TESTER", report=f"REPORT of {name}\n")
+
+    output = ops_read.render_test_report(ctx, _PROJECT, version)
+
+    assert output == ops_read.ReadOutput(0, f"REPORT of {task}\n", "")
 
 
 def test_task_key_and_prefix_read_that_task_report(ctx: OpsContext) -> None:

@@ -20,6 +20,15 @@ Five concerns covered:
      format is valid.
   5. spawn_job()        — a fired job runs in a session of its own, so a
      hang-up of the scheduler's terminal or tmux pane never reaches it.
+  6. crontab_text()     — parsed jobs written as the crontab lines a crontab
+     reader parses: one line per command, its minutes joined, root-relative
+     commands anchored at the kanban root.
+  7. A tier change by install-pseudocron.sh --wake-tier, in a throwaway
+     root with HOME inside it: the wake lines become the new tier's, an
+     opt-in line the operator enabled stays enabled, the operator's own job
+     is kept, and each dropped line is listed with the backup path. A
+     fresh install-pseudocron.sh run with no controlling terminal prints no
+     /dev/tty error.
 
 All filesystem tests use tmp_path (pytest-managed); no bare /tmp paths.
 The tier-template tests reference the real dev tree via PGAI_DEV_TREE_PATH
@@ -41,13 +50,19 @@ import pytest
 # Import under test — supports both installed-package and dev-tree layouts.
 # ---------------------------------------------------------------------------
 try:
-    from pseudocron import _parse_args, parse_config, parse_env, spawn_job  # type: ignore[import]
+    from pseudocron import _parse_args, crontab_text, parse_config, parse_env, spawn_job  # type: ignore[import]
 except ImportError:
     # Dev tree: team/scripts/ is not a package; add it to sys.path.
     _SCRIPTS_DIR = str(pathlib.Path(__file__).parent.parent.parent / "scripts")
     if _SCRIPTS_DIR not in sys.path:
         sys.path.insert(0, _SCRIPTS_DIR)
-    from pseudocron import _parse_args, parse_config, parse_env, spawn_job  # type: ignore[import,no-redef]
+    from pseudocron import (  # type: ignore[import,no-redef]
+        _parse_args,
+        crontab_text,
+        parse_config,
+        parse_env,
+        spawn_job,
+    )
 
 _PSEUDOCRON_SCRIPT = pathlib.Path(__file__).parent.parent.parent / "scripts" / "pseudocron.py"
 
@@ -250,6 +265,41 @@ def test_env_empty_value_is_stored() -> None:
 
 
 # ---------------------------------------------------------------------------
+# crontab_text() — the jobs as crontab lines
+# ---------------------------------------------------------------------------
+
+
+def test_crontab_text_joins_each_commands_minutes_in_first_seen_order() -> None:
+    jobs = parse_config(
+        "30 scripts/wake-batch.sh --agent=pm\n"
+        "1  scripts/wake-batch.sh --agent=coder\n"
+        "0  scripts/wake-batch.sh --agent=pm\n"
+    )
+
+    assert crontab_text(jobs, "/srv/kanban/") == (
+        "0,30 * * * * /srv/kanban/scripts/wake-batch.sh --agent=pm\n"
+        "1 * * * * /srv/kanban/scripts/wake-batch.sh --agent=coder\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/opt/kanban/scripts/wake-batch.sh --agent=pm",
+        "$KANBAN_ROOT/scripts/wake-batch.sh --agent=pm",
+        "~/kanban/scripts/wake-batch.sh --agent=pm",
+        "date >> logs/date.log",
+    ],
+)
+def test_crontab_text_copies_a_command_that_is_not_root_relative(command: str) -> None:
+    assert crontab_text([(5, command)], "/srv/kanban") == f"5 * * * * {command}\n"
+
+
+def test_crontab_text_of_no_jobs_is_empty() -> None:
+    assert crontab_text([], "/srv/kanban") == ""
+
+
+# ---------------------------------------------------------------------------
 # spawn_job() — each job runs in its own session
 # ---------------------------------------------------------------------------
 
@@ -424,6 +474,16 @@ def test_tier_template_parses_to_jobs(tier: str) -> None:
     # All minute values must be valid (0-59 range is enforced by parse_config).
     for minute, _cmd in jobs:
         assert 0 <= minute <= 59, f"Minute {minute} out of range in {tier} template"
+
+
+@pytest.mark.parametrize("tier", ["small", "medium", "large"])
+def test_tier_template_schedules_the_cleanup_jobs(tier: str) -> None:
+    """Each tier template runs cleanup.sh and cleanup_logs.sh, active, so a
+    pseudocron install bounds its logs and temp space out of the box."""
+    text = _tier_template_path(tier).read_text(encoding="utf-8")
+    commands = [cmd.split()[0] for _minute, cmd in parse_config(text, source=f"pseudocron-{tier}.cfg.example")]
+    for script in ("scripts/cleanup/cleanup.sh", "scripts/cleanup/cleanup_logs.sh"):
+        assert commands.count(script) == 1, f"{tier} template schedules {script} {commands.count(script)} times"
 
 
 def test_no_tier_template_contains_kanban_root_placeholder() -> None:
@@ -673,6 +733,10 @@ _LAUNCH_COMMAND_SOURCES_OPTIONAL = tuple(
 # A `python3 ... pseudocron.py ...` invocation inside a logical line.
 _LAUNCH_COMMAND = re.compile(r"python3\s+\S*pseudocron\.py\b.*$")
 
+# The arguments end at the first pipe or command separator: what follows
+# (`python3 ... 2>&1 | tee -a ...`) is another command.
+_COMMAND_END = re.compile(r"\s(?:\|\|?|&&|;)\s")
+
 # Shell redirections are not arguments pseudocron.py receives.
 _REDIRECT_WITH_TARGET = {">", ">>", "2>", "2>>", "&>", "&>>", "<"}
 _REDIRECT_ATTACHED = re.compile(r"^(?:\d*>>?|&>>?|<)(?:&\d+|\S+)$")
@@ -709,13 +773,16 @@ def _launch_arguments(text: str) -> list[tuple[str, list[str]]]:
         if not match:
             continue
         command = match.group(0).strip()
+        invocation = _COMMAND_END.split(command, maxsplit=1)[0]
         try:
-            words = shlex.split(command)
+            words = shlex.split(invocation)
         except ValueError:
             # The command closes a quote opened earlier on the line
             # (`tmux new -d -s pseudocron 'python3 ...'`): drop the stray one.
-            words = shlex.split(command.rstrip("'\""))
-        script_index = next(i for i, w in enumerate(words) if w.endswith("pseudocron.py"))
+            words = shlex.split(invocation.rstrip("'\""))
+        # A path quoted inside an outer double-quoted string (`\"$ROOT/...py\"`)
+        # keeps its literal quotes after the split.
+        script_index = next(i for i, w in enumerate(words) if w.strip("\"'").endswith("pseudocron.py"))
         args: list[str] = []
         rest = iter(words[script_index + 1 :])
         for word in rest:
@@ -815,3 +882,113 @@ def test_unset_kanban_root_exits_one_naming_the_variable(tmp_path: pathlib.Path)
     )
     assert "PGAI_AGENT_KANBAN_ROOT_PATH" in result.stderr, result.stderr
     assert list(workdir.iterdir()) == [], "pseudocron.py wrote files with no root set"
+
+
+def test_missing_env_file_says_jobs_keep_the_schedulers_environment(tmp_path: pathlib.Path) -> None:
+    """With no pseudocron.env in the root, the start-up line says the jobs run with the
+    scheduler's own environment, never that it continues with a bare one."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "pseudocron.cfg").write_text("", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "KANBAN_ROOT"}
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
+    proc = subprocess.Popen(
+        [sys.executable, str(_PSEUDOCRON_SCRIPT)],
+        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+    )
+    try:
+        # Both start-up lines are printed before the scheduler's first sleep.
+        lines = [proc.stderr.readline().rstrip("\n") for _ in range(2)]
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=10)
+    assert lines[0] == f"pseudocron starting: 0 jobs loaded from {root / 'pseudocron.cfg'}", lines
+    assert lines[1] == (
+        f"pseudocron starting: env file not found ({root / 'pseudocron.env'});"
+        " jobs run with the scheduler's own environment and nothing laid over it"
+    ), lines
+    assert "bare environment" not in lines[1]
+
+
+# ---------------------------------------------------------------------------
+# A tier change keeps the operator's lines
+# ---------------------------------------------------------------------------
+
+
+def _wake_lines(text: str) -> list[str]:
+    lines = text.splitlines()
+    return [" ".join(line.split()) for line in lines if "wake-batch.sh" in line and not line.startswith("#")]
+
+
+def test_tier_change_keeps_the_cleanup_jobs_and_the_operators_own_job(tmp_path: pathlib.Path) -> None:
+    from tests.fixtures.upgrade_sandbox import INSTALL_PSEUDOCRON_SCRIPT, UpgradeSandbox, diagnostic
+
+    sandbox = UpgradeSandbox(tmp_path)
+    small = _tier_template_path("small").read_text(encoding="utf-8")
+    medium = _tier_template_path("medium").read_text(encoding="utf-8")
+    cleanup = "0 scripts/cleanup/cleanup.sh >> logs/cron-cleanup.log 2>&1"
+    assert f"\n{cleanup}\n" in small and f"\n{cleanup}\n" in medium
+    own_job = "7 scripts/my-own-job.sh"
+    sandbox.pseudocron_cfg.write_text(small + f"{own_job}\n", encoding="utf-8")
+    before = sandbox.pseudocron_cfg.read_text(encoding="utf-8")
+
+    result = sandbox.run(["bash", INSTALL_PSEUDOCRON_SCRIPT, "--wake-tier", "medium", "--yes"])
+
+    assert result.returncode == 0, diagnostic(result)
+    after = sandbox.pseudocron_cfg.read_text(encoding="utf-8")
+    assert _wake_lines(after) == _wake_lines(medium), diagnostic(result)
+    assert after.count(f"\n{cleanup}\n") == 1 and f"# {cleanup}" not in after, after
+    assert f"\n{own_job}\n" in after, after
+    backups = sorted(sandbox.home.glob(".pseudocron.cfg.before-install-*.bak"))
+    assert len(backups) == 1, diagnostic(result)
+    assert backups[0].read_text(encoding="utf-8") == before
+    output = result.stdout + result.stderr
+    assert f"backup: {backups[0]}" in output, diagnostic(result)
+    dropped = [line for line in _wake_lines(before) if line not in _wake_lines(medium)]
+    assert dropped and f"does not carry (each is in the backup {backups[0]})" in output, diagnostic(result)
+    listed = [" ".join(line[len("  - ") :].split()) for line in output.splitlines() if line.startswith("  - ")]
+    assert listed == dropped, diagnostic(result)
+
+    again = sandbox.run(["bash", INSTALL_PSEUDOCRON_SCRIPT, "--wake-tier", "medium", "--yes"])
+
+    assert again.returncode == 0, diagnostic(again)
+    assert sandbox.pseudocron_cfg.read_text(encoding="utf-8") == after, diagnostic(again)
+    assert "already up to date" in again.stdout + again.stderr, diagnostic(again)
+
+
+def test_a_fresh_install_with_no_terminal_prints_no_shell_error(tmp_path: pathlib.Path) -> None:
+    """install-pseudocron.sh run with no controlling terminal (the sandbox's own
+    session) writes pseudocron.cfg and pseudocron.env with no /dev/tty error
+    from its pre-flight or the install prompts it skips."""
+    from tests.fixtures.upgrade_sandbox import INSTALL_PSEUDOCRON_SCRIPT, UpgradeSandbox, diagnostic
+
+    sandbox = UpgradeSandbox(tmp_path)
+
+    result = sandbox.run(["bash", INSTALL_PSEUDOCRON_SCRIPT, "--wake-tier", "small", "--yes"])
+
+    assert result.returncode == 0, diagnostic(result)
+    assert sandbox.pseudocron_cfg.is_file() and (sandbox.root / "pseudocron.env").is_file(), diagnostic(result)
+    output = result.stdout + result.stderr
+    assert not [line for line in output.splitlines() if "/dev/tty" in line], diagnostic(result)
+
+
+def test_tier_change_dry_run_names_the_merge_and_writes_nothing(tmp_path: pathlib.Path) -> None:
+    from tests.fixtures.upgrade_sandbox import INSTALL_PSEUDOCRON_SCRIPT, UpgradeSandbox, diagnostic
+
+    sandbox = UpgradeSandbox(tmp_path)
+    small = _tier_template_path("small").read_text(encoding="utf-8")
+    sandbox.pseudocron_cfg.write_text(small + "7 scripts/my-own-job.sh\n", encoding="utf-8")
+    before = sandbox.pseudocron_cfg.read_bytes()
+
+    result = sandbox.run(["bash", INSTALL_PSEUDOCRON_SCRIPT, "--wake-tier=large", "--dry-run", "--yes"])
+
+    assert result.returncode == 0, diagnostic(result)
+    assert sandbox.pseudocron_cfg.read_bytes() == before
+    assert not list(sandbox.home.glob(".pseudocron.cfg.before-install-*.bak"))
+    output = result.stdout + result.stderr
+    assert "keeping enabled opt-in lines and the operator's own lines" in output, diagnostic(result)
+    assert "does not carry" in output and "7 scripts/my-own-job.sh" in output, diagnostic(result)

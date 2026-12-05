@@ -12,8 +12,8 @@
 #         task: $(pgai_temp_dir)/projects/<project>/worktrees/<task_id>, as
 #         pgai_worktree_base in lib/worktree.sh lays it out for a project
 #         context (PP_project_name, which pp_load_config exports). The script
-#         pins its own fixture project; a [paths] worktree_base in kanban.cfg,
-#         an explicit full-path override, replaces the expected root.
+#         pins its own fixture project; a [paths] worktree_base in kanban.cfg
+#         replaces the expected root with <worktree_base>/<project>.
 #   AC-b  After the task the worktree directory is gone and git worktree prune
 #         reports nothing to clean up.
 #   AC-c  The feature branch's commits landed on the canonical local RC branch
@@ -31,8 +31,8 @@
 #                                              [--help]
 #
 # Options:
-#   --kanban-root   Kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH or
-#                   $HOME/pgai_agent_kanban).
+#   --kanban-root   Kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else
+#                   read from this install's shell-env).
 #   --verbose       Enable verbose bash tracing.
 #   --help, -h      Show this help and exit.
 #
@@ -48,6 +48,7 @@
 #   - Idempotent: safe to re-run; every run starts with a fresh fixture.
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -77,7 +78,7 @@ unset _WORKTREE_SH
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 VERBOSE=false
 # PASS_COUNT / FAIL_COUNT, the C_* colours and pass / fail / warn
 # (lib/verify_harness.sh).
@@ -113,8 +114,8 @@ Usage: $(basename "$0") [--kanban-root <path>] [--verbose]
 End-to-end regression guard for the worktree-isolation feature.
 
 Options:
-  --kanban-root <path>  Kanban root (default: \$PGAI_AGENT_KANBAN_ROOT_PATH
-                        or \$HOME/pgai_agent_kanban)
+  --kanban-root <path>  Kanban root (default: \$PGAI_AGENT_KANBAN_ROOT_PATH,
+                        else read from this install's shell-env)
   --verbose, -v         Enable verbose output
   --help, -h            Show this help and exit
 
@@ -232,7 +233,7 @@ if [[ -n "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" && -r "${PGAI_AGENT_KANBAN_ROOT_PATH
     _CFG_WORKTREE_BASE="$(read_ini "${PGAI_AGENT_KANBAN_ROOT_PATH}/kanban.cfg" paths worktree_base "")"
 fi
 if [[ -n "$_CFG_WORKTREE_BASE" ]]; then
-    EXPECTED_WORKTREE_ROOT="$_CFG_WORKTREE_BASE"
+    EXPECTED_WORKTREE_ROOT="${_CFG_WORKTREE_BASE%/}/${PP_project_name}"
     echo "  (note: kanban.cfg [paths] worktree_base overrides the per-project root: ${EXPECTED_WORKTREE_ROOT})"
 else
     EXPECTED_WORKTREE_ROOT="${FRAMEWORK_TEMP_DIR}/projects/${PP_project_name}/worktrees"

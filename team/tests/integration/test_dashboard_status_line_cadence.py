@@ -1,14 +1,16 @@
 """
 test_dashboard_status_line_cadence.py
 =====================================
-The dashboard's bottom status line costs one render per refresh interval,
-however many clients are attached and however often the panes redraw.
+Under [dashboard] redraw_on_change = false the dashboard's bottom status
+line costs one render per refresh interval, however many clients are
+attached and however often the panes redraw; otherwise tmux draws its clock.
 
 End to end on a private tmux server (tmux -L <private>) with a fixture
-kanban root: team/scripts/dashboard/create.sh builds the real board, then
-two clients attach through pseudo-terminals while every pane refreshes on
-its own cadence, until the status line has rendered five times (at most 60
-seconds). Pinned:
+kanban root: team/scripts/dashboard/create.sh builds the real board.
+
+With the off-switch set, two clients attach through pseudo-terminals while
+every pane refreshes on its own cadence, until the status line has rendered
+five times (at most 60 seconds). Pinned:
 
   * status-format[2] runs no #() job: it reads the session's
     @pgai_status_bottom option;
@@ -22,14 +24,24 @@ seconds). Pinned:
   * after kill.sh tears the session down, the loop exits within one
     interval and a margin.
 
+Without it, on a tmux that expands the T: format modifier:
+
+  * status-format[2] reads #{T:@pgai_status_bottom} and runs no #() job;
+  * the one status loop runs status-bottom.sh --tmux-format under
+    --redraw change+slow;
+  * the bar tmux expands shows the fixture's global HALT and the current
+    date and time (the tmux server's, TZ=UTC).
+
 Skipped (narrated) when tmux is not on PATH or /proc is unavailable.
 """
 
 from __future__ import annotations
 
+import datetime
 import os
 import pathlib
 import pty
+import re
 import shlex
 import subprocess
 import sys
@@ -226,10 +238,9 @@ def _loop_pids(session: str) -> list[int]:
     return pids
 
 
-def test_two_attached_clients_cost_one_render_per_interval(private_tmux: PrivateTmux, tmp_path: pathlib.Path) -> None:
-    session = f"cadence-{uuid.uuid4().hex[:6]}"
+def _create(private_tmux: PrivateTmux, tmp_path: pathlib.Path, session: str, **extra_env: str) -> None:
+    """Build the dashboard *session* with create.sh, *extra_env* added."""
     root = pathlib.Path(private_tmux.env["PGAI_AGENT_KANBAN_ROOT_PATH"])
-
     log_path = tmp_path / "create.log"
     with log_path.open("w") as log:
         proc = subprocess.Popen(
@@ -237,7 +248,7 @@ def test_two_attached_clients_cost_one_render_per_interval(private_tmux: Private
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            env=private_tmux.env,
+            env={**private_tmux.env, **extra_env},
         )
         # The final exec-attach fails headless ("open terminal failed"); the
         # session, its panes and the status loop already exist by then.
@@ -249,6 +260,25 @@ def test_two_attached_clients_cost_one_render_per_interval(private_tmux: Private
                 proc.wait()
     create_output = log_path.read_text()
     assert private_tmux.run("has-session", "-t", f"={session}").returncode == 0, create_output
+
+
+def _kill_session(private_tmux: PrivateTmux, session: str) -> None:
+    kill = subprocess.run(
+        ["bash", str(_KILL_SH), "--session", session],
+        env=private_tmux.env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert kill.returncode == 0, kill.stdout + kill.stderr
+
+
+def test_two_attached_clients_cost_one_render_per_interval(private_tmux: PrivateTmux, tmp_path: pathlib.Path) -> None:
+    session = f"cadence-{uuid.uuid4().hex[:6]}"
+    root = pathlib.Path(private_tmux.env["PGAI_AGENT_KANBAN_ROOT_PATH"])
+
+    _create(private_tmux, tmp_path, session, PGAI_DASHBOARD_REDRAW_ON_CHANGE="false")
 
     status_format = private_tmux.run("show-options", "-t", session, "-v", "status-format[2]").stdout
     assert "#(" not in status_format, status_format
@@ -289,16 +319,41 @@ def test_two_attached_clients_cost_one_render_per_interval(private_tmux: Private
     line = private_tmux.run("show-options", "-v", "-t", f"={session}:", "@pgai_status_bottom").stdout
     assert "HALT GLOBAL" in line, line
 
-    kill = subprocess.run(
-        ["bash", str(_KILL_SH), "--session", session],
-        env=private_tmux.env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert kill.returncode == 0, kill.stdout + kill.stderr
+    _kill_session(private_tmux, session)
     deadline = time.monotonic() + _REFRESH_SECONDS + 15
     while time.monotonic() < deadline and _loop_pids(session):
         time.sleep(0.2)
     assert not _loop_pids(session), "the status loop outlived its session"
+
+
+def test_tmux_draws_the_bar_clock_when_it_expands_the_t_modifier(
+    private_tmux: PrivateTmux, tmp_path: pathlib.Path
+) -> None:
+    session = f"clock-{uuid.uuid4().hex[:6]}"
+    _create(private_tmux, tmp_path, session, TZ="UTC")
+    try:
+        status_format = private_tmux.run("show-options", "-t", session, "-v", "status-format[2]").stdout
+        assert "#(" not in status_format, status_format
+        assert "#{T:@pgai_status_bottom}" in status_format, status_format
+
+        loops = _loop_pids(session)
+        assert len(loops) == 1, f"expected one status loop for {session}, found pids {loops}"
+        argv = _argv(loops[0])
+        assert "--tmux-format" in argv, argv
+        assert argv[argv.index("--redraw") + 1] == "change+slow", argv
+
+        deadline = time.monotonic() + 30
+        bar = ""
+        while time.monotonic() < deadline:
+            bar = private_tmux.run("display-message", "-p", "-t", f"={session}:", "#{T:@pgai_status_bottom}").stdout
+            if "HALT GLOBAL" in bar:
+                break
+            time.sleep(0.2)
+        assert "HALT GLOBAL" in bar, bar
+        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        clock = re.search(r"\b\w{3} (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\b", bar)
+        assert clock, f"the expanded bar shows no date and time: {bar!r}"
+        shown = datetime.datetime.fromisoformat(clock.group(1))
+        assert abs((now - shown).total_seconds()) <= 10, f"the bar shows {shown}, the time is {now}: {bar!r}"
+    finally:
+        _kill_session(private_tmux, session)

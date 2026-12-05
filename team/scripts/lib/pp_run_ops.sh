@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # team/scripts/lib/pp_run_ops.sh
-# Shared helper that runs "python3 -m pgai_agent_kanban.*" with a correct,
+# Shared helper that runs "python3 -P -m pgai_agent_kanban.*" with a correct,
 # cwd-independent PYTHONPATH so callers are not fragile to the working directory.
+# -P (safe path) keeps the working directory off the module search path, so a
+# pgai_agent_kanban/ folder in the caller's directory (another install's root,
+# a checkout's team/) is never imported in place of this tree's own package.
 #
 # USAGE — two entry styles:
 #
@@ -71,34 +74,58 @@
 #
 # CONSTRAINTS:
 #   - Never depends on the caller's current working directory once the file
-#     has been sourced.
+#     has been sourced: python3 runs with -P, so the working directory is not
+#     on sys.path even though "python3 -m" would otherwise put it first.
 #   - Safe with a scrubbed environment (env -i HOME=... PATH=... only).
 #   - Self-locates from BASH_SOURCE[0] only; never from the caller's `pwd`,
 #     environment variables (CDPATH is ignored), or a repository checkout.
+#   - Sourcing it starts no process: paths come from lib/path_builtins.sh
+#     (sourced from this file's own directory first) and the self-run test
+#     below compares files with the shell's own -ef test.
+#
+# PYTHON VERSION:
+#   Both entry styles run lib/python_version_guard.sh's
+#   pgai_python_command_check before the module: a python3 on PATH older
+#   than 3.12 prints the dual-channel refusal (error key
+#   python_version_guard.too_old, naming that python3's path and version)
+#   and returns 1 without importing any kanban module. The guard file is
+#   sourced on the first call, not with this file; a copy of this folder
+#   without it runs the module unchecked.
+
+# The path helpers, from this file's own directory: BASH_SOURCE[0] by
+# parameter expansion, since the helpers are not defined yet.
+_PP_RUN_OPS_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_PP_RUN_OPS_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _PP_RUN_OPS_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_PP_RUN_OPS_LIB_DIR}/path_builtins.sh"
+unset _PP_RUN_OPS_LIB_DIR
 
 # ---------------------------------------------------------------------------
 # _pp_run_ops_locate_root
 # Internal helper: derive the "own-tree root" from the location of this file.
-# Returns the absolute path to the directory two levels above scripts/lib/
-# (i.e. scripts/lib/../../), which in both the live install and the dev-tree
-# worktree is the directory containing the pgai_agent_kanban/ package.
+# Sets VAR to the absolute path to the directory two levels above
+# scripts/lib/ (i.e. scripts/lib/../../), which in both the live install and
+# the dev-tree worktree is the directory containing the pgai_agent_kanban/
+# package. Returns 1, VAR set to "", when SELF_PATH is empty or its
+# directory cannot be entered.
 #
-# Usage: root="$(_pp_run_ops_locate_root "$_self_path")"
+# Usage: _pp_run_ops_locate_root VAR "$_self_path"
 #   where _self_path is this file's path, absolute or relative to the
 #   current directory. Called once, at file scope, below.
 # ---------------------------------------------------------------------------
 _pp_run_ops_locate_root() {
-    local _self="${1:-}"
+    local _self="${2:-}"
+    printf -v "$1" '%s' ""
     if [[ -z "${_self}" ]]; then
         return 1
     fi
     local _lib_dir
-    _lib_dir="$(CDPATH='' cd -- "$(dirname -- "${_self}")" 2>/dev/null && pwd)" || return 1
+    path_abs_dir_into _lib_dir "${_self}" 2>/dev/null || return 1
     # Walk up two levels: lib/ -> scripts/ -> own-tree root (team/ or install root)
     local _scripts_dir _root
-    _scripts_dir="$(dirname "${_lib_dir}")"
-    _root="$(dirname "${_scripts_dir}")"
-    echo "${_root}"
+    path_dirname_into _scripts_dir "${_lib_dir}"
+    path_dirname_into _root "${_scripts_dir}"
+    printf -v "$1" '%s' "${_root}"
 }
 
 # The own-tree root, resolved now, while BASH_SOURCE[0] still names this
@@ -106,19 +133,21 @@ _pp_run_ops_locate_root() {
 # function below. Empty when it cannot be derived; pp_pythonpath reports
 # that, naming the path recorded in _PP_RUN_OPS_SELF.
 _PP_RUN_OPS_SELF="${BASH_SOURCE[0]:-}"
-_PP_RUN_OPS_OWN_ROOT="$(_pp_run_ops_locate_root "${_PP_RUN_OPS_SELF}")" || _PP_RUN_OPS_OWN_ROOT=""
+_pp_run_ops_locate_root _PP_RUN_OPS_OWN_ROOT "${_PP_RUN_OPS_SELF}" || _PP_RUN_OPS_OWN_ROOT=""
 
 # ---------------------------------------------------------------------------
 # pp_run_ops <module> [args...]
-# Run "python3 -m <module> [args...]" with PYTHONPATH composed to guarantee
-# the package is findable regardless of the current working directory.
+# Run "python3 -P -m <module> [args...]" with PYTHONPATH composed to guarantee
+# the package is found, and found only, where PYTHONPATH says, regardless of
+# the current working directory.
 #
 # Arguments:
 #   $1      Fully-qualified module path, e.g. "pgai_agent_kanban.ops"
-#   $2...$N Arguments forwarded verbatim to python3 -m <module>
+#   $2...$N Arguments forwarded verbatim to python3 -P -m <module>
 #
 # Returns:
-#   The exit code of python3.
+#   The exit code of python3; 1, the module not run, when the python3 on
+#   PATH is older than 3.12 (see PYTHON VERSION in the header).
 #
 # Environment:
 #   PYTHONPATH (read)  — caller-set entries stay ahead of the own-tree root.
@@ -131,10 +160,10 @@ _PP_RUN_OPS_OWN_ROOT="$(_pp_run_ops_locate_root "${_PP_RUN_OPS_SELF}")" || _PP_R
 # Compose and print the PYTHONPATH value pp_run_ops() would use, per the
 # precedence contract documented in the module header. Callers that build
 # a `python3 -m` command line themselves -- a printed remedy, an environment
-# handed to a child process -- use this to get the same cwd-independent path
+# handed to a child process -- use this, with -P, to get the same cwd-independent path
 # resolution pp_run_ops() gets, e.g.:
 #
-#   PYTHONPATH="$(pp_pythonpath)" python3 -m pgai_agent_kanban.task_status --read-state "$status_file"
+#   PYTHONPATH="$(pp_pythonpath)" python3 -P -m pgai_agent_kanban.task_status --read-state "$status_file"
 #
 # The own-tree root is the one resolved when this file was sourced
 # (_PP_RUN_OPS_OWN_ROOT), so the output does not depend on the current
@@ -156,6 +185,22 @@ pp_pythonpath() {
 }
 
 # ---------------------------------------------------------------------------
+# _pp_run_ops_python_check <module>
+# Internal: python_version_guard.sh's pgai_python_command_check for
+# <module>, the guard sourced from this file's own scripts/lib on first use.
+# Returns 0 when the module may run, 1 after the refusal is printed.
+# ---------------------------------------------------------------------------
+_pp_run_ops_python_check() {
+    if ! declare -F pgai_python_command_check >/dev/null 2>&1; then
+        local _guard="${_PP_RUN_OPS_OWN_ROOT:-}/scripts/lib/python_version_guard.sh"
+        [[ -n "${_PP_RUN_OPS_OWN_ROOT:-}" && -f "${_guard}" ]] || return 0
+        # shellcheck source=python_version_guard.sh
+        source "${_guard}" || return 0
+    fi
+    pgai_python_command_check "$1"
+}
+
+# ---------------------------------------------------------------------------
 pp_run_ops() {
     local _module="${1:-}"
     if [[ -z "${_module}" ]]; then
@@ -167,8 +212,9 @@ pp_run_ops() {
     # Compose PYTHONPATH per the precedence contract (see module header).
     local _pythonpath
     _pythonpath="$(pp_pythonpath)" || return 1
+    _pp_run_ops_python_check "${_module}" || return 1
 
-    PYTHONPATH="${_pythonpath}" python3 -m "${_module}" "$@"
+    PYTHONPATH="${_pythonpath}" python3 -P -m "${_module}" "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -177,11 +223,12 @@ pp_run_ops() {
 # This allows callers that prefer not to source a lib to use this as:
 #   /path/to/pp_run_ops.sh pgai_agent_kanban.ops close_item ...
 #
-# Detection: when BASH_SOURCE[0] equals $0 the script is being executed, not
-# sourced.  The test uses the real resolved paths to handle symlinks correctly.
+# Detection: when BASH_SOURCE[0] names the same file as $0 the script is
+# being executed, not sourced. -ef compares the files the two paths reach
+# (device and inode, through any symlink), so a symlinked path to this file
+# still counts as this file; the same text in both is the same file too.
 # ---------------------------------------------------------------------------
-if [[ "$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")" == \
-      "$(realpath "${0}" 2>/dev/null || echo "${0}")" ]]; then
+if [[ "${BASH_SOURCE[0]}" == "${0}" || "${BASH_SOURCE[0]}" -ef "${0}" ]]; then
     # Running as a direct invocation.
     _exec_module="${1:-}"
     if [[ -z "${_exec_module}" ]]; then
@@ -204,5 +251,6 @@ if [[ "$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")" 
         _exec_pythonpath="${PYTHONPATH:+${PYTHONPATH}:}${_exec_own_root}"
     fi
 
-    exec env PYTHONPATH="${_exec_pythonpath}" python3 -m "${_exec_module}" "$@"
+    _pp_run_ops_python_check "${_exec_module}" || exit 1
+    exec env PYTHONPATH="${_exec_pythonpath}" python3 -P -m "${_exec_module}" "$@"
 fi

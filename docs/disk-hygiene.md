@@ -4,6 +4,8 @@ Operator guide for `scripts/cleanup/purge-old-files.sh`: why the kanban accumula
 
 If you only ever read one section, read **Quick start**. The script is dry-run by default; you can preview every change before anything is deleted.
 
+The temp purge that `scripts/cleanup/cleanup.sh` runs over the framework temp root is described under **The temp purge**, near the end. After it come **Log bounds** (cron-log rotation and the batch-log cap), **Unregistered projects** (what cleanup removes for a project `projects.cfg` no longer lists) and **The unit-test scratch root**.
+
 ## Overview
 
 The kanban is an autonomous system. It runs on a wake-script schedule, and every wake produces filesystem state — task folders, status files, artifact directories, debug logs. None of that state is wrong; the framework needs it during the work and shortly after. Over weeks of operation, though, it accumulates faster than most VPS disks can absorb without help.
@@ -11,7 +13,7 @@ The kanban is an autonomous system. It runs on a wake-script schedule, and every
 A representative load looks like this:
 
 - **Task folders** under `projects/<name>/tasks/<task-id>/` — any folder whose name has the shared task-ID shape (e.g. `CODER-20260412-001-add-login-endpoint`, with or without the legacy `CLAUDE-` prefix). Every agent invocation creates one (with a `README.md`, a `status.md`, an `artifacts/` directory, a `logs/` directory). At roughly 23 RCs per day with about 10 tasks per RC, that is ~230 task folders per day per project. Thirty days in, you are looking at 7,000+ folders per project.
-- **Log archives** under `projects/<name>/logs/` and `$KANBAN_ROOT/logs/` — `cleanup.sh` rotates daily debug logs into per-day archive directories, but the archives themselves accumulate.
+- **Log archives** under `projects/<name>/logs/` and `$KANBAN_ROOT/logs/` — `cleanup.sh` rotates daily debug logs into per-day archive directories and deletes archived ones once they are older than its log retention (default 30 days); up to that age they accumulate.
 - **Shipped requirement bundles** under `projects/<name>/requirements/` — `vX.Y.Z-bugfix-bundle-*.md` and `vX.Y.Z-priority-bundle-*.md` files remain after the release ships.
 - **Closed bug and priority files** under `projects/<name>/bugs/` and `priority/` — operator-authored intake files persist after their target release ships.
 
@@ -20,6 +22,15 @@ Left alone, this state will eventually fill the disk and stall the chain. The re
 The script is purely additive. It does not replace `scripts/cleanup/cleanup.sh` — see "Relationship to scripts/cleanup/cleanup.sh" below.
 
 ## Quick start
+
+Every command in this guide runs from the kanban root:
+
+<!-- doc-lint: skip — changes into the live kanban root, which the harness tempdir does not provide -->
+```bash
+cd "${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
+```
+
+Nothing needs exporting first. The script takes the root from `--kanban-root` when given, else from the root variables, else from the `shell-env` of the install it sits in, which `install.sh` writes; the full order is in the header of `scripts/lib/env_bootstrap.sh`. `--help` answers with no root at all.
 
 Preview what would be purged with all defaults — safe, no deletions:
 
@@ -110,11 +121,20 @@ Same rule as bugs: terminal state plus mtime past threshold.
 Limit the purge to a single project. Without this flag, every project under `projects/` is processed. Default: all projects.
 
 ```bash
-# Only touch one project
+# Only touch one project (pgai-chomp-man is the Chomp-Man demo's; name one of yours)
 scripts/cleanup/purge-old-files.sh --project pgai-chomp-man --apply
 ```
 
 If the named project does not exist, the script exits with an error and changes nothing.
+
+### `--kanban-root DIR`
+
+Purge the kanban root at `DIR`. It wins over every other source of the root, so it runs with nothing exported and from any directory. Default: the root variables, else the `shell-env` of the install the script sits in, in the order the header of `scripts/lib/env_bootstrap.sh` states. A `DIR` that is not a directory is refused (`purge_old_files.kanban_root_missing`, exit 1) before anything is read or deleted.
+
+```bash
+# Preview a purge of the default install root
+scripts/cleanup/purge-old-files.sh --kanban-root "$HOME/pgai_agent_kanban"
+```
 
 ### `--include-blocked`
 
@@ -273,7 +293,7 @@ If your disk pressure justifies it, schedule a weekly purge under cron. The reco
 
 A few notes on running under cron:
 
-- **Export `PGAI_AGENT_KANBAN_ROOT_PATH` on the cron line.** Cron starts with a minimal environment. The script refuses to run if this variable is unset.
+- **Name the root on the cron line.** Cron starts with a minimal environment. With the variable unset the script falls back to the install's `shell-env`, and stops with `env_bootstrap.kanban_root_unset` when that file does not export the root; exporting it on the line, as above, does not depend on the file.
 - **Use the absolute path to the script.** Cron's `PATH` does not include your kanban root.
 - **Redirect both stdout and stderr** (`>> ... 2>&1`) so the cron log captures the summary line and any error messages.
 - **Append, do not overwrite.** Use `>>` so successive cron runs leave history rather than stomping each other.
@@ -287,17 +307,204 @@ The kanban ships two disk-management scripts. They are complementary, not redund
 
 | Script | Cadence | Scope | What it does |
 |---|---|---|---|
-| `scripts/cleanup/cleanup.sh` | Daily (cron) | Logs, tasks (short-window), briefs, framework temp | Rotates per-project debug logs into archive directories; deletes log files past `PGAI_CLEANUP_RETENTION_DAYS`; deletes terminal task folders past `PGAI_CLEANUP_TASK_RETENTION_DAYS`; archives requirements docs whose target version has shipped; purges the framework temp directory. |
+| `scripts/cleanup/cleanup.sh` | Weekly under cron (Sundays at 04:00), hourly under pseudocron; its temp purge also runs through `cleanup_logs.sh` (daily under cron, hourly under pseudocron) | Logs, briefs, framework temp | Rotates per-project debug logs into archive directories; deletes log files and archived debug logs past `PGAI_CLEANUP_RETENTION_DAYS`; reports terminal task folders past `PGAI_CLEANUP_TASK_RETENTION_DAYS` but never deletes a task folder; leaves shipped requirements to `scripts/archive.sh`; removes the bookkeeping of unregistered projects (see "Unregistered projects" below); sweeps the framework temp directory per project and by age (see "The temp purge" below). Its companion `cleanup_logs.sh` also rotates the cron logs and `logs/pseudocron.log` and caps the batch-log count (see "Log bounds" below). |
 | `scripts/cleanup/purge-old-files.sh` | Weekly or monthly (operator-initiated) | Tasks, log archives, shipped bundles, closed bugs, closed priorities — per project, configurable | Removes the broader categories of accumulated state with per-category retention, active-RC defense, BLOCKED preservation, and an optional archive tarball. |
 
 In practice:
 
-- **`cleanup.sh` is housekeeping.** It runs constantly, keeps daily churn from getting out of hand, and rotates log files into archives. You set it up once and forget it.
-- **`purge-old-files.sh` is gardening.** It runs less often, with broader scope, and gives you preview-before-commit control over what gets removed.
+- **`cleanup.sh` is housekeeping.** It runs on the installed schedule (weekly under cron, hourly under pseudocron), keeps daily churn from getting out of hand, and rotates log files into archives. You set it up once and forget it.
+- **`purge-old-files.sh` is gardening.** It runs on your schedule, with broader scope, and gives you preview-before-commit control over what gets removed.
 
-You want both. `cleanup.sh` keeps the daily firehose tame; `purge-old-files.sh` periodically clears the accumulated archive directories, the shipped bundles, and the closed intake files that `cleanup.sh` does not address.
+You want both. `cleanup.sh` keeps the daily firehose tame; `purge-old-files.sh` periodically clears the archive directories on its shorter cutoff, plus the shipped bundles and the closed intake files that `cleanup.sh` does not address.
 
-If you have to pick one, pick `cleanup.sh` — daily log rotation is non-negotiable. But once `cleanup.sh` is running, `purge-old-files.sh` is the tool that keeps your disk usage flat over a quarter rather than climbing.
+If you have to pick one, pick `cleanup.sh` — log rotation is non-negotiable. But once `cleanup.sh` is running, `purge-old-files.sh` is the tool that keeps your disk usage flat over a quarter rather than climbing.
+
+## The temp purge
+
+`scripts/cleanup/cleanup.sh` sweeps the framework temp root (`PGAI_AGENT_KANBAN_TEMP_DIR`, default `/tmp/pgai_kanban_tmp`) per project and by age. Step 6 of a full run and a `--temp-only` run do the same sweep. The log cleanup, `scripts/cleanup/cleanup_logs.sh`, runs it too, so a sweep skipped because a lock was held is tried again at the next log cleanup: the next day under cron, the next hour under pseudocron. Flags are in each script's `--help`.
+
+Preview it before the first sweep on a long-running install. That sweep clears everything aged that earlier runs left, which can be many gigabytes:
+
+```bash
+scripts/cleanup/cleanup.sh --temp-only --dry-run
+```
+
+### What one sweep does
+
+The temp root holds two kinds of entry. **Project subtrees** are the temp folders of registered projects (`PP_TEMP_DIR`, default `<temp root>/projects/<name>`). **Install-wide entries** are every other top-level entry.
+
+1. **Each project subtree, on its own.** The sweep probes that project's chain lock (`locks/repo-wake-<id>.lock`) with a non-blocking `flock` and releases it at once. Held: that subtree alone is skipped. Free: it is swept. The purge never holds a chain lock while it sweeps, and never releases or takes over one another process holds, so a wake that wants the lock gets it at once. The lock is probed again before each removal and just before the folder is deleted: once a wake has taken it, the rest of that subtree is kept, the log says the lock is held, and the summary names the subtree as `chain lock taken during the sweep`.
+2. **The install-wide entries, once per run.** They are swept only when no lock under `locks/` is held at that instant; otherwise they wait for the next run. A lock taken part-way stops that sweep the same way, and the summary reads `install-wide entries: stopped`. Their `worktrees/` entries, every project's when `[paths] worktree_base` is shared, are judged against every registered project's tasks; a `worktrees/<project>/` folder is kept and each worktree in it is judged against that project's tasks. A run over every project (no `--project`) sweeps in the first project's pass, and the later passes log that the sweep already ran.
+3. **One summary line** ends the sweep, logged and written to the run's summary log as `temp_purge:`. A dry run says `would remove`; each skip names the op its lock holder recorded. With one project's chain lock held, both that subtree and the install-wide entries are skipped:
+
+   ```text
+   removed 12 item(s); project subtrees swept: alpha; skipped: beta (chain lock held, op=wake-chain:beta); install-wide entries: skipped (a lock under <kanban root>/locks is held: <lock path>, op=wake-chain:beta)
+   ```
+
+4. **Seven skips in a row raise one inbox entry.** Each run that skips the install-wide entries, `cleanup.sh` or `cleanup_logs.sh`, adds one to a count kept in `logs/temp-purge-install-skip.streak` at the kanban root. The seventh skip in a row writes one operator inbox entry, source `temp-purge`, to the project whose lock was held last, and none again while the streak lasts. A completed install-wide sweep ends the streak; a dry run counts nothing. Nothing waits on the entry, and the run's exit status is the same with or without it. Its `How to answer` names the commands that list the held locks and preview the sweep; close it as [OPERATIONS.md](OPERATIONS.md) "The operator inbox" shows.
+
+### Age
+
+An entry's age is the time since the newest modification time of the entry and of everything under it; symlinks are not followed. A folder that holds one freshly written file is young, however old the folder is. An entry goes only once its age is past its rule.
+
+### What goes and what stays
+
+| Entry | Rule |
+|---|---|
+| A listed name of class `self` or `purge` | Removed once older than its age rule: 1 day unless the name list says otherwise (`unwind-rc-*-backup-*` is 14 days). |
+| `pollution/`, the files the wake moved out of a project's dev tree | Kept at any age while the operator-inbox entry announcing the move is open; once it is closed, removed by the `purge` rule. |
+| A listed name of class `keep` (`.kanban-root`, `api`, `doc`, `projects`, `provider_claude`, `provider_codex`) | Kept at any age. |
+| `worktrees/<task>` | Kept at any age while the task's `## State` is `WORKING`, `BLOCKED` or `TESTING` (at the install-wide root, in any registered project); any other worktree is removed once older than 1 day. |
+| `detached/<task>/<name>/` (a detached runner job) | Kept while its supervisor or job group leader is alive, by the pid and start time the runner recorded. Otherwise removed 1 day after its `exit` file, or, with no `exit`, 1 day after the time in `started`. |
+| `wakeup/` entries | `wakeup/stop` is kept at any age; the rest are removed once older than 1 day. |
+| `token_capture/` entries | Removed once older than 1 day. |
+| Agent scratch: an unlisted entry in a project subtree | Removed once older than `[cleanup] scratch_max_days` (default `7`); `0` keeps it at any age. |
+| An unlisted install-wide entry, provider session folders (`claude-*`, `codex-*`, `gemini-*`) and agent `sandbox-*` and `tester*-*` folders included | Kept at any age. |
+
+The temp root, the project subtrees and the container folders themselves (`worktrees`, `wakeup`, `token_capture`, `detached`) are never removed. Two more guards hold everywhere:
+
+- **The stop file is kept.** Neither the stop file the wake checks, wherever `[wake] stop_file` puts it, nor `<temp root>/wakeup/stop` is ever removed; the rest of the entry that holds one is swept as usual.
+- **Processes are stopped first.** A directory goes only after every process working inside it is stopped: SIGTERM, then SIGKILL after `KILL_GRACE_SECONDS` (default 30), each logged with its pid and command. A directory an operator's terminal is working in is kept, and the log says why.
+
+`scratch_max_days` is a `kanban.cfg [cleanup]` key; `PGAI_CLEANUP_SCRATCH_MAX_DAYS` in the environment wins over it. A value that is not a whole number keeps agent scratch for that run and logs a warning.
+
+Not handled by the purge:
+
+- The operating system's own `/tmp` cleaner can still remove an old `BLOCKED` task's worktree, since worktrees live under the temp root.
+- Dashboard state is not in the temp tree: it lives in `<kanban root>/logs/dashboard/` ([dashboard.md](dashboard.md), "Where dashboard state lives"). A `dashboard` folder an older install left in the temp root is a `purge` name, removed once older than 1 day.
+- Cron logs, `logs/pseudocron.log` and the batch-log count are bounded by `cleanup_logs.sh` ("Log bounds" below).
+- The subtree of a project no longer registered is removed by `cleanup.sh` Step 2c ("Unregistered projects" below), not by the purge.
+
+### The name list
+
+`team/pgai_agent_kanban/lib/temp_names.py` holds `TEMP_NAMES`, one entry for each top-level name the kanban's scripts and runners make under the temp root or a project subtree: its pattern, the file that creates it, its class and its age rule. The purge removes a listed name only by its entry, and an unlisted install-wide name never.
+
+| Class | Meaning |
+|---|---|
+| `self` | The creator removes it when its run ends; the purge takes what a killed run left. |
+| `purge` | The creator leaves it for the purge. |
+| `container` | A long-lived folder; its entries are swept by that container's rule (the table above), never the folder. |
+| `keep` | Never removed. |
+
+A pattern matches a top-level name exactly, or, when it holds `*`, `?` or `[`, as a shell glob over the whole name (`*` matches dots too). Exact patterns are tried before globs, so a fixed name is never answered by a broader glob.
+
+**Adding a name.** When a script you write makes a new top-level temp name:
+
+1. Add an entry to `TEMP_NAMES`, in its class's group. For example, `_entry("new-tool.*", "team/scripts/new-tool.sh", SELF)`. Pass `age_days=N` for a rule other than 1 day, and a note when the name needs one.
+2. Choose the class by who removes it: `SELF` when the script deletes it on exit, `PURGE` when it leaves it behind on purpose, `KEEP` only for state that must outlast every run.
+3. For a name nothing in the code makes any more but older installs still hold, keep the entry with `DECLARED` as its creator and a note saying where the name comes from.
+4. Run the lint below.
+
+Never list provider session folders: being unlisted is what keeps them.
+
+### The name-list lint
+
+From a dev tree's root:
+
+```bash
+python3 team/scripts/lint_temp_names.py
+```
+
+It derives the names the code creates and compares them with the list. The creators it finds are the first argument of `pgai_mktemp`, `pgai_mktemp_d` and `pgai_temp_subdir` in bash under `team/scripts` and `team/verification`, fixed names joined to the temp root, and Python `tempfile` calls given `dir=` of the temp root. Both gated runners run it as a quality lint — once, in the unit runner, when `run-gated-suites.sh` starts both: findings are recorded under the temp root's `lint/` (`temp_names_unit.json`, or `temp_names_integration.json` from an integration runner started on its own) and never change a run's exit status. The lint itself exits 0 whatever it finds; `--help` lists its flags.
+
+| Finding | Means | Clear it by |
+|---|---|---|
+| `unlisted` | The code makes a name the list does not hold. | Adding the name, as above. |
+| `uncreated` | A list entry no code makes. | Removing the entry, or setting its creator to `DECLARED` with a note when the name is still made outside the code. |
+| `unresolved` | A call site, by file and line, whose name is built from a variable. | Giving the call a literal name, or, when the variable name is deliberate and every name it can make is listed, adding a `VariableSite(file, statement, reason)` to `VARIABLE_NAME_SITES` in the name list, the statement copied from the line the finding names. |
+| `unused` | A `VARIABLE_NAME_SITES` entry that accepts no variable-name call site: either it matches none (its code moved or changed), or it is surplus, every call site in its file with its command being already accepted by another entry. | For an entry matching no call site, updating its statement to the site's current command, or removing it when the site is gone; for a surplus entry, removing it. |
+
+## Log bounds
+
+The log cleanup, `scripts/cleanup/cleanup_logs.sh` (daily under cron, hourly under pseudocron), bounds the cron logs, the pseudocron log and the batch logs after its small-log prune and before the temp purge. Everything is a rename, a copy or a delete inside the kanban root, as the user cleanup runs as: no root, no `logrotate`, no compression.
+
+Preview it; `--dry-run` names every rename, copy and deletion and changes nothing:
+
+```bash
+scripts/cleanup/cleanup_logs.sh --dry-run
+```
+
+**Cron logs.** Each `logs/cron-*.log` at the kanban root larger than `cron_log_max_bytes` is renamed to `.1`; an existing `.1` moves to `.2`, and so on. At most `cron_log_keep` rotated copies are kept (`.1` is the newest); an older one is deleted. The log is only renamed, never copied or truncated, so:
+
+- a firing still writing to it finishes in the renamed file;
+- the next cron firing (`>>`) opens a new `cron-*.log`;
+- the dashboard's log panes (`tail -F`) follow the new file by name.
+
+**The pseudocron log.** `logs/pseudocron.log` rotates under the same rule as `logs/cron-*.log`: the same `cron_log_max_bytes` and `cron_log_keep`, the same `.1` ... `.N` shift. The one difference is that the running scheduler keeps it open and never reopens it, and its heartbeat is read from that name, so it is copied to `.1` and emptied in place rather than renamed. The scheduler's next line lands at the start of the emptied file; a line written between the copy and the emptying is lost.
+
+**Batch logs.** Of the `*.log` files directly in `logs/agents/`, only the newest `batch_log_keep` by modification time are kept; the rest are deleted, oldest first. The cap counts what the age and trivial-size purges ("Log retention (two-tier model)" in [OPERATIONS.md](OPERATIONS.md)) left, and adds to them.
+
+| `kanban.cfg [cleanup]` key | Environment override | Default | Limits |
+|---|---|---|---|
+| `cron_log_max_bytes` | `PGAI_CLEANUP_CRON_LOG_MAX_BYTES` | `52428800` (50 MiB) | `0` turns rotation off |
+| `cron_log_keep` | `PGAI_CLEANUP_CRON_LOG_KEEP` | `4` | at least `1` |
+| `batch_log_keep` | `PGAI_CLEANUP_BATCH_LOG_KEEP` | `20000` | `0` turns the cap off |
+
+A value that is not a whole number, or a `cron_log_keep` below 1, prints a `WARNING` and its default is used. A rename, copy or deletion that fails prints a `WARNING` naming the file; the temp purge still runs and the job then exits 1, so its cron log shows a failed run.
+
+## Log bounds on a pseudocron host
+
+A pseudocron install runs both cleanup scripts every hour: `cleanup.sh` at minute 0 and `cleanup_logs.sh` at minute 30, from the two active lines every tier template carries (`pseudocron.md` in the repository checkout, "Maintenance jobs"). Every bound is a size, a count or an age, so hourly runs enforce the same limits a cron run does, with less overshoot between runs. Under cron the same table holds at the crontab's cadence.
+
+| Log | What bounds it | When, under pseudocron |
+|---|---|---|
+| `logs/cron-*.log` — every job's output, the cleanup jobs' own included | Renamed to `.1` once larger than `cron_log_max_bytes`, at most `cron_log_keep` copies kept ("Log bounds" above) | Hourly, minute 30 |
+| `logs/pseudocron.log` | The same rule, copied to `.1` and emptied in place | Hourly, minute 30 |
+| `logs/agents/*.log` — the batch logs | Trivial logs (smaller than `PGAI_CLEANUP_TRIVIAL_LOG_BYTES`, older than `PGAI_CLEANUP_TRIVIAL_LOG_HOURS`) deleted, and every log past `PGAI_CLEANUP_RETENTION_DAYS` | Hourly, minute 0 (`cleanup.sh` Steps 0 and 1) |
+| | Logs under 1024 bytes and two or more whole days old deleted; only the newest `batch_log_keep` kept | Hourly, minute 30 |
+| `logs/debug/<agent>.log`, kanban-wide and per project | Moved to `logs/debug/archive/<YYYYMMDD>-<agent>.log` once last written on an earlier UTC day; archives deleted past `PGAI_CLEANUP_RETENTION_DAYS` | The first run after each UTC midnight, minute 0 (`cleanup.sh` Step 4) |
+| `cleanup.sh` summary logs (`logs/agents/cleanup-*.log`) and `purge-old-files.sh` audit logs (`logs/purge-*.log`) | Deleted past `PGAI_CLEANUP_RETENTION_DAYS`. An hourly full run writes one summary log per project, so 24 a day per project are kept until they reach that age | Hourly, minute 0 (`cleanup.sh` Steps 1 and 4) |
+
+Neither cleanup script bounds `actions.log`, the per-task logs under `projects/<name>/tasks/<task-id>/logs/`, or the host activity log `logs/activity.log`, which is append-only. A task's logs leave the live project with its task folder, through the archive or `purge-old-files.sh`. A log not in the table is not bounded by either cleanup script.
+
+On a host whose `pseudocron.cfg` predates the active cleanup lines, neither script runs and none of these bounds applies until the two lines are uncommented (`pseudocron.md`, "Maintenance jobs").
+
+## Unregistered projects
+
+A project taken out of `projects.cfg` by hand, or removed without `remove-project.sh --force`, leaves bookkeeping that nothing else reads. Step 2c of a full `cleanup.sh` run removes it. `--trivial-only` and `--temp-only` runs skip the step; it is kanban-wide, so in a run over every project the first pass does the work.
+
+For a project name not in `projects.cfg`, Step 2c removes:
+
+- `locks/wake-batch-<agent>-<project>.record` and `.lock`, the project read from the `op` the record or lock carries, never from the file name; a record whose batch is still running is kept;
+- `locks/lock-starvation/<project>/`;
+- `locks/overwatch-<project>.lock`, `locks/overwatch-runaway-<project>.lock`, and `locks/operator-inbox-<project>.lock` in `locks/` and in `projects/<project>/locks/` (the only file it removes inside a project folder);
+- the `locks/task-liveness/` records of tasks only that project holds, once their agent is dead;
+- `locks/wake-idle-<agent>-<project>.stamp` and `locks/wake-halt-<agent>-<project>.stamp`;
+- `locks/repo-wake-<id>.lock` when no registered project resolves to that id;
+- the project's temp subtree, `<temp root>/projects/<project>/`, once nothing in it changed for a day and no process runs inside it, and only when its owner marker names this install (below).
+
+**Another install's temp subtree is kept.** Several installs may share one temp root. When a project's temp subtree is created, it gets an owner marker, `.kanban-root`, holding the kanban root of the install that made it; the marker is never rewritten. Step 2c removes a subtree only when its marker names this install's root. A subtree whose marker names another root is that install's: it is kept, with one line naming that root. A subtree with no marker, or one that cannot be read or names no root, is kept too, with one line giving the `rm -rf` command that removes it by hand once no install uses it. `scripts/cleanup/test-cleanup.sh` likewise never lists a folder inside a subtree whose marker names another root.
+
+**A held lock is kept.** A lock file goes only when a non-blocking `flock` on it is granted, and the flock is held across the delete. A lock another process holds is kept and logged with its holder; the next run tries again.
+
+**What is never touched:** anything of a registered project, install-wide records (those that name no project), and anything else in a project folder. When `projects.cfg` cannot be read or registers no project, nothing is removed.
+
+The step logs one line per item removed or kept, with the reason a kept item stayed, and the run's summary block includes an `unregistered_projects:` line. `scripts/cleanup/cleanup.sh --dry-run` lists what it would remove.
+
+## The unit-test scratch root
+
+`run-unit-tests.sh` keeps the unit suite out of the live temp root. Every run that starts pytest first makes its own scratch root, `pgai-test-run.XXXXXX` in `/tmp` (inside `PGAI_TEST_TEMP_PARENT` when that names an existing folder outside the live temp root, so a run started from inside another run's tests nests in it). Each pytest launch gets `PGAI_AGENT_KANBAN_TEMP_DIR`, `TMPDIR` and `PGAI_TEST_TEMP_PARENT` naming it.
+
+- **What lands there.** The pytest basetemp, every `tmp_path` and `mktemp` file, the fake crontab, and the temp root of any fixture kanban root that would otherwise resolve to the live one (no `[paths]`, or `tmp_root = /tmp`): both resolvers, `pgai_temp_dir` and `resolve_temp_root`, rebase it under `PGAI_TEST_TEMP_PARENT`.
+- **What stays at the live temp root.** The runner's own outputs: the `*.exit` files, `lint/*.json`, the findings file, the green ledger, durations and coverage.
+- **Green removes, red keeps.** After a run that exits 0 the scratch root is removed. After any other exit it is kept for inspection, and one `[gated-runner] scratch root kept for inspection` line names it and the `rm -rf` that removes it.
+- **No scratch root, no run.** When it cannot be made, the run stops before pytest with exit 2.
+
+The integration runner does not make a scratch root. The replay line each run prints is in [test-authoring-guidelines.md](test-authoring-guidelines.md), "The two gated test scripts".
+
+### The live temp check
+
+Around the suite the unit runner lists the live temp root's top level and its `projects/` folder, before pytest starts and after it ends, whatever its exit code. A new entry that no wake, dashboard, cron or agent in a concurrent wake makes is a test writing the live root by literal path, and is reported by full path on a `[pgai-live-temp]` line. Accepted, never reported: at the top level a name on the name list, a provider session folder, or an agent's scratch folder — `sandbox-XXXXXX`, or a role word (`tester`, `coder`, `writer`, `overwatch`, `pm`, `po`, `cm`) with an optional task sequence number, required for the two-letter roles, then `-` and more, such as `tester055-bugs-wxLv`, or — while `projects.cfg` registers a project — a registered project's runner scratch root `pgai_<name>_tmp`, such as `pgai_myapp_tmp` (never `pgai_kanban_tmp`); under `projects/` a project registered in `projects.cfg`.
+
+`kanban.cfg [testing] live_temp_check` decides what follows:
+
+| Value | Effect |
+|---|---|
+| `warn` (default) | One quality finding per entry, recorded like the other post-suite checks; the run's exit code stays pytest's. |
+| `fail` | The same findings, and the run exits 1. |
+| `off` | No listing is taken. |
+
+Any other value prints one warning line and acts as `warn`. A `--pre-merge` run takes no listing. To fix a finding, make the test use `tmp_path` or its own `PGAI_AGENT_KANBAN_TEMP_DIR`, then remove the entry.
 
 ## Troubleshooting
 

@@ -32,8 +32,6 @@ import pathlib
 import stat
 import subprocess
 
-
-
 # Paths relative to team/ (pytest cwd when run via run-unit-tests.sh)
 _ENV_BOOTSTRAP_SH = pathlib.Path("scripts/lib/env_bootstrap.sh")
 _WAKE_COMMON_SH = pathlib.Path("scripts/lib/wake_common.sh")
@@ -42,6 +40,8 @@ _WAKE_COMMON_SH = pathlib.Path("scripts/lib/wake_common.sh")
 # by wake_common.sh as its first act). The structural tests below assert
 # against this file for that reason.
 _WAKE_BOOTSTRAP_SH = pathlib.Path("scripts/lib/wake_bootstrap.sh")
+# The clock helpers log() stamps its lines with.
+_PATH_BUILTINS_SH = pathlib.Path("scripts/lib/path_builtins.sh")
 _WAKE_BATCH_SH = pathlib.Path("scripts/wake-batch.sh")
 _CLAUDE_SH = pathlib.Path("scripts/wake/claude.sh")
 _CODEX_SH = pathlib.Path("scripts/wake/codex.sh")
@@ -77,6 +77,9 @@ def _make_synthetic_root(
     prelude_dest = lib_dir / "env_bootstrap.sh"
     prelude_dest.write_text(prelude_text, encoding="utf-8")
     prelude_dest.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    # ... and the path helpers and --kanban-root check it sources from its own directory.
+    for helper in (_PATH_BUILTINS_SH, _PATH_BUILTINS_SH.with_name("kanban_root_option.sh")):
+        (lib_dir / helper.name).write_text(helper.read_text(encoding="utf-8"), encoding="utf-8")
 
     if with_shell_env:
         # shell-env exports PGAI_AGENT_KANBAN_ROOT_PATH to the root directory.
@@ -392,3 +395,59 @@ def test_wake_common_still_sources_shell_env_after_bootstrap() -> None:
         f"env_bootstrap.sh source at offset {bootstrap_pos}, "
         f"shell-env source at {shell_env_pos}."
     )
+
+
+# ---------------------------------------------------------------------------
+# log(): a failed log-file write is never fatal
+# ---------------------------------------------------------------------------
+
+
+def _wake_log_function() -> str:
+    """The real log() body from wake_bootstrap.sh, brace-matched, after a
+    source of the clock helpers it calls."""
+    lines = _WAKE_BOOTSTRAP_SH.read_text(encoding="utf-8").splitlines()
+    start = lines.index("log() {")
+    end = lines.index("}", start)
+    return f"source '{_PATH_BUILTINS_SH.resolve()}'\n" + "\n".join(lines[start : end + 1]) + "\n"
+
+
+def test_log_survives_an_unwritable_log_file_and_still_reaches_stderr(tmp_path: pathlib.Path) -> None:
+    gone = tmp_path / "logs" / "agents"
+    script = tmp_path / "caller.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        "AGENT=coder\n"
+        f"LOG_FILE='{gone / 'coder-batch.log'}'\n"
+        + _wake_log_function()
+        + "log 'first line after the log directory went away'\n"
+        "echo CALLER_CONTINUED\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]}
+    )
+
+    assert result.returncode == 0 and "CALLER_CONTINUED" in result.stdout, result
+    assert "wake(coder): first line after the log directory went away" in result.stderr, result
+    assert "first line" not in result.stdout, "log() must never write to stdout"
+    assert not gone.exists()
+
+
+def test_log_appends_to_the_log_file_and_writes_nothing_to_stdout(tmp_path: pathlib.Path) -> None:
+    log_file = tmp_path / "coder-batch.log"
+    script = tmp_path / "caller.sh"
+    script.write_text(
+        "set -euo pipefail\n" "AGENT=coder\n" f"LOG_FILE='{log_file}'\n" + _wake_log_function() + "log one\nlog two\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]}
+    )
+
+    assert result.returncode == 0, result
+    assert result.stdout == ""
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert [line.split("] ", 1)[1] for line in lines] == ["wake(coder): one", "wake(coder): two"]
+    assert result.stderr.splitlines() == lines

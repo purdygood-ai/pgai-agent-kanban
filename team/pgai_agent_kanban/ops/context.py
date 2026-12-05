@@ -35,7 +35,6 @@ Usage:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,25 +66,17 @@ class OpsContext:
     def from_env(cls) -> OpsContext:
         """Construct an OpsContext from the process environment.
 
-        Resolution order for the kanban root (highest to lowest precedence):
-
-        1. ``KANBAN_ROOT`` environment variable (legacy alias)
-        2. ``PGAI_AGENT_KANBAN_ROOT_PATH`` environment variable, resolved
-           through the canonical resolver in :mod:`pgai_agent_kanban.env`
+        The kanban root comes from the canonical resolver in
+        :mod:`pgai_agent_kanban.env`: ``PGAI_AGENT_KANBAN_ROOT_PATH``, else
+        ``KANBAN_ROOT`` -- the order team/scripts/lib/env_bootstrap.sh states.
 
         Raises:
-            RuntimeError: When neither ``KANBAN_ROOT`` nor
-                ``PGAI_AGENT_KANBAN_ROOT_PATH`` is set in the environment.
+            RuntimeError: When neither ``PGAI_AGENT_KANBAN_ROOT_PATH`` nor
+                ``KANBAN_ROOT`` is set in the environment.
 
         Returns:
             A new OpsContext with kanban_root resolved from the environment.
         """
-        # KANBAN_ROOT is a legacy alias honored for backward compatibility.
-        # When present it takes precedence; otherwise the canonical resolver
-        # reads PGAI_AGENT_KANBAN_ROOT_PATH and fails loud when unset.
-        legacy = os.environ.get("KANBAN_ROOT", "").strip()
-        if legacy:
-            return cls(kanban_root=Path(legacy))
         return cls(kanban_root=resolve_kanban_root())
 
     # ------------------------------------------------------------------

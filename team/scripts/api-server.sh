@@ -60,6 +60,16 @@
 # stderr, exit 1) and nothing is signalled, so an unrelated listener on the
 # API port survives a stop.
 #
+# Two installs default to the same port, so naming the module is not proof
+# the server is this install's.  start puts the kanban root on the server's
+# command line (--kanban-root <root>, a label the server ignores), and stop
+# and status read it back from /proc/<pid>/cmdline.  An untracked server is
+# signalled only when that root is this install's; one of another root, or
+# with no label, is refused dual-channel (exit 1, nothing signalled) and
+# status names its root and the [api] port setting that lets both installs
+# run.  A pidfile pid labelled with another root reads as a reused pid; an
+# unlabelled pidfile pid is still this install's, the pidfile being its own.
+#
 # A pidfile whose pid is alive but is NOT the API server (the pid was reused
 # by another process after the server died) is treated exactly like a
 # pidfile whose pid is dead: status reports "not running", stop signals
@@ -97,18 +107,24 @@
 #   status  Print running state.  Reports "running (pid <N>)" when the
 #           pidfile names a live API server; "port <N> held by PID <p>,
 #           started <lstart>, not tracked by pidfile" when an orphan is
-#           found (saying so when that occupant is not the API server);
-#           "not running" when neither pidfile nor port probe finds a
-#           server — a pidfile whose pid is dead or reused by a non-API
-#           process counts as not running.  Cleans up a stale pidfile when
-#           the port is also free.
+#           found (saying so when that occupant is not the API server, and
+#           naming its kanban root and [api] port, exit 1, when it is
+#           another install's server); "not running" when neither pidfile
+#           nor port probe finds a server — a pidfile whose pid is dead or
+#           reused by a non-API process counts as not running.  Cleans up a
+#           stale pidfile when the port is also free.
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory.  Required; no fallback.
-#                                 If absent, the script exits immediately with a
-#                                 source-instruction message before any pidfile or
-#                                 state-path work.  Supply via shell-env or
-#                                 --kanban-root.
+#   PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory.  lib/env_bootstrap.sh
+#                                 finds the root in this order: --kanban-root,
+#                                 then PGAI_AGENT_KANBAN_ROOT_PATH, then
+#                                 KANBAN_ROOT, then the shell-env of the
+#                                 install this script lives in.  With none of
+#                                 them, the script exits 1 (the
+#                                 env_bootstrap.kanban_root_unset refusal)
+#                                 before any pidfile or state-path work.
+#   KANBAN_ROOT                   Older name for the kanban root; read only
+#                                 when PGAI_AGENT_KANBAN_ROOT_PATH is unset.
 #   PGAI_AGENT_KANBAN_TEMP_DIR    Framework temp root.  Log file is written
 #                                 here.  Resolved by the pgai_temp_dir helper
 #                                 in team/scripts/lib/temp.sh.
@@ -124,12 +140,14 @@
 #
 # Exit codes:
 #   0   Success (start/stop completed, or status is "running" or orphan found).
-#   1   Error, stop refused (port holder is not the API server), API port
-#       could not be resolved, or server not running (status subcommand when
-#       truly not running).
+#   1   Error, stop refused (port holder is not the API server, or is the
+#       API server of another kanban root), API port could not be resolved,
+#       or server not running (status subcommand when truly not running, or
+#       when the port is held by another install's server).
 #   2   Usage error (unknown subcommand or missing argument).
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -154,6 +172,8 @@ source "${_PP_RUN_OPS_SH}"
 # Constants
 # ---------------------------------------------------------------------------
 _SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+# This script's own absolute path, for remedies that re-run it.
+_SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 _SUBCOMMAND="${1:-}"
 
 # The Python module start launches (python3 -m <module>).  It is also the
@@ -175,19 +195,26 @@ Usage: ${_SCRIPT_NAME} <start|stop|status> [--kanban-root <path>] [--help]
 Subcommands:
   start    Start the API server in its own process group (setsid).
   stop     Stop the API server (tracked or orphaned) after verifying the
-           target's command line names ${_API_ENTRYPOINT}; refuses an
-           unrelated port holder (exit 1, nothing signalled); confirms the
-           port is free.
+           target's command line names ${_API_ENTRYPOINT} and, for an
+           untracked server, this kanban root; refuses an unrelated port
+           holder or another install's server (exit 1, nothing signalled);
+           confirms the port is free.
   status   Report running / not-running / orphan-on-port.  A pidfile whose
-           pid is dead or reused by a non-API process reads as not running.
+           pid is dead or reused by a non-API process reads as not running;
+           another install's server on the port is named with its root.
 
 Flags:
   --kanban-root <path>   Override PGAI_AGENT_KANBAN_ROOT_PATH.
   --help                 Print this usage and exit 0.
 
 Environment:
-  PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory.  Required; no fallback.
-                                Absent without --kanban-root override → exit 1.
+  PGAI_AGENT_KANBAN_ROOT_PATH   Kanban root directory.  The root is found in
+                                this order: --kanban-root, then
+                                PGAI_AGENT_KANBAN_ROOT_PATH, then KANBAN_ROOT,
+                                then the shell-env of the install this script
+                                lives in.  None of them → exit 1.
+  KANBAN_ROOT                   Older name for the kanban root; read only when
+                                PGAI_AGENT_KANBAN_ROOT_PATH is unset.
   PGAI_AGENT_KANBAN_TEMP_DIR    Framework temp root (log file location).
   PYTHONPATH                    Preserved; this script's own package root
                                 (parent of its scripts/ directory) is put first.
@@ -258,9 +285,9 @@ esac
 # Resolve paths
 # ---------------------------------------------------------------------------
 
-# Resolve the kanban root.  The env var is required; --kanban-root overrides it
-# (already applied above).  Absent without an override → fail loud before any
-# pidfile or state-path work.
+# Resolve the kanban root.  lib/env_bootstrap.sh has already found it
+# (--kanban-root, the two root variables, the install's shell-env) or refused;
+# this check stays as a last guard before any pidfile or state-path work.
 _KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 if [[ -z "${_KANBAN_ROOT}" ]]; then
     echo "PGAI_AGENT_KANBAN_ROOT_PATH not set — source shell-env (or pass --kanban-root)" >&2
@@ -308,7 +335,7 @@ if ! _API_PORT="$(pp_run_ops pgai_agent_kanban.api.config port)" || [[ ! "${_API
     pgai_emit_error_contract \
         "api-server.port.unresolved" \
         "${_SCRIPT_NAME}: could not resolve the API port from load_api_config under ${_PACKAGE_ROOT} (got: '${_API_PORT:-}'). Nothing was probed or signalled." \
-        "Run the resolver to see its error: PGAI_AGENT_KANBAN_ROOT_PATH=${_KANBAN_ROOT} PYTHONPATH=${_PACKAGE_ROOT} bash ${_PP_RUN_OPS_SH} pgai_agent_kanban.api.config port"
+        "Run the resolver to see its error: PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "${_KANBAN_ROOT}") PYTHONPATH=$(printf '%q' "${_PACKAGE_ROOT}") bash $(printf '%q' "${_PP_RUN_OPS_SH}") pgai_agent_kanban.api.config port"
     # CENSUS-ANCHOR: api-server-port-unresolved-01
     exit 1
 fi
@@ -391,6 +418,40 @@ _pid_is_api_server() {
 }
 
 # ---------------------------------------------------------------------------
+# Helper: print the kanban root <pid> was started for: the value of
+# --kanban-root on its command line, read NUL-separated from
+# /proc/<pid>/cmdline so a root holding a space reads whole.  Prints nothing
+# and returns 1 when the command line carries no label or cannot be read.
+# ---------------------------------------------------------------------------
+_process_kanban_root() {
+    local _pid="$1" _arg _root="" _want_next=0
+    if [[ -r "/proc/${_pid}/cmdline" ]]; then
+        while IFS= read -r -d '' _arg; do
+            if (( _want_next )); then
+                _root="${_arg}"
+                break
+            fi
+            case "${_arg}" in
+                --kanban-root) _want_next=1 ;;
+                --kanban-root=*) _root="${_arg#--kanban-root=}"; break ;;
+            esac
+        done < "/proc/${_pid}/cmdline" 2>/dev/null || true
+    fi
+    [[ -n "${_root}" ]] || return 1
+    printf '%s\n' "${_root}"
+}
+
+# ---------------------------------------------------------------------------
+# Helper: is <root> this install's kanban root (_KANBAN_ROOT, already
+# absolute)?  Compared after resolving <root> the same way.
+# ---------------------------------------------------------------------------
+_root_is_this_install() {
+    local _root="$1" _resolved
+    _resolved="$(realpath -m -- "${_root}" 2>/dev/null)" || _resolved="${_root}"
+    [[ "${_resolved}" == "${_KANBAN_ROOT}" ]]
+}
+
+# ---------------------------------------------------------------------------
 # Helper: read pid from pidfile and verify it is the running API server.
 # Returns 0 + prints pid when running; returns 1 when not running or stale.
 # A stored pid that is dead, or alive but not the API server (reused pid),
@@ -409,11 +470,13 @@ _resolve_pid() {
         rm -f "${_PIDFILE}"
         return 1
     fi
-    local _stale_reason
+    local _stale_reason _stored_root
     if ! kill -0 "${_stored_pid}" 2>/dev/null; then
         _stale_reason="pid ${_stored_pid} does not exist"
     elif ! _pid_is_api_server "${_stored_pid}"; then
         _stale_reason="pid ${_stored_pid} is alive but is not the API server: $(_process_cmdline "${_stored_pid}" || true)"
+    elif _stored_root="$(_process_kanban_root "${_stored_pid}")" && ! _root_is_this_install "${_stored_root}"; then
+        _stale_reason="pid ${_stored_pid} is the API server of kanban root ${_stored_root}, not this one"
     else
         echo "${_stored_pid}"
         return 0
@@ -436,17 +499,23 @@ _resolve_pid() {
 
 # ---------------------------------------------------------------------------
 # Helper: send SIGTERM to the process group of <pid> — but only after its
-# command line has been verified to name the API entrypoint.  Both stop
-# branches (tracked pid, port occupant) signal through here, so this is the
-# one place a pid can be refused.  Returns 1 without signalling anything when
-# <pid> is not the API server.
+# command line has been verified to name the API entrypoint, and its kanban
+# root to be this install's.  Both stop branches (tracked pid, port occupant)
+# signal through here, so this is the one place a pid can be refused.
+# Returns 1 without signalling anything when <pid> is not the API server, or
+# is the API server of another root.  <origin> is "tracked" for the pidfile
+# pid -- whose root may be unreadable, the pidfile being this install's --
+# and "untracked" for a port occupant, whose root must read as this one.
+# A tracked pid with no label (a server started before start labelled it)
+# is accepted; one labelled with another root never reaches here, as
+# _resolve_pid reads it as a reused pid.
 #
 # A negative PID targets the process group with that PGID.  When the server
 # was started with setsid, PGID == PID of the started process, so uvicorn
 # workers and the launcher all receive SIGTERM.
 # ---------------------------------------------------------------------------
 _signal_api_server_group() {
-    local _pid="$1"
+    local _pid="$1" _origin="${2:-untracked}"
     if ! _pid_is_api_server "${_pid}"; then
         local _args
         _args="$(_process_cmdline "${_pid}" || true)"
@@ -460,6 +529,23 @@ _signal_api_server_group() {
             "${_SCRIPT_NAME}: stop refused — pid ${_pid} on port ${_API_PORT} is not the API server (its command line does not name ${_API_ENTRYPOINT}; it is: ${_args}). Nothing was signalled." \
             "Inspect it with: ps -ww -o pid=,ppid=,user=,args= -p ${_pid}   — stop it by hand only if it is yours (kill ${_pid}), or run the API on another port: PGAI_API_PORT=8301 ${_SCRIPT_NAME} start"
         # CENSUS-ANCHOR: api-server-stop-target-not-api-01
+        return 1
+    fi
+    local _root="" _own=0
+    if _root="$(_process_kanban_root "${_pid}")"; then
+        _root_is_this_install "${_root}" && _own=1
+    elif [[ "${_origin}" == "tracked" ]]; then
+        _own=1
+    fi
+    if (( ! _own )); then
+        # BLOCK-WORTHY (docs/blocking-site-census.md): another install on
+        # this host runs its API server on the same port; signalling it
+        # stops a server this script does not own.
+        pgai_emit_error_contract \
+            "api-server.stop.other_install_server" \
+            "${_SCRIPT_NAME}: stop refused — pid ${_pid} on port ${_API_PORT} is the API server of kanban root ${_root:-unknown (no --kanban-root on its command line)}, not this one (${_KANBAN_ROOT}). Nothing was signalled. Two installs on one host need two ports: [api] port in each kanban.cfg." \
+            "Leave it running and start this install's API on another port: PGAI_API_PORT=8301 bash $(printf '%q' "${_SELF_PATH}") start --kanban-root $(printf '%q' "${_KANBAN_ROOT}")"
+        # CENSUS-ANCHOR: api-server-stop-other-install-01
         return 1
     fi
     kill -- "-${_pid}" 2>/dev/null || kill "${_pid}" 2>/dev/null || true
@@ -520,8 +606,10 @@ _cmd_start() {
     # PGAI_AGENT_KANBAN_TEMP_DIR carries the temp root resolved above
     # (pgai_temp_dir: the env var, else kanban.cfg [paths]), so every route
     # reads and writes under the same root this script logs to.
+    # --kanban-root is a label the server ignores: it puts this install's
+    # root on the command line, where stop and status read it back.
     PGAI_API_PORT="${_API_PORT}" PGAI_AGENT_KANBAN_TEMP_DIR="${_TEMP_ROOT}" \
-        setsid python3 -m "${_API_ENTRYPOINT}" >>"${_LOGFILE}" 2>&1 &
+        setsid python3 -P -m "${_API_ENTRYPOINT}" --kanban-root "${_KANBAN_ROOT}" >>"${_LOGFILE}" 2>&1 &
 
     local _new_pid=$!
 
@@ -549,7 +637,7 @@ _cmd_stop() {
         echo "${_SCRIPT_NAME}: stopping API server (pid ${_existing_pid})"
         # Verified-then-signalled: the helper re-reads the command line and
         # refuses (exit 1, pidfile untouched) if the pid is not the server.
-        _signal_api_server_group "${_existing_pid}" || return 1
+        _signal_api_server_group "${_existing_pid}" tracked || return 1
         rm -f "${_PIDFILE}"
 
         if _wait_for_port_release; then
@@ -567,7 +655,7 @@ _cmd_stop() {
         echo "${_SCRIPT_NAME}: port ${_API_PORT} held by unmanaged PID ${_port_pid} (started ${_lstart}), not tracked by pidfile"
         # Same verified-then-signalled path as the tracked branch: an
         # unrelated listener on the API port is refused, not killed.
-        _signal_api_server_group "${_port_pid}" || return 1
+        _signal_api_server_group "${_port_pid}" untracked || return 1
         echo "${_SCRIPT_NAME}: sent SIGTERM to unmanaged API server process group ${_port_pid}"
 
         if _wait_for_port_release; then
@@ -596,8 +684,15 @@ _cmd_status() {
     if _port_pid="$(_probe_port_pid "${_API_PORT}" 2>/dev/null)"; then
         local _lstart
         _lstart="$(_process_start_time "${_port_pid}")"
+        local _root=""
         if _pid_is_api_server "${_port_pid}"; then
-            echo "port ${_API_PORT} held by PID ${_port_pid}, started ${_lstart}, not tracked by pidfile — kill manually or run stop"
+            _root="$(_process_kanban_root "${_port_pid}")" || _root=""
+            if [[ -n "${_root}" ]] && _root_is_this_install "${_root}"; then
+                echo "port ${_API_PORT} held by PID ${_port_pid}, started ${_lstart}, not tracked by pidfile — kill manually or run stop"
+                return 0
+            fi
+            echo "port ${_API_PORT} held by PID ${_port_pid}, started ${_lstart}, not tracked by pidfile — the API server of kanban root ${_root:-unknown}, not this install's (${_KANBAN_ROOT}); stop will not signal it. Give one install another port: [api] port in its kanban.cfg"
+            return 1
         else
             echo "port ${_API_PORT} held by PID ${_port_pid}, started ${_lstart}, not tracked by pidfile — not the API server ($(_process_cmdline "${_port_pid}" || true)); stop will not signal it"
         fi

@@ -17,10 +17,10 @@
 # kanban.cfg, then the default 'weekly') -- never a second independent parse
 # of the ledger.
 #
-# This is the read-only status surface; running the lane itself is the
-# separate "deep-verify" action verb (team/scripts/deep-verify.sh,
-# POST /operations/deep-verify) -- this script never invokes the cold-build
-# lane and never writes a ledger record.
+# This is the read-only status surface; running the project's deep-verify
+# hook is the separate "deep-verify" action verb (team/scripts/deep-verify.sh,
+# POST /operations/deep-verify) -- this script never runs the hook and never
+# writes a ledger record.
 #
 # Output (stdout):
 #   project: <name>
@@ -33,10 +33,19 @@
 #   ## Deep-Verify Run: <timestamp> — <project> — <version>
 #   - Commit: <commit>
 #   - Verdict: <verdict>
-#   - Detail: <detail>
+#   - Hook: <path>                     (a hook run)
+#   - Hook Source: <tier>              (a hook run)
+#   - Hook Arguments: [<JSON list>]    (a hook run)
+#   - Failed Check: <name>             (one per failed check)
+#   - Partial: <reason>                (one per partial reason)
+#   - Note: <text>                     (one per note line)
+#   - Images: <a,b>                    (an older cold-build record naming them)
+#   - Detail: <detail>                 (an older cold-build record)
 #   ... (one block per entry, oldest first -- same shape the ledger file
 #   itself uses, rendered via the ledger module's own format_record rather
-#   than a second hand-rolled block format)
+#   than a second hand-rolled block format; a verdict reads as written, so
+#   an older record shows built, failed-to-build or could-not-attempt, and a
+#   field a record does not state is left out)
 #
 # The rendering is pgai_agent_kanban.ops.read.render_deep_verify_status,
 # reached through pp_run_ops as the get_deep_verify_status verb of
@@ -82,8 +91,12 @@ if argparse_has help; then
         "record -- resolved through the SAME functions GET /deep-verify-status" \
         "calls (never a second, independent parse of the ledger)." \
         "" \
-        "Read-only: never runs the cold-build lane and never writes a ledger" \
-        "record. To run a verification pass, use deep-verify.sh instead." \
+        "A hook run's record shows its hook, source, arguments, failed" \
+        "checks, partial reasons and notes; an older cold-build record shows" \
+        "its verdict as written (built, say) with its images and detail." \
+        "" \
+        "Read-only: never runs the deep-verify hook and never writes a" \
+        "ledger record. To run a verification pass, use deep-verify.sh." \
         "" \
         "Exit codes:" \
         "  0  Status printed" \

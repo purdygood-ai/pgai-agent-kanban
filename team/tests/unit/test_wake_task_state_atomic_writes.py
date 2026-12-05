@@ -39,6 +39,17 @@ Fixtures exercised:
       writes nothing at all.
   (I) ensure_status_file creates a missing status.md through the same path,
       leaving no scratch file.
+  (J) A task blocked through the status-writer tool (one block-start on the
+      project's blocked ledger) and moved out of BLOCKED by
+      promote_blocked_to_backlog or transition_task_state gets exactly one
+      block-end, class any, with a reason_code naming the move; a later
+      render to DONE leaves no open block. A transition to WORKING or
+      BLOCKED closes nothing.
+  (K) A rewrite whose new contents equal the file's (set_state to the
+      state it holds, mark_backlog to the marker it carries) changes
+      neither the file's nor its folder's modification time and leaves no
+      probe in the temp root; a rewrite that changes contents still writes
+      the rendered bytes and moves the folder's time with its rename.
 
 Naming: function names describe behavior under test, never bug IDs or task
 IDs (roles/TESTER.md "Test Authoring Guidelines", Anti-pattern 6).
@@ -54,7 +65,10 @@ import stat
 import subprocess
 import textwrap
 
+import pytest
 
+from pgai_agent_kanban.metrics.blocked_ledger import block_intervals, parse_records
+from pgai_agent_kanban.task_status import write_task_status
 from tests.fixtures.log_stub import make_log_stub_fragment
 
 # Real, checked-in team/scripts/ directory. This file lives at
@@ -506,7 +520,7 @@ def test_promote_waiting_commits_status_then_marker_without_scratch_litter(tmp_p
     status_text = _read(status_file)
     assert _field(status_text, "State") == "BACKLOG"
     assert _field(status_text, "Blockers") == "none"
-    assert _field(status_text, "Summary").startswith("Promoted from WAITING to BACKLOG")
+    assert "[wake] Promoted from WAITING to BACKLOG" in _field(status_text, "Summary")
     assert _marker_for_task(_read(backlog_file), task_id) == " "
     _assert_state_and_marker_agree(status_text, _read(backlog_file), task_id)
     assert _scratch_files(status_file.parent) == []
@@ -552,3 +566,165 @@ def test_ensure_status_file_creates_template_without_scratch_litter(tmp_path: pa
     assert (
         stat.S_IMODE(status_file.stat().st_mode) & 0o044 == 0o044
     ), "a new status.md must be readable beyond its owner (umask default, not mktemp's 0600)"
+
+
+# ---------------------------------------------------------------------------
+# (J) Moving out of BLOCKED closes the task's blocked-ledger block.
+# ---------------------------------------------------------------------------
+
+_LEDGER_TASK = "CODER-20260101-040-fixture-j"
+
+
+def _blocked_task_in_kanban(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[pathlib.Path, ...]:
+    """A sandbox kanban root holding one task blocked through the
+    status-writer tool, so its ledger carries one open block-start.
+
+    Returns (kanban root, status.md, queue file, ledger)."""
+    root = tmp_path / "kanban"
+    project_dir = root / "projects" / "demo"
+    task_dir = project_dir / "tasks" / _LEDGER_TASK
+    task_dir.mkdir(parents=True)
+    (task_dir / "README.md").write_text("# Task\n\n## Role\nCODER\n", encoding="utf-8")
+    (project_dir / "release-state.md").write_text("# Release State\n\n## Active RC\nv9.9.9\n", encoding="utf-8")
+    status_file = task_dir / "status.md"
+    status_file.write_text(_status_text(_LEDGER_TASK, "WORKING"), encoding="utf-8")
+    queues = project_dir / "tasks" / "queues"
+    queues.mkdir()
+    backlog_file = queues / "coder_backlog.md"
+    backlog_file.write_text(_queue_text(_LEDGER_TASK, "B"), encoding="utf-8")
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(root))
+    monkeypatch.delenv("KANBAN_ROOT", raising=False)
+    monkeypatch.delenv("PGAI_TASKS_DIR", raising=False)
+    monkeypatch.delenv("PGAI_PROJECT_ROOT", raising=False)
+    write_task_status(status_file, state="BLOCKED", needs_human="yes", project="demo", key=_LEDGER_TASK)
+    ledger = project_dir / "metrics" / "blocked-intervals.jsonl"
+    assert [r["kind"] for r in parse_records(str(ledger))] == ["block-start"]
+    return root, status_file, backlog_file, ledger
+
+
+def _sourced_header(root: pathlib.Path, backlog_file: pathlib.Path) -> str:
+    """The real stage files sourced whole (not extracted), as the wake loads them."""
+    lib = _REAL_REPO_TEAM_SCRIPTS_DIR / "lib"
+    return textwrap.dedent(f"""        set -euo pipefail
+        export PGAI_AGENT_KANBAN_TEMP_DIR="{root / "tmp"}"
+        mkdir -p "$PGAI_AGENT_KANBAN_TEMP_DIR"
+        KANBAN_ROOT="{root}"
+        BACKLOG="{backlog_file}"
+        log() {{ echo "[test] $*" >&2; }}
+        source "{lib}/pp_run_ops.sh"
+        source "{lib}/block_record.sh"
+        source "{lib}/wake_task_state.sh"
+        source "{lib}/wake_task_transition.sh"
+    """)
+
+
+@pytest.mark.parametrize(
+    ("move", "reason_code"),
+    [
+        ('promote_blocked_to_backlog "{task}" "{status}" "Active RC=none"', "promoted_to_backlog"),
+        ('transition_task_state "{task}" "{status}" BACKLOG', "moved_to_backlog"),
+        ('transition_task_state "{task}" "{status}" BACKLOG usage_limit_requeue', "usage_limit_requeue"),
+    ],
+)
+def test_moving_out_of_blocked_closes_the_ledger_block_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, move: str, reason_code: str
+) -> None:
+    root, status_file, backlog_file, ledger = _blocked_task_in_kanban(tmp_path, monkeypatch)
+    if move.startswith("transition"):
+        # A transition requeue leaves Needs Human to its caller; these callers clear it first.
+        status_file.write_text(_read(status_file).replace("## Needs Human\nyes", "## Needs Human\nno"), "utf-8")
+    script = _sourced_header(root, backlog_file) + move.format(task=_LEDGER_TASK, status=status_file) + "\n"
+
+    result = _run(script)
+
+    assert result.returncode == 0, result.stderr
+    assert _field(_read(status_file), "State") == "BACKLOG"
+    records = parse_records(str(ledger))
+    assert [r["kind"] for r in records] == ["block-start", "block-end"], records
+    assert (records[1]["class"], records[1]["reason_code"], records[1]["version"]) == ("any", reason_code, "v9.9.9")
+    # A later terminal write that is a render (no status-writer tool) finds nothing open.
+    result = _run(_sourced_header(root, backlog_file) + f'set_state "{status_file}" DONE\n')
+    assert result.returncode == 0, result.stderr
+    assert [b for b in block_intervals(str(ledger)) if b["end"] is None] == []
+
+
+@pytest.mark.parametrize("new_state", ["WORKING", "BLOCKED"])
+def test_transition_to_working_or_blocked_keeps_the_ledger_block_open(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, new_state: str
+) -> None:
+    root, status_file, backlog_file, ledger = _blocked_task_in_kanban(tmp_path, monkeypatch)
+    status_file.write_text(_read(status_file).replace("## Needs Human\nyes", "## Needs Human\nno"), "utf-8")
+
+    result = _run(_sourced_header(root, backlog_file) + f'transition_task_state "{_LEDGER_TASK}" "{status_file}" {new_state}\n')
+
+    assert result.returncode == 0, result.stderr
+    assert [r["kind"] for r in parse_records(str(ledger))] == ["block-start"]
+
+
+# ---------------------------------------------------------------------------
+# (K) Unchanged contents are not rewritten; changed contents still rename.
+# ---------------------------------------------------------------------------
+
+# A modification time no write in the test can produce.
+_OLD_NS = 1_577_836_800 * 1_000_000_000
+
+
+def _unchanged_fixture(tmp_path: pathlib.Path, task_id: str, state: str, marker: str) -> tuple[pathlib.Path, ...]:
+    """status.md in its task folder and the queue in a folder of its own,
+    every one dated _OLD_NS, with the temp root already made, so only the
+    writers under test can move a watched time.
+
+    Returns (status.md, queue file, temp root, script header)."""
+    status_file = _build_status_file(tmp_path, task_id, state=state)
+    queue_dir = tmp_path / "queues"
+    queue_dir.mkdir()
+    backlog_file = queue_dir / "coder_backlog.md"
+    backlog_file.write_text(_queue_text(task_id, marker), encoding="utf-8")
+    temp_root = tmp_path / "kanban_temp"
+    temp_root.mkdir()
+    for path in (status_file, status_file.parent, backlog_file, queue_dir):
+        os.utime(path, ns=(_OLD_NS, _OLD_NS))
+    header = _script_header(tmp_path / "wake.log", temp_root, backlog_file)
+    return status_file, backlog_file, temp_root, header
+
+
+def _mtimes(*paths: pathlib.Path) -> dict[str, int]:
+    return {str(p): p.stat().st_mtime_ns for p in paths}
+
+
+def test_unchanged_rewrite_leaves_file_and_folder_times_untouched(tmp_path: pathlib.Path) -> None:
+    task_id = "CODER-20260101-041-fixture-k"
+    status_file, backlog_file, temp_root, header = _unchanged_fixture(tmp_path, task_id, "DONE", "x")
+    before_status = _read(status_file)
+    before_queue = _read(backlog_file)
+    watched = (status_file, status_file.parent, backlog_file, backlog_file.parent)
+
+    result = _run(header + f'set_state "{status_file}" DONE\nmark_backlog "{task_id}" x\n')
+
+    assert result.returncode == 0, result.stderr
+    assert _read(status_file) == before_status
+    assert _read(backlog_file) == before_queue
+    assert _mtimes(*watched) == {str(p): _OLD_NS for p in watched}, (
+        "a write whose contents equal the file's must touch neither the file nor its folder"
+    )
+    assert sorted(p.name for p in temp_root.iterdir()) == [], "the comparison probe must not outlive the write"
+
+
+def test_changed_rewrite_writes_the_render_and_moves_the_folder_time(tmp_path: pathlib.Path) -> None:
+    task_id = "CODER-20260101-042-fixture-k2"
+    status_file, backlog_file, temp_root, header = _unchanged_fixture(tmp_path, task_id, "WORKING", "A")
+    os.chmod(status_file, 0o640)
+
+    result = _run(header + f'set_state "{status_file}" BLOCKED\nmark_backlog "{task_id}" B\n')
+
+    assert result.returncode == 0, result.stderr
+    assert _read(status_file) == _status_text(task_id, "BLOCKED")
+    assert _read(backlog_file) == _queue_text(task_id, "B")
+    assert stat.S_IMODE(status_file.stat().st_mode) == 0o640
+    changed = _mtimes(status_file, status_file.parent, backlog_file, backlog_file.parent)
+    assert all(ns != _OLD_NS for ns in changed.values()), (
+        f"a changed write renames into its folder, so the file's and the folder's times both move: {changed}"
+    )
+    assert _scratch_files(status_file.parent) == []
+    assert _scratch_files(backlog_file.parent) == []
+    assert sorted(p.name for p in temp_root.iterdir()) == [], "the comparison probe must not outlive the write"

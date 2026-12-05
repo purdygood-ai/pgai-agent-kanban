@@ -13,6 +13,8 @@ Covered behaviour:
     ``mismatch`` for a matching run that exited non-zero, ran on a dirty
     tree or carries another findings hash -- always judged on the most
     recent matching record;
+  * a ``--full`` result (``not quarantine``) and a default result
+    (``not quarantine and not slow``) never reuse each other's record;
   * a non-blank line that is not JSON, or JSON missing a required key,
     makes the verdict ``corrupt`` naming that line; blank lines are skipped;
   * a file that cannot be read (undecodable bytes, a directory) is
@@ -46,7 +48,8 @@ _MODULE = "pgai_agent_kanban.testing.green_ledger"
 
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _SHA = "aaaabbbbccccddddeeeeffff00001111aaaabbbbccccddddeeeeffff00001111"
-_SELECTION = "not quarantine"
+_SELECTION = "not quarantine and not slow"
+_FULL_SELECTION = "not quarantine"
 
 
 def _record(**overrides: object) -> dict:
@@ -122,6 +125,22 @@ def test_record_without_selection_matches_an_empty_selection(tmp_path: pathlib.P
     ledger = _write_ledger(tmp_path / "ledger.jsonl", record)
     assert _verdict(ledger, selection="")[0] == "reuse"
     assert _verdict(ledger)[0] == "norecord"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "asked"),
+    [(_FULL_SELECTION, _SELECTION), (_SELECTION, _FULL_SELECTION)],
+    ids=["full-record-default-run", "default-record-full-run"],
+)
+def test_a_full_and_a_default_result_never_reuse_each_others_record(
+    tmp_path: pathlib.Path, recorded: str, asked: str
+) -> None:
+    ledger = _write_ledger(tmp_path / "ledger.jsonl", _record(suite="integration", selection=recorded))
+    assert _verdict(ledger, suite="integration", selection=asked) == (
+        "norecord",
+        f'no recorded integration run at commit {_COMMIT[:12]} with marker selection "{asked}"',
+    )
+    assert _verdict(ledger, suite="integration", selection=recorded)[0] == "reuse"
 
 
 def test_matching_failed_run_is_a_mismatch(tmp_path: pathlib.Path) -> None:

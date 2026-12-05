@@ -47,8 +47,19 @@
 #      logs/progress.log and a '## Resume Mode: branch' section in status.md,
 #      so the next dispatch resumes from it; --discard-branch deletes it.
 #   5. Run git worktree prune on the project dev tree
-#   6. (TESTER only) Tear down any retained TESTER worktree
-#   7. Append one line to the operator reset log
+#   6. Append one line to the operator reset log
+#
+# Stale worktree (every role, before any of the above): reset_item looks for
+# the task's worktree where the wake creates it for the --project named here
+# (worktree.sh pgai_worktree_base: <PGAI_WORKTREE_BASE>/<name>, else
+# <kanban.cfg [paths] worktree_base>/<name>, else
+# <temp root>/projects/<name>/worktrees; a worktree an earlier version made at
+# <worktree_base>/<task id> and the dev tree registers is found too) and for
+# its registration in the dev tree, whether or not a project config is loaded.
+# Without --force it refuses naming that path; with --force it removes the
+# worktree and its registration, and fails with nothing reset when either is
+# still present afterwards. A successful reset therefore leaves no worktree
+# for the task, a TESTER task's included.
 #
 # Intake actions on accepted reset (delegated to Python reset_item):
 #   bug:         Rewrite ## Status to 'open'; flip [x] to [ ] in bug_backlog.md
@@ -65,9 +76,10 @@
 #
 # Exit codes:
 #   0  reset completed
-#   1  usage error, missing argument, or ambiguous/missing key
-#   2  WORKING state refusal (agent-task resets only); or stale worktree detected
-#      without --force (removal recipe printed to stderr; agent-task resets only)
+#   1  usage error or missing argument
+#   2  ambiguous key; WORKING state refusal (agent-task resets only); or stale
+#      worktree detected without --force (removal recipe printed to stderr;
+#      agent-task resets only)
 #   3  key not found
 #   4  --force cleanup aborted because on-disk worktree path is a mount target
 #      (blocking mount name printed to stderr; agent-task resets only)
@@ -138,9 +150,9 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "" \
     "Exit codes:" \
     "  0  reset completed" \
-    "  1  usage error or key not found / ambiguous" \
-    "  2  WORKING state refusal (agent-task resets only); or stale worktree" \
-    "     detected without --force (recipe printed to stderr)" \
+    "  1  usage error or missing argument" \
+    "  2  ambiguous key; WORKING state refusal (agent-task resets only); or" \
+    "     stale worktree detected without --force (recipe printed to stderr)" \
     "  3  key not found" \
     "  4  --force aborted: on-disk worktree path is a mount target" \
     "     (blocking mount name printed to stderr)")"
@@ -234,7 +246,7 @@ _project_root="$(pp_project_root "${_project_value}")" || exit 1
 # Exit code mapping from Python:
 #   0  success
 #   1  error / argument error
-#   2  WORKING state refusal OR ambiguous key
+#   2  WORKING state refusal OR ambiguous key (nothing changed; every candidate listed)
 #   3  not found
 # ---------------------------------------------------------------------------
 _keep_artifacts_flag="0"
@@ -262,36 +274,6 @@ pp_run_ops pgai_agent_kanban.ops reset_item \
 
 if [[ "${_py_rc}" -ne 0 ]]; then
     exit "${_py_rc}"
-fi
-
-# ---------------------------------------------------------------------------
-# TESTER-specific: tear down any retained TESTER worktree.
-# This is done after the Python reset because the worktree teardown uses
-# the bash worktree.sh library (teardown_task_worktree / pgai_worktree_path).
-#
-# Only runs when the key resolves to a TESTER task (key prefix is TESTER-).
-# ---------------------------------------------------------------------------
-if [[ "${_key_value}" == TESTER-* ]]; then
-    _task_id="${_key_value}"
-
-    # Load dev_tree from project config (pp_load_config exports PP_dev_tree_path).
-    _dev_tree=""
-    if pp_load_config "${_project_value}" 2>/dev/null; then
-        _dev_tree="${PP_dev_tree_path:-}"
-    fi
-
-    # Resolve the PGAI_WORKTREE_BASE-relative worktree path.
-    _wt_path=""
-    if _wt_path="$(pgai_worktree_path "${_task_id}" 2>/dev/null)" && [[ -n "${_wt_path}" && -d "${_wt_path}" ]]; then
-        echo "TESTER worktree: tearing down retained worktree at ${_wt_path}"
-        if teardown_task_worktree "${_task_id}" "${_dev_tree:-}"; then
-            echo "TESTER worktree: teardown complete"
-        else
-            echo "WARNING: TESTER worktree teardown failed for '${_task_id}'" >&2
-        fi
-    else
-        echo "TESTER worktree: no retained worktree found for '${_task_id}'"
-    fi
 fi
 
 exit 0

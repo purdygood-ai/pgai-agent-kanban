@@ -30,6 +30,20 @@ Precedence, highest first
 3. :data:`FALLBACK_TEMP_ROOT` when no kanban.cfg is readable -- the same
    root both defaults give.
 
+Test scratch root
+-----------------
+When ``PGAI_TEST_TEMP_PARENT`` (:data:`TEST_TEMP_PARENT_ENV_VAR`) is set and
+not blank -- the unit-test runner names its per-run scratch root there -- an
+answer from tiers 2-3, or the fallback substituted for an override naming
+``/``, that names :data:`FALLBACK_TEMP_ROOT` is replaced by
+``$PGAI_TEST_TEMP_PARENT/pgai_kanban_tmp``. A fixture kanban root with no
+``[paths]``, or ``tmp_root = /tmp``, therefore resolves under the scratch
+root and never reaches the live one. Any other root (one below the default
+root included) and a tier-1 override are returned unchanged; a
+``PGAI_TEST_TEMP_PARENT`` naming ``/`` is ignored. The comparison is lexical
+(no symlink is followed). ``honour_override=False`` applies it too, so with
+no override both answers agree.
+
 Values are read with :func:`pgai_agent_kanban.lib.ini.read_line_value`, the
 line-for-line twin of bash ``read_ini``, so both resolvers see the same
 ``tmp_root`` and ``tmp_subdir`` for the same file.
@@ -46,11 +60,23 @@ to its target).
 
 The resolver is read-only: it never creates the directory it names.
 
+Project subtree owner marker
+----------------------------
+Several installs may share one temp root, so a project subtree
+(``<temp root>/projects/<name>/``) records which install made it: the file
+:data:`PROJECT_OWNER_MARKER` in the subtree holds one line, the canonical
+path of the kanban root it was created for. temp.sh's
+``pgai_project_temp_dir`` writes it when it creates the subtree and never
+rewrites one that exists; a cleanup removes a subtree only when the marker
+names its own kanban root (:mod:`pgai_agent_kanban.cleanup.unregistered`).
+
 Public API:
     TEMP_DIR_ENV_VAR
+    TEST_TEMP_PARENT_ENV_VAR
     DEFAULT_TMP_ROOT
     DEFAULT_TMP_SUBDIR
     FALLBACK_TEMP_ROOT
+    PROJECT_OWNER_MARKER
     resolve_temp_root(kanban_root=None, *, honour_override=True) -> str
 """
 
@@ -63,10 +89,21 @@ from typing import Union
 from pgai_agent_kanban.env import resolve_kanban_root
 from pgai_agent_kanban.lib import ini
 
-__all__ = ["DEFAULT_TMP_ROOT", "DEFAULT_TMP_SUBDIR", "FALLBACK_TEMP_ROOT", "TEMP_DIR_ENV_VAR", "resolve_temp_root"]
+__all__ = [
+    "DEFAULT_TMP_ROOT",
+    "DEFAULT_TMP_SUBDIR",
+    "FALLBACK_TEMP_ROOT",
+    "PROJECT_OWNER_MARKER",
+    "TEMP_DIR_ENV_VAR",
+    "TEST_TEMP_PARENT_ENV_VAR",
+    "resolve_temp_root",
+]
 
 #: The environment override, tier 1.
 TEMP_DIR_ENV_VAR = "PGAI_AGENT_KANBAN_TEMP_DIR"
+
+#: A test run's scratch root; the default temp root is rebased under it.
+TEST_TEMP_PARENT_ENV_VAR = "PGAI_TEST_TEMP_PARENT"
 
 #: ``[paths] tmp_root`` when kanban.cfg leaves it absent or blank.
 DEFAULT_TMP_ROOT = "/tmp"
@@ -77,6 +114,10 @@ DEFAULT_TMP_SUBDIR = "pgai_kanban_tmp"
 #: The last-resort temp root, tier 3, and the value substituted for anything
 #: that names the filesystem root: the two per-key defaults joined.
 FALLBACK_TEMP_ROOT = f"{DEFAULT_TMP_ROOT}/{DEFAULT_TMP_SUBDIR}"
+
+#: The file in a project subtree naming the kanban root that created it
+#: (temp.sh's ``_PGAI_PROJECT_OWNER_MARKER``).
+PROJECT_OWNER_MARKER = ".kanban-root"
 
 _CFG_FILENAME = "kanban.cfg"
 _PATHS_SECTION = "paths"
@@ -130,6 +171,27 @@ def _names_filesystem_root(value: str) -> bool:
     return not value or os.path.realpath(value) == os.sep
 
 
+def _under_test_temp_parent(value: str) -> str:
+    """``$PGAI_TEST_TEMP_PARENT/pgai_kanban_tmp`` when *value* names the default root, else *value*.
+
+    The twin of temp.sh's ``_pgai_temp_under_test_parent``: the variable is
+    whitespace-trimmed and its trailing slashes dropped, blank reads as unset
+    and a value naming ``/`` is ignored; the comparison is lexical
+    (``abspath``, a leading ``//`` collapsed, as ``realpath -m -s`` gives
+    it). Only the root itself matches, never a path below it, so the answer
+    under a scratch root inside the default root is not rebased twice.
+    """
+    parent = os.environ.get(TEST_TEMP_PARENT_ENV_VAR, "").strip()
+    if _names_filesystem_root(parent):
+        return value
+    canon = os.path.abspath(value)
+    if canon.startswith("//"):
+        canon = "/" + canon.lstrip("/")
+    if canon != FALLBACK_TEMP_ROOT:
+        return value
+    return f"{parent.rstrip('/')}/{DEFAULT_TMP_SUBDIR}"
+
+
 def resolve_temp_root(kanban_root: PathLike | None = None, *, honour_override: bool = True) -> str:
     """Return the framework temp root, resolved by the precedence in the module docstring.
 
@@ -150,10 +212,14 @@ def resolve_temp_root(kanban_root: PathLike | None = None, *, honour_override: b
         Never empty and never a value that canonicalises to ``/``. The
         directory is not created.
     """
-    value = os.environ.get(TEMP_DIR_ENV_VAR, "").strip() if honour_override else ""
-    if not value:
+    override = os.environ.get(TEMP_DIR_ENV_VAR, "").strip() if honour_override else ""
+    if override and not _names_filesystem_root(override):
+        return override
+    if override:
+        value = FALLBACK_TEMP_ROOT
+    else:
         tmp_root, tmp_subdir = _configured_pair(kanban_root)
         value = f"{tmp_root or DEFAULT_TMP_ROOT}/{tmp_subdir or DEFAULT_TMP_SUBDIR}"
-    if _names_filesystem_root(value):
-        value = FALLBACK_TEMP_ROOT
-    return value
+        if _names_filesystem_root(value):
+            value = FALLBACK_TEMP_ROOT
+    return _under_test_temp_parent(value)

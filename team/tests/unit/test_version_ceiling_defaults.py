@@ -14,7 +14,9 @@ The version-ceiling contract every reader shares:
 Covered here: the shared module and its CLI; the bash accessors
 (pp_max_*, pp_version_within_ceiling) on a throwaway root; the bash
 discovery path and eligibility.py on a v1.0.0 requirement with the major
-ceiling absent, ``none`` and malformed (``O``, the letter); and a structural
+ceiling absent, ``none`` and malformed (``O``, the letter); the
+unreadable-ceiling remedy both discovery refusals print, run as printed
+against a malformed ``max_patch``; and a structural
 check that no ceiling caller discards the accessors' stderr.
 pm-agent's check, set-version-ceiling and the REST view have their own tests
 (test_pm_agent_ceiling_semantics_bash.py,
@@ -32,6 +34,7 @@ import pytest
 
 from pgai_agent_kanban.lib import version_ceiling as vc
 from pgai_agent_kanban.discovery.eligibility import list_eligible_requirements
+from pgai_agent_kanban.lib.error_contract import parse_error_contract
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.unit.shell_harness import run_bash
 
@@ -234,6 +237,30 @@ def test_malformed_value_fails_with_one_line_naming_file_key_and_value(two_proje
     assert f"{cfg} [versioning] max_major = 'O'" in result.stderr
 
 
+def test_a_leading_zero_ceiling_reads_and_is_enforced_as_decimal(two_project_root, tmp_path) -> None:
+    _set_versioning(two_project_root, "max_patch = 08\nmax_minor = 09\nmax_major = 00\n")
+    result = _run(
+        two_project_root,
+        tmp_path,
+        _ACCESSORS + "pp_version_within_ceiling project-a v0.9.8 && echo PATCH-8-WITHIN\n"
+        "pp_version_within_ceiling project-a v0.1.9 || echo PATCH-9-HELD\n"
+        "pp_version_within_ceiling project-a v0.10.0 || echo MINOR-10-HELD\n"
+        "_disc_check_ceiling_and_log project-a v0.1.9 test || echo GUARD-HELD\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "pp_max_patch=[8]",
+        "pp_max_minor=[9]",
+        "pp_max_major=[0]",
+        "PATCH-8-WITHIN",
+        "PATCH-9-HELD",
+        "MINOR-10-HELD",
+        "GUARD-HELD",
+    ]
+    assert "patch version 9 exceeds max_patch=8" in result.stderr
+    assert "value too great for base" not in result.stderr
+
+
 # ---------------------------------------------------------------------------
 # Discovery (bash path) and eligibility.py
 # ---------------------------------------------------------------------------
@@ -340,6 +367,34 @@ def test_malformed_max_major_queues_nothing_and_narrates_one_line(two_project_ro
         assert "STEP_RC=1" in result.stdout
     assert pm_backlog.read_text(encoding="utf-8") == backlog_before
     assert "## Status\nopen" in req.read_text(encoding="utf-8")
+
+
+def test_the_unreadable_ceiling_remedy_shows_a_malformed_max_patch(two_project_root, tmp_path) -> None:
+    """Both discovery refusals print the same remedy, and running it as printed shows the bad
+    max_patch line as written."""
+    cfg = _set_versioning(two_project_root, "max_patch = x\nmax_minor = 13\nmax_major = 0\n")
+    _add_v1_requirement(two_project_root)
+    remedies = []
+    for body in ("discovery_run_pipeline project-a\n", "discovery_step_requirements project-a || true\n"):
+        result = _run(two_project_root, tmp_path, body)
+        assert result.returncode == 0, result.stderr
+        contract = parse_error_contract(result.stderr)
+        assert contract is not None, result.stdout + "\n---\n" + result.stderr
+        assert contract["error"] == "discovery.ceiling-unreadable", result.stderr
+        remedies.append(contract["remedy"])
+    assert remedies[0] == remedies[1]
+    command = remedies[0].split(": ", 1)[1]
+    assert "<" not in command
+
+    shown = subprocess.run(
+        ["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30
+    )
+
+    assert shown.returncode == 0, shown.stderr
+    assert str(cfg) in command
+    lines = shown.stdout.splitlines()
+    assert any(line.endswith(":max_patch = x") for line in lines), shown.stdout
+    assert len(lines) == 3, shown.stdout
 
 
 def test_malformed_ceiling_blocks_the_auto_version_check(two_project_root, tmp_path) -> None:

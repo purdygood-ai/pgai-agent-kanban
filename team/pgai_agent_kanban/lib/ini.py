@@ -12,8 +12,13 @@ Values are returned exactly as written (surrounding whitespace aside):
 ``%`` is an ordinary character, never an interpolation marker. That is what
 the bash readers (``team/scripts/lib/ini_parser.sh``, ``projects.sh``) see
 for the same files, so a Python reader and a bash reader never disagree.
-Keys are case-insensitive; section names are case-sensitive. Inline
-comments are not stripped (``configparser``'s default).
+Keys are case-insensitive; section names are case-sensitive. Every value
+is read by the comment rule ``read_ini`` applies (:func:`strip_inline_comment`):
+An inline comment -- whitespace, then ``#`` or ``;``, to the end of the line --
+is stripped from a value, and what is left, when it is ``#`` or ``;`` then
+whitespace then text (``pm = # note``), is a comment too and reads as empty.
+A value that begins with ``#`` or ``;`` not followed by whitespace
+(``#378ADD``, or a lone ``#`` status glyph) is kept.
 
 Three ways to read
 ------------------
@@ -32,8 +37,8 @@ Three ways to read
     One value read line by line with the bash ``read_ini`` rules
     (``team/scripts/lib/ini_parser.sh``): the first ``key = value`` line of
     the section wins, keys match case-sensitively, ``=`` is the only
-    delimiter, a trailing inline comment (whitespace then ``#`` or ``;``)
-    is stripped, and a CRLF line ending reads as LF. A file
+    delimiter, a comment is stripped by :func:`strip_inline_comment`
+    (``pm = # note`` reads as empty), and a CRLF line ending reads as LF. A file
     :func:`load` would refuse (a duplicate key, a line before the first
     section) still answers. For a Python resolver whose answer must equal a
     bash resolver's for the same file.
@@ -78,15 +83,26 @@ bytes. The result always ends with a newline. Callers write it back with
 
 ``project_enabled(kanban_root, project)``
     Whether projects.cfg leaves *project* enabled -- the one answer every
-    wake, discovery and OVERWATCH loop, and ``why``, act on. Only
-    ``enabled=false`` (case-insensitive, surrounding whitespace ignored)
-    disables a project; an absent key, an empty value or ``true`` leaves
-    it enabled, and any other value leaves it enabled with one warning on
-    stderr per process. The bash twin is ``projects_cfg_enabled`` in
+    wake, discovery and OVERWATCH loop, and ``why``, act on. An inline
+    comment after the value is stripped first. An absent key, an empty
+    value or ``true`` (case-insensitive) leaves the project enabled;
+    ``false`` disables it, and any other value disables it too, with one
+    warning on stderr per process -- an operator who edited the value
+    meant to change it. The bash twin is ``projects_cfg_enabled`` in
     ``team/scripts/lib/projects.sh``; a change to the rule here needs the
     same change there. :func:`parse_project_enabled` is the rule alone, on
     one raw value. Read-only listings (:func:`projects_registry`) still
     list a disabled project.
+
+Command line
+------------
+``python3 -m pgai_agent_kanban.lib.ini get [--parsed] FILE SECTION KEY
+[SECTION KEY ...]`` prints one line per SECTION KEY pair,
+``SECTION<TAB>KEY<TAB>set<TAB>VALUE`` or ``SECTION<TAB>KEY<TAB>absent<TAB>``:
+the value :func:`read_line_value` reads, or with ``--parsed`` the value
+:func:`load` parses (what :func:`get_value` returns). A bash caller compares
+either with ``read_ini`` for the same file. Exit 0; 2 on a usage error or,
+with ``--parsed``, a file :func:`load` refuses (the parse error on stderr).
 
 Errors
 ------
@@ -103,6 +119,7 @@ Public API:
     set_line_value(text, section, key, value, delimiter=" = ", add=True) -> str
     remove_line_value(text, section, key) -> str
     split_lines(text) -> list[str]
+    strip_inline_comment(value) -> str
     ProjectEntry
     projects_registry(kanban_root) -> list[ProjectEntry]
     ProjectNameRuleError
@@ -124,7 +141,18 @@ import sys
 from typing import Union
 from collections.abc import Mapping
 
-from pgai_agent_kanban.lib.error_contract import format_error_contract
+# Run by file path (``python3 .../ini.py``), this module has no parent
+# package and the interpreter puts only its own directory on sys.path, so the
+# package import below would not resolve. Put this file's own package root --
+# the directory holding the pgai_agent_kanban/ this file sits in -- at the
+# front of sys.path so the import resolves from the same tree, never another.
+# Imported as a package member, sys.path is untouched.
+if not __package__:
+    _OWN_PACKAGE_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+    if _OWN_PACKAGE_ROOT not in sys.path:
+        sys.path.insert(0, _OWN_PACKAGE_ROOT)
+
+from pgai_agent_kanban.lib.error_contract import format_error_contract  # noqa: E402
 
 __all__ = [
     "IniError",
@@ -144,6 +172,7 @@ __all__ = [
     "remove_line_value",
     "set_line_value",
     "split_lines",
+    "strip_inline_comment",
 ]
 
 #: The parser type :func:`load` returns (for annotations).
@@ -234,8 +263,74 @@ def is_project_name(name: str) -> bool:
     return project_name_rule().fullmatch(name) is not None
 
 
+# The read_ini line rules: a section header starts in column 0; blank lines
+# and lines whose first non-blank character is '#' or ';' are skipped; an
+# inline comment needs whitespace before its marker; a value left as a marker,
+# whitespace and text is a comment with nothing before it.
+_LINE_SECTION_OPEN_RE = re.compile(r"^\[[ \t]*")
+_LINE_SECTION_CLOSE_RE = re.compile(r"[ \t]*\].*$")
+_LINE_SKIP_RE = re.compile(r"^[ \t]*([#;].*)?$")
+_LINE_INLINE_COMMENT_RE = re.compile(r"[ \t]+[#;].*$")
+_LINE_COMMENT_ONLY_VALUE_RE = re.compile(r"^[#;][ \t]+[^ \t]")
+
+
+def strip_inline_comment(value: str) -> str:
+    """Return *value* as ``read_ini`` reads the text after a key's ``=``.
+
+    Leading blanks go, then a trailing inline comment (blanks, then ``#``
+    or ``;``, to the end), then trailing blanks. What is left, when it is
+    ``#`` or ``;`` then blanks then text (``pm = # note``), is a comment
+    with no value before it and reads as ``""``. A value that begins with
+    ``#`` or ``;`` not followed by a blank (``#378ADD``, a lone ``#``) and
+    a ``#`` with no blank before it (``a#b``) are kept. The one comment
+    rule :func:`load`, :func:`get_value`, :func:`read_line_value` and
+    :func:`projects_registry` share with ``team/scripts/lib/ini_parser.sh``.
+
+    Args:
+        value: The raw text after ``=`` on one line.
+
+    Returns:
+        The value with the comment and surrounding blanks removed; ``""``
+        for a value that is only a comment.
+    """
+    value = value.lstrip(" \t")
+    value = _LINE_INLINE_COMMENT_RE.sub("", value, count=1)
+    value = value.rstrip(" \t")
+    if _LINE_COMMENT_ONLY_VALUE_RE.match(value):
+        return ""
+    return value
+
+
+def _strip_parsed_comments(parser: IniParser) -> IniParser:
+    """Strip an inline comment from every value *parser* holds, in place.
+
+    Each line of a continued (multi-line) value is stripped on its own.
+    ``[DEFAULT]`` values are stripped first, so a section only rewrites a
+    value it sets itself.
+    """
+
+    def clean(raw: str) -> str:
+        return "\n".join(strip_inline_comment(line) for line in raw.split("\n"))
+
+    defaults = parser.defaults()
+    for key, raw in list(defaults.items()):
+        if raw is not None:
+            defaults[key] = clean(raw)
+    for section in parser.sections():
+        for key, raw in parser.items(section, raw=True):
+            if raw is None:
+                continue
+            cleaned = clean(raw)
+            if cleaned != raw:
+                parser.set(section, key, cleaned)
+    return parser
+
+
 def load(path: PathLike) -> IniParser:
     """Parse the INI file at *path* without interpolation.
+
+    Every value has its trailing inline comment stripped
+    (:func:`strip_inline_comment`), as ``read_ini`` reads the same line.
 
     Args:
         path: File to read, decoded as UTF-8.
@@ -251,7 +346,7 @@ def load(path: PathLike) -> IniParser:
     """
     parser = IniParser()
     parser.read(os.fspath(path), encoding="utf-8")
-    return parser
+    return _strip_parsed_comments(parser)
 
 
 def get_value(path: PathLike, section: str, key: str, default: str = "") -> str:
@@ -265,8 +360,8 @@ def get_value(path: PathLike, section: str, key: str, default: str = "") -> str:
                  or the section or key is absent.
 
     Returns:
-        The value with surrounding whitespace removed (an empty value reads
-        as ``""``), or *default*.
+        The value with a trailing inline comment and surrounding whitespace
+        removed (an empty value reads as ``""``), or *default*.
     """
     if not os.path.isfile(path):
         return default
@@ -279,24 +374,15 @@ def get_value(path: PathLike, section: str, key: str, default: str = "") -> str:
     return parser.get(section, key).strip()
 
 
-# The read_ini line rules: a section header starts in column 0; blank lines
-# and lines whose first non-blank character is '#' or ';' are skipped; an
-# inline comment needs whitespace before its marker.
-_LINE_SECTION_OPEN_RE = re.compile(r"^\[[ \t]*")
-_LINE_SECTION_CLOSE_RE = re.compile(r"[ \t]*\].*$")
-_LINE_SKIP_RE = re.compile(r"^[ \t]*([#;].*)?$")
-_LINE_INLINE_COMMENT_RE = re.compile(r"[ \t]+[#;].*$")
-
-
 def read_line_value(path: PathLike, section: str, key: str) -> str | None:
     """Return ``[section] key`` from *path* by the bash ``read_ini`` rules.
 
     The line-for-line Python form of ``read_ini`` in
     ``team/scripts/lib/ini_parser.sh``, for a caller whose answer must
-    equal a bash resolver's for the same file. Unlike :func:`get_value` it
-    strips an inline comment (``deferred_bugs = true  # on``) and matches
-    *key* case-sensitively, and it reads a file :func:`load` would refuse
-    as malformed.
+    equal a bash resolver's for the same file. It strips an inline comment
+    (``deferred_bugs = true  # on``) as :func:`get_value` does; unlike
+    :func:`get_value` it matches *key* case-sensitively and reads a file
+    :func:`load` would refuse as malformed.
 
     Args:
         path:    File to read, decoded as UTF-8 (undecodable bytes are
@@ -326,9 +412,7 @@ def read_line_value(path: PathLike, section: str, key: str) -> str | None:
         raw_key, sep, raw_value = line.partition("=")
         if not sep or raw_key.strip(" \t") != key:
             continue
-        value = raw_value.lstrip(" \t")
-        value = _LINE_INLINE_COMMENT_RE.sub("", value, count=1)
-        return value.rstrip(" \t")
+        return strip_inline_comment(raw_value)
     return None
 
 
@@ -478,7 +562,8 @@ class ProjectEntry:
         section_index: Position of this section among ALL sections of the
                        file (0-based, other section types included) — the
                        registration order the palette fallback colours by.
-        options:       Every key of the section, values as written.
+        options:       Every key of the section, values as written less a
+                       trailing inline comment (:func:`strip_inline_comment`).
     """
 
     name: str
@@ -526,8 +611,8 @@ def _load_registry(cfg_path: pathlib.Path) -> IniParser:
     ``projects_cfg_list`` reads them, an indented section header is a
     header, and a header with text after its closing ``]`` keeps that text
     in its section name (see ``_REGISTRY_SECTCRE``). ``#`` and ``;`` lines
-    are comments, as for :func:`load`. An unreadable file reads as empty, as
-    for :func:`load`.
+    are comments and every value has its inline comment stripped, as for
+    :func:`load`. An unreadable file reads as empty, as for :func:`load`.
     """
     parser = IniParser(strict=False)
     parser.SECTCRE = _REGISTRY_SECTCRE
@@ -536,7 +621,7 @@ def _load_registry(cfg_path: pathlib.Path) -> IniParser:
     except OSError:
         return parser
     parser.read_string(_INDENTED_SECTION_RE.sub("", text), source=str(cfg_path))
-    return parser
+    return _strip_parsed_comments(parser)
 
 
 def projects_registry(kanban_root: PathLike) -> list[ProjectEntry]:
@@ -544,7 +629,9 @@ def projects_registry(kanban_root: PathLike) -> list[ProjectEntry]:
 
     The file is read as ``projects_cfg_list`` (``team/scripts/lib/projects.sh``)
     reads it, so both list the same projects: a leading ``#`` or ``;``
-    comment and an indented ``[project:<name>]`` header are INI, and a name
+    comment line, an inline comment after a value (``enabled = false  # parked``,
+    stripped by :func:`strip_inline_comment`) and an indented
+    ``[project:<name>]`` header are INI, and a name
     with more than one section is one entry -- at its first section's
     position, holding every key its sections set, the later section's value
     winning where both set the same key. That tolerance is this reader's
@@ -601,7 +688,7 @@ def projects_registry(kanban_root: PathLike) -> list[ProjectEntry]:
 #: The one ``enabled`` value that disables a project (compared lowercased).
 PROJECT_DISABLED_VALUE = "false"
 
-#: ``enabled`` values that leave a project enabled without a warning
+#: ``enabled`` values that leave a project enabled (no warning)
 #: (compared lowercased); ``""`` is an absent key or an empty value.
 _PROJECT_ENABLED_VALUES = frozenset({"", "true"})
 
@@ -614,27 +701,30 @@ def parse_project_enabled(raw: str | None) -> tuple[bool, bool]:
     """Read one raw projects.cfg ``enabled`` value.
 
     Args:
-        raw: The value as written, or None when the key is absent.
+        raw: The value as written, or None when the key is absent. An
+             inline comment after it is stripped first.
 
     Returns:
-        ``(enabled, recognised)``. Only ``false`` (any case, surrounding
-        whitespace ignored) gives ``enabled`` False. ``recognised`` is False
-        for a non-empty value other than ``true`` / ``false`` -- still
-        enabled, but worth a warning.
+        ``(enabled, recognised)``. An absent key, an empty value and
+        ``true`` (any case) give ``(True, True)``; ``false`` gives
+        ``(False, True)``. Any other value gives ``(False, False)``: the
+        project is left disabled, and the value is worth a warning.
     """
-    value = (raw or "").strip().lower()
+    value = strip_inline_comment(raw or "").strip().lower()
     if value == PROJECT_DISABLED_VALUE:
         return False, True
-    return True, value in _PROJECT_ENABLED_VALUES
+    if value in _PROJECT_ENABLED_VALUES:
+        return True, True
+    return False, False
 
 
 def project_enabled(kanban_root: PathLike, project: str) -> bool:
-    """True unless ``<kanban_root>/projects.cfg`` sets ``enabled=false`` for *project*.
+    """True unless ``<kanban_root>/projects.cfg`` disables *project*.
 
     A project projects.cfg does not register, or a missing projects.cfg,
-    reads as enabled. An unrecognised value (``enabled=no``) reads as
-    enabled and prints one warning per process on stderr naming the value
-    and the fix.
+    reads as enabled. ``enabled=false`` disables it. An unrecognised value
+    (``enabled=no``) disables it too and prints one warning per process on
+    stderr naming the value and the fix.
 
     Raises:
         IniError: projects.cfg exists but is not valid INI.
@@ -650,9 +740,54 @@ def project_enabled(kanban_root: PathLike, project: str) -> bool:
                 _ENABLED_WARNED.add(key)
                 print(
                     f"[projects.cfg] WARNING: enabled for '{project}' is '{(raw or '').strip()}' "
-                    "(only true or false are recognised); treating the project as enabled "
-                    "-- set enabled=false to pause it or enabled=true to silence this warning",
+                    "(only true or false are recognised); treating the project as disabled "
+                    "-- set enabled=true to run it or enabled=false to keep it paused and silence this warning",
                     file=sys.stderr,
                 )
         return enabled
     return True
+
+
+_CLI_USAGE = "usage: python3 -m pgai_agent_kanban.lib.ini get [--parsed] FILE SECTION KEY [SECTION KEY ...]"
+
+
+def _cli_get(path: str, pairs: list[tuple[str, str]], parsed: bool) -> int:
+    """Print one ``SECTION<TAB>KEY<TAB>set|absent<TAB>VALUE`` line per pair."""
+    parser: IniParser | None = None
+    if parsed:
+        try:
+            parser = load(path)
+        except (IniError, UnicodeDecodeError) as exc:
+            print(f"ini: {path} does not parse: {exc}", file=sys.stderr)
+            return 2
+    for section, key in pairs:
+        if parser is not None:
+            value = parser.get(section, key).strip() if parser.has_option(section, key) else None
+        else:
+            value = read_line_value(path, section, key)
+        state = "absent" if value is None else "set"
+        print(f"{section}\t{key}\t{state}\t{value or ''}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point; see "Command line" in the module docstring."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if not args or args[0] != "get":
+        print(_CLI_USAGE, file=sys.stderr)
+        return 2
+    args = args[1:]
+    parsed = "--parsed" in args
+    args = [arg for arg in args if arg != "--parsed"]
+    if len(args) < 3 or len(args) % 2 != 1:
+        print(_CLI_USAGE, file=sys.stderr)
+        return 2
+    path, rest = args[0], args[1:]
+    return _cli_get(path, list(zip(rest[0::2], rest[1::2])), parsed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

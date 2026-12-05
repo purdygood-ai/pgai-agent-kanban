@@ -1,12 +1,13 @@
 """
 test_cm_scripts_skip_fetch_under_non_cm_role.py
 =================================================
-Integration coverage for the pre-flight ``git fetch origin`` in
-scripts/cm/cancel-rc.sh and scripts/cm/open-rc.sh: under a non-CM
-``PGAI_AGENT_ROLE`` the fetch is skipped with a narrated line instead of
-being attempted, refused by the boundary guard, and recorded as evidence of
-a crossing nobody meant to make; under ``cm`` -- and under no role at all,
-an operator's own shell -- the fetch is reached exactly as before.
+Integration coverage for the pre-flight ``git fetch origin`` and the
+``git ls-remote`` remote-branch check in scripts/cm/cancel-rc.sh and
+scripts/cm/open-rc.sh: under a non-CM ``PGAI_AGENT_ROLE`` both are skipped
+with a narrated line instead of being attempted, refused by the boundary
+guard, and recorded as evidence of a crossing nobody meant to make; under
+``cm`` -- and under no role at all, an operator's own shell -- both are
+reached exactly as before.
 
 Each script runs for real, through the real shim (scripts/wake/git-guard/git,
 first on PATH, pinned to a network-intercepting stub git behind it) against a
@@ -14,20 +15,22 @@ throwaway kanban root whose project has ``push_to_remote = true`` -- the only
 setting under which the fetch is attempted at all -- and a dev tree that is a
 real repository whose remote is an scp-style URL the guard can never exempt.
 The stub (tests/fixtures/git_network_stub.py) logs any fetch/pull/push/
-ls-remote/clone it receives and fails offline, so a CM run's fetch is observed
-rather than performed and no test ever touches a real remote.
+ls-remote/clone it receives and answers offline -- the fetch with success, so
+a CM run reaches the ls-remote check after it, every other verb with failure --
+so a CM run's fetch is observed rather than performed and no test ever touches
+a real remote.
 
-The scripts are expected to stop soon after the fetch step (the fixture has
-no RC to cancel, and open-rc's ff-only pull from a never-fetched origin
+The scripts are expected to stop soon after the ls-remote check (the fixture
+has no RC to cancel, and open-rc's ff-only pull from a never-fetched origin
 cannot succeed); their exit status is not the subject. What is asserted:
 
-  - non-CM role: no git-boundary-guard.jsonl record, a stdout line that
-    names the role and says the fetch was skipped, and no fetch on the
-    stub's log;
-  - cm role: the "Fetching origin..." line is printed and the fetch reaches
-    the stub, with no evidence record;
-  - no role at all: the fetch is reached too -- an operator running the
-    script by hand is not a non-CM agent, and their behaviour is unchanged.
+  - non-CM role: no git-boundary-guard.jsonl record, stdout lines that
+    name the role and say the fetch and the ls-remote were skipped, and no
+    fetch or ls-remote on the stub's log;
+  - cm role: the "Fetching origin..." line is printed and the fetch and the
+    ls-remote reach the stub, with no evidence record;
+  - no role at all: both are reached too -- an operator running the script
+    by hand is not a non-CM agent, and their behaviour is unchanged.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ _OPEN_RC = _CM_SCRIPTS_DIR / "open-rc.sh"
 
 _PROJECT = "probe"
 _SKIP_MARKER = "skipping git fetch origin"
+_LS_REMOTE_SKIP_MARKER = "skipping git ls-remote"
 _FETCH_MARKER = "Fetching origin..."
 
 _SCRUBBED_NAMES = (
@@ -161,7 +165,9 @@ def _run_script(
     """
     stub_dir = tmp_path / "stub-bin"
     net_log = tmp_path / "network-calls.log"
-    stub_env = install_git_network_stub(stub_dir, net_log)
+    # The fetch answers success so a cm or no-role run gets past it to the
+    # ls-remote check the tests also assert on; it is still only logged.
+    stub_env = install_git_network_stub(stub_dir, net_log, succeed_verbs=("fetch",))
     # Build the fixture through the stub: it hands every non-network verb
     # to a real git it resolved by content, so no guard shim on the
     # session's own PATH (an agent wake puts one first) is ever consulted.
@@ -232,6 +238,15 @@ def test_non_cm_role_skips_the_fetch_narrates_it_and_records_nothing(
     assert "fetch origin" not in _network_calls(net_log), (
         f"no fetch may reach the binary behind the shim under {role}; the stub logged:\n" f"{_network_calls(net_log)}"
     )
+    assert "ls-remote" not in _network_calls(net_log), (
+        f"no ls-remote may reach the binary behind the shim under {role}; the stub logged:\n"
+        f"{_network_calls(net_log)}"
+    )
+    ls_skip_lines = [l for l in result.stdout.splitlines() if _LS_REMOTE_SKIP_MARKER in l]
+    assert ls_skip_lines and all(f"PGAI_AGENT_ROLE={role}" in l for l in ls_skip_lines), (
+        f"{script.name} under PGAI_AGENT_ROLE={role} must narrate the skipped ls-remote, naming the role.\n"
+        f"--- script output ---\n{combined}"
+    )
 
 
 @pytest.mark.parametrize("script, args", _SCRIPTS)
@@ -246,6 +261,11 @@ def test_cm_role_still_reaches_the_fetch(tmp_path: pathlib.Path, script: pathlib
         "the CM fetch must reach the binary behind PATH (the stub); it logged:\n"
         f"{_network_calls(net_log)!r}\n--- script output ---\n{combined}"
     )
+    assert "ls-remote" in _network_calls(net_log), (
+        "the CM ls-remote must reach the binary behind PATH (the stub); it logged:\n"
+        f"{_network_calls(net_log)!r}\n--- script output ---\n{combined}"
+    )
+    assert _LS_REMOTE_SKIP_MARKER not in result.stdout, combined
     assert _records(evidence) == [], (
         "a CM invocation is passed through by the guard and records nothing; got:\n"
         f"{evidence.read_text(encoding='utf-8') if evidence.exists() else ''}"
@@ -265,3 +285,7 @@ def test_no_role_at_all_keeps_the_fetch(tmp_path: pathlib.Path, script: pathlib.
     assert "fetch origin" in _network_calls(
         net_log
     ), f"the fetch must reach the binary behind PATH; the stub logged:\n{_network_calls(net_log)!r}"
+    assert "ls-remote" in _network_calls(
+        net_log
+    ), f"the ls-remote must reach the binary behind PATH; the stub logged:\n{_network_calls(net_log)!r}"
+    assert _LS_REMOTE_SKIP_MARKER not in result.stdout, combined

@@ -24,12 +24,27 @@ Three fixtures:
       every task) → assert no .materialized marker exists afterward; a subsequent
       clean re-run succeeds and writes the marker.
 
+  (d) Resume fixture — the real CLI killed (SIGKILL) after the first task
+      folder, after the last task folder, or after the first queue line, then
+      run again, ends with the folders, queue lines and marker of one
+      uninterrupted run; a third run is the 'already materialized' no-op; a
+      DONE task of the same role and slug from an earlier plan is never adopted.
+
 All temp paths use pytest's tmp_path fixture (never bare /tmp).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import pathlib
+import re
+import subprocess
+import sys
+
+import pytest
+
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 
 # ---------------------------------------------------------------------------
@@ -444,3 +459,225 @@ def test_partial_marker_absence_allows_clean_rerun(
     assert (
         pm.find_existing_marker(plan_dir, plan_hash) == marker
     ), "After the successful re-run, find_existing_marker must detect the new marker"
+
+
+# ---------------------------------------------------------------------------
+# (d) Resume fixture: an interrupted run, re-run, equals one uninterrupted run
+# ---------------------------------------------------------------------------
+
+_TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
+_DEV_TREE_ROOT = _TEAM_DIR.parent
+_PM_AGENT_DIR = _TEAM_DIR / "pm-agent"
+
+# Runs the real materializer main() with one function wrapped so the process
+# SIGKILLs itself at the named point -- the run stops there exactly as an
+# interrupted run would, with nothing after it written.
+_KILL_DRIVER = """
+import os, signal, sys
+pm_agent_dir, point = sys.argv[1], sys.argv[2]
+sys.argv = [os.path.join(pm_agent_dir, "pm_materialize.py")] + sys.argv[3:]
+sys.path.insert(0, pm_agent_dir)
+import pm_materialize as pm
+
+def _die():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def _after_first(name):
+    real = getattr(pm, name)
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        _die()
+    setattr(pm, name, wrapped)
+
+if point == "first-folder":
+    _after_first("create_task_folder")
+    _after_first("create_human_approve_folder")
+elif point == "last-folder":
+    pm.update_backlog = lambda *args, **kwargs: _die()
+elif point == "first-queue-line":
+    _after_first("validate_and_normalize_queue")
+pm.main()
+"""
+
+_RESUME_VERSION = "v0.1.1"
+
+
+def _resume_plan() -> dict:
+    """Two CODER tasks and a WRITER task waiting on the first, for target v0.1.1, gated by a human."""
+
+    def task(seq: int, slug: str, role: str, depends_on: list) -> dict:
+        entry = _minimal_task(seq=seq, slug=slug, role=role)
+        entry["assigned_agent"] = role.lower()
+        entry["depends_on"] = depends_on
+        return entry
+
+    return {
+        "workflow_type": "release",
+        "target_version": _RESUME_VERSION,
+        "test_required": "true",
+        "human_approval_required": "required",
+        "project_name": "resume-fixture",
+        "tasks": [
+            task(1, "fix-the-reader", "CODER", []),
+            task(2, "fix-the-writer", "CODER", []),
+            task(3, "document-the-fix", "WRITER", [1]),
+        ],
+    }
+
+
+def _run_materializer(base: pathlib.Path, kill_at: str | None = None) -> subprocess.CompletedProcess:
+    """Run the materializer CLI on ``base/plan.json`` against the throwaway root ``base/team_root``."""
+    team_root = base / "team_root"
+    team_root.mkdir(exist_ok=True)
+    driver = base / "kill_driver.py"
+    driver.write_text(_KILL_DRIVER, encoding="utf-8")
+    cli_args = [str(base / "plan.json"), "--team-root", str(team_root), "--owner", "CLAUDE"]
+    if kill_at is None:
+        command = [sys.executable, str(_PM_AGENT_DIR / "pm_materialize.py"), *cli_args]
+    else:
+        command = [sys.executable, str(driver), str(_PM_AGENT_DIR), kill_at, *cli_args]
+    env = build_scrubbed_env(
+        home_dir=base / "home",
+        extra_env={
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(_DEV_TREE_ROOT),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(base / "scratch"),
+        },
+    )
+    return subprocess.run(command, capture_output=True, text=True, env=env, timeout=120)
+
+
+def _write_plan(base: pathlib.Path) -> None:
+    base.mkdir(parents=True, exist_ok=True)
+    workspace = base / "workspace"
+    workspace.mkdir(exist_ok=True)
+    plan = _resume_plan()
+    for task in plan["tasks"]:
+        task["working_directory"] = str(workspace)
+    (base / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+
+def _undated(name: str) -> str:
+    """Blank the date in a task ID, so runs either side of midnight still compare equal."""
+    return re.sub(r"-\d{8}-", "-DATE-", name)
+
+
+def _outcome(base: pathlib.Path) -> dict:
+    """The task folders, each queue file's lines and the marker's task IDs, by name."""
+    tasks = base / "team_root" / "tasks"
+    folders = sorted(_undated(d.name) for d in tasks.iterdir() if d.is_dir() and d.name != "queues")
+    queues = {
+        backlog.name: sorted(_undated(line) for line in backlog.read_text(encoding="utf-8").splitlines() if line)
+        for backlog in sorted((tasks / "queues").glob("*_backlog.md"))
+    }
+    markers = sorted(base.glob(".materialized.*"))
+    marker_ids = [
+        sorted(_undated(line.strip()) for line in m.read_text(encoding="utf-8").splitlines() if line.startswith("  "))
+        for m in markers
+    ]
+    return {"folders": folders, "queues": queues, "markers": marker_ids}
+
+
+def _tree_digest(base: pathlib.Path) -> dict:
+    """Every file under *base* (the plan dir and its team root) with a digest of its content."""
+    return {
+        str(path.relative_to(base)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(base.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.fixture(scope="module")
+def uninterrupted_outcome(tmp_path_factory) -> dict:
+    base = tmp_path_factory.mktemp("uninterrupted")
+    _write_plan(base)
+    result = _run_materializer(base)
+    assert result.returncode == 0, result.stderr
+    return _outcome(base)
+
+
+@pytest.mark.parametrize("kill_at", ["first-folder", "last-folder", "first-queue-line"])
+def test_rerun_after_an_interrupted_run_equals_one_uninterrupted_run(
+    tmp_path: pathlib.Path, kill_at: str, uninterrupted_outcome: dict
+) -> None:
+    _write_plan(tmp_path)
+
+    killed = _run_materializer(tmp_path, kill_at=kill_at)
+    assert killed.returncode == -9, f"the run should have been killed at {kill_at}:\n{killed.stderr}"
+    assert not list(tmp_path.glob(".materialized.*")), "an interrupted run must leave no marker"
+
+    rerun = _run_materializer(tmp_path)
+
+    assert rerun.returncode == 0, rerun.stderr
+    assert "BLOCKING MATERIALIZATION" not in rerun.stderr, rerun.stderr
+    assert _outcome(tmp_path) == uninterrupted_outcome
+    assert not list(tmp_path.glob(".materializing.*")), "a finished run removes its journal"
+
+
+def test_run_after_a_complete_run_is_already_materialized_and_changes_nothing(tmp_path: pathlib.Path) -> None:
+    _write_plan(tmp_path)
+    assert _run_materializer(tmp_path, kill_at="first-queue-line").returncode == -9
+    assert _run_materializer(tmp_path).returncode == 0
+    before = _tree_digest(tmp_path)
+
+    again = _run_materializer(tmp_path)
+
+    assert again.returncode == 2, again.stderr
+    assert "already materialized" in again.stderr
+    assert _tree_digest(tmp_path) == before
+
+
+def test_rerun_adopts_a_task_of_this_plan_that_has_since_finished(tmp_path: pathlib.Path) -> None:
+    _write_plan(tmp_path)
+    assert _run_materializer(tmp_path, kill_at="first-folder").returncode == -9
+    tasks = tmp_path / "team_root" / "tasks"
+    (open_rc,) = [d for d in tasks.iterdir() if "-open-rc-0-1-1" in d.name]
+    status = open_rc / "status.md"
+    status.write_text(re.sub(r"## State\n\S+", "## State\nDONE", status.read_text(encoding="utf-8")), encoding="utf-8")
+
+    rerun = _run_materializer(tmp_path)
+
+    assert rerun.returncode == 0, rerun.stderr
+    assert [d.name for d in tasks.iterdir() if "-open-rc-" in d.name] == [open_rc.name]
+    assert pm.get_task_state(open_rc) == "DONE"
+
+
+def test_done_task_of_an_earlier_plan_is_not_adopted(tmp_path: pathlib.Path) -> None:
+    _write_plan(tmp_path)
+    tasks = tmp_path / "team_root" / "tasks"
+    earlier = [
+        _write_done_task_folder(tasks, "CM-20250101-001-open-rc-0-1-1", release_version="v0.1.1"),
+        _write_done_task_folder(tasks, "CODER-20250101-002-fix-the-reader", release_version="v0.1.0"),
+    ]
+    earlier_text = {d.name: (d / "status.md").read_text(encoding="utf-8") for d in earlier}
+    assert _run_materializer(tmp_path, kill_at="first-folder").returncode == -9
+
+    rerun = _run_materializer(tmp_path)
+
+    assert rerun.returncode == 0, rerun.stderr
+    open_rc = sorted(d.name for d in tasks.iterdir() if "-open-rc-0-1-1" in d.name)
+    reader = sorted(d.name for d in tasks.iterdir() if d.name.endswith("-fix-the-reader"))
+    assert len(open_rc) == 2 and len(reader) == 2, (open_rc, reader)
+    for d in earlier:
+        assert (d / "status.md").read_text(encoding="utf-8") == earlier_text[d.name]
+    queued = "".join(q.read_text(encoding="utf-8") for q in (tasks / "queues").glob("*_backlog.md"))
+    assert not any(d.name in queued for d in earlier), queued
+
+
+def test_existing_folder_of_this_task_gets_only_its_missing_file_written(tmp_path: pathlib.Path) -> None:
+    """A folder a killed run left without status.md gets one; its README is left as it is."""
+    tasks_root = tmp_path / "tasks"
+    task_id = "CODER-20260601-001-fix-the-reader"
+    folder = tasks_root / task_id
+    folder.mkdir(parents=True)
+    (folder / "README.md").write_text("# Task: worked on since\n", encoding="utf-8")
+    task = _minimal_task(seq=1, slug="fix-the-reader", role="CODER")
+    task["task_id"] = task_id
+    task["owner"] = "CLAUDE"
+    task["feature_branch"] = "none"
+
+    result = pm.create_task_folder(task, str(tmp_path), tasks_root=tasks_root, existing_role_slugs=set())
+
+    assert result == task_id
+    assert (folder / "README.md").read_text(encoding="utf-8") == "# Task: worked on since\n"
+    assert pm.get_task_state(folder) == "BACKLOG"
+    assert (folder / "artifacts").is_dir() and (folder / "logs").is_dir()

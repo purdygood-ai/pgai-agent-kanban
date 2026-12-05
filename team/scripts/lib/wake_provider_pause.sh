@@ -23,13 +23,17 @@
 #       record (count, limit, signature, resumes_at).
 #       Up to wake_usage_limit_requeue_cap (3) usage-limit requeues since
 #       the task last moved under its own power, the task returns to
-#       BACKLOG with a ## Summary naming the pause and neither
+#       BACKLOG with a ## Summary naming the pause (an open blocked-ledger
+#       block closes with reason_code usage_limit_requeue) and neither
 #       ## Transient Retry nor ## Zero Progress is touched: the account,
-#       not the task, is out of capacity. Every usage-limit attempt past
+#       not the task, is out of capacity; a feature branch holding commits
+#       of its own is kept for the next dispatch
+#       (wd_record_branch_resume_if_committed). Every usage-limit attempt past
 #       that cap still records the pause but counts as a zero-progress
 #       cycle (zero_progress_advance_or_escalate, reason_code
 #       usage_limit_requeue): BACKLOG below [wake] zero_progress_cap,
-#       BLOCKED with Needs Human=yes at it, so a task cannot cycle
+#       BLOCKED with Needs Human=yes at it (a committed feature branch
+#       kept either way), so a task cannot cycle
 #       BACKLOG -> WORKING -> BACKLOG on usage limits forever. Prints the
 #       resulting state (BACKLOG or BLOCKED) and returns 0. Returns 1,
 #       printing nothing and changing nothing, when there is no usage-limit
@@ -119,10 +123,13 @@ wake_record_usage_limit_pause() {
   fi
 
   log "provider ${_provider} usage limit reached (${_pause_sig}); fleet-wide dispatch pause recorded until ${_pause_until} (${_pause_source} reset time) -- task ${task_id} returned to BACKLOG, no retry counted (usage-limit requeue ${_requeue_count}/${_requeue_cap})"
-  if transition_task_state "$task_id" "$task_status" "BACKLOG"; then
+  if transition_task_state "$task_id" "$task_status" "BACKLOG" usage_limit_requeue; then
     _overwatch_write_record wake_record_usage_limit_pause "$task_status" "Usage Limit Requeue" "$_requeue_body" \
       || log "task ${task_id} WARNING: ## Usage Limit Requeue record not written"
-    set_block "$task_status" "Summary" "Returned to BACKLOG by the wake: provider ${_provider} reported its usage limit (${_pause_sig}). Dispatch to that provider is paused fleet-wide until ${_pause_until}; this attempt counts against neither ## Transient Retry nor ## Zero Progress (usage-limit requeue ${_requeue_count}/${_requeue_cap}; past ${_requeue_cap}, each further usage-limit attempt counts as a zero-progress cycle). See ${log_file}."
+    pgai_atomic_write "$task_status" pp_run_ops pgai_agent_kanban.task_status render "$task_status" \
+      --wake-note="Returned to BACKLOG by the wake: provider ${_provider} reported its usage limit (${_pause_sig}). Dispatch to that provider is paused fleet-wide until ${_pause_until}; this attempt counts against neither ## Transient Retry nor ## Zero Progress (usage-limit requeue ${_requeue_count}/${_requeue_cap}; past ${_requeue_cap}, each further usage-limit attempt counts as a zero-progress cycle). See ${log_file}."
+    # Commits the cut-off session made are kept for the next dispatch.
+    ! declare -F wd_record_branch_resume_if_committed >/dev/null || wd_record_branch_resume_if_committed "$task_id" "$task_status"
   else
     log "task ${task_id} WARNING: atomic transition to BACKLOG failed after a usage limit; status.md/marker left as they were (no partial update)"
   fi

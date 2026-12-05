@@ -33,7 +33,8 @@ Options:
     -h, --help            Show this help and exit.
 
 Environment:
-    PGAI_AGENT_KANBAN_ROOT_PATH         Kanban root (canonical var, default: ~/pgai_agent_kanban).
+    PGAI_AGENT_KANBAN_ROOT_PATH         Kanban root (required; no default -- unset or empty
+                                        fails loud with exit 1).
     ANTHROPIC_API_KEY                   Required when --llm is used.
 
 Exit codes:
@@ -1325,9 +1326,11 @@ def _usage(err: str | None = None) -> None:
 
 
 def main() -> None:  # noqa: C901 — linear CLI parsing
-    """CLI entry point."""
-    kanban_root = _kanban_root()
+    """CLI entry point.
 
+    The kanban root is resolved only after the arguments are parsed, so
+    ``-h/--help`` and argument errors work without PGAI_AGENT_KANBAN_ROOT_PATH.
+    """
     # Defaults
     project_arg: str | None = None
     days: int | None = None
@@ -1392,6 +1395,9 @@ def main() -> None:  # noqa: C901 — linear CLI parsing
         else:
             _usage(f"unexpected positional argument: {arg}")
             sys.exit(1)
+
+    # A real run needs the root: an unset or empty variable fails loud here.
+    kanban_root = _kanban_root()
 
     # Validate LLM mode credentials
     api_key = ""

@@ -11,7 +11,7 @@ per-agent queue counts.
 Response shape (HTTP 200):
   {
     "name":           str,           # project name
-    "workflow_type":  str,           # release | feature | document (from project.cfg)
+    "workflow_type":  str,           # release | document | testing-only: a workflows/ plugin (from project.cfg)
     "branch_prefix":  str,           # e.g. "ai_" or "" (from project.cfg)
     "dev_tree_path":  str,           # absolute path to the git checkout (from project.cfg)
     "git_repo":       str,           # remote URL (from project.cfg; never redacted)
@@ -25,7 +25,7 @@ Response shape (HTTP 200):
     "last_released":  str | null,    # vX.Y.Z from release-state.md ## Last Released; null when none/absent
     "active_rc":      str | null,    # vX.Y.Z from release-state.md ## Active RC; null when none/absent
     "halt":           bool,          # the dashboard's HALT flag (project or kanban-wide HALT)
-    "halt_text":      str,           # "" | "HALT" | "HALT-AFTER <event>" (project or kanban-wide)
+    "halt_text":      str,           # "" | "HALT" | "HALT-AFTER <event>" | "HALT, HALT-AFTER <event>"
     "queue_counts": {
       "<AGENT>": {"open": int, "working": int, "done": int},
       ...
@@ -48,11 +48,12 @@ Constraints:
   - halt and halt_text are every HALT the dashboard header shows for the
     project, from
     pgai_agent_kanban.dashboard.halt_state.effective_halt_flag_and_text:
-    halt is true for a project HALT or, with neither project sentinel, the
-    kanban-wide HALT; a project HALT-AFTER -- or, with no project sentinel
-    and no kanban-wide HALT, a kanban-wide HALT-AFTER -- sets halt_text to
-    "HALT-AFTER <event>" and leaves halt false (the chain keeps running
-    while it drains).
+    halt is true for a project HALT or the kanban-wide HALT, which halts
+    every project; under the kanban-wide HALT a draining project's
+    halt_text is "HALT, HALT-AFTER <event>". With no kanban-wide HALT, a
+    project HALT-AFTER -- or, with no project sentinel, a kanban-wide
+    HALT-AFTER -- sets halt_text to "HALT-AFTER <event>" and leaves halt
+    false (the chain keeps running while it drains).
   - color is pgai_agent_kanban.ops.projects.project_color, the rule
     projects_cfg_color applies and GET /board shares: the explicit
     dashboard_color, else the default-palette entry at the project's
@@ -233,7 +234,8 @@ def get_project_metadata(
     Response fields (HTTP 200):
 
     - ``name``          — project name.
-    - ``workflow_type`` — release | feature | document (from project.cfg).
+    - ``workflow_type`` — the workflow plugin name under workflows/: release |
+                          document | testing-only (from project.cfg).
     - ``branch_prefix`` — git branch prefix (e.g. "ai_") or "" when empty.
     - ``dev_tree_path`` — absolute path to the git checkout (from project.cfg).
     - ``git_repo``      — remote repository URL (from project.cfg; never redacted).

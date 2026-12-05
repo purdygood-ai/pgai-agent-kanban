@@ -12,7 +12,9 @@ Coverage:
     only, whole directories and file modes included.
   - With PATH narrowed so one provider's CLI is absent, that provider is
     skipped with one notice line and the exit stays 0; the default homes
-    are the sandbox HOME's.
+    are the sandbox HOME's. With every requested provider's CLI absent,
+    nothing is written and the run exits 3 with a closing dual-channel
+    block saying nothing was installed.
   - ``--dry-run``, ``--list`` and ``--list --json`` write nothing; the two
     list forms are pinned by goldens.
   - ``--help`` lists exactly the declared flags, the census row's flags.
@@ -20,7 +22,8 @@ Coverage:
     argument`` wording for an unknown flag) and write nothing.
   - The default homes the script lists equal the shared provider-home
     rule's (skills_install.provider_skills_home over
-    pgai_agent_kanban.lib.provider_home).
+    pgai_agent_kanban.lib.provider_home), with CLAUDE_CONFIG_DIR and
+    CODEX_HOME unset, empty or set.
   - GET /skills calls skills_install.list_skills and the script reaches it
     through pp_run_ops.
 
@@ -231,6 +234,33 @@ def test_provider_whose_cli_is_not_on_path_is_skipped_with_one_notice(sandbox: S
 
 
 @pytest.mark.parametrize(
+    "args,skipped",
+    [([], "claude, codex"), (["--provider", "claude"], "claude"), (["--dry-run"], "claude, codex")],
+    ids=["all", "one-provider", "dry-run"],
+)
+def test_every_requested_provider_skipped_exits_3_and_writes_nothing(
+    sandbox: Sandbox, args: list[str], skipped: str
+) -> None:
+    no_cli = sandbox.tmp / "no-cli-bin"
+    no_cli.mkdir()
+    for name in _PROVIDERS:
+        assert (
+            shutil.which(name, path=sandbox.path(no_cli)) is None
+        ), f"a {name} binary is on the narrowed PATH {sandbox.path(no_cli)}; this test needs it absent"
+    before = _snapshot(sandbox.tmp)
+
+    result = sandbox.run(*args, bin_dir=no_cli)
+    assert result.returncode == 3, diagnostic(result)
+    contract = parse_error_contract(result.stderr)
+    assert contract is not None and contract["error"] == "skills_install.nothing_installed", diagnostic(result)
+    assert contract["message"].startswith("Nothing was installed"), contract["message"]
+    assert f"({skipped})" in contract["message"], contract["message"]
+    assert "--dry-run" not in contract["remedy"] and "--force" not in contract["remedy"], contract["remedy"]
+    assert result.stderr.rstrip().splitlines()[-1].startswith("remedy:"), diagnostic(result)
+    assert _snapshot(sandbox.tmp) == before
+
+
+@pytest.mark.parametrize(
     "args", [["--dry-run"], ["--list"], ["--list", "--json"]], ids=["dry-run", "list", "list-json"]
 )
 def test_dry_run_and_list_write_nothing(sandbox: Sandbox, args: list[str]) -> None:
@@ -286,6 +316,8 @@ def test_list_output_matches_the_golden(sandbox: Sandbox, args: list[str], golde
 def test_help_lists_exactly_the_declared_flags(sandbox: Sandbox) -> None:
     result = sandbox.run("--help")
     assert result.returncode == 0, diagnostic(result)
+    exit_codes = " ".join(result.stdout.split("Exit codes:", 1)[1].split())
+    assert "every requested provider was skipped for its missing CLI binary, so nothing was installed" in exit_codes
     options = result.stdout.split("Options:\n", 1)[1].split("\n\n", 1)[0]
     listed = [line.split()[0].rstrip(",") for line in options.splitlines()]
     expected = [
@@ -297,10 +329,13 @@ def test_help_lists_exactly_the_declared_flags(sandbox: Sandbox) -> None:
         "--json",
         "--dry-run",
         "--force",
+        "--kanban-root",
         "--help",
     ]
     assert listed == expected, options
-    assert ["--" + f for f in load_manifest()["install-skills"].flags] == expected
+    # --kanban-root is the bootstrap flag every verb's help prints; the manifest declares the verb's own flags.
+    declared = [flag for flag in expected if flag != "--kanban-root"]
+    assert ["--" + f for f in load_manifest()["install-skills"].flags] == declared
 
 
 @pytest.mark.parametrize(
@@ -341,11 +376,12 @@ def test_usage_errors_exit_2_with_a_dual_channel_block(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("claude_config_dir", [None, "", "claude-config"], ids=["unset", "empty", "set"])
-def test_default_homes_equal_the_python_resolver(sandbox: Sandbox, claude_config_dir: str | None) -> None:
+@pytest.mark.parametrize("variable", ["CLAUDE_CONFIG_DIR", "CODEX_HOME"])
+@pytest.mark.parametrize("config_dir", [None, "", "provider-config"], ids=["unset", "empty", "set"])
+def test_default_homes_equal_the_python_resolver(sandbox: Sandbox, variable: str, config_dir: str | None) -> None:
     extra = {}
-    if claude_config_dir is not None:
-        extra["CLAUDE_CONFIG_DIR"] = str(sandbox.tmp / claude_config_dir) if claude_config_dir else ""
+    if config_dir is not None:
+        extra[variable] = str(sandbox.tmp / config_dir) if config_dir else ""
     result = sandbox.run("--list", "--json", extra_env=extra)
     assert result.returncode == 0, diagnostic(result)
     env = {"HOME": str(sandbox.home), **extra}
@@ -356,5 +392,6 @@ def test_default_homes_equal_the_python_resolver(sandbox: Sandbox, claude_config
 def test_route_and_script_reach_the_shared_list_function(sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(sandbox.home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     result = assert_route_cli_parity("install-skills", build_api_client(sandbox.root))
     assert result.response.status_code == 200, result.response.text

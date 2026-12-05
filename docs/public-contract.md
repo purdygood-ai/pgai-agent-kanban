@@ -16,6 +16,14 @@ and validated by filename:
 | Priority | `PRIORITY-NNNN[-YYYYMMDD]-slug.md` | same rules as bugs |
 | Requirements | `vX.Y.Z-slug.md` | the version is the target version |
 
+A requirements file's name carries its target version. Its
+`## Target Version` may repeat that version, be empty or absent, or keep the
+template's `vX.Y.Z` placeholder; all of these take the name's version. Only
+`auto` or `next-patch` asks for the next free patch instead. A section naming
+any other version is refused under `requirements.target_version_mismatch`,
+naming both versions: `intake.sh` exits 2 and writes nothing, and discovery
+queues nothing for such a file already in `requirements/`.
+
 The internal `# BUG-NNNN...` / `# PRIORITY-NNNN...` heading must match the
 filename's ID. Malformed files are quarantined to the project's
 `rejected/` directory with a `.reason` sidecar — never silently dropped (see
@@ -61,8 +69,9 @@ filename's ID. Malformed files are quarantined to the project's
   (versioned deliverables published to `projects/<name>/artifacts/`), and
   `testing-only` (label-versioned, read-only, report finalize). Operators
   may add their own — see the workflows-dir contract below.
-- Git contract: working agents never push, pull, or fetch; CM is the sole
-  origin-toucher; per-project `branch_prefix` isolates managed branches and
+- Git contract: working agents' role files forbid push, pull, and fetch,
+  and a `git` shim on their PATH catches mistakes (it is not a security
+  boundary); CM is the sole origin-toucher; per-project `branch_prefix` isolates managed branches and
   tags.
 - The governance reading order: DIRECTIVES → OVERVIEW → SOP → README → role
   file → task README → task status → requirements.

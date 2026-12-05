@@ -51,7 +51,7 @@ import textwrap
 
 import pytest
 
-from tests.fixtures.upgrade_sandbox import seed_provider_home_rule
+from tests.fixtures.upgrade_sandbox import copy_scripts_lib, seed_provider_home_rule
 
 # ---------------------------------------------------------------------------
 # Paths to the real scripts (dev tree layout, relative to this test file)
@@ -59,20 +59,6 @@ from tests.fixtures.upgrade_sandbox import seed_provider_home_rule
 
 _TEAM_SCRIPTS_DIR = pathlib.Path(__file__).parent.parent.parent / "scripts"
 _REAL_UPGRADE_SH = _TEAM_SCRIPTS_DIR / "upgrade.sh"
-_REAL_ARGPARSE_SH = _TEAM_SCRIPTS_DIR / "lib" / "argparse.sh"
-_REAL_ENV_BOOTSTRAP_SH = _TEAM_SCRIPTS_DIR / "lib" / "env_bootstrap.sh"
-_REAL_INI_PARSER_SH = _TEAM_SCRIPTS_DIR / "lib" / "ini_parser.sh"
-_REAL_PROJECT_PATHS_SH = _TEAM_SCRIPTS_DIR / "lib" / "project_paths.sh"
-_REAL_GIT_REMOTE_DEFAULT_SH = _TEAM_SCRIPTS_DIR / "lib" / "git_remote_default.sh"
-_REAL_ERROR_CONTRACT_SH = _TEAM_SCRIPTS_DIR / "lib" / "error_contract.sh"
-_REAL_TEMP_SH = _TEAM_SCRIPTS_DIR / "lib" / "temp.sh"
-_REAL_RETIRED_LINT_SH = _TEAM_SCRIPTS_DIR / "lib" / "retired_files_lint.sh"
-_REAL_VERSION_STAMP_SH = _TEAM_SCRIPTS_DIR / "lib" / "version_stamp.sh"
-_REAL_SUBAGENT_DEPLOY_SH = _TEAM_SCRIPTS_DIR / "lib" / "subagent_deploy.sh"
-_REAL_SCRIPT_COMMON_SH = _TEAM_SCRIPTS_DIR / "lib" / "script_common.sh"
-_REAL_CONFIG_LOADER_SH = _TEAM_SCRIPTS_DIR / "lib" / "config_loader.sh"
-_REAL_DEV_TREE_SH = _TEAM_SCRIPTS_DIR / "lib" / "dev_tree.sh"
-_REAL_PP_RUN_OPS_SH = _TEAM_SCRIPTS_DIR / "lib" / "pp_run_ops.sh"
 
 _TEAM_TEMPLATES_DIR = pathlib.Path(__file__).parent.parent.parent / "templates"
 _REAL_RETIRED_FILES_TXT = _TEAM_TEMPLATES_DIR / "retired-files.txt"
@@ -141,24 +127,7 @@ def _build_fossil_sandbox(
     installed_lib = installed_scripts / "lib"
     installed_lib.mkdir(parents=True)
 
-    for lib_src in [
-        _REAL_ARGPARSE_SH,
-        _REAL_ENV_BOOTSTRAP_SH,
-        _REAL_INI_PARSER_SH,
-        _REAL_PROJECT_PATHS_SH,
-        _REAL_GIT_REMOTE_DEFAULT_SH,
-        _REAL_ERROR_CONTRACT_SH,
-        _REAL_TEMP_SH,
-        _REAL_RETIRED_LINT_SH,
-        _REAL_VERSION_STAMP_SH,
-        _REAL_SUBAGENT_DEPLOY_SH,
-        _REAL_SCRIPT_COMMON_SH,
-        _REAL_CONFIG_LOADER_SH,
-        _REAL_DEV_TREE_SH,
-        _REAL_PP_RUN_OPS_SH,
-    ]:
-        if lib_src.exists():
-            shutil.copy2(lib_src, installed_lib / lib_src.name)
+    copy_scripts_lib(installed_lib)
 
     # Copy real upgrade.sh into the installed tree.
     installed_upgrade = installed_scripts / "upgrade.sh"
@@ -236,24 +205,7 @@ def _build_fossil_sandbox(
     shutil.copy2(_REAL_UPGRADE_SH, dev_upgrade)
     dev_upgrade.chmod(0o755)
 
-    for lib_src in [
-        _REAL_ARGPARSE_SH,
-        _REAL_ENV_BOOTSTRAP_SH,
-        _REAL_INI_PARSER_SH,
-        _REAL_PROJECT_PATHS_SH,
-        _REAL_GIT_REMOTE_DEFAULT_SH,
-        _REAL_ERROR_CONTRACT_SH,
-        _REAL_TEMP_SH,
-        _REAL_RETIRED_LINT_SH,
-        _REAL_VERSION_STAMP_SH,
-        _REAL_SUBAGENT_DEPLOY_SH,
-        _REAL_SCRIPT_COMMON_SH,
-        _REAL_CONFIG_LOADER_SH,
-        _REAL_DEV_TREE_SH,
-        _REAL_PP_RUN_OPS_SH,
-    ]:
-        if lib_src.exists():
-            shutil.copy2(lib_src, dev_team_lib / lib_src.name)
+    copy_scripts_lib(dev_team_lib)
     seed_provider_home_rule(dev_tree / "team")
 
     # --- Dev tree: subagents/MANIFEST.txt stub ---

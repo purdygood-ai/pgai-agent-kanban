@@ -22,7 +22,9 @@
 #       reached, applies the ## Status header as the authoritative
 #       eligibility gate, and suppresses any item whose settle guard has not
 #       yet expired. Called directly by discovery_step_bugs and
-#       discovery_step_priority in discovery_steps.sh.
+#       discovery_step_priority in discovery_steps.sh. Each item the settle
+#       guard holds back has its window's end reported to
+#       DISCOVERY_HOLD_ENDS_FILE when that is set (discovery_hold_ends.sh).
 #
 #       stdout contract: stdout carries ONLY newline-separated absolute item
 #       paths -- every line starts with '/' -- because callers capture it
@@ -56,8 +58,10 @@
 #   - _disc_settle_guard_active is called internally by
 #     _disc_find_unhandled_items to suppress not-yet-settled items.
 #   - _disc_write_settle_marker and _disc_reset_item_status_to_open implement
-#     the running→open reset path (cancel-rc integration, operator recovery
-#     tooling); _disc_reset_item_status_to_open calls
+#     a running→open reset path that arms the settle guard. No caller outside
+#     this file calls _disc_reset_item_status_to_open today: unwind-rc and
+#     the reset verb reopen items without arming the guard.
+#     _disc_reset_item_status_to_open calls
 #     _disc_set_status_field, defined in
 #     team/scripts/lib/discovery_state.sh (a cross-file dependency — see
 #     Dependencies below).
@@ -73,6 +77,8 @@
 #     _disc_maybe_quarantine when project_name is supplied).
 #   team/scripts/lib/discovery_state.sh — _disc_set_status_field (called by
 #     _disc_reset_item_status_to_open).
+#   team/scripts/lib/discovery_hold_ends.sh — _disc_note_hold_end;
+#     self-sourced below.
 #   team/scripts/lib/discovery.sh itself — the log() shim, TEAM_ROOT for
 #     _disc_check_bug_id_collisions's bug_scanner.py search (falls back to
 #     self-locating from BASH_SOURCE when TEAM_ROOT is unset), and
@@ -94,21 +100,41 @@ if declare -F _disc_find_unhandled_items >/dev/null 2>&1; then
     return 0
 fi
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_DISC_ITEMS_SOURCE_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_ITEMS_SOURCE_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_ITEMS_SOURCE_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_ITEMS_SOURCE_DIR}/path_builtins.sh"
+path_dirname_into _DISC_ITEMS_SOURCE_DIR "${BASH_SOURCE[0]}"
+
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+    source "${_DISC_ITEMS_SOURCE_DIR}/pp_run_ops.sh"
 fi
 # config_export_tunables (config_loader.sh) resolves the settle window and
 # the reject threshold: environment first, then kanban.cfg [discovery].
 if ! declare -F config_export_tunables >/dev/null 2>&1; then
     # shellcheck source=config_loader.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/config_loader.sh"
+    source "${_DISC_ITEMS_SOURCE_DIR}/config_loader.sh"
 fi
+# _disc_note_hold_end: the settle window each held-back item waits out is
+# reported to DISCOVERY_HOLD_ENDS_FILE when the caller set one.
+if ! declare -F _disc_note_hold_end >/dev/null 2>&1; then
+    # shellcheck source=discovery_hold_ends.sh
+    source "${_DISC_ITEMS_SOURCE_DIR}/discovery_hold_ends.sh"
+fi
+
+unset _DISC_ITEMS_SOURCE_DIR
 
 # This file's directory with symlinks resolved, as an absolute path resolved
 # once at load: no function depends on the caller's current directory or on
-# whether this file was named by a relative path.
-_DISC_ITEMS_LIB_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# whether this file was named by a relative path. readlink -f resolves the
+# symlinks (the path helpers keep them); its directory is taken by
+# parameter expansion.
+_DISC_ITEMS_LIB_DIR="$(readlink -f "${BASH_SOURCE[0]}")"
+path_dirname_into _DISC_ITEMS_LIB_DIR "${_DISC_ITEMS_LIB_DIR}"
 
 # _disc_check_bug_id_collisions <bugs_dir>
 #
@@ -160,12 +186,16 @@ _disc_check_bug_id_collisions() {
 # <state_dir>/rejected-counts.tsv.  If the counter reaches the configured
 # threshold (PGAI_DISCOVERY_REJECT_THRESHOLD, default 3), move the file from
 # <parent_dir>/<filename> to projects/<project_name>/rejected/<filename>
-# (project-level rejected directory via pp_rejected_dir).
+# (project-level rejected directory via pp_rejected_dir).  An earlier rejected
+# file is never overwritten: when rejected/ already holds <filename>, the file
+# is quarantined as <stem>-2.md, <stem>-3.md, ... (the first free name,
+# pgai_agent_kanban.discovery.items quarantine-name), and its sidecar is named
+# after that quarantined name.
 #
 # When project_name is empty or pp_rejected_dir fails, falls back to the
 # <parent_dir>/.rejected/<filename> destination.
 #
-# After a successful move, a sidecar file <filename>.reason is written into
+# After a successful move, a sidecar file <quarantined name>.reason is written into
 # the same rejected/ directory with the following key=value fields:
 #   original_type  — basename of parent_dir (bugs|priority|requirements)
 #   original_dir   — absolute path of parent_dir (used by recover-rejected.sh)
@@ -257,11 +287,19 @@ _disc_maybe_quarantine() {
         rejected_dir="${parent_dir}/.rejected"
         mkdir -p "$rejected_dir"
     fi
-    local dest_file="${rejected_dir}/${filename}"
+    # Never overwrite an earlier rejected file: take the first free name.
+    local dest_name
+    dest_name="$(pp_run_ops pgai_agent_kanban.discovery.items quarantine-name \
+        "$rejected_dir" "$filename")" || dest_name=""
+    if [[ -z "$dest_name" ]]; then
+        log "_disc_maybe_quarantine: WARNING: could not choose a free name for ${filename} in ${rejected_dir}; will retry next cron tick"
+        return 0
+    fi
+    local dest_file="${rejected_dir}/${dest_name}"
 
     # Determine sidecar retry_count: if the sidecar already exists (re-quarantine),
     # read the existing retry_count and increment; otherwise start at 0.
-    local sidecar_file="${rejected_dir}/${filename}.reason"
+    local sidecar_file="${rejected_dir}/${dest_name}.reason"
     local retry_count=0
     if [[ -f "$sidecar_file" ]]; then
         local _existing_count
@@ -281,7 +319,9 @@ _disc_maybe_quarantine() {
     local rejected_at
     rejected_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -Iseconds)"
 
-    if mv "$source_file" "$dest_file"; then
+    # -n and the source check: a file that appeared at dest_file since the
+    # name was chosen is left in place, and the move is retried next tick.
+    if mv -n "$source_file" "$dest_file" && [[ ! -e "$source_file" ]]; then
         # Emit multi-line quarantine log with reason and recovery hint.
         # Line 1 — summary
         log "_disc_maybe_quarantine: ${filename}: quarantined after ${new_count} failed parse(s)."
@@ -291,19 +331,23 @@ _disc_maybe_quarantine() {
         else
             log "  Reason: unknown"
         fi
-        # Line 3 — recovery hint with example rename, chosen based on filename prefix.
-        # Constraints: use the reason/pattern already stored; do not re-derive it.
-        # Note: PRIORITY and BUG share the same date-optional-after-the-number
-        # pattern family (^{PREFIX}-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$);
-        # the PRIORITY branch is intentionally absent here — a dateless PRIORITY
-        # is valid and does not need renaming.
-        if [[ "$filename" == BUG-* ]]; then
-            log "  Recovery: rename file to match pattern ^BUG-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\\.md\$, e.g."
-            local _stem="${filename%.md}"
-            local _num _slug _example_name
-            _num="$(echo "$_stem" | sed 's/^BUG-\([0-9]*\)-.*/\1/')"
-            _slug="$(echo "$_stem" | sed 's/^BUG-[0-9]*-//')"
-            _example_name="BUG-${_num}-${_slug}.md"
+        # Line 3 — recovery hint with an example name built from the naming
+        # rule (pgai_agent_kanban.lib.ledger_filename_contract
+        # suggest_valid_name): BUG- and PRIORITY- share the pattern
+        # ^{PREFIX}-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$, so the example
+        # is a name the gate accepts, never the rejected name itself.
+        local _ledger_prefix=""
+        case "$filename" in
+            BUG-*) _ledger_prefix="BUG" ;;
+            PRIORITY-*) _ledger_prefix="PRIORITY" ;;
+        esac
+        local _example_name=""
+        if [[ -n "$_ledger_prefix" ]]; then
+            _example_name="$(pp_run_ops pgai_agent_kanban.discovery.items suggest-name \
+                "$filename" "$_ledger_prefix" "$parent_dir")" || _example_name=""
+        fi
+        if [[ -n "$_example_name" ]]; then
+            log "  Recovery: rename file to match pattern ^${_ledger_prefix}-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\\.md\$, e.g."
             log "    '${_example_name}', then move back to $(basename "${parent_dir}")/"
         else
             log "  Recovery: rename file to match the expected pattern, then move back to $(basename "${parent_dir}")/"
@@ -455,6 +499,7 @@ _disc_find_unhandled_items() {
                 fi
                 if [[ -n "$state_dir" ]] && _disc_settle_guard_active "$state_dir" "$_candidate_path"; then
                     log "_disc_find_unhandled_items: settle guard active for $(basename "${_candidate_path}") — deferring pickup until settle window expires"
+                    _disc_note_hold_end "${_DISC_SETTLE_GUARD_ENDS_AT:-unknown}" "the settle window of ${_candidate_path##*/}"
                 else
                     printf '%s\n' "$_candidate_path" >&3
                 fi
@@ -538,11 +583,16 @@ _disc_convert_carried_items() {
 #   - settle file exists but is older than the window
 #   - PGAI_DISCOVERY_SETTLE_SECONDS is 0 (guard disabled)
 #
+# On a 0 return it sets _DISC_SETTLE_GUARD_ENDS_AT to the epoch second the
+# window ends (the settle file's time plus the window), or "unknown" when
+# either is not a whole number; on a 1 return it leaves it empty.
+#
 # This is intentionally a non-fatal, non-side-effecting check: it reads
 # the settle file and compares timestamps only.  No files are written here.
 _disc_settle_guard_active() {
     local state_dir="$1"
     local item_path="$2"
+    _DISC_SETTLE_GUARD_ENDS_AT=""
 
     # Disabled when state_dir is absent (settle tracking not configured).
     [[ -z "$state_dir" ]] && return 1
@@ -573,6 +623,10 @@ _disc_settle_guard_active() {
 
     local age=$(( now_epoch - settle_epoch ))
     if [[ "$age" -lt "$settle_window" ]]; then
+        _DISC_SETTLE_GUARD_ENDS_AT="unknown"
+        if [[ "$settle_epoch" =~ ^[0-9]+$ && "$settle_window" =~ ^[0-9]+$ ]]; then
+            _DISC_SETTLE_GUARD_ENDS_AT=$(( settle_epoch + settle_window ))
+        fi
         return 0  # guard active: settle window not yet expired
     fi
 
@@ -610,12 +664,10 @@ _disc_write_settle_marker() {
 
 # _disc_reset_item_status_to_open <file> <state_dir>
 #
-# Reset an intake item's ## Status to 'open' and arm the settle guard.
-# This is the canonical entry point for the running→open transition.
-# Callers that need to reset an intake item (cancel-rc integration, operator
-# tooling, recovery scripts) should use this function rather than calling
-# _disc_set_status_field directly so that the settle guard fires on the next
-# discovery tick.
+# Reset an intake item's ## Status to 'open' and arm the settle guard, so
+# the next discovery tick defers the item until the settle window passes.
+# No caller outside this file calls it today: unwind-rc and the reset verb
+# reopen items without it, so their resets arm no settle guard.
 #
 # If <state_dir> is empty, the settle file is not written (settle guard
 # inactive for this reset).  This matches the behaviour of _disc_set_status_field

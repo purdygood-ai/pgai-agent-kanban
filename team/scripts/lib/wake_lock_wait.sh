@@ -43,7 +43,14 @@
 #     project per firing rather than waiting it out twice.
 # A refusal (pgai_lock_acquire's return 2: incomplete provenance, an
 # unusable lock directory) is never retried -- pgai_lock_acquire_waiting
-# returns it at once. The lock is taken with the same four provenance
+# returns it at once -- and is never reported as contention. The wake log
+# names it and its cause (a locks folder this account cannot write, say)
+# with the dual-channel refusal wake.repo_lock_refused, and one open
+# operator-inbox entry for the project (source "wake", written with --once,
+# so later firings and other roles add no second one) says what to fix.
+# The inbox's own writers' lock lives in the project folder, not in that
+# locks folder, so the entry is written even while the locks folder cannot
+# be; when it is not written, the log says why. The lock is taken with the same four provenance
 # fields the chain always recorded (holder=$AGENT, pid=$$,
 # op=wake-chain:<project>, task=none unless the caller names one), and
 # every attempt is a non-blocking flock, so two roles never hold the lock
@@ -76,7 +83,10 @@
 #       has to reach after this one; above 0, a wake-chain holder is not
 #       waited on. <task> (default the literal none) is the provenance
 #       task field, for a hold scoped to one task. Returns 0 held, 1 still
-#       contended (or not waited on), 2 refused.
+#       contended (or not waited on), 2 refused (narrated as above).
+#   wlw_log_contention_deferral <project> <lock_file>
+#       Log the first-pass deferral line naming the lock's holder and the
+#       probes it took. Always 0.
 #   wlw_lock_wait_budget <project>
 #       Set WLW_WAIT_BUDGET to the seconds this project may still wait in
 #       this firing: lock_wait_seconds less what it already waited, capped
@@ -85,12 +95,14 @@
 #       not through $(...).
 #   wlw_role_ready_task <project> <role>
 #       Echo the first task in <role>'s queue whose own status.md reads
-#       BACKLOG; return 1 when there is none.
+#       BACKLOG; return 1 when there is none, 2 (printing nothing) when the
+#       queue's state reader failed, so whether one is ready is unknown.
 #   wlw_starvation_note_acquired <project>
 #       Reset $AGENT's starvation count for <project> (it took the lock).
 #   wlw_starvation_note_deferral <project>
 #       Record that $AGENT ends this firing deferred on <project>'s repo
-#       lock: count it while a BACKLOG task waits, reset it otherwise, and
+#       lock: count it while a BACKLOG task waits, reset it otherwise
+#       (left as it was, with a warning, when the queue cannot be read), and
 #       log the starvation warning at and past the threshold. Always 0.
 #   wlw_starved_role_ready <project>
 #       Return 0 when some role's count for <project> has reached the
@@ -109,6 +121,10 @@
 #                         pgai_lock_describe_provenance, pgai_lock_field,
 #                         pgai_lock_wait_now
 #   discovery_guards.sh — _disc_backlog_task_states (via wake_bootstrap.sh)
+#   error_contract.sh   — pgai_emit_error_contract
+#   operator_inbox_notice.sh — operator_inbox_notice; sourced below from
+#                         this file's own directory when the caller has not
+#                         already sourced it
 #   project_paths.sh    — pp_queue_path
 #   wake_common.sh      — wake_stop_file_present
 #   wake_bootstrap.sh   — log(), KANBAN_ROOT, AGENT, WAKE_START_EPOCH
@@ -116,8 +132,23 @@
 #                         file's own directory when the caller has not
 #                         already sourced it
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_WAKE_LOCK_WAIT_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WAKE_LOCK_WAIT_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WAKE_LOCK_WAIT_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WAKE_LOCK_WAIT_LIB_DIR}/path_builtins.sh"
+path_dirname_into _WAKE_LOCK_WAIT_LIB_DIR "${BASH_SOURCE[0]}"
 declare -F wd_batch_budget_left >/dev/null \
-  || source "$(dirname "${BASH_SOURCE[0]}")/wake_task_budget.sh"
+  || source "${_WAKE_LOCK_WAIT_LIB_DIR}/wake_task_budget.sh"
+declare -F operator_inbox_notice >/dev/null \
+  || source "${_WAKE_LOCK_WAIT_LIB_DIR}/operator_inbox_notice.sh"
+unset _WAKE_LOCK_WAIT_LIB_DIR
+# The install this file sits in (<root>/scripts/lib), as an absolute path:
+# named in a refusal remedy only when the wake resolved no kanban root.
+path_abs_dir_into _WLW_INSTALL_ROOT "${BASH_SOURCE[0]}" 2>/dev/null || _WLW_INSTALL_ROOT="."
+_WLW_INSTALL_ROOT="${_WLW_INSTALL_ROOT%/scripts/lib}"
 
 # Seconds each project has spent waiting for its repo lock in this firing.
 declare -gA _WLW_WAITED_SECONDS 2>/dev/null || true
@@ -192,7 +223,7 @@ _wlw_keep_waiting() {
   _desc="$(pgai_lock_describe_provenance "$(pgai_lock_read_provenance "$_lock_file")")"
   if wake_stop_file_present; then
     _WLW_WAIT_STOPPED="stop file"
-    log "project ${_WLW_WAIT_PROJECT}: not waiting for the repo lock: stop file present at ${STOP_FILE}"
+    log "project ${_WLW_WAIT_PROJECT}: not waiting for the repo lock: stop file present at ${WAKE_STOP_FILE_SEEN}"
     return 1
   fi
   if ! _wlw_holder_is_wake_chain "$_lock_file"; then
@@ -231,7 +262,9 @@ wlw_acquire_chain_lock() {
   (( _wlw_waited >= 0 )) || _wlw_waited=0
   _WLW_WAITED_SECONDS[$_wlw_project]=$(( ${_WLW_WAITED_SECONDS[$_wlw_project]:-0} + _wlw_waited ))
 
-  if [[ "$_WLW_WAIT_STARTED" == "true" ]]; then
+  if [[ $_wlw_rc -eq 2 ]]; then
+    _wlw_narrate_refusal "$_wlw_project" "$_wlw_lock_file"
+  elif [[ "$_WLW_WAIT_STARTED" == "true" ]]; then
     if [[ $_wlw_rc -eq 0 ]]; then
       log "project ${_wlw_project}: repo lock acquired after waiting ${_wlw_waited}s"
     elif [[ $_wlw_rc -eq 1 && -z "$_WLW_WAIT_STOPPED" ]]; then
@@ -243,17 +276,93 @@ wlw_acquire_chain_lock() {
   return "$_wlw_rc"
 }
 
+# Set _WLW_REFUSAL_CAUSE and _WLW_REFUSAL_REMEDY for a refused take of
+# <lock_file>, read from what is on disk: the lock folder missing or not
+# writable, the lock file not readable, or (neither) the caller's blank
+# holder or another step pgai_lock_acquire names in its own stderr line.
+# The blank-holder remedy re-runs wake-batch.sh under the kanban root the
+# wake resolved (KANBAN_ROOT, else PGAI_AGENT_KANBAN_ROOT_PATH); with both
+# unset the cause says so and the remedy names the install this file sits
+# in, exporting PGAI_AGENT_KANBAN_ROOT_PATH for that one command.
+_wlw_refusal_cause() {
+  local _lock_file="$1" _dir _dir_q _root _root_q
+  _dir="$(dirname "$_lock_file")"
+  _dir_q="$(printf '%q' "$_dir")"
+  if [[ ! -d "$_dir" ]]; then
+    _WLW_REFUSAL_CAUSE="the lock folder ${_dir} does not exist and cannot be created by $(id -un 2>/dev/null || echo this account)"
+    _WLW_REFUSAL_REMEDY="mkdir -p ${_dir_q}"
+  elif [[ ! -w "$_dir" || ! -x "$_dir" ]]; then
+    _WLW_REFUSAL_CAUSE="the lock folder ${_dir} cannot be written by $(id -un 2>/dev/null || echo this account)"
+    _WLW_REFUSAL_REMEDY="chmod u+rwx ${_dir_q}"
+  elif [[ -e "$_lock_file" && ! -r "$_lock_file" ]]; then
+    _WLW_REFUSAL_CAUSE="the lock file ${_lock_file} cannot be read by $(id -un 2>/dev/null || echo this account)"
+    _WLW_REFUSAL_REMEDY="chmod u+rw $(printf '%q' "$_lock_file")"
+  elif [[ -z "${AGENT:-}" ]]; then
+    _WLW_REFUSAL_CAUSE="the wake named no agent to record as the lock's holder"
+    _root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+    if [[ -n "$_root" ]]; then
+      _WLW_REFUSAL_REMEDY="$(printf '%q' "${_root}/scripts/wake-batch.sh") --agent=coder --sleep=0"
+    else
+      _root_q="$(printf '%q' "$_WLW_INSTALL_ROOT")"
+      _WLW_REFUSAL_CAUSE+=", and neither KANBAN_ROOT nor PGAI_AGENT_KANBAN_ROOT_PATH is set"
+      _WLW_REFUSAL_REMEDY="PGAI_AGENT_KANBAN_ROOT_PATH=${_root_q} ${_root_q}/scripts/wake-batch.sh --agent=coder --sleep=0"
+    fi
+  else
+    _WLW_REFUSAL_CAUSE="pgai_lock_acquire refused it; its own stderr line above names the step that failed under ${_dir}"
+    _WLW_REFUSAL_REMEDY="ls -la ${_dir_q}"
+  fi
+}
+
+# Narrate a refused repo-lock take: the log line, the dual-channel
+# refusal, and the one operator-inbox entry (see the file header).
+_wlw_narrate_refusal() {
+  local _project="$1" _lock_file="$2" _entry _root _close_cmd
+  _wlw_refusal_cause "$_lock_file"
+  log "project ${_project}: repo lock refused, not contended: ${_WLW_REFUSAL_CAUSE} -- skipping this project this firing; fix: ${_WLW_REFUSAL_REMEDY}"
+  # BLOCK-WORTHY: a chain cannot run without its repo lock, so this
+  # project is skipped this firing (verification unable to run); other
+  # projects still run, and the next firing after the fix takes the lock.
+  # CENSUS-ANCHOR: wake-lock-wait-repo-lock-refused-01
+  pgai_emit_error_contract "wake.repo_lock_refused" \
+    "wake: the repo lock ${_lock_file} for project ${_project} was refused, not contended: ${_WLW_REFUSAL_CAUSE}. No role's wake can run this project's tasks until it can be taken; this firing skipped it." \
+    "${_WLW_REFUSAL_REMEDY}" "$_project" || true
+  _root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+  _close_cmd="$(printf '%q' "${_root}/scripts/inbox.sh") --project ${_project} close --id"
+  if _entry="$(operator_inbox_notice "$_root" "$_project" "wake" \
+      "The repo lock ${_lock_file} for project ${_project} cannot be taken: ${_WLW_REFUSAL_CAUSE}. Every wake skips this project until it can. Fix it?" \
+      "Every role's wake skips project ${_project} on each firing and runs none of its tasks; the wake log reads 'repo lock refused, not contended'." \
+      "Run ${_WLW_REFUSAL_REMEDY}; the next firing takes the lock and runs. Then close this entry: ${_close_cmd} followed by this entry's INBOX ID.")"; then
+    log "project ${_project}: operator inbox entry ${_entry} is open for the refused repo lock"
+  else
+    log "project ${_project}: operator inbox entry for the refused repo lock not written: ${_entry}"
+  fi
+  return 0
+}
+
+wlw_log_contention_deferral() {
+  local _project="$1" _lock_file="$2" _provenance _probe
+  _provenance="$(pgai_lock_read_provenance "$_lock_file")"
+  # Probe count from lock_provenance.sh's own per-process memoization --
+  # pgai_lock_acquire narrated the dual-channel lock.provenance.contended
+  # block at most once for this attempt; this count is how this line still
+  # names how many probes it took without re-emitting that block itself.
+  _probe="$(pgai_lock_contention_probe_count "$_lock_file")"
+  log "project ${_project}: repo lock held by $(pgai_lock_describe_provenance "$_provenance") -- probe ${_probe}, deferring for an end-of-iteration retry"
+  return 0
+}
+
 wlw_role_ready_task() {
   local _project="$1" _role="$2"
-  local _queue _id _state
+  local _queue _id _state _states
   _queue="$(pp_queue_path "$_project" "$_role" 2>/dev/null)" || return 1
   [[ -n "$_queue" && -f "$_queue" ]] || return 1
+  _states="$(_disc_backlog_task_states "$_project" "$_queue" 2>/dev/null)" || return 2
   while IFS=$'\t' read -r _id _state; do
     if [[ -n "$_id" && "$_state" == "BACKLOG" ]]; then
       printf '%s\n' "$_id"
       return 0
     fi
-  done < <(_disc_backlog_task_states "$_project" "$_queue" 2>/dev/null || true)
+  done <<< "$_states"
   return 1
 }
 
@@ -283,7 +392,13 @@ wlw_starvation_note_deferral() {
   _threshold="$(wlw_starvation_threshold)"
   _file="$(_wlw_starvation_file "$_project" "$AGENT")"
 
-  if ! _task="$(wlw_role_ready_task "$_project" "$AGENT")"; then
+  local _ready_rc=0
+  _task="$(wlw_role_ready_task "$_project" "$AGENT")" || _ready_rc=$?
+  if [[ $_ready_rc -eq 2 ]]; then
+    log "project ${_project}: WARNING: lock starvation count for ${AGENT} left as it was -- the task-state reader failed for its queue"
+    return 0
+  fi
+  if [[ $_ready_rc -ne 0 ]]; then
     if [[ -f "$_file" ]]; then
       rm -f -- "$_file" 2>/dev/null || true
       log "project ${_project}: lock starvation count for ${AGENT} reset: no BACKLOG task"

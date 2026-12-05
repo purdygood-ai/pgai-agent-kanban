@@ -29,6 +29,11 @@ Coverage:
      record (empty slot) untouched.
   6. The project.cfg readers answer as project_paths.sh does, and
      push_to_remote answers through the shared push-decision resolver.
+  7. Approval gates: a cancel retires every HUMAN-APPROVE task of the
+     version (README ## Retired, status.md untouched), narrates each one,
+     and after it neither approval_gate_check nor gate_standing counts the
+     gate; a cancel that stops at a git step retires nothing, and a --force
+     cancel retires the named version's gates.
 
 git is replaced in process (``cancel._run_git``), so no repository is
 needed and nothing reaches a remote; the end-to-end runs on a real sandbox
@@ -49,7 +54,7 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 if str(_TEAM_DIR) not in sys.path:
     sys.path.insert(0, str(_TEAM_DIR))
 
-from pgai_agent_kanban.cm import cancel  # noqa: E402
+from pgai_agent_kanban.cm import approval_gate, cancel  # noqa: E402
 from pgai_agent_kanban.lib.error_contract import parse_error_contract  # noqa: E402
 from pgai_agent_kanban.ops.context import OpsContext  # noqa: E402
 from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command  # noqa: E402
@@ -341,9 +346,12 @@ def test_last_released_write_back_never_takes_another_blocks_value(
 # ---------------------------------------------------------------------------
 
 
-def test_push_true_under_the_cm_role_runs_the_remote_steps_in_order(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("role", ["CM", "cm", None], ids=["CM", "cm", "no-role"])
+def test_push_true_under_the_cm_role_runs_the_remote_steps_in_order(tmp_path, monkeypatch, role) -> None:
+    """Under cm, or with no role set, the remote steps run and the push-policy line says the delete will proceed."""
     root = _board(tmp_path / "root", push='"true"')
-    monkeypatch.setenv("PGAI_AGENT_ROLE", "CM")
+    if role is not None:
+        monkeypatch.setenv("PGAI_AGENT_ROLE", role)
     git = FakeGit(current=_RC, remote=True)
     result, streams = _cancel(root, monkeypatch, git, yes=True)
 
@@ -366,15 +374,50 @@ def test_push_true_under_the_cm_role_runs_the_remote_steps_in_order(tmp_path, mo
     assert f"Deleting {_RC} from origin...\n  Deleted {_RC} from origin.\n" in streams.stdout
 
 
-def test_push_true_under_another_role_skips_only_the_fetch(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("role", ["tester", "coder"])
+def test_push_true_under_another_role_contacts_no_remote(tmp_path, monkeypatch, role) -> None:
+    """The fetch, the ls-remote and the remote delete are each skipped and narrated; local cleanup still runs.
+
+    The push-policy line says the remote delete is skipped, never that it will proceed.
+    """
     root = _board(tmp_path / "root", push="true")
-    monkeypatch.setenv("PGAI_AGENT_ROLE", "tester")
+    monkeypatch.setenv("PGAI_AGENT_ROLE", role)
     git = FakeGit(remote=True)
     result, streams = _cancel(root, monkeypatch, git, yes=True)
     assert isinstance(result, cancel.CancelOutcome), result
-    assert ["fetch", "origin"] not in git.calls
-    assert ["push", "origin", "--delete", _RC] in git.calls
-    assert "PGAI_AGENT_ROLE=tester — skipping git fetch origin" in streams.stdout
+    assert [c for c in git.calls if c[0] in ("fetch", "push", "ls-remote", "pull")] == []
+    assert ["branch", "-D", _RC] in git.calls
+    assert streams.stdout.startswith(
+        f"[cm-cancel-rc] Push policy: push_to_remote=true — origin branch delete skipped under "
+        f"PGAI_AGENT_ROLE={role} (only the cm role touches the remote).\n"
+        f"PGAI_AGENT_ROLE={role} — skipping git fetch origin"
+    ), streams.stdout
+    assert "will proceed" not in streams.stdout
+    assert (
+        f"PGAI_AGENT_ROLE={role} — skipping git ls-remote --heads origin {_RC} "
+        "(only the cm role touches the remote; its answer is treated as unknown).\n"
+    ) in streams.stdout
+    assert f"  {_RC} on origin is unknown (not asked) — skipping remote delete" in streams.stdout
+
+
+def test_an_already_cancelled_rc_under_another_role_says_the_remote_was_not_asked(tmp_path, monkeypatch) -> None:
+    root = _board(tmp_path / "root", active="none", push="true")
+    monkeypatch.setenv("PGAI_AGENT_ROLE", "coder")
+    git = FakeGit(local=False, remote=True)
+    result, streams = _cancel(root, monkeypatch, git, yes=True)
+    assert isinstance(result, cancel.CancelOutcome) and result.outcome == "already_cancelled", result
+    assert [c for c in git.calls if c[0] == "ls-remote"] == []
+    assert f"  {_RC}: not found locally; origin not asked\n" in streams.stdout
+
+
+def test_role_remote_skip_line_is_empty_under_cm_and_no_role(monkeypatch) -> None:
+    for role in ("cm", "CM", ""):
+        monkeypatch.setenv("PGAI_AGENT_ROLE", role)
+        assert cancel.role_remote_skip_line("git ls-remote") == ""
+    monkeypatch.delenv("PGAI_AGENT_ROLE")
+    assert cancel.role_remote_skip_line("git ls-remote") == ""
+    monkeypatch.setenv("PGAI_AGENT_ROLE", "pm")
+    assert cancel.role_remote_skip_line("git ls-remote").startswith("PGAI_AGENT_ROLE=pm — skipping git ls-remote ")
 
 
 def _origin_calls(git: FakeGit) -> list[list[str]]:
@@ -615,3 +658,66 @@ def test_rerun_leaves_an_already_archived_record_unchanged(tmp_path, monkeypatch
     assert isinstance(result, cancel.CancelOutcome) and result.outcome == "already_cancelled"
     assert _files(root) == before
     assert "Nothing to do. Exiting cleanly." in streams.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. Approval gates are retired
+# ---------------------------------------------------------------------------
+
+_GATE = f"HUMAN-APPROVE-{_VERSION}-003"
+
+
+def _gate_dir(root: pathlib.Path, gate_id: str = _GATE) -> pathlib.Path:
+    return root / "projects" / _PROJECT / "tasks" / gate_id
+
+
+@pytest.mark.parametrize("gate_state", ["WONT-DO", "DONE", "WAITING"])
+def test_a_cancel_retires_the_versions_gates_and_names_each_one(board, monkeypatch, gate_state) -> None:
+    _add_task(board, _GATE, _VERSION, gate_state)
+    _add_task(board, "HUMAN-APPROVE-v2.2.0-003", "v2.2.0", "WAITING")
+    status_before = (_gate_dir(board) / "status.md").read_bytes()
+    other_before = _files(_gate_dir(board, "HUMAN-APPROVE-v2.2.0-003"))
+    release_state = board / "projects" / _PROJECT / "release-state.md"
+    tasks = board / "projects" / _PROJECT / "tasks"
+
+    result, streams = _cancel(board, monkeypatch, FakeGit(), yes=True)
+
+    assert isinstance(result, cancel.CancelOutcome), result
+    assert result.retired_gates == (f"{_GATE} ({gate_state})",)
+    assert f"  Retired approval gate {_GATE} (State {gate_state}): no later cut of {_VERSION} counts it.\n" in (
+        streams.stdout
+    )
+    assert approval_gate.gate_retired(str(_gate_dir(board)))
+    assert (_gate_dir(board) / "status.md").read_bytes() == status_before
+    assert _files(_gate_dir(board, "HUMAN-APPROVE-v2.2.0-003")) == other_before
+    assert approval_gate.gate_standing(str(tasks), [_GATE], str(release_state)) == {_GATE: "retired"}
+    assert approval_gate.approval_gate_check(str(tasks), _VERSION, str(release_state)).gates == []
+    # The pending listing is unchanged: a pending gate is still listed for the operator.
+    assert (f"{_GATE} ({gate_state})" in result.pending) is (gate_state == "WAITING")
+
+
+def test_a_cancel_with_no_gate_says_so(board, monkeypatch) -> None:
+    result, streams = _cancel(board, monkeypatch, FakeGit(), yes=True)
+    assert isinstance(result, cancel.CancelOutcome) and result.retired_gates == ()
+    assert f"  No approval gate of {_VERSION} to retire.\n" in streams.stdout
+
+
+def test_a_cancel_stopped_at_a_git_step_retires_nothing(board, monkeypatch) -> None:
+    _add_task(board, _GATE, _VERSION, "WONT-DO")
+    before = _files(_gate_dir(board))
+    result, _ = _cancel(board, monkeypatch, FakeGit(fail=("branch", 128)), yes=True)
+    assert isinstance(result, cancel.CancelRcError)
+    assert _files(_gate_dir(board)) == before
+
+
+def test_a_forced_cancel_retires_the_named_versions_gates(tmp_path, monkeypatch) -> None:
+    root = _board(tmp_path / "root", active="v9.9.9")
+    _add_task(root, _GATE, _VERSION, "DONE")
+    result, _ = _cancel(root, monkeypatch, FakeGit(), yes=True, force=True)
+    assert isinstance(result, cancel.CancelOutcome) and result.retired_gates == (f"{_GATE} (DONE)",)
+
+
+def test_the_confirmation_plan_names_the_gate_retirement(board, monkeypatch) -> None:
+    result, streams = _cancel(board, monkeypatch, FakeGit(), prompt=lambda _q: "n")
+    assert isinstance(result, cancel.CancelRcError)
+    assert f"  - Retire the approval gates of {_VERSION}, so no later cut of it counts them\n" in streams.stdout

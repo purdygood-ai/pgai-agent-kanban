@@ -22,8 +22,10 @@ from pgai_agent_kanban.lib import ini
 __all__ = ["DEFAULT_PROVIDER", "VALID_PROVIDERS", "read_active_provider"]
 
 #: Providers ``[providers] active`` may name -- the same set
-#: active_provider.sh's ``case`` statement accepts.
-VALID_PROVIDERS: tuple[str, ...] = ("claude", "codex", "gemini")
+#: active_provider.sh's ``case`` statement accepts.  Each one has a wake
+#: script, ``scripts/wake/<provider>.sh``, for wake-batch.sh to dispatch
+#: to; a provider is listed here only once that script ships.
+VALID_PROVIDERS: tuple[str, ...] = ("claude", "codex")
 
 #: The provider used when kanban.cfg is absent or names no valid provider.
 DEFAULT_PROVIDER = "claude"

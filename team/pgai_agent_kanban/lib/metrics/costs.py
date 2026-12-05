@@ -30,7 +30,18 @@ Totals are the aggregator's ``cost_usd`` fields, summed; nothing is
 recomputed from token counts here. A roll-up carrying per-category costs
 (``input_cost_usd`` and its siblings) was priced from the pricing table by
 the aggregator, which the report announces with a warning block above its
-header and shows as per-category cost columns.
+header naming the table file, and shows as per-category cost columns. A
+roll-up's ``unpriced_models`` (models the table has no rates for, counted at
+cost 0) adds one line to that block naming each model.
+
+CODE-GRAPH QUERIES
+------------------
+A roll-up whose tasks ran the code-graph verb carries a
+``codegraph_queries`` block (``pm-agent/aggregate_tokens.py`` documents
+it). The report sums the blocks' ``total`` over every roll-up the scope
+absorbs and prints it as one ``codegraph_queries:`` line under ``Total
+invocations:``; a scope whose roll-ups carry no block, or a zero total,
+prints no line, so its report is unchanged. The CSV rows never carry it.
 
 PRICING
 -------
@@ -41,18 +52,40 @@ root>/scripts/lib/token_pricing.json`` (the install layout), else the copy
 in the tree this package ships in (``team/scripts/lib/`` in a source
 checkout). A project's ``dev_tree_path`` is never read, so every project
 gets the same table. Only its ``subscriptions`` block is used, for the
-subscription comparison; without the file that block is left out and a
-warning naming the expected path goes to stderr.
+subscription comparison, and its path, for the warning block; without the
+file that block is left out and a warning naming the expected path goes to
+stderr.
 
-MISSING ROLL-UPS
-----------------
-When the roll-up a scope needs is missing, ``cost_report()`` hands the
-aggregator's path and arguments to its *aggregate* callable. The aggregator
-is the caller's when it exists, else the one
+MISSING AND STALE ROLL-UPS
+--------------------------
+Before it reads a scope, ``cost_report()`` rebuilds every roll-up in it that
+is stale -- missing, older than the newest task ``tokens.json`` it is built
+from, or still counting a task whose record has moved to another day or
+release (:mod:`pgai_agent_kanban.metrics.rollup_freshness` says which) -- so
+a cost recorded after an earlier report is never left out and a task
+dispatched again on a later day is counted on that day only. A roll-up is
+never rebuilt into less than it holds: a task it counts whose folder has
+since been purged is carried into the rebuild from the roll-up's own
+per-task figures (:mod:`pgai_agent_kanban.metrics.saved_task_figures`). One
+that counts such a task without holding its figures, or that names no tasks
+and has none in its scope now, is read as saved; when its inputs changed
+since it was written, so it would otherwise have been rebuilt, the report
+says so in one ``NOTE:`` line on stderr naming it
+(``rollup_freshness.kept_reason``). ``--rc`` and ``--day``
+rebuild their one roll-up; ``--month`` and the ranges rebuild each stale
+day in the scope, a day roll-up left with no task included, in one
+aggregator run, and a month with no day roll-up at all builds every roll-up
+(``--all``). It hands the aggregator's path and arguments to its *aggregate*
+callable. The aggregator is the caller's when it exists, else the one
 :func:`pgai_agent_kanban.lib.token_pricing.find_aggregator` resolves the
-same way as the pricing table (the CLI runs
-the aggregator; a caller that must not start a process passes None and the
-scope reports "no data").
+same way as the pricing table.
+
+A caller that must not start a process (``GET /costs``) passes None:
+nothing is rebuilt, the scope is reported as its roll-ups stand ("no data"
+when they are missing), and each stale roll-up that a rebuild would change
+gets one ``WARNING:`` line naming its path and the ``cost-report.sh``
+command that rebuilds it (:func:`stale_rollup_warnings`), in the caller's
+*warnings* list when it passes one, else on stderr.
 """
 
 from __future__ import annotations
@@ -64,11 +97,14 @@ import datetime
 import io
 import pathlib
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from collections.abc import Callable, Sequence
 
 from ..token_pricing import PRICING_REL_PATH, find_aggregator, find_pricing_table
-from .common import TextOutput, TextResult, load_json_object
+from .common import TextOutput, TextResult, codegraph_query_total, load_json_object
+
+if TYPE_CHECKING:
+    from ...metrics.rollup_freshness import TokensInput
 
 __all__ = [
     "CostReportArgs",
@@ -78,12 +114,20 @@ __all__ = [
     "parse_cost_report_args",
     "resolve_range",
     "script_help",
+    "stale_rollup_warnings",
 ]
 
 #: Runs the aggregator: called with its path and its arguments.
 Aggregate = Callable[[str, list[str]], None]
 
+#: Rebuilds roll-ups: called with the aggregator arguments and the roll-ups a
+#: rebuild would change (missing ones with no task to build from left out).
+Rebuild = Callable[[list[str], list[pathlib.Path]], None]
+
 _USAGE_HINT = "Run with --help for usage."
+
+#: A --month value: four year digits, a dash, and a month 01-12.
+_MONTH_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")
 
 _FOOTER = (
     "",
@@ -95,12 +139,22 @@ _FOOTER = (
     "  metrics-report.sh --help            full usage",
 )
 
-_LEGACY_WARNING = (
-    "*** WARNING: some or all costs in this report were computed from the",
-    "*** pricing table (legacy tokens.json schema without total_cost_usd).",
-    "*** Total cost may be under-reported.  Upgrade token_capture.sh to fix.",
-    "",
-)
+def _table_priced_banner(pricing_file: str, unpriced_models: Sequence[str]) -> list[str]:
+    """The warning block above the header of a report holding costs priced from the price table.
+
+    It names the table file to keep current and, when some records named a
+    model the table has no rates for, each such model and that those records
+    are counted at $0.00.
+    """
+    lines = [
+        "*** WARNING: some or all costs in this report were computed from the price table",
+        f"*** {pricing_file} -- keep its per-model rates current.",
+    ]
+    if unpriced_models:
+        lines.append(f"*** No price in that table for: {', '.join(unpriced_models)} -- counted at $0.00.")
+    lines.append("")
+    return lines
+
 
 _CSV_HEADER = (
     "scope_type",
@@ -205,6 +259,8 @@ def parse_cost_report_args(argv: Sequence[str], run: _Run, default_project: str 
         arg = argv[i]
         if arg == "--month":
             value = _value(i, "ERROR: --month requires YYYY-MM argument")
+            if not _MONTH_RE.fullmatch(value):
+                raise run.fail(f"ERROR: --month requires YYYY-MM with a month 01-12 (got '{value}')", _USAGE_HINT)
             _set_scope_flag("--month")
             args.scope_type, args.scope_value = "month", value
             i += 2
@@ -344,6 +400,11 @@ class RollupRecord:
     # True once an absorbed roll-up carried per-category costs, which the
     # aggregator writes only when it priced tokens from the pricing table.
     has_legacy_data: bool = False
+    # Models the absorbed roll-ups' "unpriced_models" named: table-priced
+    # records the table had no rates for, counted at cost 0.
+    unpriced_models: set[str] = dataclasses.field(default_factory=set)
+    # The code-graph verb runs the absorbed roll-ups counted (CODE-GRAPH QUERIES above).
+    codegraph_queries: int = 0
 
     def _add_totals(self, i: int, o: int, cc: int, cr: int, cost: float, inv: int, category: tuple) -> None:
         i_cost, cc_cost, cr_cost, o_cost = category
@@ -382,7 +443,14 @@ class RollupRecord:
             self._add_totals(i, o, cc, cr, cost, inv, _category_costs(task))
             self._add(self.by_agent, agent, i, o, cost, inv)
             self._add(self.by_model, model, i, o, cost, inv)
+        self.codegraph_queries += codegraph_query_total(data)
+        self._add_unpriced(data)
         self.rcs_shipped += 1
+
+    def _add_unpriced(self, data: dict[str, Any]) -> None:
+        models = data.get("unpriced_models")
+        if isinstance(models, list):
+            self.unpriced_models.update(str(m) for m in models if str(m).strip())
 
     def absorb_day_file(self, data: dict[str, Any]) -> None:
         """Absorb a daily roll-up: its totals, its by-agent and by-model tables, its shipped RCs."""
@@ -394,6 +462,8 @@ class RollupRecord:
         cost = float(totals.get("cost_usd", 0) or 0)
         inv = int(totals.get("invocations", 0) or 0)
         self._add_totals(i, o, cc, cr, cost, inv, _category_costs(totals))
+        self.codegraph_queries += codegraph_query_total(data)
+        self._add_unpriced(data)
         if i > 0 or o > 0 or cc > 0 or cr > 0 or cost > 0:
             self.days_with_activity += 1
             self.daily_costs.append(cost)
@@ -446,22 +516,120 @@ def _json_files(directory: pathlib.Path, keep: Callable[[pathlib.Path], bool]) -
     return sorted(p for p in directory.iterdir() if keep(p))
 
 
+def _freshness():
+    """:mod:`pgai_agent_kanban.metrics.rollup_freshness`, imported when first needed.
+
+    Its task readers import :mod:`pgai_agent_kanban.lib.token_capture`, which
+    imports this package, so a module-level import here would be circular.
+    """
+    from ...metrics import rollup_freshness
+
+    return rollup_freshness
+
+
+def _day_args(days: Sequence[str]) -> list[str]:
+    """The aggregator arguments that rebuild each of *days*: ``--day D`` per day."""
+    return [arg for day in days for arg in ("--day", day)]
+
+
+def _rollup_scope(rollup: pathlib.Path) -> tuple[str, str] | None:
+    """The cost-report scope flag and value of a roll-up path; None for a file that is neither kind."""
+    if rollup.parent.name == "daily" and rollup.suffix == ".json":
+        return "--day", rollup.stem
+    if rollup.parent.name == "rc" and rollup.name.endswith("-tokens.json"):
+        return "--rc", rollup.name.removesuffix("-tokens.json")
+    return None
+
+
+def _rollup_inputs(rollup: pathlib.Path, everything: Sequence[TokensInput]) -> list[TokensInput]:
+    """The inputs that map to *rollup* now."""
+    scope = _rollup_scope(rollup)
+    if scope is None:
+        return []
+    flag, value = scope
+    if flag == "--day":
+        return _freshness().day_inputs(everything, value)
+    return _freshness().rc_inputs(everything, value)
+
+
+def _worth_rebuilding(rollups: Sequence[pathlib.Path], everything: Sequence[TokensInput]) -> list[pathlib.Path]:
+    """The roll-ups a rebuild would change: each that exists or has a task to build from."""
+    return [r for r in rollups if r.is_file() or _rollup_inputs(r, everything)]
+
+
+def _stale_warning(project_dir: pathlib.Path, rollup: pathlib.Path) -> str:
+    """One ``WARNING:`` line naming a stale roll-up and the command that rebuilds it."""
+    flag, value = _rollup_scope(rollup) or ("--day", rollup.stem)
+    command = f"{project_dir.parent.parent}/scripts/cost-report.sh --project {project_dir.name} {flag} {value}"
+    return (
+        f"WARNING: {rollup} is stale (missing, or out of date with the task tokens.json files it counts) "
+        f"and was not rebuilt, so figures read from it may be wrong. Rebuild it: {command}"
+    )
+
+
+def stale_rollup_warnings(
+    project_dir: str | pathlib.Path,
+    rollups: Sequence[str | pathlib.Path],
+    inputs: Sequence[TokensInput] | None = None,
+) -> list[str]:
+    """One warning per roll-up in *rollups* that is stale and that a rebuild would change.
+
+    Each roll-up is a project's ``usage/daily/<day>.json`` or
+    ``usage/rc/<version>-tokens.json``; staleness is
+    :func:`pgai_agent_kanban.metrics.rollup_freshness.needs_rebuild`'s. A
+    missing roll-up with no task to build it from has nothing to rebuild and
+    gets no warning. *inputs* are the project's task ``tokens.json`` files
+    (default: scanned from *project_dir*'s ``tasks/``). Reads only.
+    """
+    project_dir = pathlib.Path(project_dir)
+    everything = list(inputs) if inputs is not None else _freshness().scan_inputs(project_dir / "tasks")
+    warnings: list[str] = []
+    for rollup in dict.fromkeys(pathlib.Path(r) for r in rollups):
+        if _rollup_scope(rollup) is None or not _worth_rebuilding([rollup], everything):
+            continue
+        if _freshness().needs_rebuild(rollup, _rollup_inputs(rollup, everything), everything):
+            warnings.append(_stale_warning(project_dir, rollup))
+    return warnings
+
+
+def _note_if_kept(
+    run: _Run, rollup: pathlib.Path, own: Sequence[TokensInput], everything: Sequence[TokensInput]
+) -> None:
+    """One ``NOTE:`` line on stderr when *rollup* is read as saved instead of rebuilt, saying why."""
+    reason = _freshness().kept_reason(rollup, own, everything)
+    if reason is not None:
+        run.err.append(
+            f"NOTE: figures read from the saved roll-up {rollup}: {reason}, so it is not rebuilt "
+            "(a rebuild would drop their recorded cost)."
+        )
+
+
 def _build_record(
     args: CostReportArgs,
     usage_rc_dir: pathlib.Path,
     usage_daily_dir: pathlib.Path,
     today: datetime.date,
-    aggregate: Callable[[list[str]], None],
+    aggregate: Rebuild,
     run: _Run,
+    inputs: Callable[[], list[TokensInput]] = list,
 ) -> RollupRecord:
-    """Absorb every roll-up the scope covers; "no data" stops the run with exit 0."""
+    """Absorb every roll-up the scope covers; "no data" stops the run with exit 0.
+
+    *inputs* returns the project's task ``tokens.json`` files as roll-up
+    inputs; a roll-up in the scope that is stale (the module docstring's
+    MISSING AND STALE ROLL-UPS) is rebuilt through *aggregate* before it is
+    read.
+    """
     rec = RollupRecord()
     scope_type, scope_value = args.scope_type, args.scope_value
+    fresh = _freshness()
 
     if scope_type == "rc":
         rc_file = usage_rc_dir / f"{scope_value}-tokens.json"
-        if not rc_file.is_file():
-            aggregate(["--rc", scope_value])
+        if fresh.needs_rebuild(rc_file, fresh.rc_inputs(inputs(), scope_value), inputs()):
+            aggregate(["--rc", scope_value], _worth_rebuilding([rc_file], inputs()))
+        else:
+            _note_if_kept(run, rc_file, fresh.rc_inputs(inputs(), scope_value), inputs())
         data = _load(rc_file, run)
         if data is None:
             raise run.no_data(f"rc={scope_value}")
@@ -473,8 +641,10 @@ def _build_record(
 
     if scope_type == "day":
         day_file = usage_daily_dir / f"{scope_value}.json"
-        if not day_file.is_file():
-            aggregate(["--day", scope_value])
+        if fresh.needs_rebuild(day_file, fresh.day_inputs(inputs(), scope_value), inputs()):
+            aggregate(["--day", scope_value], _worth_rebuilding([day_file], inputs()))
+        else:
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), scope_value), inputs())
         data = _load(day_file, run)
         if data is None:
             raise run.no_data(f"day={scope_value}")
@@ -493,8 +663,13 @@ def _build_record(
 
         day_files = _json_files(usage_daily_dir, _in_month)
         if not day_files:
-            aggregate(["--all"])
-            day_files = _json_files(usage_daily_dir, _in_month)
+            month_days = sorted({i.day for i in inputs() if i.day and i.day.startswith(month_prefix)})
+            aggregate(["--all"], [usage_daily_dir / f"{day}.json" for day in month_days])
+        else:
+            stale = fresh.stale_days(usage_daily_dir, inputs(), f"{month_prefix}-01", f"{month_prefix}-31")
+            if stale:
+                aggregate(_day_args(stale), [usage_daily_dir / f"{day}.json" for day in stale])
+        day_files = _json_files(usage_daily_dir, _in_month)
         try:
             month_year, month_m = int(month_prefix[:4]), int(month_prefix[5:7])
         except ValueError:
@@ -510,6 +685,7 @@ def _build_record(
             data = _load(day_file, run)
             if data is None:
                 continue
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs())
             rec.absorb_day_file(data)
             found_any = True
         rc_seen: set[str] = set()
@@ -529,11 +705,20 @@ def _build_record(
         if len(parts) != 3:
             raise run.fail(f"ERROR: malformed range scope_value: {scope_value!r}")
         range_start, range_end, range_label = parts
-        all_day_files = _json_files(usage_daily_dir, lambda p: p.suffix == ".json" and len(p.stem) == 10)
+
+        def _is_day_file(p: pathlib.Path) -> bool:
+            return p.suffix == ".json" and len(p.stem) == 10
+
+        all_day_files = _json_files(usage_daily_dir, _is_day_file)
         if range_start == "earliest":
-            if not all_day_files:
+            known_days = [p.stem for p in all_day_files] + [i.day for i in inputs() if i.day]
+            if not known_days:
                 raise run.no_data("range (no day-rollup files found)")
-            range_start = all_day_files[0].stem
+            range_start = min(known_days)
+        stale = fresh.stale_days(usage_daily_dir, inputs(), range_start, range_end)
+        if stale:
+            aggregate(_day_args(stale), [usage_daily_dir / f"{day}.json" for day in stale])
+            all_day_files = _json_files(usage_daily_dir, _is_day_file)
         found_any = False
         for day_file in all_day_files:
             if not range_start <= day_file.stem <= range_end:
@@ -541,6 +726,7 @@ def _build_record(
             data = _load(day_file, run)
             if data is None:
                 continue
+            _note_if_kept(run, day_file, fresh.day_inputs(inputs(), day_file.stem), inputs())
             rec.absorb_day_file(data)
             found_any = True
         if not found_any:
@@ -621,7 +807,9 @@ def _shortfall(credit: float, cost: float) -> str:
     return f"${abs(diff):,.0f} short"
 
 
-def _render_text(args: CostReportArgs, project: str, rec: RollupRecord, pricing: dict[str, Any]) -> list[str]:
+def _render_text(
+    args: CostReportArgs, project: str, rec: RollupRecord, pricing: dict[str, Any], pricing_file: str
+) -> list[str]:
     scope_type = args.scope_type
     subs = pricing.get("subscriptions", {})
     have_category_costs = (
@@ -642,7 +830,9 @@ def _render_text(args: CostReportArgs, project: str, rec: RollupRecord, pricing:
     else:
         days_denom = None
 
-    lines: list[str] = list(_LEGACY_WARNING) if rec.has_legacy_data else []
+    lines: list[str] = []
+    if rec.has_legacy_data or rec.unpriced_models:
+        lines.extend(_table_priced_banner(pricing_file, sorted(rec.unpriced_models)))
     lines.append(f"=== Token Usage: {rec.scope_label} — {project} ===")
     if scope_type in ("month", "range"):
         lines.append(f"Days with activity: {rec.days_with_activity} / {rec.days_observed or '?'}")
@@ -653,6 +843,8 @@ def _render_text(args: CostReportArgs, project: str, rec: RollupRecord, pricing:
     elif scope_type == "rc":
         lines.append(f"RC:                 {args.scope_value}")
     lines.append(f"Total invocations:  {rec.total_invocations:,}")
+    if rec.codegraph_queries:
+        lines.append(f"codegraph_queries:  {rec.codegraph_queries:,}")
     lines.append("")
 
     lines.append("Token totals:")
@@ -751,6 +943,7 @@ def cost_report(
     aggregate: Aggregate | None = None,
     help_source: str = "",
     today: datetime.date | None = None,
+    warnings: list[str] | None = None,
 ) -> TextResult:
     """Run cost-report.sh's report for *argv*; return its exit code, stdout and stderr.
 
@@ -763,12 +956,15 @@ def cost_report(
         aggregator:          The aggregator the caller found beside itself;
             when this is empty or missing, the kanban tree's own copy
             (``find_aggregator``) is used.
-        aggregate:           Runs the aggregator for a missing roll-up, or
-            None to report the scope as it stands.
+        aggregate:           Runs the aggregator for a missing or stale
+            roll-up, or None to report the scope as it stands.
         help_source:         The script whose header is printed for
             ``--help``.
         today:               "Today" for the default month and the ranges
-            (default: the local date).
+            (default: the UTC date, the calendar the day roll-ups use).
+        warnings:            Receives one ``WARNING:`` line per stale
+            roll-up that was not rebuilt (no aggregator ran); when None,
+            those lines go to stderr.
 
     Returns:
         Exit 0 with the report (or a "no data for <scope>" line), or exit 1
@@ -784,7 +980,8 @@ def cost_report(
             aggregator,
             aggregate,
             help_source,
-            today or datetime.date.today(),
+            today or datetime.datetime.now(datetime.UTC).date(),
+            warnings,
         )
     except _Stop as stop:
         return run.result(stop.exit_code)
@@ -799,6 +996,7 @@ def _report(
     aggregate: Aggregate | None,
     help_source: str,
     today: datetime.date,
+    warnings: list[str] | None = None,
 ) -> TextResult:
     args = parse_cost_report_args(argv, run, default_project)
     if args.help:
@@ -815,10 +1013,11 @@ def _report(
 
     found_pricing = find_pricing_table(kanban_root)
     pricing_file = str(found_pricing) if found_pricing is not None else ""
+    expected_pricing_file = pathlib.Path(kanban_root) / PRICING_REL_PATH
     if not pricing_file:
         run.err.append(
             "WARNING: token_pricing.json not found; subscription comparison unavailable. "
-            f"Expected at: {pathlib.Path(kanban_root) / PRICING_REL_PATH}"
+            f"Expected at: {expected_pricing_file}"
         )
 
     if not (aggregator and pathlib.Path(aggregator).is_file()):
@@ -832,8 +1031,10 @@ def _report(
     if args.scope_type == "rc" and not args.scope_value.startswith("v"):
         args.scope_value = f"v{args.scope_value}"
 
-    def _aggregate(extra: list[str]) -> None:
+    def _aggregate(extra: list[str], rollups: list[pathlib.Path]) -> None:
         if aggregate is None or not aggregator:
+            notes = [_stale_warning(project_dir, rollup) for rollup in rollups]
+            (warnings if warnings is not None else run.err).extend(notes)
             return
         cmd = ["--project", args.project, *extra]
         if args.kanban_root_override:
@@ -851,8 +1052,18 @@ def _report(
         else:
             pricing = loaded
 
-    rec = _build_record(args, project_dir / "usage" / "rc", project_dir / "usage" / "daily", today, _aggregate, run)
+    # The roll-up inputs are read once, when the first freshness check needs them.
+    scanned: list[list[TokensInput]] = []
+
+    def _inputs() -> list[TokensInput]:
+        if not scanned:
+            scanned.append(_freshness().scan_inputs(project_dir / "tasks"))
+        return scanned[0]
+
+    rec = _build_record(
+        args, project_dir / "usage" / "rc", project_dir / "usage" / "daily", today, _aggregate, run, _inputs
+    )
     if args.csv_mode:
         return TextResult(0, _render_csv(args, args.project, rec), run.result(0).stderr)
-    run.out.extend(_render_text(args, args.project, rec, pricing))
+    run.out.extend(_render_text(args, args.project, rec, pricing, pricing_file or str(expected_pricing_file)))
     return run.result(0)

@@ -2,7 +2,7 @@
 test_cm_release_promote_helper_path.py
 =======================================
 Regression coverage for the Step 13c bundle-promotion helper lookup in
-`team/scripts/lib/cm/release_finalize.sh`: the expression that resolves
+`team/scripts/lib/cm/release_close.sh`: the expression that resolves
 `promote_bundled_items.py` from that stage file's own location must keep
 landing on a real file whether the tree is laid out as the dev tree nests it
 (`team/scripts/lib/cm/` and `team/scripts/cm/`) or as an install flattens it
@@ -14,7 +14,7 @@ WHY EXTRACTION, NOT REPLICATION
 --------------------------------
 Rather than hand-retype the resolution expression into the test (risking
 silent drift from the real script if it is ever edited), this file extracts
-the two assignment lines verbatim from the live `release_finalize.sh` text at
+the two assignment lines verbatim from the live `release_close.sh` text at
 test time (the file-scope scripts-root capture and the in-function helper
 path) and runs them under bash with `BASH_SOURCE[0]` pointing at a stage file
 placed at each layout under test. The test therefore
@@ -32,9 +32,9 @@ import pathlib
 from tests.unit.shell_harness import run_bash
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
-_RELEASE_FINALIZE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_finalize.sh"
+_RELEASE_CLOSE_SH = _TEAM_DIR / "scripts" / "lib" / "cm" / "release_close.sh"
 
-_SCRIPTS_ROOT_MARKER = "_CM_RELEASE_FINALIZE_SCRIPTS_ROOT="
+_SCRIPTS_ROOT_MARKER = "_CM_RELEASE_CLOSE_SCRIPTS_ROOT="
 _PROMOTE_SCRIPT_MARKER = "_cm_promote_script="
 
 
@@ -64,13 +64,13 @@ def _extract_resolution_snippet(source_path: pathlib.Path) -> str:
 def _resolve_promote_script(tmp_path: pathlib.Path, stage_file: pathlib.Path) -> object:
     """Run the extracted resolution snippet with BASH_SOURCE[0] == stage_file.
 
-    stage_file need not contain real release_finalize.sh content -- it only
+    stage_file need not contain real release_close.sh content -- it only
     needs to exist at the path under test, since BASH_SOURCE[0] for a
     directly-executed script is that script's own path. Prints the resolved
     path so the test can assert on both the printed value and whether it
     names a file that actually exists.
     """
-    capture, lookup = _extract_resolution_snippet(_RELEASE_FINALIZE_SH)
+    capture, lookup = _extract_resolution_snippet(_RELEASE_CLOSE_SH)
     stage_file.parent.mkdir(parents=True, exist_ok=True)
     stage_file.write_text(
         "#!/usr/bin/env bash\n"
@@ -93,7 +93,7 @@ def _build_layout(root: pathlib.Path, *, scripts_prefix: str) -> tuple[pathlib.P
     assumes co-location with the stage file (a sibling-only lookup) resolves to a
     path that does not exist and this test catches it.
     """
-    stage_file = root / scripts_prefix / "lib" / "cm" / "release_finalize.sh"
+    stage_file = root / scripts_prefix / "lib" / "cm" / "release_close.sh"
     real_helper = root / scripts_prefix / "cm" / "promote_bundled_items.py"
     real_helper.parent.mkdir(parents=True, exist_ok=True)
     real_helper.write_text("# stand-in for promote_bundled_items.py\n", encoding="utf-8")
@@ -134,7 +134,7 @@ def test_resolution_reports_missing_when_helper_absent(tmp_path: pathlib.Path) -
     dirname(BASH_SOURCE[0])/promote_bundled_items.py -- resolves to
     scripts/lib/cm/promote_bundled_items.py and reports MISSING."""
     root = tmp_path / "dev_tree_no_helper"
-    stage_file = root / "team" / "scripts" / "lib" / "cm" / "release_finalize.sh"
+    stage_file = root / "team" / "scripts" / "lib" / "cm" / "release_close.sh"
     stage_file.parent.mkdir(parents=True, exist_ok=True)
     # No promote_bundled_items.py anywhere in this tree.
 
@@ -150,7 +150,7 @@ def test_resolution_survives_a_relative_source_and_a_later_cd(tmp_path: pathlib.
     into an unrelated directory, where that relative path no longer exists."""
     root = tmp_path / "installed_root"
     stage_file, real_helper = _build_layout(root, scripts_prefix="scripts")
-    capture, lookup = _extract_resolution_snippet(_RELEASE_FINALIZE_SH)
+    capture, lookup = _extract_resolution_snippet(_RELEASE_CLOSE_SH)
     stage_file.parent.mkdir(parents=True, exist_ok=True)
     stage_file.write_text(f"{capture}\n", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
@@ -160,7 +160,7 @@ def test_resolution_survives_a_relative_source_and_a_later_cd(tmp_path: pathlib.
         tmp_path,
         "set -uo pipefail\n"
         f"cd {str(root)!r}\n"
-        "source scripts/lib/cm/release_finalize.sh\n"
+        "source scripts/lib/cm/release_close.sh\n"
         f"cd {str(elsewhere)!r}\n"
         f"{lookup}\n"
         'echo "$_cm_promote_script"\n'

@@ -7,12 +7,18 @@
 #                     intake file base name (e.g. BUG-NNNN, CODER-20260622-001-foo)
 #   --project NAME    Project name (default: $PGAI_PROJECT_NAME)
 #   --force           Override terminal-state guard and delete regardless of state
-#   --dry-run         Print what would be deleted without removing anything
+#   --dry-run         Report what the same run without --dry-run would do,
+#                     removing nothing
 #   --help, -h        Show help and exit
 #
 # GUARD (the safety-critical property):
-#   delete_item refuses to delete an item unless its state is DONE or WONT-DO.
-#   Use --force to override. Use --dry-run to preview without side effects.
+#   delete_item refuses to delete an item unless its state is terminal: DONE,
+#   WONT-DO or DUPLICATE, or the retired SUPERSEDED, which reads as WONT-DO
+#   (any case). Use --force to override. Use --dry-run to preview without
+#   side effects: it resolves the key and applies the guard as the real run
+#   does, so a refusal (exit 2 for a guarded state or an ambiguous key, 3 for
+#   no match) is the real run's refusal, and "would delete" is printed only
+#   when the real run would delete.
 #
 # KEY RESOLUTION:
 #   The key is resolved against the project's tasks/ directory first, then
@@ -38,10 +44,6 @@ source "${_DELETE_LIB_DIR}/operator_args.sh"
 # shellcheck source=lib/project_paths.sh
 source "${_DELETE_LIB_DIR}/project_paths.sh"
 
-# --- Source operator_ops.sh for the resolve_item shim path (dry-run preview) ---
-# shellcheck source=lib/operator_ops.sh
-source "${_DELETE_LIB_DIR}/operator_ops.sh"
-
 # --- Source the shared Python invocation helper ---
 # shellcheck source=lib/pp_run_ops.sh
 source "${_DELETE_LIB_DIR}/pp_run_ops.sh"
@@ -58,9 +60,11 @@ if argparse_has help; then
         "Delete a task or intake item by key, with a terminal-state safety guard." \
         OPERATOR_VALID_FLAGS \
         "" \
-        "Guard: deletion is refused unless the item is in state DONE or WONT-DO." \
+        "Guard: deletion is refused unless the item is in a terminal state:" \
+        "DONE, WONT-DO or DUPLICATE (or the retired SUPERSEDED, read as WONT-DO)." \
         "Use --force to bypass the guard (data-loss risk: no undo available)." \
-        "Use --dry-run to preview the target before committing to deletion."
+        "Use --dry-run to preview: it applies the same guard and refusals as the" \
+        "real run and removes nothing."
     exit 0
 fi
 
@@ -103,35 +107,28 @@ fi
 # --- Resolve project root ---
 _project_root="$(pp_project_root "${_project}")" || exit 1
 
-# --- Dry-run mode: report what would be deleted without deleting ---
+# --- Dry-run mode: report what the real run would do, deleting nothing ---
 if [[ "${_dry_run}" -eq 1 ]]; then
-    # Locate the item via the shared resolve_item shim -- the same
-    # exact-then-prefix resolution delete_item itself uses -- rather than a
-    # local ad-hoc exact-only lookup, so a dry-run preview and the real
-    # delete always agree on which item a prefix key resolves to.
-    _resolve_out=""
-    _resolve_rc=0
-    if _resolve_out="$(python3 "${_OPERATOR_OPS_SHIM}" "${_project_root}" "${_key}")"; then
-        _resolve_rc=0
-    else
-        _resolve_rc=$?
-    fi
+    # delete_item itself, in its dry-run mode: the same resolution and
+    # terminal-state guard the real run applies, so a refusal here (its
+    # stderr and exit code) is the real run's refusal, and the preview names
+    # exactly the item the real run would delete. Prints type, path and
+    # state, one per line, when the real run would delete.
+    _preview_out=""
+    _preview_rc=0
+    _preview_out="$(pp_run_ops pgai_agent_kanban.ops delete_item \
+        "${_project_root}" "${_key}" "${_force}" 1)" || _preview_rc=$?
 
-    # rc=2 means "ambiguous match, resolved to first" -- the shim already
-    # printed the warning and candidate list to stderr; dry-run previews the
-    # first match the same way the real delete would proceed if re-run
-    # without --dry-run. rc=3 (not found) and rc=1 (argument/filesystem
-    # error) are genuine failures.
-    if [[ "${_resolve_rc}" -ne 0 && "${_resolve_rc}" -ne 2 ]]; then
-        if [[ "${_resolve_rc}" -eq 3 ]]; then
+    if [[ "${_preview_rc}" -ne 0 ]]; then
+        if [[ "${_preview_rc}" -eq 3 ]]; then
             printf 'delete.sh (dry-run): item not found for key: %s\n' "${_key}" >&2
         fi
-        exit "${_resolve_rc}"
+        exit "${_preview_rc}"
     fi
 
-    _found_type="$(printf '%s\n' "${_resolve_out}" | sed -n '1p')"
-    _found_path="$(printf '%s\n' "${_resolve_out}" | sed -n '2p')"
-    _found_state="$(printf '%s\n' "${_resolve_out}" | sed -n '3p')"
+    _found_type="$(printf '%s\n' "${_preview_out}" | sed -n '1p')"
+    _found_path="$(printf '%s\n' "${_preview_out}" | sed -n '2p')"
+    _found_state="$(printf '%s\n' "${_preview_out}" | sed -n '3p')"
 
     printf 'delete.sh (dry-run): would delete %s: %s (state: %s)\n' \
         "${_found_type}" "${_found_path}" "${_found_state}"
@@ -142,7 +139,7 @@ if [[ "${_dry_run}" -eq 1 ]]; then
 fi
 
 # --- Execute the operation via the Python library ---
-# pp_run_ops pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE]
+# pp_run_ops pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE] [DRY_RUN]
 # Exit codes: 0 success, 1 error, 2 guard refused, 3 not found, 4 filesystem error.
 _rc=0
 pp_run_ops pgai_agent_kanban.ops delete_item "${_project_root}" "${_key}" "${_force}" \
@@ -158,7 +155,8 @@ case "${_rc}" in
         exit 1
         ;;
     2)
-        # Guard refused — stderr already printed by delete_item.
+        # Guard refused, or an ambiguous key (nothing deleted; every
+        # candidate listed) — stderr already printed by delete_item.
         exit 2
         ;;
     3)

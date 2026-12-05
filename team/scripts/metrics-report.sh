@@ -30,7 +30,9 @@
 #                          On-demand aggregation is invoked when the file is missing.
 #   --day <YYYY-MM-DD>     Report for a specific UTC day.
 #                          Reads projects/<project>/metrics/day/<date>.json.
-#                          On-demand aggregation is invoked when the file is missing.
+#                          On-demand aggregation is invoked when the file is missing,
+#                          older than the newest tokens.json timestamped that day, or
+#                          still counts a task whose tokens.json now falls on another day.
 #                          The JSON printed carries one key the file does not:
 #                          "inbox_open", the project's open operator-inbox count
 #                          when the report is printed (null when the inbox cannot
@@ -78,9 +80,13 @@
 # ON-DEMAND AGGREGATION:
 #   When --rc or --day is requested and the corresponding rollup file is missing,
 #   metrics-report.sh attempts to invoke metrics_aggregator.py to build it on
-#   demand before reporting.  The aggregator is found at
-#   team/scripts/lib/metrics_aggregator.py relative to the dev_tree_path
-#   configured in PROJECT.cfg, or alongside this script.
+#   demand before reporting. A --day rollup older than the newest task
+#   tokens.json timestamped on that day, or one still counting a task whose
+#   tokens.json has since been re-stamped onto another day, is rebuilt the
+#   same way. Only the
+#   aggregator installed alongside this script (lib/metrics_aggregator.py) is
+#   run; when that file is missing, a warning naming its path says the rollup
+#   cannot be auto-aggregated and no other copy is looked for.
 #
 # EXIT CODES:
 #   0 -- success (warnings may appear on stderr)
@@ -88,6 +94,7 @@
 #   2 -- requested data not found (no rollup file, empty CSV, etc.)
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -377,37 +384,9 @@ HISTORY_CSV="${METRICS_DIR}/history.csv"
 # ---------------------------------------------------------------------------
 # Locate metrics_aggregator.py for on-demand aggregation
 # ---------------------------------------------------------------------------
-AGGREGATOR_PY=""
-# 1. Alongside this script (dev-tree path)
-if [[ -f "${LIB_DIR}/metrics_aggregator.py" ]]; then
-    AGGREGATOR_PY="${LIB_DIR}/metrics_aggregator.py"
-fi
-# 2. Try dev_tree_path from project.cfg (prefer lowercase; fall back to uppercase for legacy installs)
-PROJECT_CFG=""
-if [[ -f "${PROJECT_DIR}/project.cfg" ]]; then
-    PROJECT_CFG="${PROJECT_DIR}/project.cfg"
-elif [[ -f "${PROJECT_DIR}/PROJECT.cfg" ]]; then
-    PROJECT_CFG="${PROJECT_DIR}/PROJECT.cfg"
-fi
-if [[ -z "$AGGREGATOR_PY" && -n "$PROJECT_CFG" ]]; then
-    while IFS='=' read -r key val; do
-        key="${key%%#*}"
-        key="${key// /}"
-        val="${val## }"
-        val="${val%% }"
-        val="${val#\"}"
-        val="${val%\"}"
-        val="${val#\'}"
-        val="${val%\'}"
-        if [[ "$key" == "dev_tree_path" && -n "$val" ]]; then
-            _cand="${val}/team/scripts/lib/metrics_aggregator.py"
-            if [[ -f "$_cand" ]]; then
-                AGGREGATOR_PY="$_cand"
-            fi
-            break
-        fi
-    done < "$PROJECT_CFG"
-fi
+# Only this install's own copy is run: live code never executes anything
+# from a project's development checkout.
+AGGREGATOR_PY="${LIB_DIR}/metrics_aggregator.py"
 
 # ---------------------------------------------------------------------------
 # Helper: invoke aggregator on demand
@@ -415,13 +394,14 @@ fi
 _invoke_aggregator() {
     local flag="$1"    # --rc or --day
     local value="$2"
+    local reason="${3:-Rollup file missing}"
 
-    if [[ -z "$AGGREGATOR_PY" ]]; then
-        echo "[metrics-report] WARNING: metrics_aggregator.py not found; cannot auto-aggregate." >&2
+    if [[ ! -f "$AGGREGATOR_PY" ]]; then
+        echo "[metrics-report] WARNING: ${AGGREGATOR_PY} not found; cannot auto-aggregate." >&2
         return 0
     fi
 
-    echo "[metrics-report] Rollup file missing; invoking aggregator (${flag} ${value}) ..." >&2
+    echo "[metrics-report] ${reason}; invoking aggregator (${flag} ${value}) ..." >&2
     python3 "$AGGREGATOR_PY" \
         --project "$PROJECT_NAME" \
         "$flag" "$value" \
@@ -454,7 +434,7 @@ if [[ "$MODE" == "rc" ]]; then
     if [[ ! -f "$RC_FILE" ]]; then
         echo "ERROR: no metrics rollup found for RC '${RC_VERSION}'" >&2
         echo "  Expected: ${RC_FILE}" >&2
-        echo "  Run: python3 ${AGGREGATOR_PY:-team/scripts/lib/metrics_aggregator.py} --project ${PROJECT_NAME} --rc ${RC_VERSION}" >&2
+        echo "  Run: python3 ${AGGREGATOR_PY} --project ${PROJECT_NAME} --rc ${RC_VERSION}" >&2
         exit 2
     fi
 
@@ -468,14 +448,20 @@ fi
 if [[ "$MODE" == "day" ]]; then
     DAY_FILE="${METRICS_DAY_DIR}/${DAY_VALUE}.json"
 
+    # A day rollup older than the newest tokens.json timestamped on that day
+    # leaves that task out, and one counting a task since re-stamped onto
+    # another day counts it twice, so either is rebuilt as a missing one is.
     if [[ ! -f "$DAY_FILE" ]]; then
         _invoke_aggregator "--day" "$DAY_VALUE"
+    elif [[ "$(pp_run_ops pgai_agent_kanban.metrics.rollup_freshness day \
+            --tasks-dir "${PROJECT_DIR}/tasks" --day "$DAY_VALUE" "$DAY_FILE" 2>/dev/null)" == "stale" ]]; then
+        _invoke_aggregator "--day" "$DAY_VALUE" "Rollup file out of date with the tokens.json files it counts"
     fi
 
     if [[ ! -f "$DAY_FILE" ]]; then
         echo "ERROR: no metrics rollup found for day '${DAY_VALUE}'" >&2
         echo "  Expected: ${DAY_FILE}" >&2
-        echo "  Run: python3 ${AGGREGATOR_PY:-team/scripts/lib/metrics_aggregator.py} --project ${PROJECT_NAME} --day ${DAY_VALUE}" >&2
+        echo "  Run: python3 ${AGGREGATOR_PY} --project ${PROJECT_NAME} --day ${DAY_VALUE}" >&2
         exit 2
     fi
 
@@ -518,7 +504,7 @@ if [[ "$MODE" == "jsonl" ]]; then
     # (which sorts by RC version since filenames are v<semver>.json).
     if [[ ! -d "$METRICS_RC_DIR" ]]; then
         echo "ERROR: no metrics/rc directory found: ${METRICS_RC_DIR}" >&2
-        echo "  Run aggregation first: python3 ${AGGREGATOR_PY:-team/scripts/lib/metrics_aggregator.py} --project ${PROJECT_NAME} --all" >&2
+        echo "  Run aggregation first: python3 ${AGGREGATOR_PY} --project ${PROJECT_NAME} --all" >&2
         exit 2
     fi
 

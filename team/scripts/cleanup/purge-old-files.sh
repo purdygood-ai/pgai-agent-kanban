@@ -18,6 +18,8 @@
 #   --bugs-days N         Override retention for closed bug files (default: 30)
 #   --priorities-days N   Override retention for closed priority files (default: 30)
 #   --project NAME        Limit purge to one project (default: all projects)
+#   --kanban-root DIR     Kanban root to purge (default: PGAI_AGENT_KANBAN_ROOT_PATH,
+#                         else KANBAN_ROOT, else the shell-env of this install)
 #   --include-blocked     Also purge BLOCKED tasks (rare; explicit opt-in required)
 #   --apply               Actually delete files (default: dry-run preview only)
 #   --archive             Tar all purged files to $KANBAN_ROOT/archive/purge-YYYYMMDDTHHMMSSZ.tar.gz
@@ -58,23 +60,75 @@
 # Config files may reference unset variables; source them outside set -euo.
 # ---------------------------------------------------------------------------
 
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
-
-# Validate required environment BEFORE strict mode so the error message is clean.
-if [[ -z "$KANBAN_ROOT" ]]; then
-    echo "ERROR: PGAI_AGENT_KANBAN_ROOT_PATH is not set." >&2
-    echo "  Export one of these variables to point at your kanban install root before running." >&2
-    exit 1
-fi
-
-if [[ ! -d "$KANBAN_ROOT" ]]; then
-    echo "ERROR: kanban root directory does not exist: $KANBAN_ROOT" >&2
-    echo "  Check that PGAI_AGENT_KANBAN_ROOT_PATH is correct." >&2
-    exit 1
-fi
-
 # Resolve script directory for sourcing helpers.
 _SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# The shared prelude resolves the root: --kanban-root DIR, else
+# PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT, else the shell-env of the
+# install this script lives in (<root>/scripts/cleanup/). With none it prints
+# its dual-channel refusal and the run stops; with --help it lets the run
+# reach the usage text below.
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
+# shellcheck source=../lib/env_bootstrap.sh
+# BLOCK-WORTHY (docs/blocking-site-census.md): no kanban root resolves, so
+# there is nothing to purge; env_bootstrap.sh printed its own refusal.
+# CENSUS-ANCHOR: purge-old-files-root-unresolved-01
+source "${_SCRIPT_DIR}/../lib/env_bootstrap.sh" || exit 1
+# shellcheck source=../lib/error_contract.sh
+source "${_SCRIPT_DIR}/../lib/error_contract.sh"
+
+# _PURGE_INVOKED: this script's path as the operator invoked it, made
+# absolute without following symlinks: it exists whatever a symlink to the
+# script is named (~/bin/purge), and a symlinked install directory stays the
+# install directory. Taken once, before anything else runs.
+_PURGE_INVOKED="$(realpath -m -s -- "${BASH_SOURCE[0]}")"
+
+# _purge_self: _PURGE_INVOKED shell-quoted, for the remedies below that re-run
+# this script.
+_purge_self() {
+    printf '%q' "${_PURGE_INVOKED}"
+}
+
+# _purge_install_root: the kanban install this script belongs to, shell-quoted,
+# for the remedies below that name --kanban-root. The invoked path and then
+# each symlink it leads through on the way to the script file is read as
+# <root>/scripts/cleanup/<script>; the first <root> holding kanban.cfg and
+# VERSION (what env_bootstrap.sh takes for an install) is named. When none is
+# one -- a repository checkout, say -- the root the fully resolved script path
+# sits in is named.
+_purge_install_root() {
+    local path="${_PURGE_INVOKED}" root target resolved hops=0
+    while :; do
+        root="$(realpath -m -s -- "${path%/*}/../..")"
+        if [[ -f "${root}/kanban.cfg" && -f "${root}/VERSION" ]]; then
+            printf '%q' "${root}"
+            return 0
+        fi
+        [[ -L "${path}" ]] && ((hops++ < 40)) || break
+        target="$(readlink -- "${path}")" || break
+        [[ "${target}" == /* ]] || target="${path%/*}/${target}"
+        path="$(realpath -m -s -- "${target}")"
+    done
+    resolved="$(readlink -f -- "${_PURGE_INVOKED}")"
+    printf '%q' "$(realpath -m -- "${resolved%/*}/../..")"
+}
+
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
+    # The remedy names the install this script belongs to (see
+    # _purge_install_root) -- never a guessed home-directory install.
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a root that is not a
+    # directory has nothing to purge, and guessing another one could delete
+    # from the wrong install.
+    pgai_emit_error_contract \
+        "purge_old_files.kanban_root_missing" \
+        "kanban root directory does not exist: ${KANBAN_ROOT}; nothing was read or deleted." \
+        "$(_purge_self) --kanban-root $(_purge_install_root)"
+    # CENSUS-ANCHOR: purge-old-files-root-missing-01
+    exit 1
+fi
 
 # Source per-category helpers.
 # shellcheck source=lib/purge-helpers.sh
@@ -82,8 +136,18 @@ if [[ -f "${_SCRIPT_DIR}/../lib/purge-helpers.sh" ]]; then
     source "${_SCRIPT_DIR}/../lib/purge-helpers.sh"
 else
     echo "ERROR: required helper not found: ${_SCRIPT_DIR}/../lib/purge-helpers.sh" >&2
+    # BLOCK-WORTHY (docs/blocking-site-census.md): every purge category runs
+    # through this helper library; without it nothing can be listed or
+    # deleted safely, so the run stops before the first item.
+    pgai_emit_error_contract \
+        "purge_old_files.helper_missing" \
+        "purge-old-files.sh needs its helper library at ${_SCRIPT_DIR}/../lib/purge-helpers.sh and it does not exist; nothing was read or deleted." \
+        "ls -l $(printf '%q' "${_SCRIPT_DIR}/../lib/")"
+    # CENSUS-ANCHOR: purge-old-files-helper-missing-01
     exit 1
 fi
+# shellcheck source=../lib/python_version_guard.sh
+source "${_SCRIPT_DIR}/../lib/python_version_guard.sh"
 unset _SCRIPT_DIR
 
 # ---------------------------------------------------------------------------
@@ -115,6 +179,8 @@ OPTIONS:
   --bugs-days N         Override retention for closed bug files (default: 30)
   --priorities-days N   Override retention for closed priority files (default: 30)
   --project NAME        Limit purge to one project (default: all projects)
+  --kanban-root DIR     Kanban root to purge (default: PGAI_AGENT_KANBAN_ROOT_PATH,
+                        else KANBAN_ROOT, else the shell-env of this install)
   --include-blocked     Also purge BLOCKED tasks (rare; explicit opt-in required)
   --apply               Actually delete files (default: dry-run preview only)
   --archive             Tar purged files to $KANBAN_ROOT/archive/purge-TIMESTAMP.tar.gz
@@ -233,6 +299,17 @@ while [[ $# -gt 0 ]]; do
             PROJECT_FILTER="$2"
             shift 2
             ;;
+        --kanban-root)
+            # Read by env_bootstrap.sh above, which set the root from it.
+            if [[ -z "${2:-}" ]]; then
+                echo "ERROR: --kanban-root requires a directory argument." >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --kanban-root=*)
+            shift
+            ;;
         --include-blocked)
             INCLUDE_BLOCKED=true
             shift
@@ -267,6 +344,14 @@ done
 # Validate conflicting options.
 if [[ "$VERBOSE" == "true" ]] && [[ "$QUIET" == "true" ]]; then
     echo "ERROR: --verbose and --quiet are mutually exclusive." >&2
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the operator asked for two
+    # contradictory output modes; the run stops before anything is listed
+    # rather than guess which one was meant.
+    pgai_emit_error_contract \
+        "purge_old_files.verbose_with_quiet" \
+        "--verbose and --quiet cannot both be given; nothing was read or deleted." \
+        "$(_purge_self) --kanban-root $(printf '%q' "$KANBAN_ROOT") --quiet"
+    # CENSUS-ANCHOR: purge-old-files-verbose-with-quiet-01
     exit 1
 fi
 
@@ -281,6 +366,20 @@ EFFECTIVE_PRIORITIES_DAYS="${PRIORITIES_DAYS:-$DAYS_DEFAULT}"
 # passed: if the user set --days but not --logs-days, keep the 7-day logs
 # default.  If the user set --logs-days explicitly, that value is already in
 # EFFECTIVE_LOGS_DAYS.
+
+# Python 3.12+ check, after the arguments are read (--help needs no Python)
+# and before anything is listed, logged or deleted. The python3 it runs is
+# the first on the PATH the root's shell-env (sourced by env_bootstrap.sh
+# above) leaves.
+if ! pgai_python_version_check; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the helpers read every
+    # closed state and task state through package Python; an older
+    # interpreter fails those reads, so a run would list and delete on a
+    # partial picture. The guard prints its FATAL line and dual-channel
+    # refusal, and the run stops before the first item.
+    # CENSUS-ANCHOR: purge-old-files-python-version-01
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Run timestamp and log setup
@@ -339,6 +438,32 @@ plog_summary() {
     echo "$line" | tee -a "$PURGE_LOG"
 }
 
+# purge_category <helper> [args...]: run one per-category purge helper and
+# write every line it prints to the run log. Its item lines go to stdout the
+# way plog_item shows them ([WOULD PURGE] and [PURGED] always, [SKIP ...]
+# only with --verbose, nothing with --quiet), and any other line (a helper
+# diagnostic) unless --quiet. The helper's final "<count> <bytes>" line is
+# logged but not shown; it is left in _HELPER_COUNT and _HELPER_BYTES.
+purge_category() {
+    local _out _line _i
+    local -a _lines=()
+    _out="$("$@" 2>&1)" || true
+    printf '%s\n' "$_out" >> "$PURGE_LOG"
+    mapfile -t _lines <<< "$_out"
+    parse_helper_result "${_lines[-1]:-}"
+    [[ "$QUIET" == "true" ]] && return 0
+    for ((_i = 0; _i < ${#_lines[@]} - 1; _i++)); do
+        _line="${_lines[_i]}"
+        [[ -z "$_line" ]] && continue
+        if [[ "$_line" == "[SKIP"* ]]; then
+            [[ "$VERBOSE" == "true" ]] && echo "${_line}"
+        else
+            echo "${_line}"
+        fi
+    done
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Banner
 # ---------------------------------------------------------------------------
@@ -379,6 +504,14 @@ if [[ -n "$PROJECT_FILTER" ]]; then
     if [[ ! -d "$_proj_root" ]]; then
         echo "ERROR: project not found: ${_proj_root}" >&2
         echo "  Check that --project NAME matches a directory under ${PROJECTS_DIR}/" >&2
+        # BLOCK-WORTHY (docs/blocking-site-census.md): the operator limited the
+        # purge to one project that does not exist; purging every project
+        # instead would delete far beyond what was asked.
+        pgai_emit_error_contract \
+            "purge_old_files.project_not_found" \
+            "--project ${PROJECT_FILTER} names no directory under ${PROJECTS_DIR}; nothing was read or deleted. The remedy lists the project names --project accepts." \
+            "ls -1 $(printf '%q' "${PROJECTS_DIR}/")"
+        # CENSUS-ANCHOR: purge-old-files-project-not-found-01
         exit 1
     fi
     PROJECT_ROOTS=("$_proj_root")
@@ -397,6 +530,14 @@ elif [[ -d "$PROJECTS_DIR" ]]; then
 else
     echo "ERROR: projects directory not found: ${PROJECTS_DIR}" >&2
     echo "  Verify that PGAI_AGENT_KANBAN_ROOT_PATH points at a valid kanban install." >&2
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a root with no projects/
+    # is not a kanban install, and purging anything under it could delete
+    # from a tree the operator never meant.
+    pgai_emit_error_contract \
+        "purge_old_files.projects_dir_missing" \
+        "the kanban root ${KANBAN_ROOT} has no projects directory (${PROJECTS_DIR}); nothing was read or deleted." \
+        "$(_purge_self) --kanban-root $(_purge_install_root)"
+    # CENSUS-ANCHOR: purge-old-files-projects-dir-missing-01
     exit 1
 fi
 
@@ -447,56 +588,45 @@ _run_project_helpers() {
     project_name="$(basename "$project_root")"
     local proj_count=0
     local proj_bytes=0
-    local _result
 
     plog "$(_tasks_label)"
-    _result="$(purge_tasks \
+    purge_category purge_tasks \
         "$project_root" \
         "$EFFECTIVE_TASKS_DAYS" \
         "$apply_flag" \
-        "$INCLUDE_BLOCKED" \
-        2>&1 | tee -a "$PURGE_LOG" | tail -1)"
-    parse_helper_result "$_result"
+        "$INCLUDE_BLOCKED"
     proj_count=$(( proj_count + _HELPER_COUNT ))
     proj_bytes=$(( proj_bytes + _HELPER_BYTES ))
 
     plog "  Log archives:"
-    _result="$(purge_log_archives \
+    purge_category purge_log_archives \
         "$project_root" \
         "$EFFECTIVE_LOGS_DAYS" \
-        "$apply_flag" \
-        2>&1 | tee -a "$PURGE_LOG" | tail -1)"
-    parse_helper_result "$_result"
+        "$apply_flag"
     proj_count=$(( proj_count + _HELPER_COUNT ))
     proj_bytes=$(( proj_bytes + _HELPER_BYTES ))
 
     plog "  Shipped bundles:"
-    _result="$(purge_shipped_bundles \
+    purge_category purge_shipped_bundles \
         "$project_root" \
         "$EFFECTIVE_BUNDLES_DAYS" \
-        "$apply_flag" \
-        2>&1 | tee -a "$PURGE_LOG" | tail -1)"
-    parse_helper_result "$_result"
+        "$apply_flag"
     proj_count=$(( proj_count + _HELPER_COUNT ))
     proj_bytes=$(( proj_bytes + _HELPER_BYTES ))
 
     plog "  Closed bugs:"
-    _result="$(purge_closed_bugs \
+    purge_category purge_closed_bugs \
         "$project_root" \
         "$EFFECTIVE_BUGS_DAYS" \
-        "$apply_flag" \
-        2>&1 | tee -a "$PURGE_LOG" | tail -1)"
-    parse_helper_result "$_result"
+        "$apply_flag"
     proj_count=$(( proj_count + _HELPER_COUNT ))
     proj_bytes=$(( proj_bytes + _HELPER_BYTES ))
 
     plog "  Closed priorities:"
-    _result="$(purge_closed_priorities \
+    purge_category purge_closed_priorities \
         "$project_root" \
         "$EFFECTIVE_PRIORITIES_DAYS" \
-        "$apply_flag" \
-        2>&1 | tee -a "$PURGE_LOG" | tail -1)"
-    parse_helper_result "$_result"
+        "$apply_flag"
     proj_count=$(( proj_count + _HELPER_COUNT ))
     proj_bytes=$(( proj_bytes + _HELPER_BYTES ))
 
@@ -659,6 +789,14 @@ elif [[ "$ARCHIVE" == "true" ]]; then
         plog "ERROR: staging failed for one or more items. Aborting purge." >&2
         rm -f "$DRYRUN_LOG"
         rm -rf "$ARCHIVE_STAGE_DIR"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): --archive promises a
+        # tarball of every item before any deletion; an incomplete staging
+        # copy cannot keep that promise, so nothing is deleted.
+        pgai_emit_error_contract \
+            "purge_old_files.archive_staging_failed" \
+            "copying the purge candidates into a staging directory under ${ARCHIVE_DIR} failed; the staging copy was removed and nothing was deleted." \
+            "df -h $(printf '%q' "$ARCHIVE_DIR") && $(_purge_self) --kanban-root $(printf '%q' "$KANBAN_ROOT")"
+        # CENSUS-ANCHOR: purge-old-files-archive-staging-failed-01
         exit 1
     fi
     rm -f "$DRYRUN_LOG"
@@ -673,6 +811,13 @@ elif [[ "$ARCHIVE" == "true" ]]; then
     if ! tar -czf "$ARCHIVE_TARBALL" -C "$ARCHIVE_STAGE_DIR" . 2>>"$PURGE_LOG"; then
         plog "ERROR: tar failed — aborting purge. No files have been deleted." >&2
         plog "  Staging dir left for inspection: ${ARCHIVE_STAGE_DIR}" >&2
+        # BLOCK-WORTHY (docs/blocking-site-census.md): with no tarball the
+        # deletions would be unrecoverable, so the purge stops before pass 2.
+        pgai_emit_error_contract \
+            "purge_old_files.archive_tar_failed" \
+            "tar could not write ${ARCHIVE_TARBALL} (its error is in ${PURGE_LOG}); nothing was deleted and the staging directory ${ARCHIVE_STAGE_DIR} was kept." \
+            "df -h $(printf '%q' "$ARCHIVE_DIR") && tail -n 20 $(printf '%q' "$PURGE_LOG")"
+        # CENSUS-ANCHOR: purge-old-files-archive-tar-failed-01
         exit 1
     fi
     plog "Archive created: ${ARCHIVE_TARBALL}"

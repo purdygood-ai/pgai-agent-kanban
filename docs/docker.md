@@ -26,8 +26,10 @@ and how a release moves through the pipeline; it covers the container path only.
 
 The four moving parts, in the order you do them:
 
-1. **Build** an image with `docker/build.sh <flavor>`, which passes the pinned
-   CLI versions in as build arguments.
+1. **Build** an image with `scripts/container-build.sh <flavor>` from the
+   installed root, which builds it from your checkout with the pinned CLI
+   versions; before an install exists, board-up step 3 builds from the checkout
+   itself.
 2. **Populate the volume** on the host with `install.sh --no-system-cron`. The
    container refuses to start against anything else.
 3. **Launch** an interactive workspace shell with `container-shell.sh`, naming
@@ -41,10 +43,26 @@ The four moving parts, in the order you do them:
 ## The board-up path
 
 Nine steps, in order, on a machine that has nothing but a container engine, git,
-and a shell. Each step states what to run and what you should see. Nothing here
-assumes a variable you exported earlier in some other terminal, a file you
-happened to create, or a directory that already exists: every step either
-creates what it needs or names it explicitly.
+a shell, and `python3` 3.12 or newer — `install.sh`, the image build and the
+container scripts all run Python on the host. Each step states what to run and
+what you should see. Nothing here assumes a variable you exported earlier in
+some other terminal, a file you happened to create, or a directory that already
+exists: every step either creates what it needs or names it explicitly.
+
+**Under docker, your host user id must equal the image's.** The images run as
+the `kanban` user at uid 1000, and docker maps no ids, so a host user with any
+other id cannot reach the mounted kanban root: the container refuses to start
+with `entrypoint.kanban_root_access_denied`, naming both ids. Check yours on
+the host:
+
+```bash
+id -u
+```
+
+`1000` needs nothing more. Any other id has two ways out: run the container
+under podman (`[docker] docker_exe = podman`, see [Podman](#podman)), whose
+launcher maps your host user onto the image's user; or build the image for
+your id by adding `--uid "$(id -u)"` to the build command in step 3.
 
 Two paths appear throughout, and they are different directories on purpose:
 
@@ -83,23 +101,35 @@ points the launcher at it.
 
 <!-- doc-lint: skip — image build requires a running Docker/podman daemon and the full source tree as build context; the harness cannot establish a daemon -->
 ```bash
-PGAI_CONTAINER_TIER=1 docker/build.sh debian
+docker/build.sh debian
 ```
 
-Expected: a `build.sh: building flavor=debian …` line, the engine's own build
-output, and a closing `build.sh: built debian as pgai-kanban:debian
+Expected: a `build.sh: building flavor=debian …` line, then this warning,
+because the kanban root is not exported until step 4:
+
+```text
+docker-use log: WARNING: PGAI_AGENT_KANBAN_ROOT_PATH is unset, so this run continues without a docker-use record. Fix: …
+```
+
+The build runs the same; it only leaves no line in the
+[docker-use log](#the-docker-use-log). After it come the engine's own build
+output and a closing `build.sh: built debian as pgai-kanban:debian
 pgai-kanban:latest` line. Those two tags are what the later steps run: step 6
 names `pgai-kanban:latest`, and so does `container-up.sh` by default. The
 Debian flavor is the right default; see [Choosing a flavor](#choosing-a-flavor)
 if you have a RHEL-lineage constraint, and [Build](#build) for the other
 flavors and the script's options.
 
-`PGAI_CONTAINER_TIER=1` is the operator's authorization for container-tier
-work ([The container tier is operator-only](#the-container-tier-is-operator-only)).
-Without it the script prints one `SKIPPED` line and exits `0` having built
-nothing. If you see that line, the variable did not reach the script. The
-script loads the pinned CLI versions from `docker/cli-versions.env` itself, so
-there is nothing to source first.
+Under docker with a host user id other than 1000, add `--uid "$(id -u)"` to
+the command (see the prerequisite above).
+
+Running the command from your own shell is the whole authorization it needs.
+Only inside an agent wake does it print one `SKIPPED` line and exit `0` having
+built nothing. The script loads the pinned CLI versions from
+`docker/cli-versions.env` itself, so there is nothing to source first.
+
+Once step 5 has populated the kanban root, build with
+`scripts/container-build.sh` from that root instead; see [Build](#build).
 
 ### Step 4 — Choose the kanban root and export it (host)
 
@@ -153,20 +183,36 @@ install updates in place.
 team/scripts/container-shell.sh --image-tag pgai-kanban:latest
 ```
 
-Expected: one resolution line on stderr, then a shell prompt inside the
-container, with the working directory already set to your kanban root:
+Expected: one resolution line on stderr, then the container's own prompt, with
+the working directory already set to your kanban root:
 
 ```
-container-shell.sh: engine=docker image=pgai-kanban:latest kanban_root=/home/you/pgai_agent_kanban home=/home/you
+container-shell.sh: started a temporary container (container 'pgai-kanban' is absent): engine=docker image=pgai-kanban:latest kanban_root=/home/you/pgai_agent_kanban home=/home/you
+[pgai-kanban pgai_agent_kanban]$
 ```
 
 Read that line before you type anything else. It names the engine, the image,
 the volume and the home the container is about to use, and it is the cheapest
-way to confirm you are about to run the ones you meant.
+way to confirm you are about to run the ones you meant. The prompt — the
+container's name in blue, the directory in purple — is how you tell this shell
+from a host one; see [The container prompt](#the-container-prompt).
 
-`--image-tag` is not optional here. The launcher's own default tag is
-`pgai-agent-kanban-debian:latest`, which `docker/build.sh` does not produce, so
-always name the tag step 3 built.
+This step starts a temporary container because no detached kanban container
+is running. When `container-up.sh` has one up, `container-shell.sh` opens its
+shell in that container instead; see
+[Open a shell in it](#open-a-shell-in-it).
+
+With no `--image-tag` the launcher runs `kanban.cfg [docker] image`, else
+`pgai-kanban:latest`, the tag step 3 built; naming it, as here, makes the
+resolution line easy to check. Name `pgai-kanban:<flavor>` to run one flavor in
+particular. `--image-tag` takes a kanban image built by `docker/build.sh` (or
+`scripts/container-build.sh`), never a base image such as the one a flavor's
+Dockerfile builds `FROM`: an image whose configured entrypoint is not
+`/entrypoint.sh` is refused with exit `1` before anything starts
+(`container_shell.not_kanban_image`, `container_up.not_kanban_image` from
+`container-up.sh`), and the remedy builds the flavor built on that base (else
+the first declared flavor) and starts it with
+`scripts/container-up.sh --flavor FLAVOR --build`.
 
 That invocation is the checkout's copy of the launcher. `install.sh` also
 installs it into the kanban root, so from anywhere on the host this equivalent
@@ -191,12 +237,18 @@ container.
 <!-- doc-lint: skip — starts a real scheduler process inside a running container with a live tmux server; cannot run verbatim in the harness -->
 ```bash
 tmux new -d -s pseudocron \
-  'python3 $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py \
-     >> $PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log 2>&1'
+  "bash -c 'python3 \"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py\" 2>&1 \
+    | { trap \"\" HUP; exec tee -a \"$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log\"; }; \
+    exit \"\${PIPESTATUS[0]}\"'"
 ```
 
 Expected: no output, and a detached tmux session named `pseudocron` now running
-the scheduler. One session, one process, one heartbeat — the rule this step
+the scheduler. This is the command `container-up.sh` runs. The scheduler's
+output goes to the session's pane — `tmux attach -t pseudocron` shows each line
+as it is written, `Ctrl-b d` detaches — and is appended to
+`logs/pseudocron.log`. The session ends with the scheduler's own exit status.
+
+One session, one process, one heartbeat — the rule this step
 exists to protect is in
 [One heartbeat](#one-heartbeat-pseudocron-in-the-container), and it is the one
 rule on the container path with no equivalent on a host.
@@ -204,8 +256,8 @@ rule on the container path with no equivalent on a host.
 The kanban root is already the working directory and
 `PGAI_AGENT_KANBAN_ROOT_PATH` is already exported inside this shell; the
 entrypoint did both before handing it to you. There is nothing to source first.
-(`shell-env` is optional and `install.sh` does not create it — the wake scripts
-source it themselves if you later add one.)
+(`install.sh` writes a `shell-env` exporting the install's root; every kanban
+script sources it itself, and the variable already exported here wins.)
 
 ### Step 8 — Confirm the heartbeat (in the container)
 
@@ -215,15 +267,19 @@ tail -f "$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log"
 ```
 
 Expected: two startup banner lines, `pseudocron starting: N jobs loaded from …`
-and `pseudocron starting: N vars loaded from …`, then one
-`fired (minute=NN): <command>` line per scheduled minute.
+and `pseudocron starting: N vars loaded from …`, then, each minute a job is
+due, one `fired (minute=NN): <command>` line per job due that minute.
 
-Two readings of that output decide whether the board will ever move:
+`vars loaded` counts the active lines in `pseudocron.env`, and a fresh install
+logs `0`: the installed file sets nothing, and the jobs run on the scheduler's
+own environment, which here is the container shell's. That is healthy. Three
+readings of the output do mean the board will not move:
 
-- **`vars loaded` is `0`** — fix `pseudocron.env` before anything else. The jobs
-  will fire into an environment that cannot run them.
-- **Two `fired` lines per scheduled minute** — you have two heartbeats. Stop the
-  second scheduler; see [One heartbeat](#one-heartbeat-pseudocron-in-the-container).
+- **An `ERROR pseudocron` line** — the scheduler could not resolve the kanban
+  root or find `pseudocron.cfg`, and exited.
+- **`0 jobs loaded`** — `pseudocron.cfg` schedules nothing, so nothing fires.
+- **The same `fired` line twice in one minute** — you have two heartbeats. Stop
+  the second scheduler; see [One heartbeat](#one-heartbeat-pseudocron-in-the-container).
 
 `Ctrl-c` stops the tail. It does not stop the scheduler — that is running in its
 own tmux session.
@@ -259,17 +315,18 @@ container, with its scheduler started inside it:
 
 | Script | What it does |
 |---|---|
-| `container-up.sh` | Runs an image you already built, detached, as the container `pgai-kanban`; starts one scheduler inside it; confirms the scheduler's first heartbeat. |
+| `container-up.sh` | Runs a kanban image detached, as the container `pgai-kanban` (with `--build`, building the image first when it is missing); starts one scheduler inside it; confirms the scheduler's first heartbeat. |
 | `container-status.sh` | Prints one status block (or JSON). Reads only. |
 | `container-down.sh` | Soft stop: stops the scheduler, waits for running agents to finish, then stops and removes the container. |
 
 `install.sh` puts them under the kanban root's `scripts/`; a checkout has the
 same scripts under `team/scripts/`. The commands below use the installed paths
-and assume board-up steps 1 to 5 are done: an image built with
-`docker/build.sh`, a kanban root populated by `install.sh --no-system-cron`,
-and `PGAI_AGENT_KANBAN_ROOT_PATH` exported in your shell. All three run on the
-host, and all three read that variable: it must name the kanban root the
-container mounts.
+and assume board-up steps 1 to 5 are done: a kanban root populated by
+`install.sh --no-system-cron`, and an image built in step 3 or with
+`scripts/container-build.sh` (or let `container-up.sh --build` build it).
+All three run on the host and act on the kanban root they resolve: an exported
+`PGAI_AGENT_KANBAN_ROOT_PATH` when you have one, else the install they live in,
+found through its own `shell-env`. That root is the one the container mounts.
 
 This path replaces steps 6 to 9. Do not also start a scheduler by hand; see
 [One scheduler, one heartbeat](#one-scheduler-one-heartbeat) below.
@@ -293,10 +350,12 @@ crontab -l > /home/you/crontab-before-container-up.bak && crontab -l | grep -Ev 
 ```
 
 It saves your crontab to `~/crontab-before-container-up.bak`, then reinstalls
-it without the wake lines. Run `container-up.sh` again afterwards, and pass
-`--wake-tier none` to every later `upgrade.sh` run so an upgrade does not put
-the lines back. A kanban root installed with `--no-system-cron` (step 5) leaves
-the crontab untouched, so there is usually nothing to remove.
+it without the wake lines. Run `container-up.sh` again afterwards. A plain
+`upgrade.sh` run does not put the lines back: without `--wake-tier` it changes
+the crontab only to repair its `PATH` line. Only `upgrade.sh --wake-tier small`,
+`medium` or `large`, or `install-crontab.sh`, reinstalls them. A kanban root
+installed with `--no-system-cron` (step 5) leaves the crontab untouched, so
+there is usually nothing to remove.
 
 The check runs only when the container starts. The host side never looks for a
 running container. If wake lines come back while the container runs,
@@ -304,22 +363,19 @@ running container. If wake lines come back while the container runs,
 
 ### Operator-only
 
-`container-up.sh` and `container-down.sh` start and stop containers, so they sit
-behind the container-tier gate
-([The container tier is operator-only](#the-container-tier-is-operator-only)).
-Authorize a run with `PGAI_CONTAINER_TIER=1` in your shell or with
-`--operator-approved` on the command line. Without either, and always inside an
-agent wake, each prints one `SKIPPED` line and exits `0` having touched nothing.
-`--help` needs no authorization.
+`container-up.sh` and `container-down.sh` start and stop containers, and they
+run when you type them: running one from your own shell is the authorization.
+Inside an agent wake each prints one `SKIPPED` line and exits `0` having
+touched nothing.
 
-`container-status.sh` reads and never changes anything, so it is not gated: it
-runs anywhere, inside an agent wake included.
+`container-status.sh` reads and never changes anything, so it runs anywhere,
+inside an agent wake included.
 
 ### Bring it up
 
 <!-- doc-lint: skip — starts a detached container and its scheduler; requires a built image and a running container engine the harness does not have -->
 ```bash
-PGAI_CONTAINER_TIER=1 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-up.sh"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-up.sh"
 ```
 
 In order, it:
@@ -327,17 +383,27 @@ In order, it:
 1. Checks your crontab for kanban wake lines, as above.
 2. Resolves the container name (`[docker] container_name`, default
    `pgai-kanban`, or `--name`) and the image (`[docker] image`, default
-   `pgai-kanban:latest`, or `--image-tag`). **It never builds or pulls.** A
+   `pgai-kanban:latest`, `--image-tag`, or `--flavor FLAVOR` for
+   `pgai-kanban:FLAVOR`). **Without `--build` it never builds or pulls.** A
    missing image is refused with exit `1` (`container_up.image_missing`), and
-   the remedy is a `docker/build.sh` command.
+   for `pgai-kanban:latest` or `pgai-kanban:FLAVOR` the remedy is the same
+   command with `--build`. `--build` first builds a missing `pgai-kanban` image
+   with `scripts/container-build.sh`, and `--rebuild` builds it even when
+   present; a failed build stops before the run. Neither ever builds or pulls
+   an image that is not a `pgai-kanban` name: that is refused
+   (`container_up.image_not_buildable`). An image that is not a kanban image
+   (its entrypoint is not `/entrypoint.sh`) is refused before the run
+   (`container_up.not_kanban_image`).
 3. Runs the image detached under that name (`run -d -i -t --init`), with the
-   same mounts and environment as `container-shell.sh`: `$HOME` and the kanban
-   root at matching paths, plus any `--mount` you add. `-i -t` keeps the
+   same mounts and environment as `container-shell.sh`: `$HOME`, the kanban
+   root and the kanban's temp root at matching paths (see
+   [The three standard mounts](#the-three-standard-mounts)), plus any `--mount`
+   you add. `-i -t` keeps the
    entrypoint's login shell waiting instead of exiting. `--init` gives the
    container a reaping PID 1 (see [PID 1 must reap](#pid-1-must-reap)).
 4. Starts exactly one scheduler inside it: the tmux session `pseudocron` running
-   `scripts/pseudocron.py` and logging to `logs/pseudocron.log`. That is the
-   same command as step 7.
+   `scripts/pseudocron.py`, its output shown in the session's pane and appended
+   to `logs/pseudocron.log`. That is the same command as step 7.
 5. Waits for the scheduler's first heartbeat, a `fired (minute=NN)` line written
    after the start, for up to `--heartbeat-timeout` seconds (default `120`).
    pseudocron fires on the minute, so a healthy scheduler beats within about a
@@ -353,30 +419,86 @@ It is safe to run again. What it does depends on what it finds:
 |---|---|
 | No container of that name | Creates it and starts the scheduler. |
 | A stopped container of that name | Removes it, recreates it, starts the scheduler. |
-| Running, with no scheduler | Starts the scheduler. |
+| Running, with no scheduler | Starts the scheduler, unless the container's image is not a kanban image: that is refused (`container_up.not_kanban_image`), and the remedy brings the container down first. |
 | Running, with a live scheduler | Says so and exits `0`, starting nothing. If it runs a different image from the one requested, it says that too; bring it down first to switch images. |
 
 If no heartbeat appears within the timeout, it exits `1`
 (`container_up.heartbeat_unconfirmed`) and **leaves the container and its
 scheduler running** for you to inspect. The remedy tails the scheduler log.
-Look for a startup error, or a `vars loaded` count of `0` (see step 8).
+A fault shows there as an `ERROR pseudocron` line (an unresolved kanban root or
+a missing `pseudocron.cfg`) or as `0 jobs loaded`. A `vars loaded` count of `0`
+is not one (see step 8).
 
 `container-up.sh` starts the scheduler and nothing else. The dashboard is not
 started.
 
 | Flag | Effect |
 |---|---|
-| `-t, --image-tag TAG` | Image to run; it must already exist. Default `[docker] image`, else `pgai-kanban:latest`. |
+| `-t, --image-tag TAG` | Image to run: a kanban image (`pgai-kanban:TAG`), never a base image. Default `[docker] image`, else `pgai-kanban:latest`. |
+| `--flavor FLAVOR` | Short for `--image-tag pgai-kanban:FLAVOR`. Not with `--image-tag`. |
+| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. |
+| `--rebuild` | As `--build`, but build even when the image is present. |
 | `--name NAME` | Container name. Default `[docker] container_name`, else `pgai-kanban`. |
 | `--mount HOST:CONTAINER` | Extra bind mount. Repeatable. |
 | `--heartbeat-timeout SECONDS` | How long to wait for the first heartbeat. Default `120`. |
-| `--operator-approved` | Authorize this run without `PGAI_CONTAINER_TIER=1`. |
+| `--operator-approved` | Accepted and ignored: running the command is the authorization. |
 | `-h, --help` | Print usage and exit `0`. |
 
 Exit codes: `0` up with a confirmed heartbeat, already up, or skipped; `1`
-refused (host wake lines, missing image, missing kanban root or `$HOME`,
-engine missing or an engine command failed) or no heartbeat within the
-timeout; `2` usage error.
+refused (host wake lines, missing image, image not buildable, build failed,
+not a kanban image, missing kanban root or `$HOME`, temp root not creatable,
+engine missing or an engine command failed) or no heartbeat within the timeout;
+`2` usage error.
+
+### Open a shell in it
+
+`container-shell.sh` is the way into the running container. Run it on the
+host with no options:
+
+<!-- doc-lint: skip — opens a shell in a running container; requires a container engine and the detached kanban container the harness does not have -->
+```bash
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-shell.sh"
+```
+
+It looks for the container `container-up.sh` manages — `--name`, else
+`[docker] container_name`, else `pgai-kanban` — and, when that container is
+running, opens a shell inside it in the kanban root, with the
+[container prompt](#the-container-prompt). Its first line says so:
+
+```
+container-shell.sh: attached to running container 'pgai-kanban' (image pgai-kanban:latest): engine=docker kanban_root=/home/you/pgai_agent_kanban
+```
+
+Exiting that shell leaves the container and its scheduler running. Inside it,
+`tmux attach -t pseudocron` shows the scheduler's output as it happens. A
+running container whose image is not a kanban image is refused with exit `1`
+before any shell opens (`container_shell.not_kanban_image`); the remedy stops
+it with `container-down.sh` and starts a kanban image.
+
+When the container is absent or stopped, `container-shell.sh` starts a
+temporary one instead, as in board-up step 6, and its first line says it
+started a temporary container. `--new` starts a temporary container even while
+the managed one runs; that is a second container on the same kanban root, so
+do not start a scheduler in it.
+
+`--image-tag`, `--flavor`, `--build`, `--rebuild` and `--mount` shape a new
+container and cannot apply to a running one. Given while the managed container
+runs, without `--new`, any of them is refused with exit `2`, and the remedy is
+the same command with `--new` added.
+
+To open the same shell with the engine directly, give the kanban root as the
+working directory and run the image's entrypoint:
+
+<!-- doc-lint: skip — opens a shell in a running container; requires a container engine and the detached kanban container the harness does not have -->
+```bash
+docker exec -it -w "$PGAI_AGENT_KANBAN_ROOT_PATH" pgai-kanban /entrypoint.sh
+```
+
+That is the command `container-shell.sh` runs. Without `-w` the shell starts
+in the image's own working directory, `/pgai_agent_kanban`, an empty folder
+where `scripts/`, `logs/` and `projects/` do not exist. Running `bash -l` in
+place of the entrypoint gives a shell with your own prompt rather than the
+container's.
 
 ### PID 1 must reap
 
@@ -388,10 +510,11 @@ and enough of them exhaust the host's process IDs. `container-up.sh` and
 PID 1 and reaps, and the entrypoint's shell runs as its child.
 
 **A container you start by hand needs `--init` too, or an entrypoint that
-reaps.** The image ships no init of its own: its entrypoint ends in
-`exec bash -l`, so without `--init` PID 1 is that shell, or whatever command
+reaps.** The image ships no init of its own: its entrypoint ends by exec'ing
+a `bash` shell, so without `--init` PID 1 is that shell, or whatever command
 replaces the entrypoint. The detached keep-alive pattern, where you start the
-container in the background and `docker exec` into it, looks like this:
+container in the background and exec into it as
+[Open a shell in it](#open-a-shell-in-it) shows, looks like this:
 
 <!-- doc-lint: skip — starts a detached container by hand; requires a built image and a running container engine the harness does not have -->
 ```bash
@@ -411,10 +534,11 @@ podman, also pass `--userns=keep-id` (see [Podman](#podman)).
 one board, one scheduler. `container-up.sh` starts one and never a second; a run
 against a container whose scheduler is live starts nothing. The rest is yours:
 
-- Do not start pseudocron by hand inside this container.
-- Do not start one in a workspace shell (`container-shell.sh`) against the same
-  kanban root while this container runs. That is a second container, and a
-  second heartbeat on the same board.
+- Do not start pseudocron by hand inside this container, including in a shell
+  `container-shell.sh` opens in it.
+- Do not start one in a temporary container (`container-shell.sh --new`)
+  against the same kanban root while this container runs. That is a second
+  container, and a second heartbeat on the same board.
 
 When more than one scheduler runs inside the container, `container-up.sh`
 prints a `WARNING` and `container-status.sh` prints an `ERROR` line. Neither
@@ -435,6 +559,7 @@ It prints one block:
 | `container` | The container's name and state: `running`, `stopped` or `absent`. |
 | `image` | The image it runs. |
 | `uptime` | How long it has run. |
+| `temp root` | The kanban's temp root and whether the container mounts it: `mounted`, `not mounted: on the container's own layer`, or `mount unknown: no container`. |
 | `scheduler` | `running` with its pid, or `not running`. |
 | `last heartbeat` | The age and time of the last `fired (minute=NN)` line in `logs/pseudocron.log`, or `none`. It is read even when the container is down, so it shows how long ago the board last beat. |
 | `agent sessions` | How many agent sessions run in the container, then one line per session: role and task ID. |
@@ -444,6 +569,11 @@ It prints one block:
 container runs, or when more than one scheduler runs in it. `--json` prints the
 same report as one JSON object, and `--name NAME` reads a container other than
 `[docker] container_name`.
+
+A running container keeps the mounts it was started with. One started by an
+earlier version of `container-up.sh` has no temp-root mount and shows
+`not mounted` on the `temp root` line; run `container-down.sh`, then
+`container-up.sh`, to restart it with the mount.
 
 The exit code makes it usable as a check:
 
@@ -457,32 +587,61 @@ The exit code makes it usable as a check:
 Exit `0` says only that the container and its scheduler run. It does not judge
 the heartbeat's age or the `ERROR` lines. Read those yourself.
 
+### Host commands while it runs
+
+The kanban root is the same directory on the host and in the container, so
+host commands such as `why.sh` and `release-locks.sh` read the board the
+container runs. They cannot see the container's processes: a wake in the
+container records its own pid in each lock it takes, and that pid means
+nothing on the host. A lock whose recorded pid is not running on the host
+while its flock is held is reported as **held by a process this host cannot
+see**, never as `dead` or `stale`:
+
+```
+  held verdict: live (held by a process this host cannot see)
+  verdict: held-elsewhere
+  note: held by a process this host cannot see (another pid namespace, such as the kanban container): ...
+```
+
+The note names the recorded holder and task, and `why.sh` uses the same
+wording. To act on such a lock, run the command where the kanban runs, in the
+shell `scripts/container-shell.sh` opens. From the host, `release-locks.sh
+--release` refuses it (`release_locks.orphan_holder`, exit `4`) and leaves
+the lock in place.
+
 ### Bring it down: the soft stop
 
 <!-- doc-lint: skip — stops and removes a running container; requires a running container engine the harness does not have -->
 ```bash
-PGAI_CONTAINER_TIER=1 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-down.sh"
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-down.sh"
 ```
 
 By default the stop is soft: agents already running get time to finish.
 
-1. **Scheduler first.** It ends the tmux session `pseudocron`, then sends
-   `SIGTERM` to any pseudocron process still in the container (one started by
-   hand, for example). After this no new wake starts. A scheduler still running
-   about 5 seconds after `SIGTERM` makes it stop with exit `1`, and the remedy
-   kills that process.
-2. **Agents finish.** It waits for the agent sessions already running in the
-   container to exit. A session is a liveness record under the kanban root's
-   `locks/task-liveness/` whose process runs in the container. The wait lasts at
-   most `[docker] container_stop_timeout_seconds` (default `1800`). It prints a
-   progress line naming the tasks when the wait starts, and once every
-   `--progress-interval` seconds (default `60`) after that. When the timeout
-   runs out, it names the sessions still running and goes on to step 3 anyway.
+1. **Scheduler first.** It sends `SIGTERM` to every pseudocron process in the
+   container, the one in the tmux session `pseudocron` and any started by hand,
+   and once they have exited it closes that tmux session if it is still open.
+   The order matters: closing the session while the scheduler runs would hang
+   up its pane, ending with it a wake driver the scheduler started there. After
+   this no new wake starts. A scheduler still running about 5 seconds after
+   `SIGTERM` makes it stop with exit `1`, and the remedy kills that process.
+2. **Agents finish.** It waits until the container is idle: no agent session,
+   no wake driver (`wake-batch.sh`, `wake.sh`, `wake-now.sh`) and no OVERWATCH
+   sweep (`overwatch-sweep.sh`) still running. A driver finalizes its task after
+   the agent exits and may start the next one, and a sweep stopped mid-repair
+   leaves its project `HALT` behind. A session is a liveness record under the
+   kanban root's `locks/task-liveness/` whose process runs in the container. The
+   wait lasts at most `[docker] container_stop_timeout_seconds` (default
+   `1800`). It prints a progress line naming what it waits for when the wait
+   starts, and once every `--progress-interval` seconds (default `60`) after
+   that. When the timeout runs out, it names what is still running and goes on
+   to step 3 anyway.
 3. **Stop and remove.** It stops the container, then removes it.
 
 **`--now` skips step 2.** The scheduler is still stopped first. Then the
-script names any agent sessions still running and stops and removes the
-container at once, ending them. Use it when you accept cutting an agent off.
+script names any agent sessions and wake drivers still running and stops and
+removes the container at once, ending them. Use it when you accept cutting an
+agent off.
 
 A container that is already stopped is removed. One that does not exist is
 reported and the script exits `0`.
@@ -496,7 +655,7 @@ remedy resets it to `1800`.
 | `--now` | Skip the wait for agent sessions. |
 | `--name NAME` | Container name. Default `[docker] container_name`, else `pgai-kanban`. |
 | `--progress-interval SECONDS` | Seconds between progress lines while waiting; at least `1`. Default `60`. |
-| `--operator-approved` | Authorize this run without `PGAI_CONTAINER_TIER=1`. |
+| `--operator-approved` | Accepted and ignored: running the command is the authorization. |
 | `-h, --help` | Print usage and exit `0`. |
 
 Exit codes: `0` stopped and removed (after the wait, after the timeout, or at
@@ -524,10 +683,13 @@ docker_exe = docker
 container_name = pgai-kanban
 image = pgai-kanban:latest
 container_stop_timeout_seconds = 1800
+# shell_prompt =
 ```
 
 `docker_exe` picks the engine, as it does for the workspace launcher (see
 [Podman](#podman)). Each script's flags override these values for one run.
+`shell_prompt` sets the prompt of a shell inside the container; see
+[The container prompt](#the-container-prompt).
 
 ---
 
@@ -550,7 +712,7 @@ both sides and the two agree:
 
 | Owned here | Owned by `HOW_TO.md` |
 |---|---|
-| The image build (`docker/build.sh`), the two flavors, and the pinned CLI versions | The `install.sh` command line and every flag it accepts |
+| The image build (`scripts/container-build.sh`), the flavors, and the pinned CLI versions | The `install.sh` command line and every flag it accepts |
 | The volume-is-an-install rule and the mount contract | Configuring `kanban.cfg`, registering projects, daily operation |
 | Launching the workspace shell and the launcher's flags; running the kanban detached with `container-up.sh`, `container-status.sh` and `container-down.sh` | The host install shapes (system cron, cron-less, container) |
 | Starting pseudocron and the board *inside the container* | Starting them on a host, and everything the board shows |
@@ -565,12 +727,20 @@ command in step 5 and does not restate its flag reference.
 
 | File | Purpose |
 |---|---|
-| `docker/build.sh` | Builds one flavor: `docker/build.sh <flavor>`. Loads the pinned CLI versions, uses the repository root as build context from any working directory, and tags `pgai-kanban:<flavor>` and `pgai-kanban:latest`. Repository only, never installed. See [Build](#build). |
+| `docker/build.sh` | Builds one flavor: `docker/build.sh <flavor>`. Loads the pinned CLI versions, uses the repository root as build context from any working directory, and tags `pgai-kanban:<flavor>` and `pgai-kanban:latest`. Repository only, never installed: from an installed root, `scripts/container-build.sh` runs it for you. See [Build](#build). |
 | `docker/cli-versions.env` | The single source of the pinned provider-CLI versions every flavor installs. Two `KEY=value` lines: `CLAUDE_CODE_VERSION` and `CODEX_VERSION`. See [The pinned CLI versions](#the-pinned-cli-versions) below. |
-| `docker/debian/Dockerfile` | Debian 12 flavor. Base `python:3.12-bookworm`, with Node 20 copied in from a `node:20-bookworm` build stage. |
+| `docker/debian/Dockerfile` | Debian 12 flavor. Base `docker.io/library/python:3.12-bookworm`, with Node 20 copied in from a `docker.io/library/node:20-bookworm` build stage. |
 | `docker/rocky9/Dockerfile` | Rocky Linux 9 flavor. Base `quay.io/rockylinux/rockylinux:9`, with EPEL enabled and the tool set installed from dnf. |
-| `docker/claude-abliterated/Dockerfile` | Operator-only flavor on the third-party base `t2fn/claude-abliterated:latest-amd64`, for running private LLMs. Not a supported image: see [The claude-abliterated flavor](#the-claude-abliterated-flavor). |
-| `docker/entrypoint.sh` | Startup shared by both flavors. Enforces the three-condition mount contract, `cd`s into the kanban root, and execs a login `bash`. It does nothing else. |
+| `docker/claude-abliterated/Dockerfile` | Flavor for running private LLMs, on the third-party base `docker.io/t2fn/claude-abliterated:latest-amd64`. Declared like the other two: see [The claude-abliterated flavor](#the-claude-abliterated-flavor). |
+| `docker/entrypoint.sh` | Startup shared by every flavor. Enforces the three-condition mount contract, `cd`s into the kanban root, and execs a `bash` shell, with the [container prompt](#the-container-prompt) on a terminal. It does nothing else. Its refusals print through the shared emitter `team/scripts/lib/error_contract.sh`, which every Dockerfile copies to the same path under the image root. |
+
+Every flavor installs the Python packages of `requirements.txt` and
+`requirements-test.txt`, and the optional code-graph language pack
+(`requirements-codegraph-languages.txt`, binary wheels only). The pack's
+grammars are not in the image: each is downloaded on first use.
+
+Every base image is named with its registry host, so podman resolves it
+without prompting at a terminal.
 
 None of these files hold credentials or site paths. Everything site-specific —
 the kanban install, your home directory, provider credentials — arrives at
@@ -580,15 +750,17 @@ runtime through mounts the launcher assembles.
 
 ## Choosing a flavor
 
-Both produce a behaviorally equivalent workspace: same entrypoint, same
-mount contract, same non-root `kanban` user at UID/GID 1000, same Node 20 and
-Python 3.12, same two pinned provider CLIs. The choice affects image lineage,
-not your day-to-day flow. **If you have no preference, pick Debian.**
+The debian and rocky9 flavors produce a behaviorally equivalent workspace:
+same entrypoint, same mount contract, same non-root `kanban` user at UID/GID
+1000, same Node 20 and Python 3.12, same two pinned provider CLIs. The choice
+affects image lineage, not your day-to-day flow. **If you have no preference,
+pick Debian.**
 
 | Flavor | Base image | Pick it when |
 |---|---|---|
-| **debian** (default) | `python:3.12-bookworm` | You have no RHEL-lineage constraint. Smallest image, fastest build, and the flavor the board-up path builds. |
+| **debian** (default) | `docker.io/library/python:3.12-bookworm` | You have no RHEL-lineage constraint. Smallest image, fastest build, and the flavor the board-up path builds. |
 | **rocky9** | `quay.io/rockylinux/rockylinux:9` | Your shop standardizes on a RHEL-compatible base. Larger image; pulls its tool set from dnf with EPEL enabled, so the build takes noticeably longer. |
+| **claude-abliterated** | `docker.io/t2fn/claude-abliterated:latest-amd64` (third-party, moving tag) | You run the kanban against private LLMs. See [The claude-abliterated flavor](#the-claude-abliterated-flavor). |
 
 Two things worth knowing before you pick:
 
@@ -598,43 +770,62 @@ Docker Hub `rockylinux:9` tag is stale — a build from it starts from an older
 snapshot of the distribution. The `FROM` line in `docker/rocky9/Dockerfile` names
 the quay.io reference deliberately; do not "simplify" it back to the Hub tag.
 
-**UID/GID is a build-time preference.** Both flavors create the `kanban` user
-at UID/GID 1000 and let you override with
-`--build-arg KANBAN_UID=<uid> --build-arg KANBAN_GID=<gid>`. `docker/build.sh`
-passes no build arguments beyond the two pinned versions, so an override means
-running the engine's build command yourself; `docker/build.sh <flavor> --dry-run`
-prints the command to start from.
+**UID/GID is a build-time choice.** Every flavor creates the `kanban` user
+at UID/GID 1000 unless you build it with `scripts/container-build.sh <flavor>
+--uid N --gid N`, which passes `KANBAN_UID` and `KANBAN_GID` as build
+arguments. Under docker the uid must equal your host user's (`id -u`); see
+the prerequisite at the top of [The board-up path](#the-board-up-path).
 
-**Only declared flavors are supported.** The supported flavors are listed, one
-per line, in `team/config/container-images.txt`. The container-tier harnesses
-build only from that list, and only the images the operator selects from it
-(see [Choosing which images a run builds](#choosing-which-images-a-run-builds)).
-A directory under `docker/` that the list does not name is never built by any
-harness and is not a supported image.
+**Two kinds of flavor.** The *declared* flavors — the supported ones — are
+listed, one per line, in `team/config/container-images.txt`: today `debian`,
+`rocky9` and `claude-abliterated`. `scripts/container-build.sh --all`, a
+harness's `--image all`, the cold-build lane and a scheduled deep-verify build these and only these,
+and the pre-release check wants a `passed` deep-verify record of the version
+being released. Any
+other `docker/<flavor>/` directory holding a Dockerfile is *buildable*:
+`scripts/container-build.sh` and the container-tier harnesses build it only
+when you name it explicitly, and it is not a supported image (see
+[Choosing which images a run builds](#choosing-which-images-a-run-builds)).
 
 ### The claude-abliterated flavor
 
-`docker/claude-abliterated/` is an operator-only image for running the kanban
-against private LLMs. It builds on a third-party base image
-(`t2fn/claude-abliterated:latest-amd64`, a floating tag) and is deliberately
-left out of `team/config/container-images.txt`, so no harness, cold-build lane
-or deep-verify run ever builds it. It installs the same pinned CLIs and
-requirements files as the supported flavors, and fixes the `kanban` user at
-UID/GID 1000 (whatever account the base image ships at those ids is renamed)
-because the launcher bind-mounts host paths at matching ids. Build it with
-`docker/build.sh` like any other flavor, then run it with
-`container-shell.sh --image-tag`:
+`docker/claude-abliterated/` is the image for running the kanban against
+private LLMs. It is declared in `team/config/container-images.txt`, so
+`scripts/container-build.sh --all`, `--image all`, the cold-build lane and a
+scheduled deep-verify build it exactly as they build the other two. Its base is a third-party image with a moving tag
+(`docker.io/t2fn/claude-abliterated:latest-amd64`), so a change published on that side
+can fail a deep-verify run with nothing changed in this repository: the run
+records `failed` with the check `cold-build/<engine>/claude-abliterated`, files
+a bug naming that check, and `deep-verify-freshness-check.sh` refuses with
+`freshness_gate.hook_failed` until a later run passes.
+
+It installs the same pinned CLIs and requirements files as the other two
+flavors, takes Node from the base's own distribution (the `nodejs:20` module
+stream where the base has module streams, else the distribution's `nodejs`
+package), and fixes the `kanban` user at UID/GID 1000 (whatever account the base image ships at those ids is renamed)
+because the launcher bind-mounts host paths at matching ids. Its build also
+replaces the base image's packed shell and core utilities (`bash` and
+`coreutils-single`) with the distribution's own packages, and fails if either
+is still packed, so shells and basic commands start as fast as in the other
+flavors. Build it alone
+by name with `scripts/container-build.sh`, then run it with `--flavor`:
 
 <!-- doc-lint: skip — image build requires a running Docker/podman daemon and the full source tree as build context; the harness cannot establish a daemon -->
 ```bash
-PGAI_CONTAINER_TIER=1 docker/build.sh claude-abliterated --tag abliterated
-team/scripts/container-shell.sh --image-tag pgai-kanban:claude-abliterated
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" claude-abliterated
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-shell.sh" --flavor claude-abliterated
 ```
 
-`--tag abliterated` (an example name) tags the image `pgai-kanban:claude-abliterated`
-and `pgai-kanban:abliterated`, and leaves `pgai-kanban:latest` on the image it
-already named. Without `--tag`, `latest` moves to this image, and
-`container-up.sh` runs `latest` by default.
+While the managed container runs, add `--new` to the second command.
+
+The build tags the image `pgai-kanban:claude-abliterated` and leaves
+`pgai-kanban:latest` on the image it already named, the one `container-up.sh`
+runs by default. To make this flavor that default, build with `--latest`:
+
+<!-- doc-lint: skip — image build requires a running Docker/podman daemon and the full source tree as build context; the harness cannot establish a daemon -->
+```bash
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" claude-abliterated --latest claude-abliterated
+```
 
 ---
 
@@ -660,10 +851,10 @@ then refuses — before the npm download, naming the missing argument — if eit
 arrives unset or empty. A build invoked without both arguments does not quietly
 install a floating "latest"; it stops.
 
-That is why `docker/build.sh` reads the file itself and passes both values as
-build arguments on every build. Only a build you run by hand, outside the
-script, has to load the file into its environment first, in one line, from the
-repository root:
+That is why the build script reads the file itself and passes both values as
+build arguments on every build (see [Build](#build)). Only a build you run by
+hand, outside the script, has to load the file into its environment first, in
+one line, from the repository root:
 
 <!-- doc-lint: skip — the path is relative to the repository root and the harness does not change directory before executing a fenced command; running it verbatim from any other cwd is a false failure -->
 ```bash
@@ -673,8 +864,8 @@ set -a && . docker/cli-versions.env && set +a
 `set -a` marks everything the dot-command defines for export, so the two
 variables are visible to the `--build-arg` expansions that follow. The cold-build
 lane reads the same file through `team/pgai_agent_kanban/container/cli_pins.py`,
-which turns it into the identical `--build-arg` flags — the lane,
-`docker/build.sh` and this document cannot drift apart, because there is only
+which turns it into the identical `--build-arg` flags — the lane, the build
+script and this document cannot drift apart, because there is only
 one file to drift from.
 
 ### Bumping a pinned version
@@ -694,7 +885,11 @@ The order matters. Do these two steps in this order, never the other way around:
 
    The lane is part of the operator-only container tier; see
    [The container tier is operator-only](#the-container-tier-is-operator-only)
-   below.
+   below. The project must set `allow_in_repo_hooks = true` under `[hooks]` in
+   its `project.cfg`, so the run reaches the repository's
+   `.pgai/hooks/deep-verify.sh`, which connects it to the kanban's own hook;
+   without the allowance the run reports that hook as found and not allowed and
+   builds nothing.
 
    The lane is the only thing in this system that can see a bad pin. Each
    Dockerfile smoke-checks the installed CLIs in their own layer — `claude
@@ -713,7 +908,8 @@ ships images nobody can build costs the next loop.
 
 > Flags, freshness rules, and the rest of the deep-verify tier's command surface
 > are in [operator-commands.md](operator-commands.md); the tier's doctrine —
-> when the expensive gate runs and what each verdict is worth — is in `SOP.md`.
+> when the expensive gate runs and what each verdict is worth — is in
+> [cm-release-reference.md](cm-release-reference.md), "The DEEP-VERIFY tier in full".
 > This section owns only the pins policy.
 
 ---
@@ -721,32 +917,49 @@ ships images nobody can build costs the next loop.
 ## The container tier is operator-only
 
 The harnesses that build images, pull base images, or start containers on the
-host are the container tier: `run-cold-build-tests.sh`,
-`run-three-host-matrix.sh`, `harness/strangers-path-check.sh`, `deep-verify.sh`,
-and `cold-build-now.sh`, which runs `deep-verify.sh`. It is the heaviest work
-the host does, so it runs only when the operator says so.
+host as a side effect of a test or a verification run are the container tier:
+`run-cold-build-tests.sh`, `run-three-host-matrix.sh`,
+`harness/strangers-path-check.sh`, the cold-build-lane part of
+`harness/deep-verify-hook.sh` (the kanban's own deep-verify hook), and the
+cold-build tests themselves. The hook's other part, the setup matrix
+(`harness/setup-matrix-check.sh`), runs first on every run and is not in the
+tier: it starts no container and needs no authorization
+([operator-commands.md](operator-commands.md), "setup-matrix-check").
+`deep-verify.sh` and `cold-build-now.sh` are not in it: they know no images and
+hand `--image` and `--operator-approved` to the project's hook after a bare
+`--`. The in-repo hook `.pgai/hooks/deep-verify.sh`, which the kanban's
+repository carries and which runs only with `allow_in_repo_hooks = true` under
+`[hooks]` in the project's `project.cfg`, is what connects a project whose dev
+tree is the kanban's source to the kanban's hook ([OPERATIONS.md](OPERATIONS.md),
+"The kanban's own hook"); the REST routes `POST /operations/deep-verify` and
+`POST /operations/cold-build-now` reach the lane the same way. It is the
+heaviest work the host does, so it runs only when the operator says so.
 **Agents never invoke it.** A task that seems to need its coverage records that
 in its status `## Summary` for the operator instead.
 
 **The authorization is `PGAI_CONTAINER_TIER=1`, or `--operator-approved`.** Set
 the variable in your own interactive shell, a crontab line you wrote, or the
-environment you started the API server in; the value must be exactly `1`. Or pass
-`--operator-approved` on the command line, which authorizes that one run the same
-way. A harness that runs another harness passes the authorization on by plain
-inheritance.
+environment you started the API server in; the value must be exactly `1`, and
+for the two REST routes it is the server's environment that counts — no body
+field grants it. Or pass `--operator-approved` on a harness's command line,
+which authorizes that one run the same way. A harness that runs another harness
+passes the authorization on by plain inheritance.
 
-`docker/build.sh`, `container-up.sh` and `container-down.sh` sit behind the
-same gate. `docker/build.sh` takes only the variable; it has no
-`--operator-approved` flag. `container-status.sh` reads only and is not gated.
+The three commands you type to build and run the kanban in a container —
+`container-build.sh`, `container-up.sh` and `container-down.sh` — need
+neither: typing one is the authorization. They accept the variable and
+`--operator-approved` and ignore both. Inside an agent wake they skip with the
+same `SKIPPED` line as a harness. `container-status.sh` and
+`container-shell.sh` take no authorization.
 
 <!-- doc-lint: skip — runs the container tier, which builds images and starts containers; the harness has no engine and is never authorized -->
 ```bash
-# Example: run the deep-verify lane for one project, every declared image,
-# from the kanban install.
-PGAI_CONTAINER_TIER=1 bash scripts/deep-verify.sh --project <name> --image all
+# Example: run the cold-build lane through the kanban's deep-verify hook for
+# one project, every declared image, from the kanban install.
+PGAI_CONTAINER_TIER=1 bash scripts/deep-verify.sh --project <name> -- --image all
 
 # The same run, authorized by flag instead of the variable.
-bash scripts/deep-verify.sh --operator-approved --project <name> --image all
+bash scripts/deep-verify.sh --project <name> -- --operator-approved --image all
 ```
 
 **An unauthorized call is skipped, not refused.** A harness does nothing, before
@@ -760,41 +973,55 @@ its first engine command, in two cases:
 It then prints one line and exits `0`:
 
 ```
-deep-verify.sh: SKIPPED key=container_tier.operator_only reason="container tier is operator-only: ..." operator_command="PGAI_CONTAINER_TIER=1 bash <path>/deep-verify.sh --project <name>"
+deep-verify-hook.sh: SKIPPED key=container_tier.operator_only reason="container tier is operator-only: ..." operator_command="PGAI_CONTAINER_TIER=1 bash <path>/deep-verify-hook.sh --image all"
 ```
 
 `operator_command` is the command you would run from your own shell. Nothing is
-built, pulled or started, and no verdict or ledger record is written, so the
-deep-verify ledger keeps its last real result and a skip is never reported as a
-pass. Exit `0` is deliberate: an agent that reaches for the tier finishes its
-task normally and never stalls an RC. `--help` works without the authorization.
+built, pulled or started. For `deep-verify-hook.sh` the skip covers its
+cold-build lane only: the setup matrix has already run, and a failing cell
+still makes the hook exit `1`. A harness run on its own writes no verdict; run
+through `deep-verify.sh`, the kanban's hook prints, after its setup-matrix lines,
+`DEEP-VERIFY-PARTIAL container tier not authorized`, so the run is recorded
+`partial`, or `failed` when a setup-matrix cell failed — never a pass, and
+never fresh for the pre-release check. Exit `0` is deliberate: an agent that
+reaches for the tier finishes its task normally and never stalls an RC.
+`--help` works without the authorization.
 
 ### Choosing which images a run builds
 
-An authorized run builds only the images you select from
-`team/config/container-images.txt` (today `debian` and `rocky9`):
+An authorized run builds only the images you select. A name is one of the two
+[kinds of flavor](#choosing-a-flavor): a flavor
+`team/config/container-images.txt` declares (today `debian`, `rocky9` and
+`claude-abliterated`), or any other `docker/<flavor>/` directory holding a
+Dockerfile, which is built only when named.
 
-- `--image NAME` builds `NAME`. Repeat the flag, or give a comma-separated list
-  (`--image debian,rocky9`), for more than one.
-- `--image all` builds every image the manifest declares.
+- `--image NAME` builds `NAME`, declared or not. Repeat the flag, or give a
+  comma-separated list (`--image debian,rocky9`), for more than one.
+- `--image all` builds every declared image and no undeclared one.
 - With no `--image`, a harness run by another harness builds what the outer run
   selected. Otherwise `kanban.cfg [release] container_images` supplies the
-  default, in the same vocabulary.
-- With neither a flag nor a default, the harness lists the available images,
-  prints an example command, and exits `0` without building anything or writing
-  a ledger record.
+  default, in the same vocabulary; an undeclared flavor named there is built
+  too.
+- With neither a flag nor a default, the harness lists both kinds of image,
+  prints an example command, and exits `0` without building anything. Through
+  `deep-verify.sh`, the kanban's hook prints
+  `DEEP-VERIFY-PARTIAL no image selected` and the run is recorded `partial`,
+  or `failed` when a setup-matrix cell failed.
 
-A name the manifest does not declare is refused before anything is built:
-error key `container_tier.unknown_image`, exit `3`, and a remedy naming the
-same command with `--image all`. The REST `deep-verify` and `cold-build-now`
-routes select images per call with the optional `image` body field — a list of
-declared names, or `"all"` — passed to the script as `--image`. A call that
-omits the field builds the `kanban.cfg` default, and with no default it builds
-nothing; an undeclared name is refused with the same error key before anything
-is dispatched ([operator-api.md](operator-api.md)). The field never grants the
-operator authorization above. A scheduled `deep-verify.sh --scheduled` entry
-builds what its own line names, so the crontab examples in
-[operator-commands.md](operator-commands.md) carry `--image all`.
+A name that is neither declared nor a `docker/<flavor>/Dockerfile` is refused
+before anything is built: error key `container_tier.unknown_image`, exit `3`, a
+message listing the declared flavors and the other buildable ones, and a remedy
+naming the same command with `--image all`. Through `deep-verify.sh` that exit
+is a failed check named `hook`. Over REST, `POST /operations/cold-build-now`
+selects images with its optional `image` body field — a list of names of either
+kind, or `"all"` — and refuses an unknown name with the same error key before
+anything is dispatched; `POST /operations/deep-verify` takes them as hook
+arguments, `"args": ["--image", "all"]` ([operator-api.md](operator-api.md)).
+A call that names no image builds the `kanban.cfg` default, and with no default
+it builds nothing. A scheduled `deep-verify.sh --scheduled` run passes the
+kanban's hook the words of its project's `project.cfg [hooks]
+deep_verify_scheduled_args`, so that key carries `--image all`
+([operator-commands.md](operator-commands.md)).
 
 ### The docker-use log
 
@@ -821,7 +1048,7 @@ not recorded. The log is append-only and never blocks: a missing log directory
 is created, and one that cannot be written produces a single warning while the
 harness runs or skips exactly as it would have.
 
-`scripts/why.sh --project <name> --details` ends with a `== docker use ==`
+`scripts/why.sh --project <name> --details` carries a `== docker use ==`
 section carrying the log's last line as `last docker use: <line>`, or
 `no docker use recorded (<path>)` when there is none.
 
@@ -829,66 +1056,92 @@ section carrying the log's last line as `last docker use: <line>`, or
 
 ## Build
 
-`docker/build.sh <flavor>` builds one image. Run it from anywhere: it finds
-`docker/<flavor>/Dockerfile` and the build context, the repository root, from
-its own location, loads the pinned CLI versions from `docker/cli-versions.env`,
-and passes them as `--build-arg CLAUDE_CODE_VERSION=…` and
-`--build-arg CODEX_VERSION=…`. It ships in the checkout only and is never
-installed, because it needs the repository as its build context.
+`scripts/container-build.sh` builds kanban images from the installed root: one
+flavor, several, or every declared one, each tagged `pgai-kanban:<flavor>`.
 
 <!-- doc-lint: skip — image build requires a running Docker/podman daemon and the full source tree as build context; the harness cannot establish a daemon -->
 ```bash
-# Debian flavor (default).
-PGAI_CONTAINER_TIER=1 docker/build.sh debian
+# One flavor.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" debian
 
-# Rocky 9 flavor.
-PGAI_CONTAINER_TIER=1 docker/build.sh rocky9
+# Every declared flavor, in their listed order: the rebuild after an upgrade.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" --all
+
+# Build nothing: each flavor, whether its image exists, and what latest names.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" --list
 ```
 
-**Every build tags the image twice: `pgai-kanban:<flavor>` and
-`pgai-kanban:latest`.** So `latest` names whichever flavor you built last, and
-that is the image `container-up.sh` runs by default (`[docker] image`). Pass
-`--tag` to leave `latest` where it is.
+It builds from the checkout: `--dev-tree DIR`, else `PGAI_DEV_TREE_PATH`, else
+`kanban.cfg [paths] dev_tree_path`, resolved as `upgrade.sh` resolves it.
+Before the first build it prints that checkout and its `VERSION` beside the
+installed root's, and one `WARNING` line when they differ; the builds still
+run.
 
-A flavor is any `docker/<flavor>/` directory holding a Dockerfile: today
-`debian`, `rocky9` and `claude-abliterated`. Any other name is refused with exit
-`2`, listing the valid flavors.
+**A build tags `pgai-kanban:<flavor>` and leaves `pgai-kanban:latest` where it
+is.** `pgai-kanban:latest` is the image `container-up.sh` and
+`container-shell.sh` run by default (`[docker] image`). When no image holds
+it, it is set to the first flavor built. `--latest FLAVOR` points it at that
+flavor's image after the builds, by tagging; nothing is rebuilt.
+
+A flavor is any `docker/<flavor>/` directory of the checkout holding a
+Dockerfile: today `debian`, `rocky9` and `claude-abliterated`, all three
+declared. `--all` builds the declared ones (see
+[Choosing a flavor](#choosing-a-flavor)); any other is built only when named.
+An unknown flavor is refused with exit `2`
+(`container_build.unknown_flavor`), and the remedy runs the command with
+`--list`. A flavor that fails to build does not stop the rest: the closing lines
+name each flavor as built or `FAILED`.
 
 | Option | Effect |
 |---|---|
-| `--tag TAG` | Tag `pgai-kanban:TAG` instead of `pgai-kanban:latest`. `pgai-kanban:<flavor>` is always added. |
+| `--all` | Build every declared flavor, in the order `team/config/container-images.txt` lists them. |
+| `--latest FLAVOR` | After the builds, tag `pgai-kanban:FLAVOR` as `pgai-kanban:latest`. |
+| `--list` | Build nothing: print each flavor, whether it is declared, whether `pgai-kanban:FLAVOR` is in the image store, whether `pgai-kanban:latest` names it and when the image was created, then the flavor `pgai-kanban:latest` names. |
+| `--dev-tree DIR` | The checkout to build from. Default `PGAI_DEV_TREE_PATH`, else `[paths] dev_tree_path`. |
 | `--no-cache` | Build without the engine's layer cache. |
-| `--engine docker\|podman` | Engine to build with. Default: `[docker] docker_exe` in the kanban's `kanban.cfg` (`$PGAI_AGENT_KANBAN_ROOT_PATH/kanban.cfg`, else `~/pgai_agent_kanban/kanban.cfg`) when set, else `docker`. |
-| `--dry-run` | Print the one build command and run nothing. |
+| `--engine docker\|podman` | Engine to build with. Default `[docker] docker_exe`, else `docker`. |
+| `--uid N` | Build the image's `kanban` user with uid `N` instead of 1000. Under docker it must equal your host user's id: `--uid "$(id -u)"`. |
+| `--gid N` | Build the image's `kanban` group with gid `N` instead of 1000. |
+| `--dry-run` | Print each build command, and the tag command `--latest` would run, and run nothing. |
+| `--operator-approved` | Accepted and ignored: running the command is the authorization. |
 | `-h, --help` | Print usage and exit `0`. |
 
-**A real build is operator-only.** It needs `PGAI_CONTAINER_TIER=1` in the
-invoking shell. Without it, or inside an agent wake, the script prints one
-`SKIPPED` line and exits `0` having built nothing. `--help`, the flavor check
-and `--dry-run` run before that gate and touch no engine, so a preview needs no
-authorization:
+**A real build is operator-only:** run it from your own shell. Inside an agent
+wake it prints one `SKIPPED` line and exits `0` having built nothing.
+`--help` and `--dry-run` start no engine command, so a preview runs anywhere:
 
-<!-- doc-lint: skip — the path is relative to the repository root and the harness does not change directory before executing a fenced command; running it verbatim from any other cwd is a false failure -->
+<!-- doc-lint: skip — resolves a checkout from the operator's kanban.cfg or PGAI_DEV_TREE_PATH; the harness has neither -->
 ```bash
-docker/build.sh rocky9 --dry-run
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" debian rocky9 --dry-run
 ```
 
-It prints one line: the engine, `build -f <checkout>/docker/rocky9/Dockerfile`,
-both pinned build arguments, `-t pgai-kanban:rocky9 -t pgai-kanban:latest`, and
-the checkout as the build context.
+It prints the checkout header, then one build command per flavor, each
+tagging `pgai-kanban:<flavor>` and neither tagging `pgai-kanban:latest`.
 
 The Dockerfiles use no docker-only syntax. On a podman host, set
 `docker_exe = podman` (see [Podman](#podman)) or pass `--engine podman`; the
 cold-build lane builds every declared flavor under both engines.
 
-Exit codes: `0` built, printed (`--dry-run`, `--help`), or skipped; `1` the
-pinned versions could not be read (`docker_build.cli_pins_unreadable`; the
-remedy restores `docker/cli-versions.env` from git) or the engine is not on
-`PATH`; `2` usage error or unknown flavor; any other code is the engine's own
-exit status when the build itself fails.
+Exit codes: `0` all built, listed, printed or skipped; `1` a flavor failed or
+the default tag could not be set, no checkout resolved (the remedy is the
+command with `--dev-tree`), the engine not on `PATH`, or the image listing
+failed; `2` usage error or unknown flavor.
 
 The Debian build is the fastest; the Rocky 9 flavor pulls a larger base and
 installs from dnf, so budget more time for it.
+
+**Working in the checkout.** `scripts/container-build.sh` runs the checkout's
+`docker/build.sh FLAVOR --tag FLAVOR` once per flavor; you can run
+`docker/build.sh <flavor>` yourself from a checkout, as board-up step 3 does
+before any install exists. It finds the Dockerfile and its build context, the
+repository root, from its own location, loads the pinned CLI versions from
+`docker/cli-versions.env`, and passes them as build arguments. Unlike
+`container-build.sh`, it tags `pgai-kanban:latest` as well as
+`pgai-kanban:<flavor>` unless you pass `--tag TAG`, which tags
+`pgai-kanban:TAG` instead. It takes the same `--no-cache`, `--engine`,
+`--uid`, `--gid` and `--dry-run` options, is operator-only in the same way, and
+its `--help` lists the rest; it is never installed, because it needs the
+repository as its build context.
 
 ---
 
@@ -925,11 +1178,22 @@ the mounted install updates in place.
 
 ## Launch a workspace shell
 
-[`team/scripts/container-shell.sh`](../team/scripts/container-shell.sh) takes one
-flag in the normal case: `--image-tag`, naming the image you built. It resolves its paths from your environment, supplies
-the two standard mounts, exports the environment the entrypoint needs, and runs
-whichever container engine you configured. It passes `--init`, so the container
-has a reaping PID 1; see [PID 1 must reap](#pid-1-must-reap).
+[`team/scripts/container-shell.sh`](../team/scripts/container-shell.sh) opens
+an interactive shell in the kanban container. It first looks for the container
+`container-up.sh` manages (`--name`, else `[docker] container_name`, else
+`pgai-kanban`):
+
+- **Running:** it opens a shell inside that container, in the kanban root, and
+  says it attached; see [Open a shell in it](#open-a-shell-in-it).
+- **Absent or stopped**, or with `--new`: it starts a temporary container. It
+  takes one flag in the normal case, `--image-tag` or `--flavor`, naming the
+  image to run.
+  It resolves its paths from your environment, supplies the three standard
+  mounts, exports the environment the entrypoint needs, and runs whichever
+  container engine you configured. It passes `--init`, so the container has a
+  reaping PID 1; see [PID 1 must reap](#pid-1-must-reap).
+
+The rest of this section describes the temporary container.
 
 The launcher exists at two paths and they are the same script: `team/scripts/container-shell.sh`
 in a repository checkout, and `scripts/container-shell.sh` under the kanban root
@@ -941,46 +1205,94 @@ in a repository checkout, and `scripts/container-shell.sh` under the kanban root
 team/scripts/container-shell.sh --image-tag pgai-kanban:latest
 ```
 
-The launcher's default image tag is **`pgai-agent-kanban-debian:latest`**, and
-`docker/build.sh` does not produce it. After a `docker/build.sh` build, always
-name the tag it built: `pgai-kanban:latest` for the flavor you built last, or
-`pgai-kanban:<flavor>` for a specific one.
+With no `--image-tag` the launcher runs `kanban.cfg [docker] image`, else
+`pgai-kanban:latest`, as `container-up.sh` does; `--flavor FLAVOR` runs
+`pgai-kanban:FLAVOR`. **`--image-tag` takes a kanban image
+(`pgai-kanban:<tag>`), never a base image:** the launcher relies on the
+image's entrypoint, which only an image built from `docker/` carries, and
+refuses any other image before the run (`container_shell.not_kanban_image`,
+exit `1`).
 
-Before it calls the engine at all, the launcher prints one line naming what it
-resolved:
+Without `--build` the launcher never builds or pulls. A missing image is
+refused with exit `1` (`container_shell.image_missing`), and for
+`pgai-kanban:latest` or `pgai-kanban:FLAVOR` the remedy is the same command
+with `--build`, which builds it with `scripts/container-build.sh` and then
+starts it; `--rebuild` builds it even when present. Neither builds or pulls an
+image that is not a `pgai-kanban` name.
+
+Before it starts the container, the launcher prints one line naming what it
+resolved and why it started a temporary container:
 
 ```
-container-shell.sh: engine=docker image=pgai-kanban:latest kanban_root=… home=…
+container-shell.sh: started a temporary container (container 'pgai-kanban' is absent): engine=docker image=pgai-kanban:latest kanban_root=… home=…
 ```
 
 Read that line. It is the cheapest way to confirm you are about to run the image
 and the volume you meant to.
 
-### The two standard mounts
+### The three standard mounts
 
-The launcher always applies two bind mounts, at **matching host and container
+The launcher always applies three bind mounts, at **matching host and container
 paths** so nothing needs translating on either side:
 
 | Mounted | Why |
 |---|---|
 | `$HOME` | Your login shell sources your real dotfiles, and the provider CLI reads your real credentials and agent wrappers from `~/.claude`. |
 | `$PGAI_AGENT_KANBAN_ROOT_PATH` | The kanban install the container works against. |
+| The kanban's temp root | Task worktrees, wake records and test scratch, kept on the host's filesystem rather than the container's own writable layer. |
 
-It exports `HOME` and `PGAI_AGENT_KANBAN_ROOT_PATH` into the container to match,
-and the image's entrypoint `cd`s into the kanban root before handing you the
-shell.
+It exports `HOME`, `PGAI_AGENT_KANBAN_ROOT_PATH` and `PGAI_AGENT_KANBAN_TEMP_DIR`
+into the container to match, and the image's entrypoint `cd`s into the kanban
+root before handing you the shell.
+
+The temp root is the path the kanban root's settings resolve:
+`PGAI_AGENT_KANBAN_TEMP_DIR` when set, else `kanban.cfg [paths] tmp_root` /
+`tmp_subdir`, else `/tmp/pgai_kanban_tmp`. The launcher creates it on the host
+(mode `700`) when it is absent; one it cannot create is refused before anything
+starts (`container_mounts.temp_root_unavailable`). The remedy exports
+`PGAI_AGENT_KANBAN_TEMP_DIR` naming the first of `~/.cache/pgai_kanban_tmp` and
+`~/pgai_kanban_tmp` that you can create or use. When neither is usable, it
+exports a new private directory made by `mktemp -d` under `${TMPDIR:-/tmp}` if
+that is writable, and otherwise lists your home and `${TMPDIR:-/tmp}` with
+`ls -ld` and asks you to export a directory you can write, naming no path as
+creatable. Each form says to run the launcher again from the same shell.
+Because both sides see the same temp root, host commands such as
+`cleanup.sh --temp-only` act on the files the container writes.
 
 The home mount is why step 5 passes `--add-claude-agents` on the host: the agent
 wrappers the container runs are the ones in your host `~/.claude/agents/`,
 because that directory *is* the one inside the container.
 
+### What the container isolates, and what it does not
+
+Agents run with the provider's permission checks and sandbox off (README.md,
+"Security"). The container limits where that reaches; it does not remove it.
+`container-shell.sh` and `container-up.sh` apply the same mounts.
+
+- **Isolated:** the host's system files, packages and processes, and every
+  path outside the mounts. The image runs as an unprivileged user, and
+  anything changed outside the mounts is discarded when the container exits.
+- **Not isolated:** your whole home directory, mounted read-write — SSH keys,
+  provider credentials in `~/.claude`, other checkouts, dotfiles, and
+  anything else under it — the kanban root, `secrets` included, and the
+  kanban's temp root. An agent
+  in the container can read and change all of it, exactly as on the host.
+  Each `--mount` adds another such path.
+- **Not isolated:** the network. The container runs on the engine's default
+  network, with the same outbound access as the host.
+
+To narrow what the container exposes, launch it as a dedicated OS user whose
+home holds only what the kanban needs; the container then mounts that home,
+not yours. For a hard boundary, use a VM.
+
 ### The container is disposable; the mounts are not
 
-The launcher runs the engine with `--rm`. **When you exit the shell, the
+A temporary container runs with `--rm`. **When you exit the shell, the
 container is deleted.** That is deliberate, and it is safe for one reason: every
-piece of durable state lives on the two bind-mounted paths, not in the container.
-Your task folders, queues, logs, `HALT` flags, release state, config files and
-credentials are all on the host filesystem, reached through the mounts.
+piece of durable state lives on the bind-mounted paths, not in the container.
+Your task folders, queues, logs, `HALT` flags, release state, config files,
+credentials and task worktrees are all on the host filesystem, reached through
+the mounts.
 
 The practical consequences:
 
@@ -1003,14 +1315,62 @@ The practical consequences:
 
 | Flag | Effect |
 |---|---|
-| `-t, --image-tag TAG` | Image to run. Default `pgai-agent-kanban-debian:latest`, which `docker/build.sh` does not produce; after a build pass `pgai-kanban:latest` or `pgai-kanban:<flavor>`, for example `pgai-kanban:rocky9`. |
-| `--mount HOST:CONTAINER` | Add an extra bind mount. Repeatable. |
+| `--new` | Always start a temporary container, even while the managed one runs. |
+| `--name NAME` | The managed container to attach to. Default `[docker] container_name`, else `pgai-kanban`. |
+| `-t, --image-tag TAG` | Image for a temporary container: a kanban image (`pgai-kanban:TAG`), never a base image. Default `[docker] image`, else `pgai-kanban:latest`. |
+| `--flavor FLAVOR` | Short for `--image-tag pgai-kanban:FLAVOR`, for example `--flavor rocky9`. Not with `--image-tag`. |
+| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. |
+| `--rebuild` | As `--build`, but build even when the image is present. |
+| `--mount HOST:CONTAINER` | Add an extra bind mount to a temporary container. Repeatable. |
 | `--kanban-root PATH` | Override `PGAI_AGENT_KANBAN_ROOT_PATH`. |
 | `-h, --help` | Print usage and exit. |
 
 An unknown flag, a missing flag value, or a `--mount` value without a colon exits
-2 with the usage text. A missing kanban root or `$HOME` exits 1, naming the
-missing path, before the engine is ever called.
+2 with the usage text, and so do `--flavor` with `--image-tag`, and
+`--image-tag`, `--flavor`, `--build`, `--rebuild` or `--mount` without `--new`
+while the managed container runs. A missing kanban root or `$HOME` exits 1,
+naming the missing path, before the engine is ever called. A temporary
+container's image that is missing, not buildable or failing to build also
+exits 1, and so does an image, new or already running, that is not a kanban
+image. Otherwise the exit status is the shell's own.
+
+### The container prompt
+
+A shell on a terminal inside the kanban container shows the container's own
+prompt, so it cannot be mistaken for a host shell: by default the container's
+name (`[docker] container_name`, else `pgai-kanban`) in blue and the current
+directory in purple, for example `[pgai-kanban scripts]$ `. It is the same for
+every user and every flavor.
+
+The prompt comes from the image's entrypoint, not from `shell-env`. On a
+terminal, `docker/entrypoint.sh` starts the shell with the start-up file
+`team/scripts/lib/container_prompt.sh`, which reads the start-up files a login
+shell reads (`/etc/profile`, then the first of `~/.bash_profile`,
+`~/.bash_login` and `~/.profile`) and only then sets `PS1`. Whatever prompt your
+own files set, the container's is the one shown. The shell
+`container-shell.sh` opens in the running container gets the same prompt,
+because it runs the same entrypoint. A shell reading piped or closed input is a
+plain `bash -l`, so no script's output changes.
+
+Change it with one key in the kanban root's `kanban.cfg`, for example:
+
+```ini
+[docker]
+shell_prompt = "\u@\h \W\$ "
+```
+
+A value is used as `PS1`, with bash prompt escapes; one pair of surrounding
+quotes is removed, so a value can end in a space. A value holding `#` must be
+quoted (`shell_prompt = "\u@\h:\w # "`): unquoted, a blank then `#` starts a
+comment. `shell_prompt = none` keeps the prompt your own start-up files set.
+Unset or empty gives the default.
+`kanban.cfg_example` carries the key, commented, with the default written out.
+An existing `kanban.cfg` is never rewritten, so an install shows the default
+until you add the key.
+
+Every process in the container also has `PGAI_KANBAN_CONTAINER=1` in its
+environment, which your own start-up files can test. A shell you open by hand
+with the engine's `exec` and `bash -l` gets that variable and your own prompt.
 
 ### Podman
 
@@ -1022,8 +1382,8 @@ docker_exe = docker
 ```
 
 RedHat-lineage shops that standardize on podman set `docker_exe = podman`. The
-launcher passes flags both engines share (`run --rm -it --init -v -e`), with one
-engine-specific addition. The images run as the unprivileged `kanban` user, and
+launcher passes flags both engines share (`run --rm -it --init -v -e`, and
+`exec -it -w` when it attaches), with one engine-specific addition. The images run as the unprivileged `kanban` user, and
 rootless podman — the default on Rocky 9 — maps the operator's own files to
 container root rather than to that user, so the in-container user could not
 write the bind-mounted install. When the resolved engine is podman, the mounts
@@ -1036,28 +1396,44 @@ to `docker` with no error; a configured value that is not an executable on `PATH
 fails loud, naming both the `docker_exe` key and the offending value. See
 `team/scripts/lib/docker_engine.sh` for the resolution rules. `container-up.sh`,
 `container-down.sh` and `container-status.sh` resolve the engine from the same
-key, and `docker/build.sh` uses it as its default for `--engine`.
+key, and `scripts/container-build.sh` uses it as its default for `--engine`.
 
 ---
 
 ## The mount contract, from the operator's side
 
 [`docker/entrypoint.sh`](../docker/entrypoint.sh) checks three conditions before
-it gives you a shell, in this order. Each failure exits 1 and prints two lines:
-what is wrong, and a remedy you run **on the host**. It never starts a degraded
-shell and lets you discover the problem later.
+it gives you a shell, in this order. Each failure exits 1 and prints a
+three-line block on stderr: `error:` a stable key, `message:` what is wrong and
+the offending path, and `remedy:` one command you run **on the host**, from the
+root of a pgai-agent-kanban checkout. It never starts a degraded shell and lets you
+discover the problem later. For example, with an empty directory mounted as
+the kanban root (message shortened):
+
+```text
+error:   entrypoint.root_not_install
+message: entrypoint.sh refused: '/srv/empty' is not an install.sh-populated kanban install: scripts/pseudocron.py is missing. ...
+remedy:  PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" ./install.sh --no-system-cron && PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" team/scripts/container-shell.sh --kanban-root "$HOME/pgai_agent_kanban" --image-tag pgai-kanban:latest
+```
+
+Every remedy that starts the launcher has the same shape: the root both
+exported and passed as `--kanban-root`, and `--image-tag pgai-kanban:latest`,
+the default tag (see [Build](#build)). Run from a
+checkout in a shell that exports nothing, it gets past the launcher's root
+bootstrap. If you built under another tag, name that one instead.
 
 You will normally never see any of these, because `container-shell.sh` satisfies
 all three. They fire when you invoke the container engine directly, when you
 point the launcher at the wrong directory, or when a mount silently did not
 happen.
 
-| Refusal | What it means | What to run on the host |
+| Error key | What it means | Printed remedy |
 |---|---|---|
-| `PGAI_AGENT_KANBAN_ROOT_PATH is not set to an existing directory` | The kanban root was not exported into the container, or the path it names is not there — usually a mount that did not happen. | `export PGAI_AGENT_KANBAN_ROOT_PATH=<kanban-install-dir>` before running `container-shell.sh`, or pass `--kanban-root <kanban-install-dir>`. |
-| `HOME is not set to an existing directory` | Your home was not mounted, so the login shell would source no dotfiles and the provider CLI would find no credentials. | Run the launcher, which mounts and exports your host `$HOME` automatically. If you are driving the engine by hand, add `-v "$HOME:$HOME" -e "HOME=$HOME"`. |
-| `looks like a raw repository checkout, not an install.sh-populated kanban install` | You mounted a git checkout. The entrypoint saw helpers at `team/scripts/` (checkout layout) instead of `scripts/` (install layout). | `PGAI_AGENT_KANBAN_ROOT_PATH=<install-dir> ./install.sh --no-system-cron`, then mount `<install-dir>` instead of the checkout. |
-| `is not an install.sh-populated kanban install: scripts/pseudocron.py is missing` | The mounted directory is neither an install nor a checkout — an empty directory, a wrong path, or a partial copy. | Same remedy: populate a real install directory with `install.sh --no-system-cron` and mount that. |
+| `entrypoint.kanban_root_missing` | `PGAI_AGENT_KANBAN_ROOT_PATH` is unset or names no directory — usually a mount that did not happen. | `PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" team/scripts/container-shell.sh --kanban-root "$HOME/pgai_agent_kanban" --image-tag pgai-kanban:latest` — install.sh's default; name your own install if it lives elsewhere. |
+| `entrypoint.kanban_root_access_denied` | The kanban root exists, but this container user cannot read and write it, or cannot search a folder above it. Under docker this is a host user id that differs from the image's; the message names both ids. | When the folder belongs to another uid: `docker/build.sh debian --uid <owner uid>` followed by the launch command, rebuilding the image for that id (podman is named as the other way out). When it belongs to the container user: `chmod u+rwx <folder>`. |
+| `entrypoint.home_missing` | `HOME` is unset or names no directory, so the login shell would source no dotfiles and the provider CLI would find no credentials. | `PGAI_AGENT_KANBAN_ROOT_PATH=<kanban-root> team/scripts/container-shell.sh --kanban-root <kanban-root> --image-tag pgai-kanban:latest`, with the kanban root the container was given. The launcher mounts and exports your host `$HOME`; the message adds `-v "$HOME:$HOME" -e "HOME=$HOME"` for driving the engine by hand. |
+| `entrypoint.root_is_checkout` | You mounted a git checkout: helpers were found at `team/scripts/` (checkout layout) instead of `scripts/` (install layout). | `cd <checkout> && PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" ./install.sh --no-system-cron && PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban" team/scripts/container-shell.sh --kanban-root "$HOME/pgai_agent_kanban" --image-tag pgai-kanban:latest`, with the mounted checkout's path: install from it, then mount the install. |
+| `entrypoint.root_not_install` | The mounted directory is neither an install nor a checkout — an empty directory, a wrong path, or a partial copy. | The same install-then-launch command without the `cd`, run from the root of any checkout. |
 
 The last two are the same check reported two ways. The entrypoint looks for
 `scripts/pseudocron.py`, and when it is absent it tells you which of the two
@@ -1107,11 +1483,13 @@ kanban root:
 <!-- doc-lint: skip — starts a real scheduler process inside a running container with a live tmux server; cannot run verbatim in the harness -->
 ```bash
 tmux new -d -s pseudocron \
-  'python3 $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py \
-     >> $PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log 2>&1'
+  "bash -c 'python3 \"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/pseudocron.py\" 2>&1 \
+    | { trap \"\" HUP; exec tee -a \"$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log\"; }; \
+    exit \"\${PIPESTATUS[0]}\"'"
 ```
 
-One session, one process. If you launch a second workspace shell against the same
+One session, one process: the command `container-up.sh` runs, with the
+scheduler's output in the session's pane and appended to the log. If you launch a second workspace shell against the same
 volume, do not start a second pseudocron in it — that is the same two-heartbeat
 failure with both hearts inside containers.
 
@@ -1123,10 +1501,12 @@ tail -f "$PGAI_AGENT_KANBAN_ROOT_PATH/logs/pseudocron.log"
 ```
 
 On startup pseudocron logs two banner lines — `pseudocron starting: N jobs loaded
-from …` and `pseudocron starting: N vars loaded from …`. **If `vars loaded` is
-`0`, fix `pseudocron.env` before anything else.** Each dispatch then logs one
-`fired (minute=NN)` heartbeat. One `fired` line per scheduled minute is a healthy
-board; two is the problem this section exists to prevent.
+from …` and `pseudocron starting: N vars loaded from …`. A `vars loaded` count
+of `0` is what a fresh install logs, not a fault: the installed `pseudocron.env`
+sets nothing and the jobs run on the scheduler's own environment. Each minute a
+job is due, the scheduler then logs one `fired (minute=NN)` line per job due
+that minute. One line per job due is a healthy board; the same job fired twice
+in one minute is the problem this section exists to prevent.
 
 Because these are the ordinary host commands, everything [pseudocron.md](pseudocron.md)
 says applies unchanged — the wake logs under `logs/`, the per-agent wake locks,

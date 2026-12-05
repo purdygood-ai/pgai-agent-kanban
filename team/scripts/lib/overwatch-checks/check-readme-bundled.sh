@@ -14,21 +14,30 @@
 #      (directories named as a task ID whose role is PM -- PM-YYYYMMDD-NNN-slug,
 #      or the legacy CLAUDE-PM-... form -- per task_ids.sh's kanban_task_id_role).
 #   2. For each PM task, read its README.md ## Inputs section.
-#   3. Check each input line for:
-#      a. A path ending in /README.md (or == README.md), OR
-#      b. A path containing /templates/ or starting with templates/
-#   4. If a match is found AND the task's status.md shows State: BACKLOG or WORKING:
+#   3. Check each input line, read relative to the project's requirements
+#      directory (an absolute path under it loses that prefix; any other
+#      absolute path is read from its last requirements/ directory, else by
+#      its file name alone), for:
+#      a. README.md, or a path ending in /README.md, OR
+#      b. A path under templates/ (templates/x.md, archive/templates/x.md)
+#      A directory named templates above the requirements directory -- a
+#      project named templates, a kanban root under one -- never matches.
+#   4. If a match is found AND the task's status.md shows State: BACKLOG
+#      (a WORKING task has an agent on it and is never rewritten; the state
+#      is read again under the repo lock before anything changes):
 #      a. File a bug report describing the mis-queued PM task through intake
 #         (overwatch_deposit_bug), which claims its BUG-NNNN number; a report
 #         intake refuses as the same defect as a live bug names that bug
 #         instead, and no second bug is filed
 #      b. Mark the offending PM task WONT-DO in its status.md (with a Blocked
 #         Reason naming the filed or already-live bug)
-#      c. Log the action via overwatch_log_action
+#      c. Set the task's pm_backlog.md marker to [x] through the ops module's
+#         set_marker, so the queue agrees with the task's state
+#      d. Log the action via overwatch_log_action
 #
 # This script does NOT delete the offending PM task folder. It only:
 #   - Files a bug report through intake
-#   - Sets the PM task status to WONT-DO
+#   - Sets the PM task status to WONT-DO and its queue marker to [x]
 #
 # This script is both:
 #   - Sourceable (for the OVERWATCH driver): source this file and call
@@ -39,8 +48,8 @@
 #   KANBAN_ROOT      — absolute path to the kanban root
 #   OVERWATCH_PROJECT — project name (e.g. "pgai-agent-kanban")
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
 #
 # Usage:
@@ -137,32 +146,81 @@ _crb_extract_task_state() {
 }
 
 # ---------------------------------------------------------------------------
-# _crb_input_is_bad <input_line>
-# Returns 0 if the input line contains a bad path (README.md or templates/).
-# Returns 1 otherwise.
+# _crb_requirements_relative <path> [requirements_dir]
+# Echo <path> relative to the requirements directory it names:
+#   - under <requirements_dir> (when given): the part below it;
+#   - any other absolute path: the part below its last requirements/
+#     directory, else its file name alone;
+#   - a relative path: without a leading ./ or requirements/.
+# Only this part is matched, so the directories above the requirements
+# directory (a project or root named templates) never decide anything.
+# ---------------------------------------------------------------------------
+_crb_requirements_relative() {
+    local path="$1" req_dir="${2%/}"
+    if [[ -n "${req_dir}" && "${path}" == "${req_dir}/"* ]]; then
+        printf '%s\n' "${path#"${req_dir}/"}"
+    elif [[ "${path}" == /* ]]; then
+        if [[ "${path}" == */requirements/* ]]; then
+            printf '%s\n' "${path##*/requirements/}"
+        else
+            printf '%s\n' "${path##*/}"
+        fi
+    else
+        path="${path#./}"
+        printf '%s\n' "${path#requirements/}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# _crb_input_is_bad <input_line> [requirements_dir]
+# Returns 0 if the input line names a README.md or a templates/ file in the
+# requirements directory (see _crb_requirements_relative); 1 otherwise.
 # ---------------------------------------------------------------------------
 _crb_input_is_bad() {
-    local line="$1"
+    local line="$1" req_dir="${2:-}"
 
-    # Strip leading "- " and whitespace from the line
+    # Strip leading "- " and whitespace, and trailing whitespace, from the line
     local path
-    path="$(echo "${line}" | sed 's/^[[:space:]]*-\?[[:space:]]*//')"
+    path="$(echo "${line}" | sed 's/^[[:space:]]*-\?[[:space:]]*//; s/[[:space:]]*$//')"
 
     # Empty path: not a bad input
     [[ -z "${path}" ]] && return 1
 
-    # Pattern 1: path ends with /README.md or IS exactly README.md
-    if [[ "${path}" =~ /README\.md$ ]] || [[ "${path}" == "README.md" ]]; then
+    local rel
+    rel="$(_crb_requirements_relative "${path}" "${req_dir}")"
+
+    # Pattern 1: README.md, at the top of the requirements directory or below it
+    if [[ "${rel}" == "README.md" || "${rel}" =~ /README\.md$ ]]; then
         return 0
     fi
 
-    # Pattern 2: path contains /templates/ or begins with templates/
-    if [[ "${path}" =~ /templates/ ]] || [[ "${path}" =~ ^templates/ ]]; then
+    # Pattern 2: a file under a templates/ directory inside it
+    if [[ "${rel}" =~ ^templates/ || "${rel}" =~ /templates/ ]]; then
         return 0
     fi
 
     return 1
 }
+
+# ---------------------------------------------------------------------------
+# _crb_close_queue_marker <queue_file> <task_id>
+# Set <task_id>'s marker in <queue_file> to [x] through the ops module's
+# set_marker (the sanctioned queue writer), in a subshell that loads this
+# file's own lib directory's pp_run_ops. A missing queue file or a queue
+# with no line for the task changes nothing and returns 0; any other
+# failure returns 1 with set_marker's own stderr line.
+# ---------------------------------------------------------------------------
+_crb_close_queue_marker() (
+    local queue_file="$1" task_id="$2" rc=0 err=""
+    [[ -f "${queue_file}" ]] || exit 0
+    # shellcheck source=../pp_run_ops.sh
+    source "${_CRB_LIB_DIR}/pp_run_ops.sh" || exit 1
+    err="$(pp_run_ops pgai_agent_kanban.ops set_marker "${queue_file}" "${task_id}" x 2>&1 >/dev/null)" || rc=$?
+    # 3: no queue line for the task -- nothing to bring into agreement.
+    (( rc == 0 || rc == 3 )) && exit 0
+    [[ -n "${err}" ]] && printf '%s\n' "${err}" >&2
+    exit 1
+)
 
 # ---------------------------------------------------------------------------
 # _crb_mark_status_wont_do <status_file> <bad_input> <bug_num> <bug_file> <detected_at>
@@ -188,13 +246,17 @@ _crb_mark_status_wont_do() (
 #   _CRB_TASK_DIR      — absolute path to PM task directory
 #   _CRB_BAD_INPUT     — the offending input path
 #   _CRB_PROJECT       — the project name the bug is filed for
+#   _CRB_QUEUE_FILE    — the project's pm_backlog.md
 #
 # Actions:
-#   1. Backup the PM task's status.md via overwatch_backup_file
+#   0. Read the task's state again under the repo lock: a state other
+#      than BACKLOG (an agent picked it up meanwhile) changes nothing
+#   1. Backup the PM task's status.md and the queue file via
+#      overwatch_backup_file
 #   2. File a bug describing the problem through intake
 #      (overwatch_deposit_bug); a same-defect refusal names the live bug
 #   3. Set PM task status.md State -> WONT-DO with Blocked Reason naming
-#      that bug
+#      that bug, and its queue marker to [x]
 #   4. Log action via overwatch_log_action
 # ---------------------------------------------------------------------------
 _crb_do_remediate() {
@@ -202,18 +264,34 @@ _crb_do_remediate() {
     local task_dir="${_CRB_TASK_DIR}"
     local bad_input="${_CRB_BAD_INPUT}"
     local project="${_CRB_PROJECT}"
+    local queue_file="${_CRB_QUEUE_FILE:-}"
 
     local task_status="${task_dir}/status.md"
     local bug_slug="pm-task-readme-or-template-as-requirements-input"
     local detected_at
     detected_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-    # Backup the status.md before modification
+    # A state that moved on since the scan (an agent picked the task up)
+    # leaves it alone; a State the reader cannot find is still rewritten.
+    local state_now
+    state_now="$(_crb_extract_task_state "${task_status}")"
+    if [[ "${state_now}" != "BACKLOG" && "${state_now}" != "UNKNOWN" ]]; then
+        echo "check-readme-bundled: ${task_id} now reads ${state_now}, not BACKLOG; left unchanged" >&2
+        return 0
+    fi
+
+    # Backup the status.md (and the queue file) before modification
     local bpath
     bpath="$(overwatch_backup_file "${task_status}")" || {
         echo "check-readme-bundled: backup failed for ${task_status}" >&2
         return 1
     }
+    if [[ -n "${queue_file}" && -f "${queue_file}" ]]; then
+        overwatch_backup_file "${queue_file}" >/dev/null || {
+            echo "check-readme-bundled: backup failed for ${queue_file}; status left unchanged" >&2
+            return 1
+        }
+    fi
 
     # Determine the bad input category for the bug report
     local input_category
@@ -314,6 +392,11 @@ EOF
     if (( update_exit != 0 )); then
         echo "check-readme-bundled: status update failed for ${task_id}" >&2
         return 1
+    fi
+
+    # The queue marker follows the state just written.
+    if [[ -n "${queue_file}" ]] && ! _crb_close_queue_marker "${queue_file}" "${task_id}"; then
+        echo "check-readme-bundled: ${task_id} is WONT-DO but its marker in ${queue_file} could not be set to [x]; the wake's reconciliation sets it from ## State" >&2
     fi
 
     # Log the action
@@ -423,11 +506,11 @@ overwatch_check_readme_bundled() {
             continue
         fi
 
-        # Only act on tasks in BACKLOG or WORKING state (not yet completed)
+        # Only act on tasks in BACKLOG: a WORKING task has an agent on it,
+        # and a done/blocked/wont-do task is finished with.
         local state
         state="$(_crb_extract_task_state "${task_status}")"
-        if [[ "${state}" != "BACKLOG" && "${state}" != "WORKING" ]]; then
-            # Task is already done/blocked/wont-do — skip
+        if [[ "${state}" != "BACKLOG" ]]; then
             continue
         fi
 
@@ -447,7 +530,7 @@ overwatch_check_readme_bundled() {
             # Skip comment lines
             [[ "${line}" =~ ^[[:space:]]*# ]] && continue
 
-            if _crb_input_is_bad "${line}"; then
+            if _crb_input_is_bad "${line}" "${project_root}/requirements"; then
                 # Extract just the path (strip leading "- " list marker)
                 bad_input="$(echo "${line}" | sed 's/^[[:space:]]*-\?[[:space:]]*//')"
                 break
@@ -475,11 +558,12 @@ overwatch_check_readme_bundled() {
         export _CRB_TASK_DIR="${task_dir}"
         export _CRB_BAD_INPUT="${bad_input}"
         export _CRB_PROJECT="${project_name}"
+        export _CRB_QUEUE_FILE="${tasks_root}/queues/pm_backlog.md"
 
         local fix_exit=0
         overwatch_halt_first_fix _crb_do_remediate || fix_exit=$?
 
-        unset _CRB_TASK_ID _CRB_TASK_DIR _CRB_BAD_INPUT _CRB_PROJECT
+        unset _CRB_TASK_ID _CRB_TASK_DIR _CRB_BAD_INPUT _CRB_PROJECT _CRB_QUEUE_FILE
 
         if (( fix_exit == 3 )); then
             echo "check-readme-bundled: HALT_OVERWATCH guard tripped; aborting" >&2

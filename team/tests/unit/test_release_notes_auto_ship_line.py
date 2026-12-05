@@ -28,6 +28,11 @@ Coverage:
     fixture with no stop to ship through, both notes paths are
     byte-identical to what the status stamp and the generator produce on
     their own, and no auto-ship text is printed or written.
+  - WRITER notes stamped by hand with a concrete Status (FUNCTIONAL) end
+    byte-identical to placeholder notes on the same lane -- the decision's
+    Status, the auto-ship line, the Known Issues and Bugs Skipped blocks --
+    with the replaced value named in the log, and are committed the same
+    way; a hand-stamped value equal to the decision is left as written.
   - A notes file the line cannot be written to is a warning naming the
     command that adds it, never an exit.
 
@@ -38,6 +43,7 @@ is under tmp_path and the repository has no remote.
 from __future__ import annotations
 
 import pathlib
+import subprocess
 
 import pytest
 
@@ -156,6 +162,47 @@ def test_release_notes_without_an_auto_ship_stop_are_byte_identical(tmp_path, fi
     assert stamp_output.read_text(encoding="utf-8") == ""
     assert "Auto-shipped" not in result.stdout + result.stderr
     assert "Auto-shipped" not in lane.notes_file.read_text(encoding="utf-8")
+
+
+def _hand_stamp(lane, value: str) -> None:
+    """Commit the lane's WRITER notes with *value* written over the placeholder."""
+    lane.notes_file.write_text(WRITER_NOTES.replace("PENDING-RELEASE", value), encoding="utf-8")
+    for args in (("add", "-A"), ("commit", "-q", "-m", "docs: stamp release notes")):
+        subprocess.run(["git", "-C", str(lane.repo), *args], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(("fixture", "posture"), [("trigger-2", "always"), ("known-issue", None), ("concerns", None)])
+def test_hand_stamped_notes_ship_exactly_as_placeholder_notes(tmp_path, fixture, posture):
+    placeholder_lane = build_lane(tmp_path / "placeholder", fixture, posture, writer_notes=True)
+    hand_lane = build_lane(tmp_path / "hand", fixture, posture, writer_notes=True)
+    _hand_stamp(hand_lane, "FUNCTIONAL")
+
+    reference = run_ship_policy(tmp_path / "placeholder", placeholder_lane)
+    result = run_ship_policy(tmp_path / "hand", hand_lane)
+
+    assert reference.returncode == 0, _diag(reference)
+    assert result.returncode == 0, _diag(result)
+    expected = placeholder_lane.notes_file.read_text(encoding="utf-8")
+    status = section(expected, "Status")
+    assert status != "FUNCTIONAL", expected
+    assert hand_lane.notes_file.read_text(encoding="utf-8") == expected
+    assert f"## Status reads 'FUNCTIONAL', not the ship decision {status}: replacing the value" in result.stdout
+    assert f"Stamped ## Status: {status} (replaced 'FUNCTIONAL')" in result.stdout, _diag(result)
+    committed = run_bash(tmp_path, f"git -C '{hand_lane.repo}' show HEAD:release-notes/{VERSION}.md")
+    assert committed.stdout == expected, "Step 4e commits the restamped notes on the RC branch"
+
+
+def test_hand_stamped_notes_equal_to_the_decision_are_left_byte_identical(tmp_path):
+    lane = build_lane(tmp_path, "pass", None, writer_notes=True)
+    _hand_stamp(lane, "**FUNCTIONAL**")
+    before = lane.notes_file.read_bytes()
+
+    result = run_ship_policy(tmp_path, lane)
+
+    assert result.returncode == 0, _diag(result)
+    assert lane.notes_file.read_bytes() == before
+    assert "[Step 4e] step 4e: already complete, continuing" in result.stdout, _diag(result)
+    assert "replacing the value" not in result.stdout
 
 
 def test_a_notes_file_that_cannot_be_updated_is_a_warning_not_an_exit(tmp_path):

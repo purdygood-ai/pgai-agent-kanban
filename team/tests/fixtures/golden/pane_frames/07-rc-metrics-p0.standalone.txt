@@ -1,0 +1,26 @@
+[0;36m[1m=== Today (<DATE>) ===[0m
+
+  [1mproject-a[0m
+    [2m(no activity yet today)[0m
+
+  [1mproject-b[0m
+    [2m(no activity yet today)[0m
+
+[0;36m[1m=== Current RC ===[0m
+
+  [2m(no RC active in any project)[0m
+[0;36m[1m=== Reliability ===[0m
+
+  [1mproject-a[0m
+    [2m(no reliability data yet)[0m
+
+  [1mproject-b[0m
+    [2m(no reliability data yet)[0m
+
+[0;36m[1m=== Bugs ===[0m
+
+  [1mproject-a[0m
+    0 open / 1 deferred / 1 needs-operator
+
+[2mUpdated: <DATETIME>[0m
+[2mHistory CSV: projects/*/metrics/history.csv[0m

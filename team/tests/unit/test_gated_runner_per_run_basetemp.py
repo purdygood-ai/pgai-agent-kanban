@@ -48,7 +48,11 @@ Coverage:
   - Static: each of the four runners claims its basetemp through the shared
     helper with its own suite name, releases it from its exit hook, and no
     longer derives a fixed per-suite path -- catches a future edit that
-    reverts any one of them to a shared basetemp.
+    reverts any one of them to a shared basetemp. run-unit-tests.sh claims
+    it under its per-run scratch root and releases it with that root (gone
+    after a green run, kept after a red one; its end-to-end cases are in
+    test_gated_runner_findings_on_failure.py); the other three release the
+    basetemp itself.
 
 Test names describe behaviour under test (team/roles/TESTER.md, Test
 Authoring Guidelines, anti-pattern 6).
@@ -161,6 +165,123 @@ def test_two_claims_under_the_same_task_id_still_resolve_distinct_dirs(
     second = _claim_lines(run_bash(tmp_path, snippet, extra_env=env, cwd=_TEAM_DIR))[0]
 
     assert first != second, f"two claims under one PGAI_TASK_ID resolved the same basetemp {first}"
+
+
+def test_a_claim_given_a_root_lands_under_that_roots_pytest_subtree(tmp_path: pathlib.Path) -> None:
+    """The unit runner hands its scratch root; the framework temp root is
+    then left untouched."""
+    env = _temp_env(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    path = _claim_lines(
+        run_bash(tmp_path, _source_both(f'gated_runner_pytest_basetemp unit "{scratch}/"\n'), extra_env=env, cwd=_TEAM_DIR)
+    )[0]
+
+    assert pathlib.Path(path).parent == scratch / "pytest", path
+    assert not (pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"]) / "pytest").exists()
+
+
+# ---------------------------------------------------------------------------
+# The unit runner's per-run scratch root
+# ---------------------------------------------------------------------------
+
+
+def _scratch_env(tmp_path: pathlib.Path, parent: pathlib.Path | str) -> dict[str, str]:
+    env = _temp_env(tmp_path)
+    env["PGAI_TEST_TEMP_PARENT"] = str(parent)
+    return env
+
+
+def _system_parent_snippet(tmp_path: pathlib.Path, body: str) -> str:
+    """*body* run with temp.sh's system temp folder pointed at a tmp_path
+    folder, so a fallback never makes anything in the host's own."""
+    system = tmp_path / "system_tmp"
+    system.mkdir(exist_ok=True)
+    return _source_both(f'_PGAI_TEMP_DEFAULT_PARENT="{system}"\n{body}')
+
+
+def test_scratch_root_nests_in_the_test_temp_parent_outside_the_live_root(tmp_path: pathlib.Path) -> None:
+    parent = tmp_path / "outer_scratch"
+    parent.mkdir()
+    env = _scratch_env(tmp_path, parent)
+    live = env["PGAI_AGENT_KANBAN_TEMP_DIR"]
+    path = _claim_lines(
+        run_bash(
+            tmp_path,
+            _system_parent_snippet(tmp_path, f'gated_runner_scratch_root_create "{live}"\n'),
+            extra_env=env,
+            cwd=_TEAM_DIR,
+        )
+    )[0]
+
+    assert pathlib.Path(path).parent == parent and pathlib.Path(path).is_dir(), path
+    assert re.fullmatch(r"pgai-test-run\.[A-Za-z0-9]{6}", pathlib.Path(path).name), path
+
+
+@pytest.mark.parametrize("parent", ["", "inside-live", "missing"], ids=["unset", "inside-live-root", "absent"])
+def test_scratch_root_falls_back_to_the_system_temp_folder(tmp_path: pathlib.Path, parent: str) -> None:
+    env = _temp_env(tmp_path)
+    live = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"])
+    if parent == "inside-live":
+        (live / "nested").mkdir()
+        env["PGAI_TEST_TEMP_PARENT"] = str(live / "nested")
+    elif parent == "missing":
+        env["PGAI_TEST_TEMP_PARENT"] = str(tmp_path / "no-such-folder")
+    else:
+        env["PGAI_TEST_TEMP_PARENT"] = ""
+    path = _claim_lines(
+        run_bash(
+            tmp_path,
+            _system_parent_snippet(tmp_path, f'gated_runner_scratch_root_create "{live}"\n'),
+            extra_env=env,
+            cwd=_TEAM_DIR,
+        )
+    )[0]
+
+    assert pathlib.Path(path).parent == tmp_path / "system_tmp", path
+
+
+@pytest.mark.parametrize(("exit_code", "kept"), [(0, False), (1, True), (2, True)])
+def test_scratch_root_is_removed_after_a_green_exit_and_kept_after_a_red_one(
+    tmp_path: pathlib.Path, exit_code: int, kept: bool
+) -> None:
+    env = _scratch_env(tmp_path, tmp_path)
+    result = run_bash(
+        tmp_path,
+        _source_both(
+            f'r="$(gated_runner_scratch_root_create "{env["PGAI_AGENT_KANBAN_TEMP_DIR"]}")"\n'
+            'mkdir -p "$r/pytest/ro"; chmod 0555 "$r/pytest/ro"\n'
+            f'gated_runner_scratch_root_release "$r" {exit_code}; echo "rc=$?"\n'
+            'echo "$r"\n'
+        ),
+        extra_env=env,
+        cwd=_TEAM_DIR,
+    )
+    lines = _claim_lines(result)
+    rc_line, path = lines[-2], lines[-1]
+
+    assert rc_line == "rc=0", "releasing scratch never changes the caller's exit code"
+    assert pathlib.Path(path).exists() is kept, result.stderr
+    if kept:
+        assert f"scratch root kept for inspection (exit {exit_code}): {path}" in result.stderr
+        (pathlib.Path(path) / "pytest" / "ro").chmod(0o755)
+    else:
+        assert f"scratch root removed: {path}" in result.stdout
+
+
+def test_scratch_root_release_removes_only_a_pgai_test_run_folder(tmp_path: pathlib.Path) -> None:
+    other = tmp_path / "not-a-scratch-root"
+    other.mkdir()
+    result = run_bash(
+        tmp_path,
+        _source_both(f'gated_runner_scratch_root_release "{other}" 0; echo "rc=$?"\n'),
+        extra_env=_temp_env(tmp_path),
+        cwd=_TEAM_DIR,
+    )
+
+    assert _claim_lines(result) == ["rc=0"]
+    assert other.is_dir(), "a folder not named pgai-test-run.* must be left in place"
+    assert "only a pgai-test-run.* folder is ever removed" in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -558,21 +679,28 @@ def test_overlapping_sibling_runner_invocations_resolve_distinct_basetemps_and_n
 # Static: every runner goes through the shared helpers, with its own suite
 # ---------------------------------------------------------------------------
 
+# (runner, suite, basetemp variable, the release its exit hook calls). The
+# unit runner's basetemp sits in its per-run scratch root and goes with it.
 _RUNNERS = [
-    (_RUN_UNIT_SH, "unit", "_RUT_PYTEST_BASETEMP"),
-    (_RUN_INTEGRATION_SH, "integration", "_RIT_PYTEST_BASETEMP"),
-    (_RUN_GATED_SH, "gated", "_RGT_PYTEST_BASETEMP"),
-    (_RUN_COLD_BUILD_SH, "cold", "_RCB_PYTEST_BASETEMP"),
+    (_RUN_UNIT_SH, "unit", "_RUT_PYTEST_BASETEMP", 'gated_runner_scratch_root_release "${_RU_SCRATCH_ROOT:-}"'),
+    (
+        _RUN_INTEGRATION_SH,
+        "integration",
+        "_RIT_PYTEST_BASETEMP",
+        'gated_runner_pytest_basetemp_cleanup "${_RIT_PYTEST_BASETEMP:-}"',
+    ),
+    (_RUN_GATED_SH, "gated", "_RGT_PYTEST_BASETEMP", 'gated_runner_pytest_basetemp_cleanup "${_RGT_PYTEST_BASETEMP:-}"'),
+    (_RUN_COLD_BUILD_SH, "cold", "_RCB_PYTEST_BASETEMP", 'gated_runner_pytest_basetemp_cleanup "${_RCB_PYTEST_BASETEMP:-}"'),
 ]
 
 
-@pytest.mark.parametrize("script,suite,var", _RUNNERS, ids=[r[0].name for r in _RUNNERS])
+@pytest.mark.parametrize("script,suite,var,release_call", _RUNNERS, ids=[r[0].name for r in _RUNNERS])
 def test_runner_claims_and_releases_its_own_basetemp_through_the_shared_helpers(
-    script: pathlib.Path, suite: str, var: str
+    script: pathlib.Path, suite: str, var: str, release_call: str
 ) -> None:
     text = script.read_text(encoding="utf-8")
 
-    claim = re.compile(rf'{var}="\$\(\s*gated_runner_pytest_basetemp\s+{suite}\s*\)"')
+    claim = re.compile(rf'{var}="\$\(\s*gated_runner_pytest_basetemp\s+{suite}(\s+"[^"]*")?\s*\)"')
     assert claim.search(text) is not None, (
         f"{script.name} must claim its basetemp via gated_runner_pytest_basetemp "
         f"{suite} into {var} -- the shared helper is the one implementation of "
@@ -585,10 +713,9 @@ def test_runner_claims_and_releases_its_own_basetemp_through_the_shared_helpers(
         "so the replay line names the exact basetemp the run used"
     )
 
-    release = re.compile(rf'gated_runner_pytest_basetemp_cleanup\s+"\$\{{{var}:-\}}"')
-    assert release.search(text) is not None, (
-        f"{script.name} must release {var} through gated_runner_pytest_basetemp_cleanup "
-        "from its exit hook, so the pytest/ subtree never keeps one directory per run"
+    assert release_call in text, (
+        f"{script.name} must release {var} with {release_call} from its exit hook, "
+        "so the pytest/ subtree never keeps one directory per run"
     )
 
     fixed_path = re.compile(rf'_PYTEST_BASETEMP="\$\{{PGAI_AGENT_KANBAN_TEMP_DIR\}}/pytest/{suite}"')
@@ -597,8 +724,10 @@ def test_runner_claims_and_releases_its_own_basetemp_through_the_shared_helpers(
     )
 
 
-@pytest.mark.parametrize("script,suite,var", _RUNNERS, ids=[r[0].name for r in _RUNNERS])
-def test_runner_registers_the_release_inside_its_exit_hook_function(script: pathlib.Path, suite: str, var: str) -> None:
+@pytest.mark.parametrize("script,suite,var,release_call", _RUNNERS, ids=[r[0].name for r in _RUNNERS])
+def test_runner_registers_the_release_inside_its_exit_hook_function(
+    script: pathlib.Path, suite: str, var: str, release_call: str
+) -> None:
     """The release must sit inside the function CLEANUP_ON_EXIT_PRE_HOOK
     names, not in straight-line code a failing pytest `exit` would skip."""
     text = script.read_text(encoding="utf-8")
@@ -606,6 +735,6 @@ def test_runner_registers_the_release_inside_its_exit_hook_function(script: path
     assert hook_name is not None, f"{script.name} must register a CLEANUP_ON_EXIT_PRE_HOOK"
     body = re.search(rf"^{re.escape(hook_name.group(1))}\(\)\s*\{{(.*?)^\}}", text, re.MULTILINE | re.DOTALL)
     assert body is not None, f"{script.name}: hook function {hook_name.group(1)} not found"
-    assert f'gated_runner_pytest_basetemp_cleanup "${{{var}:-}}"' in body.group(1), (
+    assert release_call in body.group(1), (
         f"{script.name}: the basetemp release must run from {hook_name.group(1)}, " "which fires on every exit path"
     )

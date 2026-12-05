@@ -21,7 +21,8 @@ WHAT IS TESTED
      wrappers are current instead of the generic refresh hint;
    - a provider whose agents directory is absent is neither compared nor
      created;
-   - codex drift names the codex refresh flag.
+   - codex drift names the codex refresh flag;
+   - a run given --dev-tree repeats that value in the refresh command.
 3. upgrade.sh phase 2 with --add-claude-agents over a drifted directory:
    wrappers are refreshed to the shipped bytes, ``.installed-subagents`` is
    written, and no drift warning is printed for claude.
@@ -47,7 +48,10 @@ five live-install variables set or cleared together (KANBAN_ROOT,
 PGAI_AGENT_KANBAN_ROOT_PATH and PGAI_AGENT_KANBAN_TEMP_DIR set into the
 sandbox; PGAI_TASKS_DIR and PGAI_PROJECT_ROOT absent), a scratch HOME, no
 CLAUDE_CONFIG_DIR, and an environment built by ``build_scrubbed_env`` rather
-than inherited. upgrade.sh's phase-2 body is invoked directly, as
+than inherited. Its PATH holds no provider CLI but the test's own stubs: a
+PATH directory holding a real ``claude`` or ``codex`` is replaced by a
+mirror of its other tools, so which providers upgrade.sh finds is set by
+the test, never by the host. upgrade.sh's phase-2 body is invoked directly, as
 test_subagent_deploy_dir_creation.py does, from a working directory outside
 the repository.
 """
@@ -55,6 +59,7 @@ the repository.
 from __future__ import annotations
 
 import hashlib
+import os
 import pathlib
 import shutil
 import subprocess
@@ -62,6 +67,7 @@ import textwrap
 
 import pytest
 
+from pgai_agent_kanban.ops.provider_status import DEFAULT_AVAILABLE as _PROVIDER_CLIS
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
@@ -113,6 +119,29 @@ def _write_stub_provider_binaries(bin_dir: pathlib.Path, providers: tuple[str, .
         stub.chmod(0o755)
 
 
+def _path_without_provider_clis(path: str, mirror_root: pathlib.Path, keep: pathlib.Path) -> str:
+    """*path* with each directory that holds a provider CLI swapped for a mirror without it.
+
+    The mirror under *mirror_root* links every other entry of that directory, so its
+    tools still resolve. *keep* -- the test's own stub directory -- and every directory
+    holding no provider CLI stay as they are.
+    """
+    entries = []
+    for index, entry in enumerate(path.split(os.pathsep)):
+        directory = pathlib.Path(entry)
+        if directory == keep or not any((directory / name).exists() for name in _PROVIDER_CLIS):
+            entries.append(entry)
+            continue
+        mirror = mirror_root / str(index)
+        if not mirror.is_dir():
+            mirror.mkdir(parents=True)
+            for item in directory.iterdir():
+                if item.name not in _PROVIDER_CLIS:
+                    (mirror / item.name).symlink_to(item)
+        entries.append(str(mirror))
+    return os.pathsep.join(entries)
+
+
 def _run_upgrade_phase2(
     tmp_path: pathlib.Path,
     *extra_args: str,
@@ -122,7 +151,8 @@ def _run_upgrade_phase2(
     """Run the real upgrade.sh phase-2 body against a sandboxed root.
 
     *extra_env* adds variables (e.g. a sandboxed CLAUDE_CONFIG_DIR);
-    *stub_providers* names the provider binaries put on PATH.
+    *stub_providers* names the provider binaries put on PATH, the only
+    provider CLIs the run can find.
     Returns the completed process and the sandbox kanban root.
     """
     kanban_root = tmp_path / "kanban_root"
@@ -144,6 +174,7 @@ def _run_upgrade_phase2(
             **(extra_env or {}),
         },
     )
+    env["PATH"] = _path_without_provider_clis(env["PATH"], tmp_path / "provider_free_path", bin_dir)
     result = subprocess.run(
         [
             "bash",
@@ -458,6 +489,29 @@ def test_upgrade_without_flags_names_codex_refresh_flag_for_codex_drift(
     )
     assert _snapshot(codex_dir) == before
     assert not (tmp_path / "home" / ".claude").exists(), _diagnostic(result)
+
+
+@_requires_upgrade_sh
+def test_upgrade_given_a_dev_tree_repeats_it_in_the_refresh_command(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The refresh command reads the same source tree the run was given."""
+    name = _manifest_names()[0]
+    claude_dir = tmp_path / "home" / ".claude" / "agents"
+    _deploy_all_wrappers(claude_dir)
+    (claude_dir / f"{name}.md").write_text("older copy\n", encoding="utf-8")
+    dev_tree = _TEAM_DIR.parent
+
+    result, kanban_root = _run_upgrade_phase2(tmp_path, "--dev-tree", str(dev_tree))
+
+    assert result.returncode == 0, _diagnostic(result)
+    warnings = _drift_lines(result.stdout)
+    assert len(warnings) == 1, _diagnostic(result)
+    refresh = f"refresh: {kanban_root}/scripts/upgrade.sh --add-claude-agents --dev-tree {dev_tree}"
+    assert warnings[0].rstrip().endswith(refresh), _diagnostic(result)
+    assert f"agent wrappers, claude: 1 out of date (claude/{name}.md) -- {refresh}" in result.stdout, _diagnostic(
+        result
+    )
 
 
 # ---------------------------------------------------------------------------

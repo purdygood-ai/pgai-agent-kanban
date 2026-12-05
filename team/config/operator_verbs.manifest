@@ -13,10 +13,11 @@
 # routers. This file replaces the first two as the source of truth;
 # team/scripts/lint_operator_verb_manifest.py is the reconciliation check
 # that keeps it honest against the other two (the scripts themselves and
-# the routers) every run.  docs/operator-commands.md is prose for humans,
-# not machine-checked against this file -- keeping that document in sync
-# with this manifest's rows is a manual documentation-maintenance step,
-# not a mechanical one.
+# the routers) every run.  docs/operator-commands.md's "Verb Reference
+# (generated)" section is rendered from this file's rows and each verb's own
+# --help, and team/scripts/generate_operator_verb_docs.py --check refuses
+# when it has drifted from them; the rest of that document is prose for
+# humans, kept in sync by hand.
 #
 # Readers: team/scripts/lib/operator_verb_manifest.sh (bash) and
 # team/pgai_agent_kanban/lib/operator_verb_manifest.py (Python) are the ONLY
@@ -154,16 +155,24 @@
 #                   data the CLI renders through one shared resolver, two
 #                   renderers; an "action" verb's REST twin must accept the
 #                   CLI's own parameters and enforce the SAME refusals
-#                   dual-channel. Today this column agrees with <mutates>
-#                   verb-for-verb (mutates=no <-> read, mutates=yes <->
-#                   action) because every verb the estate carries today is
-#                   cleanly one or the other, but the two columns are
-#                   independently authored and answer different questions
-#                   -- <mutates> is a fact about the SCRIPT's own on-disk
-#                   effect, <class> is which parity-enforcement bucket the
-#                   census places the verb in -- so a future verb whose
-#                   parity treatment does not track its mutation fact has
-#                   somewhere to say so without overloading <mutates>.
+#                   dual-channel. The shared resolver is the data's, not
+#                   the project name's: why.sh --project resolves a typed
+#                   name by exact match then unambiguous prefix, while
+#                   GET /verdicts?project= takes an exact registered name
+#                   and answers 422 for any other. This column agrees with
+#                   <mutates> (mutates=no <-> read, mutates=yes <-> action)
+#                   for every verb but three: install-skills,
+#                   install-agents and code-graph are mutates=yes (the
+#                   scripts install skill files, deploy agent files and
+#                   build the code-graph index) and class=read, because
+#                   their REST twins (GET /skills, GET /agents, GET
+#                   /projects/{name}/codegraph/status) only read. The two
+#                   columns are independently authored and answer different
+#                   questions -- <mutates> is a fact about the SCRIPT's own
+#                   on-disk effect, <class> is which parity-enforcement
+#                   bucket the census places the verb in -- which is what
+#                   lets those three verbs say so without overloading
+#                   <mutates>.
 #                   "-" for a planned verb (see the <status> entry above).
 #
 #   schema_ref      A reference to the shape of the REST twin's JSON
@@ -330,7 +339,7 @@ V	unhalt-global	active	scripts/unhalt-global.sh	help	yes	idempotent	POST	/operat
 V	halt-after	active	scripts/halt-after.sh	project|key|until|help	yes	idempotent	POST	/operations/halt-after	HaltAfterBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.halt_after
 V	defer	active	scripts/defer.sh	project|until|help	yes	idempotent	POST	/operations/defer	DeferBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.defer
 V	undefer	active	scripts/undefer.sh	project|help	yes	idempotent	POST	/operations/undefer	UndeferBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.undefer
-V	deep-verify	active	scripts/deep-verify.sh	project|scheduled|help	yes	non-idempotent	POST	/operations/deep-verify	DeepVerifyBody	action	DualChannelShellEnvelope	shell
+V	deep-verify	active	scripts/deep-verify.sh	project|scheduled|dry-run|help	yes	non-idempotent	POST	/operations/deep-verify	DeepVerifyBody	action	DualChannelShellEnvelope	shell
 V	cold-build-now	active	scripts/cold-build-now.sh	project|help	yes	non-idempotent	POST	/operations/cold-build-now	ColdBuildNowBody	action	DualChannelShellEnvelope	shell
 V	wake-now	active	scripts/wake-now.sh	agent|all|bg|help	yes	non-idempotent	POST	/operations/wake-now	WakeNowBody	action	DualChannelShellEnvelope	shell
 V	show	active	scripts/show.sh	project|key|file|help	no	read-only	GET	/show	NONE	read	ShellEnvelope	module:pgai_agent_kanban.ops.read.get_task_status
@@ -341,10 +350,11 @@ V	unwind-rc	active	scripts/unwind-rc.sh	project|key|dry-run|confirm|force|help	y
 V	verify-rc-state	active	scripts/verify-rc-state.sh	help|verbose	no	read-only	GET	/verify-rc-state	NONE	read	ShellEnvelope	module:pgai_agent_kanban.ops.rc_state.verify_rc_state
 V	reset	active	scripts/reset.sh	project|key|keep-artifacts|force|discard-branch|help	yes	idempotent	POST	/operations/reset	ResetBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.reset_item
 V	close	active	scripts/close.sh	project|key|state|note|dry-run|help	yes	idempotent	POST	/operations/close	CloseBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.close_item
-V	wontdo	active	scripts/wontdo.sh	project|key|help	yes	idempotent	POST	/operations/wontdo	WontdoBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.wontdo_item
+V	wontdo	active	scripts/wontdo.sh	project|key|note|help	yes	idempotent	POST	/operations/wontdo	WontdoBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.wontdo_item
 V	delete	active	scripts/delete.sh	project|key|force|dry-run|help	yes	non-idempotent	POST	/operations/delete	DeleteBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.delete_item
 V	intake	active	scripts/intake.sh	project|file|help	yes	non-idempotent	POST	/operations/intake	IntakeBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.deposit_intake
-V	set-version-ceiling	active	scripts/set-version-ceiling.sh	project|show|minor|major|no-minor|no-major|dry-run|help	yes	idempotent	POST	/operations/set-version-ceiling	SetVersionCeilingBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.set_version_ceiling
+V	set-version-ceiling	active	scripts/set-version-ceiling.sh	project|show|patch|minor|major|no-patch|no-minor|no-major|dry-run|help	yes	idempotent	POST	/operations/set-version-ceiling	SetVersionCeilingBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.set_version_ceiling
+V	set-integration-tests	active	scripts/set-integration-tests.sh	project|show|level|dry-run|help	yes	idempotent	POST	/operations/set-integration-tests	SetIntegrationTestsBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.set_integration_tests
 V	switch-provider	active	scripts/switch-provider.sh	provider|help	yes	idempotent	POST	/operations/switch-provider	SwitchProviderBody	action	DualChannelShellEnvelope	module:pgai_agent_kanban.ops.write.switch_provider
 # create-project's idempotence column reads "non-idempotent", corrected
 # from an inherited "idempotent" default: the script's own regression test
@@ -389,3 +399,36 @@ V	inbox	active	scripts/inbox.sh	project|id|answer|help	yes	non-idempotent	POST	/
 # install writes into the provider homes, and a second run with the same
 # arguments reports every skill "same", writes nothing and exits 0.
 V	install-skills	active	scripts/install-skills.sh	dir|provider|claude-home|codex-home|list|json|dry-run|force|help	yes	idempotent	GET	/skills	NONE	read	SkillsResponse	module:pgai_agent_kanban.lib.skills_install.list_skills
+# install-agents deploys the installed version's provider agent files, staged
+# in $KANBAN_ROOT/subagents, into the provider CLI agent homes through
+# deploy_provider_wrappers, the deploy install.sh and upgrade.sh run. Its REST
+# twin is the listing, GET /agents, which calls agents_install.list_agents in
+# process -- the function install-agents.sh --list reaches through pp_run_ops
+# -- so --list --json and the route return one object. The class is "read"
+# because the twin is that GET listing; no HTTP route deploys agent files.
+# mutates/idempotence describe the script itself: a deploy writes into the
+# provider homes, and a second run with the same arguments finds every file
+# the same, writes nothing and exits 0.
+V	install-agents	active	scripts/install-agents.sh	provider|claude-home|codex-home|list|json|dry-run|force|help	yes	idempotent	GET	/agents	NONE	read	AgentsResponse	module:pgai_agent_kanban.lib.agents_install.list_agents
+# provider-status reports each agent provider as a wake sees it: CLI and
+# version, login state and method, model and effort, running sessions. Its
+# REST twin, GET /providers, calls provider_status.provider_status in process
+# -- the function provider-status.sh reaches through pp_run_ops -- so --json
+# and the route body are one object. Read-only: it asks each provider CLI its
+# version and login status and writes nothing.
+V	provider-status	active	scripts/provider-status.sh	json|help	no	read-only	GET	/providers	NONE	read	ProvidersResponse	module:pgai_agent_kanban.ops.provider_status.provider_status
+# code-graph asks a project's code graph where a symbol is defined, what
+# calls it and what it calls. Its REST twin is the read-only status route,
+# GET /projects/{name}/codegraph/status, which calls query.status in process
+# -- the function code-graph.sh status reaches through pp_run_ops -- so
+# status --json and the route body (minus warnings) are one document. The
+# five question routes (/where, /callers, /callees, /file, /tests-for) call
+# the query functions of the same names and are entered in
+# team/config/operator_verb_census_exempt.txt as the verb's further routes;
+# refresh and rebuild have no REST route. The class is "read" because every
+# route is a GET that builds nothing. mutates/idempotence describe the
+# script: refresh and rebuild write the project's graph cache, and a
+# question on a root with no graph builds it first; a repeat with the same
+# arguments leaves the same graph (a repeated refresh moves only its
+# recorded build time, a repeated question writes nothing).
+V	code-graph	active	scripts/code-graph.sh	project|root|json|depth|changed|base|tests-only|budget-lines|symbol|file|for-changes|unresolved|no-repair|kind|limit|help	yes	idempotent	GET	/projects/{name}/codegraph/status	NONE	read	CodeGraphResponse	module:pgai_agent_kanban.codegraph.query.status

@@ -4,9 +4,9 @@ Operator guide to quarantined intake. If discovery keeps rejecting a priority or
 
 ## What quarantine is
 
-On every tick, discovery checks the name of each `.md` file in a project's `priority/` and `bugs/` directories. It counts how many times each name has been rejected. On the third rejection it moves the file to `projects/<name>/rejected/<filename>`. The threshold is `PGAI_DISCOVERY_REJECT_THRESHOLD` and defaults to 3. Quarantine keeps discovery from rejecting the same broken file on every tick forever.
+On every tick, discovery checks the name of each `.md` file in a project's `priority/` and `bugs/` directories. It counts how many times each name has been rejected. On the third rejection it moves the file to `projects/<name>/rejected/<filename>`; when `rejected/` already holds a file of that name, it takes the first free `<stem>-2.md`, `<stem>-3.md`, ... instead, so an earlier rejected file is never overwritten. The threshold is `PGAI_DISCOVERY_REJECT_THRESHOLD` and defaults to 3. Quarantine keeps discovery from rejecting the same broken file on every tick forever.
 
-Nothing is deleted. The file sits in `rejected/` with a `<filename>.reason` sidecar beside it until you recover it.
+Nothing is deleted. The file sits in `rejected/` with a `<filename>.reason` sidecar beside it, named after the quarantined name, until you recover it.
 
 ### The `.reason` sidecar
 
@@ -20,7 +20,7 @@ The sidecar is a short `key=value` file that records where the quarantined file 
 | `rejected_at` | The UTC time of the quarantine, e.g. `2026-05-17T12:31:04Z` |
 | `retry_count` | `0` on the first quarantine; one higher each time the same name is quarantined again |
 
-Recovery moves the file and leaves the sidecar where it is. If the same name is quarantined again, discovery reads the old `retry_count` and adds one. The listing ignores sidecars, so a leftover sidecar never shows up as a quarantined file.
+Recovery moves the file and leaves the sidecar where it is. If the same name is quarantined again after its file was recovered, discovery reads the old `retry_count` and adds one. The listing ignores sidecars, so a leftover sidecar never shows up as a quarantined file.
 
 ### The legacy `.rejected/` location
 

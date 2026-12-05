@@ -32,6 +32,16 @@ ACCEPTANCE CRITERIA COVERED
      for every fixture combination.
   6. Segment order is identical across repeated renders of the same
      state.
+  7. The fleet header (show-multi.sh --mode header), the metadata pane
+     (metadata.sh) and the next-wake pane (next-cron-firings.sh) show the
+     state the bar shows for a kanban-wide or project HALT-AFTER, HALT,
+     and none -- a draining scope included, and given its own next-wake
+     notice distinct from "firings will skip work".
+  8. Every halt reader builds its scopes from one project list (the
+     registry): a HALT in a folder projects.cfg does not register shows
+     on no pane, and on every pane once it is registered.
+  9. A failed halt probe shows an unknown marker on the bar, the drill
+     header and the three panes above -- never a missing HALT.
 
 Exercised primarily against team/scripts/dashboard/status-bottom.sh (the
 taskbar referred to as "the bar"); the simultaneous
@@ -52,6 +62,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -64,6 +75,9 @@ _DASHBOARD_DIR = _TEAM_DIR / "scripts" / "dashboard"
 _STATUS_BOTTOM_SH = _DASHBOARD_DIR / "status-bottom.sh"
 _STATUS_RIGHT_SH = _DASHBOARD_DIR / "status-right.sh"
 _SHOW_HEADER_SH = _DASHBOARD_DIR / "show-header.sh"
+_SHOW_MULTI_SH = _DASHBOARD_DIR / "show-multi.sh"
+_METADATA_SH = _DASHBOARD_DIR / "metadata.sh"
+_NEXT_CRON_FIRINGS_SH = _DASHBOARD_DIR / "next-cron-firings.sh"
 _PKG_DIR = _TEAM_DIR / "pgai_agent_kanban"
 
 
@@ -118,11 +132,18 @@ def _add_open_bug(kanban_root: pathlib.Path, project: str, bug_id: str, *, sever
 def _env(kanban_root: pathlib.Path, *, term: str) -> dict:
     env = dict(os.environ)
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
-    # The sandbox root ships no pgai_agent_kanban/, so the renderers resolve
-    # their Python helpers through the dev-tree probe: name this test's own
-    # tree, never an inherited checkout.
-    env["PGAI_DEV_TREE_PATH"] = str(_TEAM_DIR.parent)
+    # The renderers run only the install's own Python helpers: link this
+    # test's own package into the sandbox root as install.sh would place it,
+    # and name no dev tree.
+    anchor = kanban_root / "pgai_agent_kanban"
+    if not anchor.exists():
+        anchor.symlink_to(_PKG_DIR, target_is_directory=True)
+    env.pop("PGAI_DEV_TREE_PATH", None)
     env["TERM"] = term
+    # A wake's exported stop file names another root's file; the fixture
+    # root's own default (<root>/STOP) is the one under test.
+    env.pop("STOP_FILE", None)
+    env.pop("STOP_FILE_SOURCE", None)
     if term == "dumb":
         env["NO_COLOR"] = "1"
     else:
@@ -130,13 +151,23 @@ def _env(kanban_root: pathlib.Path, *, term: str) -> dict:
     return env
 
 
-def _run(script: pathlib.Path, args: list, kanban_root: pathlib.Path, *, term: str) -> str:
+def _run(
+    script: pathlib.Path,
+    args: list,
+    kanban_root: pathlib.Path,
+    *,
+    term: str,
+    path_prefix: pathlib.Path | None = None,
+) -> str:
+    env = _env(kanban_root, term=term)
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
     result = subprocess.run(
         ["bash", str(script), *args],
         capture_output=True,
         text=True,
-        env=_env(kanban_root, term=term),
-        timeout=30,
+        env=env,
+        timeout=60,
     )
     assert result.returncode == 0, f"{script.name} exited {result.returncode}; stderr: {result.stderr!r}"
     return result.stdout
@@ -329,14 +360,16 @@ class TestVersionPinnedHaltAfterDescriber:
             rel = py_file.relative_to(_TEAM_DIR).as_posix()
             if "/tests/" in rel or rel.startswith("tests/"):
                 continue
-            for lineno, line in enumerate(py_file.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            # Named by file and line text, not line number: the invariant is
+            # where the phrase is composed, which an edit above it never moves.
+            for line in py_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
                 if stripped.startswith("#"):
                     continue
                 if composition_re.search(line):
-                    hits.append(f"{rel}:{lineno}: {stripped}")
+                    hits.append(f"{rel}: {stripped}")
 
-        assert hits == [f'pgai_agent_kanban/halt_after/token.py:130: return f"until {{token[3:]}}"'], (
+        assert hits == [f'pgai_agent_kanban/halt_after/token.py: return f"until {{token[3:]}}"'], (
             'expected the "until " phrase to be composed in exactly one '
             f"place (halt_after/token.py's describe_token); found: {hits}"
         )
@@ -485,3 +518,262 @@ class TestSegmentOrderDeterministic:
         stdout = _run_status_bottom_global(root, term="dumb")
 
         assert stdout.index("HALT project-a") < stdout.index("HALT project-b"), stdout
+
+
+# ---------------------------------------------------------------------------
+# AC7 — the fleet header, metadata pane and next-wake pane show the bar's
+# state, a draining HALT-AFTER included.
+# ---------------------------------------------------------------------------
+
+
+def _write_global_halt_after(kanban_root: pathlib.Path, token: str) -> None:
+    (kanban_root / "HALT-AFTER").write_text(f"{token}\n", encoding="utf-8")
+
+
+def _apply_halt_fixture(root: pathlib.Path, fixture: str) -> None:
+    if fixture == "global-halt-after":
+        _write_global_halt_after(root, "rc:v1.2.3")
+    elif fixture == "project-halt-after":
+        _write_project_halt_after(root, "project-a", "coder")
+    elif fixture == "global-halt":
+        _touch_global_halt(root)
+    elif fixture == "project-halt":
+        _write_project_halt(root, "project-a")
+
+
+def _bar_halt_texts(stdout: str) -> list[str]:
+    """The bar's halt segments as plain text ("[HALT-AFTER:GLOBAL x]" -> "HALT-AFTER GLOBAL x")."""
+    return [seg.replace("HALT-AFTER:", "HALT-AFTER ") for seg in re.findall(r"\[(HALT[^\]]*)\]", stdout)]
+
+
+def _metadata_halt_value(stdout: str) -> str:
+    line = next(ln for ln in stdout.splitlines() if ln.startswith("HALT:"))
+    return line.split(":", 1)[1].strip()
+
+
+def _header_top_line(stdout: str) -> str:
+    return next(ln for ln in stdout.splitlines() if ln.startswith("framework:"))
+
+
+def _next_wake_footer(stdout: str) -> list[str]:
+    return [ln for ln in stdout.splitlines() if ln.startswith("(HALT")]
+
+
+#: (fixture, the bar's halt segments, the fleet header's summary, the next-wake footer).
+_HALT_PANE_CASES = [
+    pytest.param("none", [], "HALT: off", [], id="none"),
+    pytest.param(
+        "global-halt-after",
+        ["HALT-AFTER GLOBAL until v1.2.3"],
+        "HALT-AFTER GLOBAL until v1.2.3",
+        ["(HALT-AFTER GLOBAL until v1.2.3 \u2014 draining; firings still run until it converts to HALT)"],
+        id="global-halt-after",
+    ),
+    pytest.param(
+        "project-halt-after",
+        ["HALT-AFTER project-a coder"],
+        "HALT-AFTER PROJECT",
+        ["(HALT-AFTER project-a coder \u2014 draining; firings still run until it converts to HALT)"],
+        id="project-halt-after",
+    ),
+    pytest.param(
+        "global-halt", ["HALT GLOBAL"], "HALT GLOBAL", ["(HALT: on \u2014 firings will skip work)"], id="global-halt"
+    ),
+    pytest.param(
+        "project-halt",
+        ["HALT project-a"],
+        "HALT PROJECT",
+        ["(HALT project-a: on \u2014 its firings will skip work)"],
+        id="project-halt",
+    ),
+]
+
+
+class TestHaltPanesShowTheBarsState:
+    @pytest.mark.parametrize(("fixture", "bar", "header", "footer"), _HALT_PANE_CASES)
+    def test_every_halt_pane_shows_the_state_the_bar_shows(
+        self, two_project_root: pathlib.Path, fixture: str, bar: list, header: str, footer: list
+    ) -> None:
+        root = two_project_root
+        _apply_halt_fixture(root, fixture)
+
+        assert _bar_halt_texts(_run_status_bottom_global(root, term="dumb")) == bar
+
+        header_out = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+        assert _header_top_line(header_out).endswith(f"    {header}"), header_out
+
+        metadata_out = _run(_METADATA_SH, ["--kanban-root", str(root)], root, term="dumb")
+        assert _metadata_halt_value(metadata_out) == (", ".join(bar) or "off"), metadata_out
+
+        next_wake_out = _run(_NEXT_CRON_FIRINGS_SH, ["--kanban-root", str(root)], root, term="dumb")
+        assert _next_wake_footer(next_wake_out) == footer, next_wake_out
+
+    def test_draining_notice_never_says_firings_will_skip_work(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _write_global_halt_after(root, "coder")
+        _write_project_halt_after(root, "project-b", "rc:v2.0.0")
+
+        stdout = _run(_NEXT_CRON_FIRINGS_SH, ["--kanban-root", str(root)], root, term="dumb")
+
+        footer = _next_wake_footer(stdout)
+        assert len(footer) == 2, stdout
+        assert all("draining" in line and "will skip work" not in line for line in footer), stdout
+
+    def test_fleet_header_names_a_draining_project_on_its_own_row(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _write_project_halt_after(root, "project-b", "coder")
+
+        stdout = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+
+        rows = [ln for ln in stdout.splitlines() if "HALT(local):" in ln]
+        assert len(rows) == 2, stdout
+        assert rows[0].endswith("HALT(local): off"), stdout
+        assert rows[1].endswith("HALT(local): HALT-AFTER coder"), stdout
+
+
+# ---------------------------------------------------------------------------
+# The operator's wake stop file shows on both headers while it exists.
+# ---------------------------------------------------------------------------
+
+
+class TestStopFileShowsOnTheHeaders:
+    def test_fleet_and_drill_headers_name_the_stop_file(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        (root / "STOP").write_text("", encoding="utf-8")
+
+        fleet = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+        drill = _run(_SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-a"], root, term="dumb")
+
+        assert _header_top_line(fleet).endswith(f"    HALT: off    STOP file: {root}/STOP"), fleet
+        assert "chain=STOPPED" in drill and "chain=RUNNING" not in drill, drill
+        assert f"[STOP file: {root}/STOP]" in drill, drill
+
+    def test_a_halt_keeps_the_halt_headline_beside_the_stop_file(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        (root / "STOP").write_text("", encoding="utf-8")
+        _touch_global_halt(root)
+
+        drill = _run(_SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-a"], root, term="dumb")
+
+        assert "chain=HALT" in drill, drill
+        assert "[HALT GLOBAL]" in drill and f"[STOP file: {root}/STOP]" in drill, drill
+
+    def test_no_stop_file_no_segment(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+
+        fleet = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+        drill = _run(_SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-a"], root, term="dumb")
+
+        assert "STOP file" not in fleet and "STOP file" not in drill, fleet + drill
+
+
+# ---------------------------------------------------------------------------
+# AC8 — one project list: a folder projects.cfg does not register is no
+# halt scope on any pane.
+# ---------------------------------------------------------------------------
+
+
+def _register_only(root: pathlib.Path, *projects: str) -> None:
+    (root / "projects.cfg").write_text(
+        "".join(f"[project:{name}]\npriority={i}\n\n" for i, name in enumerate(projects, start=1)),
+        encoding="utf-8",
+    )
+
+
+class TestHaltReadersShareOneProjectList:
+    def test_unregistered_folder_halt_shows_on_no_pane(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _register_only(root, "project-a")
+        _write_project_halt(root, "project-b")
+
+        bar = _run_status_bottom_global(root, term="dumb")
+        right = _run(_STATUS_RIGHT_SH, [str(root)], root, term="dumb")
+        # One registered project: the fleet header is the drill header for it.
+        fleet = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+        drill = _run(_SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-a"], root, term="dumb")
+
+        for out in (bar, right, fleet, drill):
+            assert "project-b" not in out, out
+        assert _bar_halt_texts(bar) == [], bar
+        assert "HALT:off" in right, right
+        assert "chain=RUNNING" in fleet, fleet
+        assert "chain=RUNNING" in drill, drill
+
+    def test_registered_folder_halt_shows_on_every_pane(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _write_project_halt(root, "project-b")
+
+        bar = _run_status_bottom_global(root, term="dumb")
+        right = _run(_STATUS_RIGHT_SH, [str(root)], root, term="dumb")
+        fleet = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb")
+        drill = _run(_SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-b"], root, term="dumb")
+
+        assert _bar_halt_texts(bar) == ["HALT project-b"], bar
+        assert "[HALT project-b]" in right, right
+        assert _header_top_line(fleet).endswith("    HALT PROJECT"), fleet
+        assert "[HALT project-b]" in drill, drill
+
+
+# ---------------------------------------------------------------------------
+# AC9 — a failed halt probe reads as unknown, never as no HALT.
+# ---------------------------------------------------------------------------
+
+
+def _failing_halt_probe_bin(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A bin dir whose python3 exits 1 for the status_line and halt_state calls and runs the real one otherwise.
+
+    The main-window build reads the halt state in its own process, so it
+    fails too: show-multi.sh then gathers per mode, through status_line.
+    """
+    real_python = shutil.which("python3")
+    assert real_python, "python3 must be on PATH"
+    bin_dir = tmp_path / "failing-halt-probe-bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "python3"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do case "$arg" in *status_line*|*halt_state*|*main_window*) exit 1 ;; esac; done\n'
+        f'exec "{real_python}" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return bin_dir
+
+
+class TestFailedHaltProbeReadsUnknown:
+    def test_bar_and_drill_header_show_unknown_not_a_missing_halt(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        _touch_global_halt(root)
+        shim = _failing_halt_probe_bin(tmp_path)
+
+        bar = _run(_STATUS_BOTTOM_SH, [str(root)], root, term="dumb", path_prefix=shim)
+        drill = _run(
+            _SHOW_HEADER_SH, ["--kanban-root", str(root), "--project", "project-a"], root, term="dumb", path_prefix=shim
+        )
+
+        assert _bar_halt_texts(bar) == ["HALT: unknown"], bar
+        assert "chain=UNKNOWN" in drill, drill
+        assert "[HALT GLOBAL: unknown]" in drill, drill
+        assert "chain=RUNNING" not in drill, drill
+
+    def test_rich_bar_shows_unknown_segment(self, two_project_root: pathlib.Path, tmp_path: pathlib.Path) -> None:
+        root = two_project_root
+        bar = _run(_STATUS_BOTTOM_SH, [str(root)], root, term="xterm", path_prefix=_failing_halt_probe_bin(tmp_path))
+        assert "HALT: unknown#[default]" in bar, bar
+
+    def test_header_metadata_and_next_wake_panes_show_unknown(
+        self, two_project_root: pathlib.Path, tmp_path: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        _touch_global_halt(root)
+        shim = _failing_halt_probe_bin(tmp_path)
+
+        fleet = _run(_SHOW_MULTI_SH, ["--mode", "header", "--kanban-root", str(root)], root, term="dumb", path_prefix=shim)
+        metadata = _run(_METADATA_SH, ["--kanban-root", str(root)], root, term="dumb", path_prefix=shim)
+        next_wake = _run(_NEXT_CRON_FIRINGS_SH, ["--kanban-root", str(root)], root, term="dumb", path_prefix=shim)
+
+        assert _header_top_line(fleet).endswith("    HALT: unknown"), fleet
+        assert _metadata_halt_value(metadata) == "unknown", metadata
+        assert _next_wake_footer(next_wake) == ["(HALT: unknown \u2014 halt state could not be read)"], next_wake

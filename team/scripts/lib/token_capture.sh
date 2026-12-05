@@ -58,8 +58,16 @@
 # continues unaffected.
 #
 # -------------------------------------------------------------------------
-# SCHEMA: tokens.json (new, written by this version)
+# SCHEMA: tokens.json
 # -------------------------------------------------------------------------
+# One writer: pgai_agent_kanban.lib.token_capture write-tokens
+# (write_tokens_record), reached through pp_run_ops. It writes by temp file
+# and rename, so a reader, or a merge interrupted before the rename, sees
+# the previous file whole. An existing file that cannot be read, is not
+# JSON or is not a JSON object is renamed to tokens.json.unreadable-<n>
+# (the first free n), named in one stderr line, and the new file holds only
+# the new call.
+#
 # {
 #   "provider":       "claude",
 #   "agent":          "cm",
@@ -83,30 +91,61 @@
 #       "cache_read_input_tokens": 0,
 #       "cost_usd": 0.000816
 #     }
-#   }
+#   },
+#   "dispatches": [
+#     {
+#       "session_id":      "6f1c...",     -- null when not given
+#       "provider":        "claude",
+#       "exit_code":       0,             -- null when not given
+#       "killed":          false,
+#       "elapsed_seconds": 60,
+#       "cost_source":     "cli",         -- cli | session-record | estimated | none
+#       "wrapper":      {"turns": 3, "input": 12, "output": 40, "cache_read": 900,
+#                        "cache_write_5m": 0, "cache_write_1h": 2048, "cost_usd": 0.004},
+#       "role_agent":   {...same seven figures...},
+#       "other_agents": {...same seven figures...}
+#     },
+#     ...one entry per provider call, oldest first
+#   ]
 # }
 #
-# Fields removed from old schema:
-#   model, input_tokens, output_tokens,
-#   cache_creation_input_tokens, cache_read_input_tokens
+# The top-level keys are totals over every call: total_cost_usd and each
+# model_usage figure are summed, invocations counts calls, elapsed_seconds
+# sums them; provider, agent and timestamp are the latest call's.
+# dispatches is appended to and never rewritten: each earlier entry is
+# copied unchanged. An entry's part objects are the session reader's
+# (pgai_agent_kanban.lib.claude_session_usage) wrapper, role_agent and
+# other_agents figures; a figure the caller does not give is null. A
+# captured call with no reader report whose usage record carries token
+# counts and no cost field (codex) fills role_agent with its input, output
+# and cache_read counts and their cost priced from token_pricing.json
+# (cost_source estimated), the other parts zero, turns and the cache-write
+# split null. An old-shape file (no dispatches key) keeps its totals and
+# starts the list.
 #
-# Legacy fallback: when the CLI response lacks total_cost_usd or modelUsage
-# (older CLI builds), token_capture_parse_result sets total_cost_usd=null and
-# model_usage=null in the usage record. The merge function detects null and
-# writes the old schema (with model, input_tokens, etc.) so legacy environments
-# do not crash and historical files remain readable.
+# Legacy (flat) schema: when the CLI response lacks total_cost_usd or
+# modelUsage (older CLI builds), token_capture_parse_result sets
+# total_cost_usd=null and model_usage=null in the usage record, and the
+# merge writes top-level model, input_tokens, output_tokens,
+# cache_creation_input_tokens and cache_read_input_tokens (summed) in place
+# of total_cost_usd and model_usage, so historical files remain readable.
+# When the two schemas meet in one task (its calls ran on two providers),
+# the flat side is converted to the per-model schema before summing, its
+# cost priced from token_pricing.json, so the totals keep every call.
+#
+# A failed call (usage record {"captured":false,"reason":"..."}) merges like
+# any other: captured:false and reason lead the record and describe that
+# call only -- the next captured merge drops them. Its usage, if any, is
+# summed; it never zeroes a total and never removes an entry.
 #
 # Optional "effort" field: when a caller passes a non-empty effort value to
 # token_capture_merge_into_task_artifacts (the reasoning-effort in force for
 # the invocation, e.g. "high"), it is written as a top-level "effort" key
-# alongside provider/agent/model metadata — in both the new and legacy
-# schemas, and in the captured:false failure-record shape. The key is
-# entirely OMITTED (not null, not "") when no invocation for a task ever
-# supplies an effort value, so tokens.json remains byte-identical to
-# pre-effort output for every caller that does not pass one. When one
-# invocation for a task supplies effort and a later invocation for the same
-# task omits it, the previously recorded value is preserved rather than
-# cleared.
+# after the totals, in every shape. The key is entirely OMITTED (not null,
+# not "") when no invocation for a task ever supplies an effort value. When
+# one invocation for a task supplies effort and a later invocation for the
+# same task omits it, the previously recorded value is preserved rather
+# than cleared.
 #
 # -------------------------------------------------------------------------
 # FUNCTIONS
@@ -120,18 +159,25 @@
 #       hard failure should check the return code; callers in best-effort paths
 #       should treat a non-zero return as "use the raw value and warn."
 #
+#   token_record_model [<selected_model>]
+#       Prints the one-line model id tokens.json records when the provider
+#       named none: "unknown" with no model selected, else the canonical id,
+#       or the unrecognised name unchanged (warning on stderr). Returns 0.
+#
 #   token_capture_parse_result <json_file> <result_text_file>
 #       Reads the captured JSON from <json_file>, writes the agent's text
 #       output to <result_text_file>, and prints a usage JSON record on
 #       stdout. Returns 0 on success, 1 on parse failure (warning emitted).
 #
 #   token_capture_merge_into_task_artifacts <usage_record> <task_artifact_dir> \
-#           <model> <provider> <agent> <elapsed_seconds> [<rc_version>]
-#       Merges a usage record (JSON string) into <task_artifact_dir>/tokens.json.
-#       If tokens.json does not exist, creates it. If it exists, sums numeric
-#       token fields, increments invocations, accumulates elapsed_seconds, and
-#       refreshes the timestamp. On any error, emits a single warning and returns
-#       0 (never aborts the caller).
+#           <model> <provider> <agent> <elapsed_seconds> [<rc_version>] [<effort>] \
+#           [<session_id>] [<exit_code>] [<killed>] [<session_usage_json>] [<cost_source>]
+#       Merges a usage record (JSON string) into <task_artifact_dir>/tokens.json
+#       and appends this call's dispatches entry. If tokens.json does not
+#       exist, creates it. If it exists, sums the totals, increments
+#       invocations, accumulates elapsed_seconds, and refreshes the
+#       timestamp. On any error, emits a single warning and returns 0 (never
+#       aborts the caller).
 #
 #       <rc_version> (optional, 7th arg): the RC version string to write as
 #       rc_version in tokens.json (e.g. "v0.24.12"). Pass "none" when no RC is
@@ -139,26 +185,34 @@
 #       or set to "none" in a new file.
 #
 #       When the usage record contains total_cost_usd and model_usage (new CLI),
-#       the new schema is written. When those fields are absent (old CLI), the
-#       legacy schema (with top-level model/input_tokens/etc.) is written so
+#       the per-model schema is written. When those fields are absent (old CLI),
+#       the legacy schema (with top-level model/input_tokens/etc.) is written so
 #       legacy environments continue to work unchanged.
 #
 # -------------------------------------------------------------------------
 # DEPENDENCIES
 # -------------------------------------------------------------------------
-# Prefers jq for JSON merging (gated on `command -v jq`).
-# Falls back to pgai_agent_kanban.lib.token_capture write-tokens if jq is
-# absent. The claude response parse is that module's parse-claude-json.
-# Both are reached through pp_run_ops, self-sourced below when the caller
-# has not loaded it. python3 is assumed available.
+# The claude response parse and the tokens.json write are
+# pgai_agent_kanban.lib.token_capture's parse-claude-json and write-tokens,
+# reached through pp_run_ops, self-sourced below when the caller has not
+# loaded it. python3 is assumed available; jq is not used.
 # -------------------------------------------------------------------------
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_TOKEN_CAPTURE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_TOKEN_CAPTURE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _TOKEN_CAPTURE_LIB_DIR="."
+# shellcheck source=scripts/lib/path_builtins.sh
+source "${_TOKEN_CAPTURE_LIB_DIR}/path_builtins.sh"
+path_dirname_into _TOKEN_CAPTURE_LIB_DIR "${BASH_SOURCE[0]}"
 # pp_run_ops runs pgai_agent_kanban.lib.token_capture with the package root
 # this tree's own lib/ sits under, never the caller's working directory.
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=scripts/lib/pp_run_ops.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+    source "${_TOKEN_CAPTURE_LIB_DIR}/pp_run_ops.sh"
 fi
+unset _TOKEN_CAPTURE_LIB_DIR
 
 # ---------------------------------------------------------------------------
 # token_canonicalize_model <model_name>
@@ -220,10 +274,34 @@ token_canonicalize_model() {
 }
 
 # ---------------------------------------------------------------------------
+# token_record_model [<selected_model>]
+#
+# Prints, on exactly one line, the model id the wake records in tokens.json
+# when the provider's output named no model: "unknown" when no model was
+# selected (empty or absent argument, no error), otherwise
+# token_canonicalize_model's answer — the canonical id for a recognised
+# shortname or a dashed id, and the name unchanged for an unrecognised
+# shortname, whose error token_canonicalize_model writes on stderr.
+# Always returns 0: recording a model is best-effort.
+# ---------------------------------------------------------------------------
+token_record_model() {
+    local selected="${1:-}" recorded=""
+    if [[ -z "$selected" ]]; then
+        echo "unknown"
+        return 0
+    fi
+    recorded="$(token_canonicalize_model "$selected")" || true
+    echo "${recorded:-$selected}"
+}
+
+# ---------------------------------------------------------------------------
 # token_capture_parse_result <json_file> <result_text_file> [<selected_model>]
 #
 # Parse the claude --output-format json output captured in <json_file>.
-# Writes the agent's text ("result" field) to <result_text_file>.
+# Writes the agent's text ("result" field) to <result_text_file>. When
+# <json_file> is missing or empty (the provider printed nothing), the file
+# is left empty: the wake appends it to the wake log, and an empty file
+# appends no line there.
 # Prints a compact JSON usage record on stdout in the form:
 #   {
 #     "input_tokens": N,
@@ -267,7 +345,10 @@ token_canonicalize_model() {
 #
 # Returns:
 #   0  — success; caller may read <result_text_file> and consume stdout
-#   1  — parse failure; warning emitted on stderr; empty record on stdout
+#   1  — parse failure; warning emitted on stderr; a {"captured":false,
+#        "reason":"..."} record on stdout: the module's own record when it
+#        printed one (its reason kept), else one naming the parse exit
+#        status, so the merge always writes a failure record
 # ---------------------------------------------------------------------------
 token_capture_parse_result() {
     local json_file="$1"
@@ -282,7 +363,7 @@ token_capture_parse_result() {
 
     if [[ ! -f "$json_file" || ! -s "$json_file" ]]; then
         echo "token_capture.sh: WARNING: json_file '${json_file}' missing or empty — no usage captured" >&2
-        echo '{}' > "$result_text_file" 2>/dev/null || true
+        : > "$result_text_file" 2>/dev/null || true
         echo '{"captured":false,"reason":"agent exited without usage output (raw json missing or empty)"}'
         return 1
     fi
@@ -296,7 +377,13 @@ token_capture_parse_result() {
 
     if [[ $parse_exit -ne 0 ]]; then
         echo "token_capture.sh: WARNING: parse_result failed (exit ${parse_exit})" >&2
-        echo '{}'
+        # Pass the module's captured:false record through so its reason
+        # reaches tokens.json; a parse that printed none gets one here.
+        if [[ "$usage_json" =~ \"captured\"[[:space:]]*:[[:space:]]*false ]]; then
+            printf '%s\n' "$usage_json"
+        else
+            printf '{"captured":false,"reason":"usage parse failed (exit %s)"}\n' "$parse_exit"
+        fi
         return 1
     fi
 
@@ -308,8 +395,12 @@ token_capture_parse_result() {
 # token_capture_merge_into_task_artifacts
 #         <usage_record_json> <task_artifact_dir>
 #         <model> <provider> <agent> <elapsed_seconds> [<rc_version>] [<effort>]
+#         [<session_id>] [<exit_code>] [<killed>] [<session_usage_json>] [<cost_source>]
 #
-# Merges a per-invocation usage record into <task_artifact_dir>/tokens.json.
+# Merges one provider call's usage record into <task_artifact_dir>/tokens.json
+# through the module's write-tokens (write_tokens_record documents the
+# shapes and merge rules; the SCHEMA header above summarises them) and
+# appends the call's dispatches entry.
 #
 # NEW SCHEMA (when usage_record contains total_cost_usd and model_usage):
 #   total_cost_usd is summed across invocations.
@@ -322,14 +413,15 @@ token_capture_parse_result() {
 #   cache_read_input_tokens, elapsed_seconds) are summed across invocations.
 #   The invocations counter is incremented by 1.
 #   The model, provider, and agent fields reflect the most recent invocation.
-#   Numeric fields are summed across invocations when merging records.
 #
 # The timestamp field is always refreshed to the current UTC ISO-8601 time.
 # provider, agent, and rc_version are refreshed from the most recent invocation.
 #
 # If <usage_record_json> is empty or '{}' (no usage captured), the function
 # still increments invocations and accumulates elapsed_seconds — only token
-# fields remain 0.
+# fields remain 0. A {"captured":false} record keeps every total and entry
+# and marks the file captured:false with its reason until the next
+# captured merge.
 #
 # Arguments:
 #   $1  usage_record_json   — compact JSON string from token_capture_parse_result
@@ -347,16 +439,26 @@ token_capture_parse_result() {
 #   $8  effort              — (optional) the reasoning-effort value in force for this
 #                             invocation (e.g. "high"), as resolved by
 #                             config_loader.sh's resolve_role_effort(). Written to
-#                             tokens.json as the top-level effort field, alongside
-#                             provider/agent/model metadata.
+#                             tokens.json as the top-level effort field.
 #                             When omitted (empty string, the default): if an
 #                             existing tokens.json already carries an effort field
 #                             (set by a prior invocation for this task), that value
 #                             is preserved; otherwise NO effort key is written at
-#                             all — this is what keeps tokens.json byte-identical
-#                             to pre-effort output when no caller ever supplies a
-#                             value. Unlike rc_version, there is no "none" default;
+#                             all. Unlike rc_version, there is no "none" default;
 #                             the field is either a real value or entirely absent.
+#   $9  session_id          — (optional) the call's provider session id; the entry
+#                             records null when it is empty.
+#   $10 exit_code           — (optional) the provider's exit status; null when empty.
+#   $11 killed              — (optional) true/1/yes when a signal ended the call;
+#                             anything else, or empty, records false.
+#   $12 session_usage_json  — (optional) the session reader's one-line report
+#                             (pgai_agent_kanban.lib.claude_session_usage); its
+#                             wrapper, role_agent and other_agents figures fill the
+#                             entry's part objects, which are all null without it
+#                             unless the usage record carries token counts and no
+#                             cost field (codex), which the writer prices itself.
+#   $13 cost_source         — (optional) cli, session-record, estimated or none;
+#                             empty lets the writer choose (write-tokens --help).
 #
 # Returns 0 always. Errors emit a single warning line and do not propagate.
 # ---------------------------------------------------------------------------
@@ -381,251 +483,21 @@ token_capture_merge_into_task_artifacts() {
         return 0
     fi
 
-    local tokens_json="${task_artifact_dir}/tokens.json"
-
-    # Attempt merge with jq if available; fall back to the python module
-    if command -v jq >/dev/null 2>&1; then
-        _token_capture_merge_jq \
-            "$usage_record_json" "$tokens_json" \
-            "$model" "$provider" "$agent" "$elapsed_seconds" "$rc_version" "$effort" \
-            || echo "token_capture.sh: WARNING: jq merge failed — skipping token capture" >&2
-    else
-        _token_capture_merge_python \
-            "$usage_record_json" "$tokens_json" \
-            "$model" "$provider" "$agent" "$elapsed_seconds" "$rc_version" "$effort" \
-            || echo "token_capture.sh: WARNING: python3 merge failed — skipping token capture" >&2
-    fi
-
-    return 0
-}
-
-# ---------------------------------------------------------------------------
-# _token_capture_merge_jq (internal)
-# Called by token_capture_merge_into_task_artifacts when jq is available.
-# ---------------------------------------------------------------------------
-_token_capture_merge_jq() {
-    local usage_json="$1"
-    local tokens_json="$2"
-    local model="$3"
-    local provider="$4"
-    local agent="$5"
-    local elapsed_seconds="$6"
-    local rc_version="${7:-}"
-    local effort="${8:-}"
-
-    local now
-    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-    # Detect captured:false (parse failure sentinel from token_capture_parse_result).
-    # When captured is false, write an explicit failure record and return.
-    local is_captured_false
-    is_captured_false="$(printf '%s' "$usage_json" | jq -r 'if .captured == false then "yes" else "no" end' 2>/dev/null || echo "no")"
-    if [[ "$is_captured_false" == "yes" ]]; then
-        local failure_reason
-        failure_reason="$(printf '%s' "$usage_json" | jq -r '.reason // "no usage emitted"' 2>/dev/null || echo "no usage emitted")"
-        local effective_rc_version_f="${rc_version:-none}"
-        jq -n \
-            --arg provider "$provider" \
-            --arg agent "$agent" \
-            --arg now "$now" \
-            --arg rc_version "$effective_rc_version_f" \
-            --arg reason "$failure_reason" \
-            --arg effort "$effort" \
-            --argjson elapsed "$elapsed_seconds" \
-            '{
-              captured:        false,
-              reason:          $reason,
-              provider:        $provider,
-              agent:           $agent,
-              rc_version:      $rc_version,
-              invocations:     1,
-              elapsed_seconds: $elapsed,
-              timestamp:       $now,
-              total_cost_usd:  0,
-              model_usage:     {}
-            }
-            + (if ($effort != "") then {effort: $effort} else {} end)' > "$tokens_json" 2>/dev/null || return 1
-        return 0
-    fi
-
-    # Detect whether this is a new-schema invocation (total_cost_usd + model_usage present).
-    # jq: .total_cost_usd is a number AND .model_usage is a non-null object.
-    local has_new_schema
-    has_new_schema="$(printf '%s' "$usage_json" | jq -r '
-        if ((.total_cost_usd | type) == "number") and
-           ((.model_usage | type) == "object") and
-           (.model_usage != null)
-        then "yes" else "no" end
-    ' 2>/dev/null || echo "no")"
-
-    if [[ "$has_new_schema" == "yes" ]]; then
-        # ---- NEW SCHEMA ----
-        # Merge total_cost_usd (sum) and model_usage (per-model sum).
-        # Drop top-level model/input_tokens/output_tokens/cache_* from output.
-        local new_cost new_model_usage
-        new_cost="$(printf '%s' "$usage_json" | jq '.total_cost_usd' 2>/dev/null || echo 0)"
-        new_model_usage="$(printf '%s' "$usage_json" | jq '.model_usage' 2>/dev/null || echo '{}')"
-
-        # Resolve rc_version: use passed arg when non-empty; otherwise preserve
-        # existing file's value (merge case) or default to "none" (new file case).
-        local effective_rc_version
-        effective_rc_version="${rc_version:-none}"
-
-        if [[ -f "$tokens_json" && -s "$tokens_json" ]]; then
-            local merged
-            # Use a jq def to merge model_usage per-model entries.
-            # jq 1.6 does not support "reduce...as $r |" binding outside of reduce;
-            # using def avoids that restriction.
-            # rc_version: use $new_rc_version when non-empty; otherwise fall back
-            # to existing file's rc_version field.
-            merged="$(jq -n \
-                --arg provider "$provider" \
-                --arg agent "$agent" \
-                --arg now "$now" \
-                --arg new_rc_version "$effective_rc_version" \
-                --arg new_effort "$effort" \
-                --argjson new_cost "$new_cost" \
-                --argjson new_model_usage "$new_model_usage" \
-                --argjson new_elapsed "$elapsed_seconds" \
-                --slurpfile existing "$tokens_json" \
-                '
-                def merge_model_usage(existing_mu; new_mu):
-                  reduce (new_mu | to_entries[]) as $entry (
-                    existing_mu;
-                    . + {
-                      ($entry.key): {
-                        input_tokens:                ((.[($entry.key)].input_tokens                // 0) + ($entry.value.input_tokens                // 0)),
-                        output_tokens:               ((.[($entry.key)].output_tokens               // 0) + ($entry.value.output_tokens               // 0)),
-                        cache_creation_input_tokens: ((.[($entry.key)].cache_creation_input_tokens // 0) + ($entry.value.cache_creation_input_tokens // 0)),
-                        cache_read_input_tokens:     ((.[($entry.key)].cache_read_input_tokens     // 0) + ($entry.value.cache_read_input_tokens     // 0)),
-                        cost_usd:                    ((.[($entry.key)].cost_usd                    // 0) + ($entry.value.cost_usd                    // 0))
-                      }
-                    }
-                  );
-                ($existing[0]) as $e |
-                {
-                  provider:        $provider,
-                  agent:           $agent,
-                  rc_version:      (if ($new_rc_version != "") then $new_rc_version else ($e.rc_version // "none") end),
-                  invocations:     (($e.invocations // 0) + 1),
-                  elapsed_seconds: (($e.elapsed_seconds // 0) + $new_elapsed),
-                  timestamp:       $now,
-                  total_cost_usd:  (($e.total_cost_usd // 0) + $new_cost),
-                  model_usage:     merge_model_usage(($e.model_usage // {}); $new_model_usage)
-                }
-                | . + (
-                    (if ($new_effort != "") then $new_effort else ($e.effort // "") end) as $eff
-                    | if ($eff != "") then {effort: $eff} else {} end
-                  )
-                ' 2>/dev/null)" || return 1
-            printf '%s\n' "$merged" > "$tokens_json" || return 1
-        else
-            # Create new file with new schema
-            local merged
-            merged="$(jq -n \
-                --arg provider "$provider" \
-                --arg agent "$agent" \
-                --arg now "$now" \
-                --arg new_rc_version "$effective_rc_version" \
-                --arg new_effort "$effort" \
-                --argjson new_cost "$new_cost" \
-                --argjson new_model_usage "$new_model_usage" \
-                --argjson new_elapsed "$elapsed_seconds" \
-                '{
-                  provider:        $provider,
-                  agent:           $agent,
-                  rc_version:      $new_rc_version,
-                  invocations:     1,
-                  elapsed_seconds: $new_elapsed,
-                  timestamp:       $now,
-                  total_cost_usd:  $new_cost,
-                  model_usage:     $new_model_usage
-                }
-                + (if ($new_effort != "") then {effort: $new_effort} else {} end)' 2>/dev/null)" || return 1
-            printf '%s\n' "$merged" > "$tokens_json" || return 1
-        fi
-    else
-        # ---- LEGACY SCHEMA ----
-        # total_cost_usd or model_usage absent — use old capture behavior.
-        local new_input new_output new_cache_creation new_cache_read
-        new_input="$(printf '%s' "$usage_json" | jq -r '.input_tokens // 0' 2>/dev/null || echo 0)"
-        new_output="$(printf '%s' "$usage_json" | jq -r '.output_tokens // 0' 2>/dev/null || echo 0)"
-        new_cache_creation="$(printf '%s' "$usage_json" | jq -r '.cache_creation_input_tokens // 0' 2>/dev/null || echo 0)"
-        new_cache_read="$(printf '%s' "$usage_json" | jq -r '.cache_read_input_tokens // 0' 2>/dev/null || echo 0)"
-
-        if [[ -f "$tokens_json" && -s "$tokens_json" ]]; then
-            local merged
-            merged="$(jq -n \
-                --arg model "$model" \
-                --arg provider "$provider" \
-                --arg agent "$agent" \
-                --arg now "$now" \
-                --arg new_rc_version "${rc_version:-none}" \
-                --arg new_effort "$effort" \
-                --argjson new_input "$new_input" \
-                --argjson new_output "$new_output" \
-                --argjson new_cache_creation "$new_cache_creation" \
-                --argjson new_cache_read "$new_cache_read" \
-                --argjson new_elapsed "$elapsed_seconds" \
-                --slurpfile existing "$tokens_json" \
-                '
-                ($existing[0]) as $e |
-                {
-                  model:                        $model,
-                  provider:                     $provider,
-                  agent:                        $agent,
-                  rc_version:                   (if ($new_rc_version != "") then $new_rc_version else ($e.rc_version // "none") end),
-                  input_tokens:                 (($e.input_tokens                  // 0) + $new_input),
-                  output_tokens:                (($e.output_tokens                 // 0) + $new_output),
-                  cache_creation_input_tokens:  (($e.cache_creation_input_tokens   // 0) + $new_cache_creation),
-                  cache_read_input_tokens:      (($e.cache_read_input_tokens       // 0) + $new_cache_read),
-                  invocations:                  (($e.invocations                   // 0) + 1),
-                  elapsed_seconds:              (($e.elapsed_seconds               // 0) + $new_elapsed),
-                  timestamp:                    $now
-                }
-                | . + (
-                    (if ($new_effort != "") then $new_effort else ($e.effort // "") end) as $eff
-                    | if ($eff != "") then {effort: $eff} else {} end
-                  )
-                ' 2>/dev/null)" || return 1
-            printf '%s\n' "$merged" > "$tokens_json" || return 1
-        else
-            # Create new file with legacy schema
-            jq -n \
-                --arg model "$model" \
-                --arg provider "$provider" \
-                --arg agent "$agent" \
-                --arg now "$now" \
-                --arg new_rc_version "${rc_version:-none}" \
-                --arg new_effort "$effort" \
-                --argjson new_input "$new_input" \
-                --argjson new_output "$new_output" \
-                --argjson new_cache_creation "$new_cache_creation" \
-                --argjson new_cache_read "$new_cache_read" \
-                --argjson new_elapsed "$elapsed_seconds" \
-                '{
-                  model:                        $model,
-                  provider:                     $provider,
-                  agent:                        $agent,
-                  rc_version:                   $new_rc_version,
-                  input_tokens:                 $new_input,
-                  output_tokens:                $new_output,
-                  cache_creation_input_tokens:  $new_cache_creation,
-                  cache_read_input_tokens:      $new_cache_read,
-                  invocations:                  1,
-                  elapsed_seconds:              $new_elapsed,
-                  timestamp:                    $now
-                }
-                + (if ($new_effort != "") then {effort: $new_effort} else {} end)' > "$tokens_json" 2>/dev/null || return 1
-        fi
-    fi
+    _token_capture_merge_python \
+        "$usage_record_json" "${task_artifact_dir}/tokens.json" \
+        "$model" "$provider" "$agent" "$elapsed_seconds" "$rc_version" "$effort" \
+        "${9:-}" "${10:-}" "${11:-}" "${12:-}" "${13:-}" \
+        || echo "token_capture.sh: WARNING: tokens.json merge failed — skipping token capture" >&2
 
     return 0
 }
 
 # ---------------------------------------------------------------------------
 # _token_capture_merge_python (internal)
-# Called by token_capture_merge_into_task_artifacts when jq is NOT available.
+# The one tokens.json write: token_capture_merge_into_task_artifacts' call
+# into the module's write-tokens. The per-call inputs ($9-$13) become
+# write-tokens options only when given, so an omitted one records the
+# option's default.
 # ---------------------------------------------------------------------------
 _token_capture_merge_python() {
     local usage_json="$1"
@@ -636,10 +508,21 @@ _token_capture_merge_python() {
     local elapsed_seconds="$6"
     local rc_version="${7:-}"
     local effort="${8:-}"
+    local session_id="${9:-}" exit_code="${10:-}" killed="${11:-}"
+    local session_usage="${12:-}" cost_source="${13:-}"
+
+    local -a call_opts=()
+    [[ -n "$session_id" ]] && call_opts+=("--session-id=${session_id}")
+    [[ -n "$exit_code" ]] && call_opts+=("--exit-code=${exit_code}")
+    case "${killed,,}" in
+        true|1|yes) call_opts+=("--killed") ;;
+    esac
+    [[ -n "$session_usage" ]] && call_opts+=("--session-usage=${session_usage}")
+    [[ -n "$cost_source" ]] && call_opts+=("--cost-source=${cost_source}")
 
     # pgai_agent_kanban.lib.token_capture.write_tokens_record documents the
-    # three record shapes and the merge rules.
-    pp_run_ops pgai_agent_kanban.lib.token_capture write-tokens -- \
+    # record shapes and the merge rules.
+    pp_run_ops pgai_agent_kanban.lib.token_capture write-tokens "${call_opts[@]}" -- \
         "$usage_json" "$tokens_json" \
         "$model" "$provider" "$agent" "$elapsed_seconds" "${rc_version:-none}" "$effort"
     return $?

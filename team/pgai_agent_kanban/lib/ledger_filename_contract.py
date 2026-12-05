@@ -54,6 +54,7 @@ Public API
     classify_defect(name, prefix)                -> str | None
     next_free_number(dir_path, prefix)           -> int
     build_remedy(name, prefix, dir_path)         -> str
+    suggest_valid_name(name, prefix, dir_path)   -> str
 
 Structural guarantee: the filename pattern literal and the "taken" pattern
 for BUG-/PRIORITY- ledger entries each appear in exactly one place — this
@@ -320,3 +321,37 @@ def build_remedy(name: str, prefix: str, dir_path: str | Path) -> str:
         f"optionally {prefix_u}-NNNN-YYYYMMDD-<slug>.md); next free number "
         f"is {next_id}."
     )
+
+
+def suggest_valid_name(name: str, prefix: str, dir_path: str | Path) -> str:
+    """Return a contract-valid ``<PREFIX>-NNNN-<slug>.md`` name near *name*.
+
+    Keeps the name's own four-digit number when it has one, otherwise uses
+    :func:`next_free_number` for *dir_path*; the slug is the rest of the name
+    (any leading numeric fields dropped) lower-cased, with every run of
+    characters outside ``[a-z0-9]`` turned into one hyphen, or ``example``
+    when nothing is left.  ``BUG-37-Under_Padded.md`` (e.g.) becomes
+    ``BUG-<next free>-under-padded.md``.  Used to make a refusal's remedy or
+    a quarantine's recovery hint name a file the ledger gate accepts; nothing
+    is renamed here.
+
+    Args:
+        name:     Bare filename, valid or not.
+        prefix:   Ledger prefix ("BUG" or "PRIORITY", with or without
+                  trailing "-").
+        dir_path: The ledger directory the next free number is read from.
+
+    Returns:
+        A name :func:`ledger_filename_re` matches, read case-sensitively.
+    """
+    prefix_u = _normalize_prefix(prefix)
+    stem = name[:-3] if name.lower().endswith(".md") else name
+    if stem.upper().startswith(prefix_u + "-"):
+        stem = stem[len(prefix_u) + 1 :]
+    m = re.match(r"([0-9]{4})(?:-|$)", stem)
+    number = int(m.group(1)) if m else 0
+    if number == 0:
+        number = next_free_number(dir_path, prefix_u)
+    words = re.sub(r"^(?:[0-9]+(?:-|$))+", "", stem)
+    slug = re.sub(r"[^a-z0-9]+", "-", words.lower()).strip("-") or "example"
+    return f"{prefix_u}-{number:04d}-{slug}.md"

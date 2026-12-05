@@ -14,6 +14,13 @@ Two wake-path comparisons that used to accept a near match:
   (B) The post-task pollution sweep compares porcelain lines whole
       (``wd_pollution_new_lines``): a new ``?? a/b.md`` is reported even
       when ``?? a/b.md.bak`` was already in the pre-task snapshot.
+  (C) The sweep around a dispatch (``wd_pollution_pre_snapshot`` /
+      ``wd_pollution_sweep``, wake_driver_devtree.sh), run through
+      tests/fixtures/dev_tree_sandbox.py against a scratch dev tree: files
+      that appear in a watched tree move to ``pollution/<task>/`` and the
+      first move for the project writes exactly one operator-inbox entry
+      naming the folder, none while it is open; a tree with uncommitted
+      changes is not watched and keeps its files.
 
 The functions under test are the real bodies, sourced or extracted from
 their stage files; KANBAN_ROOT is a throwaway directory under tmp_path. The
@@ -31,11 +38,14 @@ from collections.abc import Iterator
 import pytest
 
 from pgai_agent_kanban.ops import locks as ops_locks
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.overwatch import inbox
+from tests.fixtures import dev_tree_sandbox as dts
 
 _SCRIPTS = pathlib.Path(__file__).resolve().parent.parent.parent / "scripts"
 _LOCK_PROVENANCE = _SCRIPTS / "lib" / "lock_provenance.sh"
 _WAKE_TASK_STATE = _SCRIPTS / "lib" / "wake_task_state.sh"
-_WAKE_DRIVER_FINALIZE = _SCRIPTS / "lib" / "wake_driver_finalize.sh"
+_WAKE_DRIVER_DEVTREE = _SCRIPTS / "lib" / "wake_driver_devtree.sh"
 _TASK = "CODER-20260101-001-liveness"
 
 
@@ -64,7 +74,7 @@ def _bash(tmp_path: pathlib.Path, body: str) -> str:
         f'export KANBAN_ROOT="{tmp_path / "root"}"\n'
         f'source "{_LOCK_PROVENANCE}"\n'
         + _extract(_WAKE_TASK_STATE, ["task_liveness_record_path", "task_liveness_record", "task_liveness_verdict"])
-        + _extract(_WAKE_DRIVER_FINALIZE, ["wd_pollution_new_lines"])
+        + _extract(_WAKE_DRIVER_DEVTREE, ["wd_pollution_new_lines"])
         + body,
         encoding="utf-8",
     )
@@ -196,3 +206,65 @@ def test_unchanged_lines_are_not_reported(tmp_path: pathlib.Path) -> None:
     )
 
     assert out.splitlines() == ["?? fresh.md"]
+
+
+# ---------------------------------------------------------------------------
+# (C) pollution sweep around a dispatch: quarantine, its inbox notice, and a
+#     tree the wake leaves alone
+# ---------------------------------------------------------------------------
+
+
+def _open_entries(sb: dts.DevTreeSandbox) -> tuple[inbox.InboxEntry, ...]:
+    return inbox.list_open(OpsContext(kanban_root=sb.root), dts.PROJECT)
+
+
+def test_the_first_quarantine_move_writes_one_inbox_entry_naming_the_folder(tmp_path: pathlib.Path) -> None:
+    sb = dts.make(tmp_path)
+
+    first = dts.dispatch(
+        sb, during=f"echo a > '{sb.repo}/stray-a.txt'; mkdir '{sb.repo}/d'; echo b > '{sb.repo}/d/b.txt'"
+    )
+    second = dts.dispatch(sb, during=f"echo c > '{sb.repo}/stray-c.txt'")
+
+    log = dts.wake_log(sb)
+    for result in (first, second):
+        assert result.returncode == 0 and "SNAPSHOT_OK=[true]" in result.stdout, f"{result.stdout}\n{result.stderr}"
+    quarantine = sb.pollution / dts.TASK_ID
+    assert (quarantine / "stray-a.txt").is_file() and (quarantine / "d" / "b.txt").is_file(), log
+    assert (quarantine / "stray-c.txt").is_file(), log
+    assert not (sb.repo / "stray-a.txt").exists() and not (sb.repo / "stray-c.txt").exists()
+    entries = _open_entries(sb)
+    assert len(entries) == 1, [e.entry_id for e in entries]
+    assert entries[0].source == "pollution-quarantine"
+    assert str(sb.pollution) in entries[0].question
+    assert f"inbox entry {entries[0].entry_id} written to project {dts.PROJECT} naming {sb.pollution}" in log, log
+    assert f"inbox entry {entries[0].entry_id} for project {dts.PROJECT} is still open; none written" in log, log
+
+
+def test_a_move_after_the_entry_is_closed_writes_a_new_one(tmp_path: pathlib.Path) -> None:
+    sb = dts.make(tmp_path)
+    dts.dispatch(sb, during=f"echo a > '{sb.repo}/stray-a.txt'")
+    (first,) = _open_entries(sb)
+    inbox.close_entry(OpsContext(kanban_root=sb.root), dts.PROJECT, first.entry_id)
+
+    dts.dispatch(sb, during=f"echo b > '{sb.repo}/stray-b.txt'")
+
+    (second,) = _open_entries(sb)
+    assert second.entry_id != first.entry_id
+
+
+@pytest.mark.parametrize("subagent", ["coder", "pm"])
+def test_a_tree_with_uncommitted_changes_is_not_watched_and_keeps_new_files(
+    tmp_path: pathlib.Path, subagent: str
+) -> None:
+    sb = dts.make(tmp_path)
+    (sb.repo / "base.txt").write_text("operator edit\n", encoding="utf-8")
+
+    result = dts.dispatch(sb, during=f"echo n > '{sb.repo}/notes.txt'", subagent=subagent)
+
+    log = dts.wake_log(sb)
+    assert "SNAPSHOT_OK=[false]" in result.stdout, f"{result.stdout}\n{result.stderr}\n{log}"
+    assert (sb.repo / "notes.txt").is_file()
+    assert f"pollution sweep: dev tree {sb.repo} left alone (it has uncommitted changes on branch {dts.RESTING})" in log
+    assert not sb.pollution.exists()
+    assert not sb.inbox.exists()

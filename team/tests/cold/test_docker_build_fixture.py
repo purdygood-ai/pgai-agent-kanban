@@ -1,11 +1,11 @@
 """
 test_docker_build_fixture.py
 ============================
-Build fixture for per-flavor Dockerfiles (debian and rocky9).
+Build fixture for the per-flavor Dockerfiles the run selects.
 
-Exercises `docker build` against each Dockerfile under docker/<flavor>/.
-The test is parametrized so both flavors run the same assertions — no
-duplicate test logic.
+Exercises `docker build` against each selected Dockerfile under
+docker/<flavor>/. The test is parametrized so every flavor runs the same
+assertions — no duplicate test logic.
 
 This module is NOT collected by run-unit-tests.sh or run-integration-tests.sh
 -- it lives under team/tests/cold/, a directory neither gated runner's pytest
@@ -48,9 +48,9 @@ They are skipped when the build itself was skipped.
 
 Parametrization
 ---------------
-Both the debian and rocky9 flavor Dockerfiles are tested.  The tests run
-identically for each flavor; only the Dockerfile path and image tag differ.
-This satisfies the requirement to parametrize rather than duplicate.
+Every flavor in the run's image selection is tested (by default the flavors
+team/config/container-images.txt declares).  The tests run identically for
+each flavor; only the Dockerfile path and image tag differ.
 
 Test naming (roles/TESTER.md anti-pattern 6):
 Names describe behavior, never bug IDs or scaffolding labels.
@@ -64,6 +64,7 @@ from typing import NamedTuple
 
 import pytest
 
+from pgai_agent_kanban.lib.tmux_version import read_tmux_version
 from tests.fixtures.binary_guard import require_docker_daemon
 from tests.fixtures.container_images import load_selected_container_images
 from tests.fixtures.docker_cli_pins import cli_pins_build_args
@@ -76,6 +77,9 @@ from tests.fixtures.docker_cli_pins import cli_pins_build_args
 # ---------------------------------------------------------------------------
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _REPO_ROOT = _TEAM_DIR.parent
+
+# The oldest tmux the dashboard runs on (split-window -l N% needs 3.1).
+_TMUX_FLOOR = (3, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -318,16 +322,10 @@ def test_tmux_version_meets_floor_in_built_image(built_image_tag: str) -> None:
     )
     assert result.returncode == 0, f"tmux -V inside built image failed (rc={result.returncode}): {result.stderr}"
     version_line = result.stdout.strip()
-    # Expected: "tmux 3.3a" or "tmux 3.2a" — parse the version token
-    parts = version_line.split()
-    assert len(parts) >= 2 and parts[0].lower() == "tmux", f"Unexpected tmux -V output: {version_line!r}"
-    version_str = parts[1]
-    import re
-
-    match = re.match(r"(\d+)\.(\d+)", version_str)
-    assert match is not None, f"Could not parse version from {version_str!r}"
-    major, minor = int(match.group(1)), int(match.group(2))
-    assert (major, minor) >= (3, 1), f"tmux {version_str} inside built image is below required floor 3.1"
+    # Read the way the dashboard launcher reads it: "tmux 3.3a" -> 3.3, "tmux next-3.4" -> 3.4.
+    version = read_tmux_version(version_line)
+    assert version is not None, f"Could not read a tmux version from {version_line!r}"
+    assert version >= _TMUX_FLOOR, f"{version_line!r} inside built image is below required floor 3.1"
 
 
 @pytest.mark.parametrize(

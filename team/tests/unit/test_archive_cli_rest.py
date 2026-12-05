@@ -379,7 +379,7 @@ def test_rest_archive_moves_the_planned_items(small, monkeypatch):
             "archive.conflicting_options",
             422,
         ),
-        (("--restore", "BUG-0099"), {"restore": "BUG-0099"}, "archive.restore_not_archived", 500),
+        (("--restore", "BUG-0099"), {"restore": "BUG-0099"}, "archive.restore_not_archived", 409),
     ],
 )
 def test_rest_refuses_what_the_cli_refuses_with_the_same_triple(

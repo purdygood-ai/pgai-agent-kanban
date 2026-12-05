@@ -1,9 +1,10 @@
 """
 test_literal_extraction_bash.py
 ================================
-Behavioral unit tests for team/scripts/lib/literal-extraction.sh, with a
-focus on literal_grep_recorded_output — the recorded-output fixture search
-that runs alongside literal_grep_tests's assertion-context search. A
+Behavioral unit tests for team/scripts/lib/literal-extraction.sh:
+literal_extract_from_diff, which emits only the literals a diff removed or
+changed, and literal_grep_recorded_output — the recorded-output fixture
+search that runs alongside literal_grep_tests's assertion-context search. A
 recorded golden carries no assertion syntax, so it is invisible to the
 assertion-context search by construction; this second search closes that
 blind spot without touching the first.
@@ -20,6 +21,8 @@ from __future__ import annotations
 
 import pathlib
 
+import pytest
+
 from tests.unit.shell_harness import run_bash
 
 _LIB = "scripts/lib/literal-extraction.sh"
@@ -27,6 +30,116 @@ _LIB = "scripts/lib/literal-extraction.sh"
 
 def _source(func_call: str) -> str:
     return f"source {_LIB} && {func_call}"
+
+
+# ---------------------------------------------------------------------------
+# literal_extract_from_diff: only removed or changed literals are candidates
+# ---------------------------------------------------------------------------
+
+_DIFF_HEADER = (
+    "diff --git a/team/scripts/data.sh b/team/scripts/data.sh\n"
+    "--- a/team/scripts/data.sh\n"
+    "+++ b/team/scripts/data.sh\n"
+    "@@ -1,3 +1,3 @@\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("hunk", "expected"),
+    [
+        pytest.param(
+            ' echo "kept context line"\n' '+echo "scene-key-0001"\n' '+echo "scene-key-0002"\n' "+PORT=8080\n",
+            set(),
+            id="added-only-literals-are-not-candidates",
+        ),
+        pytest.param(
+            '-echo "removed message text"\n' "-TIMEOUT=4500\n" ' echo "kept context line"\n',
+            {'"removed message text"', "4500"},
+            id="removed-literals-are-candidates",
+        ),
+        pytest.param(
+            '-echo "old message text"\n' '+echo "new message text"\n',
+            {'"old message text"'},
+            id="changed-literal-emits-the-old-value-only",
+        ),
+        pytest.param(
+            "-msg=\"reflowed value text\"; other='gone-value'\n" '+msg="reflowed value text"\n',
+            {"'gone-value'"},
+            id="literal-on-both-sides-is-not-a-candidate",
+        ),
+        pytest.param(
+            '--- comment "old-value"\n' '+-- comment "new-value"\n',
+            {'"old-value"'},
+            id="removed-line-whose-text-starts-with-dashes-is-content",
+        ),
+        pytest.param(
+            '-COUNTER="kept-value-text"\n' '+++ counter "kept-value-text"\n',
+            set(),
+            id="added-line-whose-text-starts-with-pluses-is-content",
+        ),
+    ],
+)
+def test_extract_from_diff_emits_only_removed_or_changed_literals(
+    tmp_path: pathlib.Path, hunk: str, expected: set[str]
+) -> None:
+    """A literal only on '+' lines is new and cannot be stale, and one the
+    diff removes and adds back is unchanged; only a removed literal no '+'
+    line carries is emitted."""
+    diff_file = tmp_path / "change.diff"
+    diff_file.write_text(_DIFF_HEADER + hunk, encoding="utf-8")
+
+    result = run_bash(tmp_path, _source(f'literal_extract_from_diff "$(cat {diff_file!s})"'))
+
+    assert result.returncode == 0, result.stderr
+    assert set(result.stdout.split("\n")) - {""} == expected
+
+
+# git C-quotes a path holding non-ASCII bytes, so a real file header can carry
+# a double-quoted string the extractor would otherwise read as a literal.
+_QUOTED_PATH_FILE = (
+    'diff --git "a/team/sql/caf\\303\\251-old.sql" "b/team/sql/caf\\303\\251-new.sql"\n'
+    "similarity index 80%\n"
+    'rename from "team/sql/caf\\303\\251-old.sql"\n'
+    'rename to "team/sql/caf\\303\\251-new.sql"\n'
+    "index 1111111..2222222 100644\n"
+    '--- "a/team/sql/caf\\303\\251-old.sql"\n'
+    '+++ "b/team/sql/caf\\303\\251-new.sql"\n'
+    "@@ -1,2 +1,2 @@\n"
+    '--- comment "first-old-value"\n'
+    '+-- comment "first-new-value"\n'
+    " kept context line\n"
+)
+_SECOND_FILE_HUNK = (
+    '--- "a/team/sql/na\\303\\257ve.sql"\n'
+    '+++ "b/team/sql/na\\303\\257ve.sql"\n'
+    "@@ -4 +4 @@\n"
+    '--- second comment "second-old-value"\n'
+    '+-- second comment "second-new-value"\n'
+)
+
+
+@pytest.mark.parametrize(
+    "second_file_lead",
+    [
+        pytest.param(
+            'diff --git "a/team/sql/na\\303\\257ve.sql" "b/team/sql/na\\303\\257ve.sql"\n'
+            "index 3333333..4444444 100644\n",
+            id="git-diff-line-ends-the-hunk",
+        ),
+        pytest.param("", id="used-up-hunk-counts-end-the-hunk"),
+    ],
+)
+def test_file_headers_are_recognized_by_position(tmp_path: pathlib.Path, second_file_lead: str) -> None:
+    """The ---/+++ lines before each file's first @@ are headers and yield
+    nothing, even when a quoted path looks like a literal, while '-'/'+'
+    lines inside a hunk are content whatever their text starts with."""
+    diff_file = tmp_path / "change.diff"
+    diff_file.write_text(_QUOTED_PATH_FILE + second_file_lead + _SECOND_FILE_HUNK, encoding="utf-8")
+
+    result = run_bash(tmp_path, _source(f'literal_extract_from_diff "$(cat {diff_file!s})"'))
+
+    assert result.returncode == 0, result.stderr
+    assert set(result.stdout.split("\n")) - {""} == {'"first-old-value"', '"second-old-value"'}
 
 
 # ---------------------------------------------------------------------------

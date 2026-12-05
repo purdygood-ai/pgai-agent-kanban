@@ -27,6 +27,7 @@ the name of the function it runs, and prints what that function returns.
     cost_block ROLLUP PRICING INDENT_COUNT
     rc_label RC_ROLLUP
     sum_amounts AMOUNT...
+    stale_rollups PROJECT_DIR ROLLUP...
         scripts/dashboard/costs.sh.
 
     metrics_pane USE_COLOR TODAY PROJECTS_JSON RESET BOLD DIM CYAN GREEN YELLOW [NOW]
@@ -37,6 +38,11 @@ the name of the function it runs, and prints what that function returns.
 
     compute_agent_averages AGENT_METRICS_ARGS...
         scripts/dashboard/agent-metrics.sh (see agents.main()).
+
+    size_lines --kanban-root ROOT PROJECT...
+        scripts/dashboard/metadata.sh: each PROJECT's code, tests and
+        graph tables (or "size: not built"), one PROJECT<TAB>LINE record
+        per printed line (see agents.size_lines()).
 
 ``--help`` / ``-h`` on its own prints this text; after a verb it prints
 that verb's usage. Either exits 0.
@@ -57,7 +63,7 @@ from ..timeutil import try_parse_iso
 
 from . import agents
 from .common import TextResult, color_enabled
-from .costs import cost_report
+from .costs import cost_report, stale_rollup_warnings
 from .costs_pane import cost_block, rc_label, sum_amounts
 from .history import history_csv, rc_rollups_jsonl, show_metrics
 from .metrics_pane import metrics_pane_lines
@@ -216,6 +222,15 @@ def _sum_amounts(args: list[str]) -> int:
     return 0
 
 
+def _stale_rollups(args: list[str]) -> int:
+    if len(args) < 2:
+        print("stale_rollups: expected PROJECT_DIR ROLLUP...", file=sys.stderr)
+        return EXIT_USAGE
+    for line in stale_rollup_warnings(args[0], args[1:]):
+        print(line)
+    return 0
+
+
 def _metrics_pane(args: list[str]) -> int:
     if len(args) not in (9, 10):
         print(
@@ -269,6 +284,13 @@ _POSITIONAL_USAGE: dict[str, str] = {
         "usage: sum_amounts AMOUNT...\n"
         "Print the sum of the dollar AMOUNTs, each running sum rounded to cents; 0 for none."
     ),
+    "stale_rollups": (
+        "usage: stale_rollups PROJECT_DIR ROLLUP...\n"
+        "Print one WARNING line per ROLLUP (a usage/daily/<day>.json or\n"
+        "usage/rc/<version>-tokens.json of the project at PROJECT_DIR) that is stale and\n"
+        "that a rebuild would change, naming it and the cost-report.sh command that\n"
+        "rebuilds it; nothing when every one is fresh. Reads only."
+    ),
     "metrics_pane": (
         "usage: metrics_pane USE_COLOR TODAY PROJECTS_JSON RESET BOLD DIM CYAN GREEN YELLOW [NOW]\n"
         "Print the dashboard Metrics pane line by line (metrics_pane.metrics_pane_lines),\n"
@@ -288,8 +310,10 @@ _VERBS: dict[str, Callable[[list[str]], int]] = {
     "cost_block": _cost_block,
     "rc_label": _rc_label,
     "sum_amounts": _sum_amounts,
+    "stale_rollups": _stale_rollups,
     "metrics_pane": _metrics_pane,
     "compute_agent_averages": agents.main,
+    "size_lines": agents.size_lines_main,
 }
 
 

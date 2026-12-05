@@ -16,12 +16,13 @@
 #   _check_halt_after_for_project <project_name>
 #       Evaluates the HALT-AFTER sentinel for a single project on each wake,
 #       delegating token parsing, drain evaluation, and atomic promotion to
-#       the halt_after Python module. Called once after run_project_chain
-#       returns in wake_common_run, and once from the per-project loop's
-#       post-discovery block, for every project iterated each wake.
+#       the halt_after Python module, under the project's repo lock. Called
+#       by wake_common_run after run_project_chain returns -- in the first
+#       pass and in the contention retry pass -- for every project whose
+#       chain did not decline on repo-lock contention.
 #
 # Other functions in this file — _build_feature_branch,
-# _update_readme_feature_branch, _check_project_dev_tree,
+# _update_readme_feature_branch, _check_project_dev_tree, _project_halt_stops_chain,
 # run_overwatch_resolution_stage, run_overwatch_block_triage,
 # fire_block_triage_nudge — are shared primitives, not private
 # helpers of _check_halt_after_for_project alone. Both wake provider scripts
@@ -35,7 +36,15 @@
 #                                      called after pp_load_config so
 #                                      PP_dev_tree_path/PP_workflow_type are
 #                                      resolved; exempts git_mode=none
-#                                      workflows.
+#                                      workflows. A missing tree is refused
+#                                      on both channels with one operator-
+#                                      inbox entry (_wake_refuse_missing_dev_tree).
+#   _project_halt_stops_chain       — the task loop's between-tasks
+#                                      project HALT stop.
+#   wake_dispatch_stopped           — the stop-file, project-HALT and
+#                                      provider-pause checks made before
+#                                      every dispatch: each task-loop
+#                                      iteration and the post-discovery one.
 #   run_overwatch_resolution_stage  — invokes the OVERWATCH resolution stage
 #                                      for a project; a no-op for every
 #                                      other agent.
@@ -57,11 +66,21 @@
 # -----------------------------------------------------------------------
 #   wake_bootstrap.sh   — log(), KANBAN_ROOT, AGENT.
 #   project_paths.sh, projects.sh (sourced transitively by
-#                       wake_bootstrap.sh) — pp_project_root, pp_prefix_branch.
+#                       wake_bootstrap.sh) — pp_project_root, pp_prefix_branch,
+#                       pp_repo_lock_path.
+#   lock_provenance.sh (sourced by wake_driver.sh) — pgai_lock_acquire,
+#                       pgai_lock_release, pgai_lock_read_provenance,
+#                       pgai_lock_describe_provenance (the HALT-AFTER check's
+#                       repo-lock hold).
 #   workflow.sh (sourced transitively by wake_bootstrap.sh) — wf_load_plugin,
 #                       wf_git_mode.
 #   pp_run_ops.sh (sourced transitively by wake_bootstrap.sh) — pp_run_ops
 #                       (run_overwatch_resolution_stage's overwatch call).
+#   error_contract.sh (via wake_bootstrap.sh) — pgai_emit_error_contract;
+#                       operator_inbox_notice.sh (sourced by wake_lock_wait.sh)
+#                       — operator_inbox_notice (the missing-dev-tree refusal).
+#   wake_common.sh — wake_stop_file_present; wake_provider_pause.sh —
+#                       wake_provider_pause_gate (wake_dispatch_stopped).
 #   SCRIPT_DIR (set by the wake script) — run_overwatch_block_triage finds
 #                       ../lib/overwatch-checks/check-block-triage.sh from it,
 #                       fire_block_triage_nudge ../overwatch-sweep.sh.
@@ -121,7 +140,20 @@ _update_readme_feature_branch() {
 # Delegates to the Python halt_after module (python3 -m halt_after <scope_root>)
 # which parses the sentinel token, evaluates the drain condition, and when
 # drain is satisfied performs the atomic promotion (rm HALT-AFTER, touch HALT,
-# append audit entry to release-state.md).
+# append audit entry to release-state.md). A root-scoped sentinel is judged on
+# every enabled project, not this one alone (rc_gate.scope_project_roots).
+#
+# The evaluation reads tasks and release-state and may rewrite the sentinel
+# and promote it, so it runs while this wake holds the project's repo lock:
+# taken once the sentinel is found, with one non-blocking attempt
+# (holder $AGENT, op wake-chain:<project>, task none) and released straight
+# after. A lock held elsewhere means "not this firing" -- another chain is
+# changing the same files -- and the next firing that takes it evaluates the
+# sentinel. A project with no sentinel takes no lock.
+#
+# Every firing, the resolver also removes an rc-gate latch
+# (HALT-AFTER.rc-gate) left at the project or root scope with no HALT-AFTER
+# beside it, so a latch never outlives the sentinel it was latched against.
 #
 # Return values (mirroring halt_after exit codes):
 #   0 — HALT-AFTER was promoted to HALT; caller MUST skip this project
@@ -135,10 +167,16 @@ _update_readme_feature_branch() {
 #       later evaluation once the RC closes, without re-deriving the
 #       condition. Chain continues normally; see the RC-close gate
 #       invariant in team/pgai_agent_kanban/halt_after/rc_gate.py.
+#   6 — drain satisfied and RC closed, but a HALT this evaluation did not
+#       write is already in place: HALT-AFTER is kept and promotes on the
+#       first evaluation after that HALT is cleared. Chain continues.
+#   75 — not evaluated this firing: the project's repo lock was held by
+#       another process (or the acquisition was refused). Chain continues;
+#       the next firing that takes the lock evaluates the sentinel.
 #
-# Called once AFTER run_project_chain returns in wake_common_run (so promotion
-# is decided after the agent drains its queue) and once inside the
-# post-discovery block so a fresh promotion is honored mid-wake.
+# Called AFTER run_project_chain returns in wake_common_run (so promotion is
+# decided after the agent drains its queue), and only when that chain did not
+# decline on repo-lock contention (return 3).
 # ---------------------------------------------------------------------------
 _check_halt_after_for_project() {
   local project_name="$1"
@@ -149,7 +187,7 @@ _check_halt_after_for_project() {
   # Delegates to the shared helper (team/scripts/lib/halt_after_invoke.sh) so
   # this resolution has exactly one implementation, shared with CM's
   # ship-time spend of the version-pinned sentinel
-  # (team/scripts/lib/cm/release_finalize.sh, Step 12).
+  # (team/scripts/lib/cm/release_close.sh, Step 12c).
   local scope_root
   scope_root="$(pgai_halt_after_resolve_scope_root "$project_root" "$KANBAN_ROOT")" || return 3
   if [[ "$scope_root" == "$project_root" ]]; then
@@ -169,11 +207,23 @@ _check_halt_after_for_project() {
   # release-state.md for the rc-token bind and drain checks.  When sentinel is at
   # project scope, scope_root == project_root, so the second argument is redundant
   # but harmless (backward-compatible).
+  local _ha_lock_file _ha_lock_fd="" _ha_lock_rc=0
+  if ! _ha_lock_file="$(pp_repo_lock_path "$project_name" 2>/dev/null)" || [[ -z "$_ha_lock_file" ]]; then
+    log "project ${project_name}: HALT-AFTER not evaluated this firing -- the repo lock path could not be resolved"
+    return 75
+  fi
+  pgai_lock_acquire "$_ha_lock_file" "$AGENT" "$$" "wake-chain:${project_name}" "none" _ha_lock_fd || _ha_lock_rc=$?
+  if [[ $_ha_lock_rc -ne 0 ]]; then
+    log "project ${project_name}: HALT-AFTER not evaluated this firing -- repo lock held by $(pgai_lock_describe_provenance "$(pgai_lock_read_provenance "$_ha_lock_file")"); the next firing that takes the lock evaluates it"
+    return 75
+  fi
+
   local halt_after_exit
   local halt_after_output
   pgai_halt_after_run "$scope_root" "$project_root"
   halt_after_exit="$PGAI_HALT_AFTER_EXIT"
   halt_after_output="$PGAI_HALT_AFTER_OUTPUT"
+  pgai_lock_release "$_ha_lock_file" "$_ha_lock_fd"
 
   if [[ -n "$halt_after_output" ]]; then
     while IFS= read -r _ha_line; do
@@ -202,6 +252,9 @@ _check_halt_after_for_project() {
     5)
       log "project ${project_name}: HALT-AFTER drain satisfied but promotion deferred (Active RC open) — chain continues normally"
       ;;
+    6)
+      log "project ${project_name}: HALT-AFTER drain satisfied but a HALT is already in place — HALT-AFTER kept to promote once that HALT is cleared"
+      ;;
     *)
       log "project ${project_name}: WARNING: HALT-AFTER check failed to run (exit ${halt_after_exit}) — chain continues"
       halt_after_exit=4
@@ -218,8 +271,9 @@ _check_halt_after_for_project() {
 # Called AFTER pp_load_config so PP_dev_tree_path and PP_workflow_type are set.
 #
 # For git-workflow projects (git_mode != none): if PP_dev_tree_path is empty
-# or not a directory, log the canonical skip line and return 1 (caller must
-# skip this project and continue to the next).
+# or not a directory, log the canonical skip line, refuse on both channels
+# with one operator-inbox entry (_wake_refuse_missing_dev_tree) and return 1
+# (caller must skip this project and continue to the next).
 #
 # Projects whose workflow plugin declares git_mode=none are exempt — they have
 # no dev tree by design (e.g. document workflow).  The plugin is loaded
@@ -254,10 +308,114 @@ _check_project_dev_tree() {
     # Empty path or non-directory — skip with the canonical log line.
     if [[ -z "$_tree" || ! -d "$_tree" ]]; then
         log "project ${project_name}: dev tree '${_tree}' missing — skipping this project"
+        # A blank field never borrows the global dev tree (another project's
+        # repository, as likely as not); say so once, here, where it is skipped.
+        if [[ -z "$_tree" && -n "${PGAI_DEV_TREE_PATH:-}" ]]; then
+            log "project ${project_name}: its dev_tree_path is blank; the global dev tree ${PGAI_DEV_TREE_PATH} is not used for it"
+        fi
+        _wake_refuse_missing_dev_tree "$project_name" "$_tree"
         return 1
     fi
 
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# _wake_refuse_missing_dev_tree <project_name> <dev_tree_path>
+# The refusal for a release-workflow project whose dev tree is unset or not
+# a directory: the dual-channel error contract wake.dev_tree_missing, whose
+# remedy names the path (a clone from git_repo_url when one is configured,
+# else a check of the path that opens project.cfg when it is still absent),
+# and one open operator-inbox entry for the project (source "wake", written
+# with --once, so later firings and other roles add no second one). The
+# message names no role, so every role's refusal is the same record. When
+# the entry is not written, the log says why. Always returns 0.
+# ---------------------------------------------------------------------------
+_wake_refuse_missing_dev_tree() {
+    local project_name="${1:-}" tree="${2:-}" root cfg cause remedy entry close_cmd
+    root="${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}"
+    cfg="$(pp_project_root "$project_name" 2>/dev/null)/project.cfg" || cfg="${root}/projects/${project_name}/project.cfg"
+    if [[ -z "$tree" ]]; then
+        cause="${cfg} sets no dev_tree_path"
+        remedy="\${EDITOR:-vi} $(printf '%q' "$cfg")"
+    elif [[ -n "${PP_git_repo_url:-}" ]]; then
+        cause="the dev tree ${tree} is not a directory"
+        remedy="git clone $(printf '%q' "$PP_git_repo_url") $(printf '%q' "$tree")"
+    else
+        cause="the dev tree ${tree} is not a directory"
+        remedy="test -d $(printf '%q' "$tree") || \${EDITOR:-vi} $(printf '%q' "$cfg")"
+    fi
+    # BLOCK-WORTHY: a release-workflow chain cannot run without its dev tree
+    # (no worktree, no merge, nothing to verify), so this project is skipped
+    # every firing until the tree is back; other projects still run.
+    # CENSUS-ANCHOR: wake-project-dev-tree-missing-01
+    pgai_emit_error_contract "wake.dev_tree_missing" \
+        "wake: project ${project_name} cannot run: ${cause}. No role's wake runs this project's tasks until the dev tree is back or dev_tree_path in ${cfg} names the checkout; this firing skipped it." \
+        "$remedy" "$project_name" || true
+    if ! declare -F operator_inbox_notice >/dev/null 2>&1; then
+        log "project ${project_name}: operator inbox entry for the missing dev tree not written: operator_inbox_notice is not loaded"
+        return 0
+    fi
+    close_cmd="$(printf '%q' "${root}/scripts/inbox.sh") --project ${project_name} close --id"
+    if entry="$(operator_inbox_notice "$root" "$project_name" "wake" \
+        "Project ${project_name} cannot run: ${cause}. Every wake skips this project until the dev tree is back. Restore it?" \
+        "Every role's wake skips project ${project_name} on each firing and runs none of its tasks; the wake log reads 'dev tree ... missing'." \
+        "Run ${remedy}, or set dev_tree_path in ${cfg} to the project's checkout; the next firing runs the project. Then close this entry: ${close_cmd} followed by this entry's INBOX ID.")"; then
+        log "project ${project_name}: operator inbox entry ${entry} is open for the missing dev tree"
+    else
+        log "project ${project_name}: operator inbox entry for the missing dev tree not written: ${entry}"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _project_halt_stops_chain <project_name>
+# The between-tasks project HALT check of run_project_chain's task loop,
+# parallel to the global HALT check in process_one_task: a projects/<name>/
+# HALT written while the batch runs stops it before its next task. When the
+# file exists, logs the stop, sets STOP_REASON (run_project_chain's local,
+# by dynamic scoping) and returns 0; returns 1 otherwise. OVERWATCH's chain
+# ends before that loop, so its carve-out is unaffected.
+# ---------------------------------------------------------------------------
+_project_halt_stops_chain() {
+    local project_name="${1:-}" halt_file
+    pp_project_halted "$project_name" 2>/dev/null || return 1
+    halt_file="$(pp_project_root "$project_name")/HALT"
+    log "project ${project_name}: per-project HALT flag detected at ${halt_file} — stopping batch loop cleanly"
+    STOP_REASON="per-project HALT flag detected at ${halt_file}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# wake_dispatch_stopped <project_name>
+# The checks made before every dispatch -- each iteration of
+# run_project_chain's task loop (wake_driver.sh) and the post-discovery
+# dispatch (wake_driver_discovery.sh) -- in this order:
+#   - the operator stop file (wake_stop_file_present, wake_common.sh). It is
+#     shared by every wake batch on the host, so it is left in place for the
+#     other batches to see; the operator removes it to let dispatch resume.
+#     wake_common_run makes the same check between projects and before the
+#     contention retry pass;
+#   - a project HALT written mid-batch (_project_halt_stops_chain, above);
+#   - the active provider's usage-limit pause, recorded fleet-wide by a task
+#     whose provider reported its limit (wake_provider_pause_gate,
+#     wake_provider_pause.sh, which narrates the hold or the pause's end).
+# Returns 0 when one of them stops dispatch, with STOP_REASON (the caller's
+# local, by dynamic scoping) naming it; 1 when dispatch may go ahead. Call
+# it only inside an `if` condition.
+# ---------------------------------------------------------------------------
+wake_dispatch_stopped() {
+    local project_name="${1:-}"
+    if wake_stop_file_present; then
+        STOP_REASON="stop file present at ${WAKE_STOP_FILE_SEEN} (left in place; remove it to resume dispatch)"
+        return 0
+    fi
+    _project_halt_stops_chain "$project_name" && return 0
+    if ! wake_provider_pause_gate "$project_name"; then
+        STOP_REASON="provider ${ACTIVE_PROVIDER:-claude} paused at its usage limit until ${WAKE_PROVIDER_PAUSED_UNTIL} -- not dispatching"
+        return 0
+    fi
+    return 1
 }
 
 # ---------------------------------------------------------------------------

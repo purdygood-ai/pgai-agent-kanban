@@ -13,16 +13,26 @@
 #     Returns default (or empty string) with exit 0 if section/key is absent.
 #     Returns exit 1 and writes to stderr only on file I/O errors (unreadable).
 #     Comments (#, ;) and blank lines are ignored.
-#     An inline comment -- whitespace followed by '#' or ';' after the value
-#     ("key = 300 # five minutes") -- is stripped from the value. A value
-#     that itself BEGINS with '#' or ';' is kept as-is (a status glyph of
-#     "#" is a value, not a comment), because the strip requires at least
-#     one whitespace character between the value and the comment marker.
+#     An inline comment -- whitespace, then # or ;, to the end of the line --
+#     is stripped from a value, and what is left, when it is # or ; then
+#     whitespace then text ("pm = # note"), is a comment too and reads as
+#     empty. A value that begins with # or ; not followed by whitespace
+#     ("#378ADD", or a lone "#" status glyph) is kept.
 #     A carriage return ending a line (a file saved with CRLF endings) is
 #     stripped before any other handling, so every key, section, and
 #     value reads the same as it would from an LF file.
 #     Section names may contain dots (e.g., [project.foo]).
 #     Values may contain '=' characters.
+#
+#   read_ini_quoted <file> <section> <key> [default]
+#     read_ini, for a value that may hold '#' or ';': a value opening with a
+#     double or single quote that closes on the same line is the text
+#     between the quotes, '#' and ';' included, and whatever follows the
+#     closing quote (an inline comment) is dropped. Any other value, an
+#     unclosed quote included, reads exactly as read_ini reads it. Missing
+#     file, absent key and unreadable file behave as for read_ini, with the
+#     message naming read_ini_quoted. It always reads the file: a load scope
+#     keeps values with inline comments already cut, so it is not consulted.
 #
 #   list_ini_sections <file>
 #     Print every section name in the file, one per line, in file order
@@ -40,11 +50,76 @@
 #     Creates the section at end-of-file if it does not exist.
 #     Creates the file if it does not exist.
 #     Writes to stderr and returns non-zero on write errors.
+#     Drops <file>'s load-scope copy first (ini_scope_drop), so a later read
+#     in this shell sees what was written.
+#
+#   read_ini_into <var> <file> <section> <key> [default]
+#     Set the variable named <var> to what read_ini prints for the same
+#     arguments and return read_ini's status; on status 1 <var> is set to ""
+#     and read_ini's own message ("read_ini: cannot read file: ...") goes to
+#     stderr. Inside a load scope on <file> it runs builtins only -- no
+#     subshell, no program. Outside one it runs read_ini in a command
+#     substitution, reading the file as read_ini does. <var> must not be one
+#     of its own locals (a name starting with _ini_into_).
+#
+# Load scope
+# ----------
+#   ini_scope_open <file>
+#     Read <file> once, with one awk program, into this shell's memory.
+#     Until the matching ini_scope_close, read_ini, read_ini_into,
+#     list_ini_sections and list_ini_keys answer for <file> from that copy,
+#     with the output, messages and status they give reading the file under
+#     the rules above: first occurrence of a key wins, a repeated section is
+#     searched again, a key above the first header is never found. A file
+#     missing at the open answers as missing, an unreadable one as
+#     unreadable (status 1 and the function's own message). An edit to the
+#     file after the open is not seen until the copy is dropped or closed.
+#     Opens nest: opening a file that already has a copy only counts the
+#     open. Prints nothing; status 0.
+#
+#   ini_scope_close <file>
+#     Count one close; the close matching the first open forgets the copy,
+#     and the file is read on every call again. Closing a file that is not
+#     open does nothing. Status 0.
+#
+#   ini_scope_drop <file>
+#     Forget <file>'s copy but keep its open count: reads of <file> go to the
+#     file on every call, as outside a scope, until a later ini_scope_open
+#     reads it again. Status 0.
+#
+#   Scope contract:
+#     - A scope is keyed by the path string exactly as passed: open, read,
+#       write and close a file with the same string (an absolute path).
+#     - The copy lives in this shell's variables. A subshell ($( ), a
+#       pipeline element) answers from the copy it inherited, and a drop or
+#       close there does not reach the parent; another script starts with
+#       no scope.
+#     - Only a regular file gets a copy. Anything else (a directory, a FIFO)
+#       and a file name of "", "@" or "*" is read on every call, as outside a
+#       scope. A section or key argument holding a backslash or a newline is
+#       also answered from the file, because awk -v rewrites escapes in it.
+#     - Pair every open with a close, on every return path. A missed close
+#       leaves the shell answering from the copy.
 #
 # Safety invariants:
-#   - No top-level side effects when sourced — only function definitions.
-#   - Functions do not modify the caller's environment (all locals).
+#   - Sourcing prints nothing and runs no command. It defines the functions
+#     and declares the load scope's _INI_SCOPE_* globals without assigning
+#     them, so sourcing again (from any depth) keeps every open scope.
+#   - Functions change no caller variable but those globals and the <var>
+#     given to read_ini_into; everything else is local.
 #   - Failure writes go to stderr; stdout carries only the result value.
+
+# Load-scope state. Declared, never assigned here: re-sourcing keeps it.
+#   _INI_SCOPE_DEPTH[file]    open count
+#   _INI_SCOPE_STATE[file]    loaded | missing | unreadable (unset: no copy)
+#   _INI_SCOPE_ID[file]       serial of the loaded copy
+#   _INI_SCOPE_VALUES[serial NL section NL key]   first value of the key
+#   _INI_SCOPE_SECTIONS[file] list_ini_sections output
+#   _INI_SCOPE_KEYS[file]     list_ini_keys output
+#   _INI_SCOPE_SERIAL         last serial handed out
+declare -gA _INI_SCOPE_DEPTH _INI_SCOPE_STATE _INI_SCOPE_ID _INI_SCOPE_VALUES
+declare -gA _INI_SCOPE_SECTIONS _INI_SCOPE_KEYS
+declare -g _INI_SCOPE_SERIAL
 
 # ---------------------------------------------------------------------------
 # read_ini <file> <section> <key> [default]
@@ -55,6 +130,38 @@ read_ini() {
     local key="$3"
     local default="${4:-}"
 
+    # Inside a load scope the copy answers, by the same rules, with no awk.
+    if _ini_scope_answers "$file" "$section" "$key"; then
+        local value status=0
+        read_ini_into value "$file" "$section" "$key" "$default" || status=$?
+        printf '%s' "$value"
+        return "$status"
+    fi
+
+    _ini_read_file read_ini 0 "$file" "$section" "$key" "$default"
+}
+
+# ---------------------------------------------------------------------------
+# read_ini_quoted <file> <section> <key> [default]
+# ---------------------------------------------------------------------------
+read_ini_quoted() {
+    _ini_read_file read_ini_quoted 1 "$1" "$2" "$3" "${4:-}"
+}
+
+# ---------------------------------------------------------------------------
+# _ini_read_file <caller> <keep_quoted> <file> <section> <key> <default>
+# The file read behind read_ini (keep_quoted 0) and read_ini_quoted
+# (keep_quoted 1). <caller> names the function in the unreadable-file
+# message. Never consults a load scope.
+# ---------------------------------------------------------------------------
+_ini_read_file() {
+    local caller="$1"
+    local keep_quoted="$2"
+    local file="$3"
+    local section="$4"
+    local key="$5"
+    local default="$6"
+
     # File I/O guard: missing file is not an error — return default.
     if [[ ! -e "$file" ]]; then
         printf '%s' "$default"
@@ -62,7 +169,7 @@ read_ini() {
     fi
 
     if [[ ! -r "$file" ]]; then
-        printf 'read_ini: cannot read file: %s\n' "$file" >&2
+        printf '%s: cannot read file: %s\n' "$caller" "$file" >&2
         return 1
     fi
 
@@ -74,6 +181,7 @@ read_ini() {
     raw_output=$(awk \
         -v target_section="$section" \
         -v target_key="$key" \
+        -v keep_quoted="$keep_quoted" \
         '
         # A CRLF-saved file ends every line in \r; drop it before any other
         # rule looks at the line so keys, sections, and values match an LF
@@ -109,10 +217,25 @@ read_ini() {
             # Strip leading whitespace from value, then an inline comment
             # (whitespace followed by # or ;), then trailing whitespace.
             # Requiring the whitespace means a value that starts with # or ;
-            # survives intact.
+            # survives intact -- unless what is left is # or ; then
+            # whitespace then text ("pm = # note"), a comment with no value.
             sub(/^[ \t]+/, "", raw_val)
+            # read_ini_quoted: a value opening with a quote that closes on
+            # the line is the text between the quotes, # and ; included;
+            # whatever follows the closing quote is dropped.
+            if (keep_quoted && raw_key == target_key) {
+                quote = substr(raw_val, 1, 1)
+                if (quote == "\"" || quote == "\047") {
+                    close_at = index(substr(raw_val, 2), quote)
+                    if (close_at > 0) {
+                        printf "FOUND:%s", substr(raw_val, 2, close_at - 1)
+                        exit 0
+                    }
+                }
+            }
             sub(/[ \t]+[#;].*$/, "", raw_val)
             sub(/[ \t]+$/, "", raw_val)
+            if (raw_val ~ /^[#;][ \t]+[^ \t]/) { raw_val = "" }
 
             if (raw_key == target_key) {
                 # Print sentinel + value so blank values are distinguishable
@@ -141,6 +264,18 @@ read_ini() {
 list_ini_sections() {
     local file="$1"
 
+    if _ini_scope_answers "$file" "" ""; then
+        case "${_INI_SCOPE_STATE[$file]}" in
+            missing) return 0 ;;
+            unreadable)
+                printf 'list_ini_sections: cannot read file: %s\n' "$file" >&2
+                return 1
+                ;;
+        esac
+        printf '%s' "${_INI_SCOPE_SECTIONS[$file]}"
+        return 0
+    fi
+
     if [[ ! -e "$file" ]]; then
         return 0
     fi
@@ -167,6 +302,18 @@ list_ini_sections() {
 # ---------------------------------------------------------------------------
 list_ini_keys() {
     local file="$1"
+
+    if _ini_scope_answers "$file" "" ""; then
+        case "${_INI_SCOPE_STATE[$file]}" in
+            missing) return 0 ;;
+            unreadable)
+                printf 'list_ini_keys: cannot read file: %s\n' "$file" >&2
+                return 1
+                ;;
+        esac
+        printf '%s' "${_INI_SCOPE_KEYS[$file]}"
+        return 0
+    fi
 
     if [[ ! -e "$file" ]]; then
         return 0
@@ -206,6 +353,10 @@ write_ini() {
     local section="$2"
     local key="$3"
     local value="$4"
+
+    # This shell's copy of the file is about to be stale: forget it, so the
+    # next read in this shell reads what is written.
+    ini_scope_drop "$file"
 
     # Create the file if it does not exist.
     if [[ ! -e "$file" ]]; then
@@ -295,5 +446,213 @@ write_ini() {
             printf 'write_ini: failed to write: %s\n' "$file" >&2
             return 1
         }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# read_ini_into <var> <file> <section> <key> [default]
+# Sets <var> to read_ini's answer; inside a load scope, with builtins only.
+# ---------------------------------------------------------------------------
+read_ini_into() {
+    if _ini_scope_answers "$2" "$3" "$4"; then
+        case "${_INI_SCOPE_STATE[$2]}" in
+            missing)
+                printf -v "$1" '%s' "${5:-}"
+                return 0
+                ;;
+            unreadable)
+                printf -v "$1" '%s' ""
+                printf 'read_ini: cannot read file: %s\n' "$2" >&2
+                return 1
+                ;;
+        esac
+        local _ini_into_slot="${_INI_SCOPE_ID[$2]}"$'\n'"$3"$'\n'"$4"
+        if [[ -n "${_INI_SCOPE_VALUES[$_ini_into_slot]+x}" ]]; then
+            printf -v "$1" '%s' "${_INI_SCOPE_VALUES[$_ini_into_slot]}"
+        else
+            printf -v "$1" '%s' "${5:-}"
+        fi
+        return 0
+    fi
+
+    # No copy: read the file as read_ini does. The trailing "x" keeps a
+    # default that ends in a newline intact through the command substitution.
+    local _ini_into_value _ini_into_status=0
+    _ini_into_value=$(read_ini "$2" "$3" "$4" "${5:-}" && printf x) || _ini_into_status=$?
+    printf -v "$1" '%s' "${_ini_into_value%x}"
+    return "$_ini_into_status"
+}
+
+# ---------------------------------------------------------------------------
+# ini_scope_open <file>
+# Opens (or counts another open of) a load scope on <file>.
+# ---------------------------------------------------------------------------
+ini_scope_open() {
+    local file="$1"
+    local depth
+
+    [[ -n "$file" && "$file" != [@*] ]] || return 0
+    depth="${_INI_SCOPE_DEPTH[$file]:-0}"
+    _INI_SCOPE_DEPTH[$file]=$((depth + 1))
+    if [[ -z "${_INI_SCOPE_STATE[$file]+x}" ]]; then
+        _ini_scope_load "$file"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# ini_scope_close <file>
+# Counts one close; the last one forgets the copy.
+# ---------------------------------------------------------------------------
+ini_scope_close() {
+    local file="$1"
+    local depth
+
+    [[ -n "$file" && -n "${_INI_SCOPE_DEPTH[$file]+x}" ]] || return 0
+    depth="${_INI_SCOPE_DEPTH[$file]}"
+    depth=$((depth - 1))
+    if ((depth > 0)); then
+        _INI_SCOPE_DEPTH[$file]="$depth"
+        return 0
+    fi
+    unset '_INI_SCOPE_DEPTH[$file]'
+    ini_scope_drop "$file"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# ini_scope_drop <file>
+# Forgets <file>'s copy; its open count stays.
+# ---------------------------------------------------------------------------
+ini_scope_drop() {
+    local file="$1"
+    local serial slot
+
+    [[ -n "$file" && -n "${_INI_SCOPE_STATE[$file]+x}" ]] || return 0
+    serial="${_INI_SCOPE_ID[$file]:-}"
+    if [[ -n "$serial" ]]; then
+        for slot in "${!_INI_SCOPE_VALUES[@]}"; do
+            if [[ "$slot" == "$serial"$'\n'* ]]; then
+                unset '_INI_SCOPE_VALUES[$slot]'
+            fi
+        done
+    fi
+    unset '_INI_SCOPE_STATE[$file]' '_INI_SCOPE_ID[$file]'
+    unset '_INI_SCOPE_SECTIONS[$file]' '_INI_SCOPE_KEYS[$file]'
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _ini_scope_answers <file> <section> <key>
+# Status 0 when <file> has a copy that can answer this section and key.
+# ---------------------------------------------------------------------------
+_ini_scope_answers() {
+    [[ -n "$1" && -n "${_INI_SCOPE_STATE[$1]+x}" && "$2$3" != *[$'\\\n']* ]]
+}
+
+# ---------------------------------------------------------------------------
+# _ini_scope_load <file>
+# Reads <file> with one awk program into the scope's arrays. A file that
+# cannot be copied faithfully (not a regular file, awk failing, output cut
+# short) gets no copy and is read on every call.
+# ---------------------------------------------------------------------------
+_ini_scope_load() {
+    local file="$1"
+
+    if [[ ! -e "$file" ]]; then
+        _INI_SCOPE_STATE[$file]=missing
+        return 0
+    fi
+    if [[ ! -r "$file" ]]; then
+        _INI_SCOPE_STATE[$file]=unreadable
+        return 0
+    fi
+    [[ -f "$file" ]] || return 0
+
+    # One record per header ("S" then the name) and per key=value line ("K"
+    # inside a section, "O" above the first header, then section, key and
+    # value), one field per line, then "E". The line rules are read_ini's,
+    # list_ini_sections' and list_ini_keys', in the same order. The exec keeps
+    # the command substitution to one process: its own fork becomes awk.
+    local records
+    records=$(exec awk '
+        BEGIN { secname = ""; in_any = 0 }
+        { sub(/\r$/, "") }
+        /^\[/ {
+            secname = $0
+            sub(/^\[[ \t]*/, "", secname)
+            sub(/[ \t]*\].*$/, "", secname)
+            in_any = 1
+            print "S"
+            print secname
+            next
+        }
+        /^[ \t]*$/ { next }
+        /^[ \t]*[#;]/ { next }
+        {
+            eq_pos = index($0, "=")
+            if (eq_pos == 0) { next }
+            raw_key = substr($0, 1, eq_pos - 1)
+            raw_val = substr($0, eq_pos + 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", raw_key)
+            sub(/^[ \t]+/, "", raw_val)
+            sub(/[ \t]+[#;].*$/, "", raw_val)
+            sub(/[ \t]+$/, "", raw_val)
+            if (raw_val ~ /^[#;][ \t]+[^ \t]/) { raw_val = "" }
+            print (in_any ? "K" : "O")
+            print secname
+            print raw_key
+            print raw_val
+        }
+        END { print "E" }
+        ' "$file" 2>/dev/null) || return 0
+
+    local -a lines
+    mapfile -t lines <<<"$records"
+
+    local serial=$((${_INI_SCOPE_SERIAL:-0} + 1))
+    _INI_SCOPE_SERIAL="$serial"
+    local sections="" keys="" slot sec key
+    local -i i=0 n="${#lines[@]}" ended=0
+    while ((i < n)); do
+        case "${lines[i]}" in
+            S)
+                sections+="${lines[i + 1]-}"$'\n'
+                i+=2
+                ;;
+            K | O)
+                sec="${lines[i + 1]-}"
+                key="${lines[i + 2]-}"
+                if [[ -n "$key" ]]; then
+                    keys+="$sec"$'\t'"$key"$'\n'
+                fi
+                if [[ "${lines[i]}" == K ]]; then
+                    slot="$serial"$'\n'"$sec"$'\n'"$key"
+                    if [[ -z "${_INI_SCOPE_VALUES[$slot]+x}" ]]; then
+                        _INI_SCOPE_VALUES[$slot]="${lines[i + 3]-}"
+                    fi
+                fi
+                i+=4
+                ;;
+            E)
+                ended=1
+                break
+                ;;
+            *) break ;;
+        esac
+    done
+    if ((ended == 0)); then
+        for slot in "${!_INI_SCOPE_VALUES[@]}"; do
+            if [[ "$slot" == "$serial"$'\n'* ]]; then
+                unset '_INI_SCOPE_VALUES[$slot]'
+            fi
+        done
+        return 0
+    fi
+
+    _INI_SCOPE_ID[$file]="$serial"
+    _INI_SCOPE_SECTIONS[$file]="$sections"
+    _INI_SCOPE_KEYS[$file]="$keys"
+    _INI_SCOPE_STATE[$file]=loaded
     return 0
 }

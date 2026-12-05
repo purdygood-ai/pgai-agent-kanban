@@ -19,8 +19,17 @@ Where the bullets come from, in priority order:
    under Bug Fixes, whatever its Category names. Each bullet describes the
    item's substance (``get_item_title``), never its bare internal ledger ID.
 2. A bundle file with no bundled items is an operator-authored item in its
-   own right: its Category and H1 title make one bullet. A requirements
-   document (``## Category`` Requirement) is a feature, under Features.
+   own right: its Category and its title make one bullet. A requirements
+   document -- a file with no ``## Bundled Items`` section at all -- is a
+   feature, under Features, whether or not it carries ``## Category``; only
+   a Category naming another section (Bugfix, Docs, Misc, ...) moves it
+   there (``requirement_section``). The title is the document's own
+   ``## Title`` line when it has one, else its H1 without a leading
+   ``Requirements:`` label and version (``# Requirements: v1.2.0 — Spend
+   ceiling`` lists as ``Spend ceiling``); an H1 that only repeats the file
+   name (a slug heading), the PO template's ``Project:`` placeholder, or
+   nothing once the label and version are gone gives way to the lead
+   sentence of ``## Summary`` or ``## Overview`` (``get_item_title``).
 3. With no bundle file, the RC branch's commit subjects since the merge
    base, all under Other Changes.
 
@@ -108,6 +117,8 @@ __all__ = [
     "CATEGORY_SECTION",
     "SECTION_ORDER",
     "read_item_category",
+    "requirement_section",
+    "strip_requirement_label",
     "get_bug_substance",
     "get_priority_substance",
     "get_item_title",
@@ -181,17 +192,12 @@ SECTION_ORDER = [
 ]
 
 
-def read_item_category(item_path):
-    """Read ## Category field from an item file. Default: 'misc'.
+def _category_value(text):
+    """The lower-cased ``## Category`` value of *text*, or '' when it has none.
 
     The section is read by task_status.read_section with end_at_subheading;
-    its first non-blank line is the value, lower-cased, and a '#' line
-    before any value means there is none.
-    """
-    try:
-        text = pathlib.Path(item_path).read_text(encoding="utf-8")
-    except OSError:
-        return "misc"
+    its first non-blank line is the value, and a '#' line before any value
+    means there is none."""
     body = read_section(text, "Category", end_at_subheading=True) or ""
     for line in body.splitlines():
         stripped = line.strip()
@@ -199,10 +205,45 @@ def read_item_category(item_path):
             break  # a comment line before any value — no value found
         if stripped:
             return stripped.lower()
-    return "misc"
+    return ""
+
+
+def read_item_category(item_path):
+    """Read ## Category field from an item file. Default: 'misc'.
+
+    An unreadable file, an absent section, and a section with no value all
+    read as 'misc' (see _category_value).
+    """
+    try:
+        text = pathlib.Path(item_path).read_text(encoding="utf-8")
+    except OSError:
+        return "misc"
+    return _category_value(text) or "misc"
+
+
+def requirement_section(text):
+    """The notes section a requirements document's own bullet goes under.
+
+    A requirements document names a change the release implemented, so it
+    is a feature: Features, whether its ``## Category`` is absent, reads
+    Requirement or Feature, or names nothing CATEGORY_SECTION maps. Only a
+    Category that maps to another section (Bugfix, Docs, Misc, ...) places
+    it there instead."""
+    return CATEGORY_SECTION.get(_category_value(text), "Features")
 
 
 _H1_LINE_RE = re.compile(r"^#\s+(.*)$")
+# The PO template's unfilled H1 ("# Project: <project-name>"): a heading that
+# names the project, not the change, so it never serves as a feature title.
+_PLACEHOLDER_H1_RE = re.compile(r"^project:\s", re.IGNORECASE)
+# The requirements template's heading label ("Requirements: ") and the
+# version that follows it ("v1.2.0 — "), which name the document rather than
+# the change. A version is only taken off when a separator (a spaced dash,
+# an em or en dash, or a colon) or nothing follows it, so a document-name
+# heading (the version joined to a slug by a bare hyphen) or one that opens
+# with prose about a version stays whole.
+_REQUIREMENT_LABEL_RE = re.compile(r"^requirements?\s*:\s*", re.IGNORECASE)
+_LEADING_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+){1,3}(?:\s+[-\u2013\u2014]+|\s*[\u2013\u2014:]|\s*$)\s*")
 
 # A bundled item's own filename is the cheapest reliable signal for what
 # kind of ledger entry it is: bug and priority files are always named
@@ -361,6 +402,17 @@ def _lead_sentence(flat):
     return sentence
 
 
+def strip_requirement_label(title):
+    """Return *title* without a leading ``Requirements:`` label and version.
+
+    ``Requirements: v1.2.0 — Spend ceiling`` becomes ``Spend ceiling``, and
+    ``v1.2.0 — Spend ceiling`` the same; a title with neither is returned
+    as given, stripped. A title that is only a label and a version returns
+    '' -- it names the document, not the change."""
+    named = _REQUIREMENT_LABEL_RE.sub("", title.strip(), count=1)
+    return _LEADING_VERSION_RE.sub("", named, count=1).strip()
+
+
 def get_bug_substance(text):
     """Build a substance description for a bug item from its own Symptom
     text — the content-described-notes policy: release notes state WHAT was
@@ -409,11 +461,19 @@ def get_item_title(item_path):
     - PRIORITY-NNNN-*.md files: description sourced from the item's own
       Title (falling back to Description); see get_priority_substance. Same
       reasoning: the template's H1 line is the priority ID itself.
-    - Everything else (operator-authored bundle titles, misc items): the
-      first true H1 line (a single leading '#' followed by whitespace),
-      stripped of any internal identifier that happens to appear in it, or
+    - Everything else (operator-authored bundle titles, requirements
+      documents, misc items): the item's own ``## Title`` line when present
+      (one line naming the change as the release notes should list it);
+      else the first true H1 line (a single leading '#' followed by
+      whitespace), stripped of any internal identifier that happens to
+      appear in it and of a leading ``Requirements:`` label and version
+      (see strip_requirement_label). An H1 that only repeats the file stem
+      (a slug heading such as ``# vX.Y.Z-<slug>``), the PO template's
+      ``# Project: <name>`` placeholder, or one that is only a label and a
+      version names nothing, so it gives way to the lead sentence of
+      ``## Summary`` or ``## Overview``; failing those, the H1 as found, or
       the file stem when no H1 line is present. Deeper headings ('##',
-      '###', etc.) never match."""
+      '###', etc.) never match as the H1."""
     filename = pathlib.Path(item_path).name
     try:
         text = pathlib.Path(item_path).read_text(encoding="utf-8")
@@ -425,15 +485,26 @@ def get_item_title(item_path):
     if _PRIORITY_FILENAME_RE.match(filename):
         return get_priority_substance(text)
 
+    title_text = _substance_from_section(text, "Title")
+    if title_text:
+        return title_text
+
+    stem = pathlib.Path(item_path).stem
+    h1_text = ""
     for line in text.splitlines():
-        stripped = line.strip()
-        match = _H1_LINE_RE.match(stripped)
+        match = _H1_LINE_RE.match(line.strip())
         if match:
-            cleaned = _strip_internal_ids(match.group(1).strip())
-            if cleaned:
-                return cleaned
+            h1_text = _strip_internal_ids(match.group(1).strip())
             break
-    return pathlib.Path(item_path).stem
+    if h1_text and h1_text != stem and not _PLACEHOLDER_H1_RE.match(h1_text):
+        named = strip_requirement_label(h1_text)
+        if named:
+            return named
+    for heading in ("Summary", "Overview"):
+        lead_text = _substance_from_section(text, heading)
+        if lead_text:
+            return lead_text
+    return h1_text or stem
 
 
 # An absolute path into one account's home directory or the scratch root
@@ -702,9 +773,13 @@ def collect_sections(bundle_file_arg, repo_root, merge_base, rc_branch, tasks_di
             else:
                 # Bundle file found but has no ## Bundled Items entries —
                 # treat as operator-authored; use the bundle title itself.
+                # With no Bundled Items section at all it is a requirements
+                # document, and so a feature (requirement_section).
                 bundle_used = True
-                category = read_item_category(bundle_file_arg)
-                section_name = CATEGORY_SECTION.get(category, "Other Changes")
+                if read_section(bundle_text, "Bundled Items") is None:
+                    section_name = requirement_section(bundle_text)
+                else:
+                    section_name = CATEGORY_SECTION.get(read_item_category(bundle_file_arg), "Other Changes")
                 title = get_item_title(bundle_file_arg)
                 sections[section_name].append(_bullet(title))
 

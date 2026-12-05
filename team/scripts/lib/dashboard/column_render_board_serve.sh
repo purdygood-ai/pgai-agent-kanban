@@ -26,23 +26,29 @@
 #      DASHBOARD_MAX_ROWS, DASHBOARD_STATUS_GLYPH) and this pane's width,
 #      exactly as the full path does (column_render_config.sh,
 #      _column_render_multi_width).
-#   2. Current pre-render: the snapshot is fresh (younger than
+#   2. Current pre-render: the snapshot is current -- younger than
 #      dashboard_snapshot_ttl_seconds, compared to the microsecond as the
-#      Python reader compares it) and this column's pre-render at this
-#      width exists and is no older than the snapshot. Print the label
-#      header and the pre-render; done.
-#   3. Fresh snapshot without a pre-render for this width (a width the
+#      Python reader compares it, and dashboard_snapshot_unchanged (built
+#      after this pane's previous gather when the refresh loop exported
+#      PGAI_DASHBOARD_GATHER_STAMP, nothing in its input manifest changed
+#      since its build started; lib/snapshot.sh, "CURRENTNESS", the rule
+#      board_snapshot.read_snapshot applies) -- and this column's pre-render
+#      at this width exists and is no older than the snapshot. Print the
+#      label header and the pre-render; done.
+#   3. Current snapshot without a pre-render for this width (a width the
 #      panes did not declare, or a snapshot replaced since its build):
 #      hand over to the full path, which renders this column from the
 #      snapshot -- or rebuilds it when it cannot be read.
-#   4. Missing or stale snapshot: build the tick. Under the same build lock
-#      the full path takes (lib/lock_provenance.sh, holder "dashboard", op
-#      "board-snapshot-build", task "none"): a live builder is waited for
-#      (at most one TTL) and its pre-render printed; otherwise the lock is
-#      taken, the pre-render re-checked, and board-build --gather=tree
-#      gathers, writes the snapshot, counts the gather, pre-renders this
-#      column and every --board-widths column, and prints this one. The
-#      miss is narrated on stderr as the full path narrates it.
+#   4. Missing or not-current snapshot: build the tick. Under the same
+#      build lock the full path takes (lib/lock_provenance.sh, holder
+#      "dashboard", op "board-snapshot-build", task "none"): a live builder
+#      is waited for (one blocking flock, at most one TTL) and its
+#      pre-render printed; otherwise the lock is taken, the pre-render
+#      re-checked, the build's start stamp written, and board-build
+#      --gather=tree gathers, writes the snapshot with its input manifest,
+#      counts the gather, pre-renders this column and every --board-widths
+#      column, and prints this one. The miss is narrated on stderr as the
+#      full path narrates it.
 #   Whenever a step cannot complete -- the lock is refused, a wait runs
 #   out, the in-process gather does not cover the tree, the build fails --
 #   the function returns 1 and column-render.sh's full path runs exactly as
@@ -66,7 +72,7 @@
 # what that parser sets (KANBAN_ROOT, SUBCOMMAND, COLUMN_TYPE, POSARGS,
 # PANE_LABEL, ALL_PROJECTS, BOARD_WIDTHS and the help/error flags). Sources
 # its own dependencies from this tree: dashboard/lib/snapshot.sh (which
-# brings lib/temp.sh and lib/ini_parser.sh), column_render_config.sh,
+# brings dashboard/lib/state_dir.sh and lib/ini_parser.sh), column_render_config.sh,
 # column_render_data_multi.sh and column_render_board.sh for every call,
 # and lib/script_common.sh, lib/status_glyphs.sh, lib/pp_run_ops.sh,
 # column_render_cells.sh and lib/lock_provenance.sh only to build.
@@ -125,22 +131,25 @@ _column_render_board_serve_mtimes() {
     [[ ${#_CRBS_MTIMES[@]} -eq $# ]]
 }
 
-# _column_render_board_serve_fresh <file> <ttl>
-#     True when <file> exists and is younger than <ttl> seconds -- the
-#     comparison board_snapshot.read_snapshot makes, to the microsecond.
-_column_render_board_serve_fresh() {
+# _column_render_board_serve_current <snapshot> <ttl>
+#     True when <snapshot> exists and is current: younger than <ttl>
+#     seconds -- the comparison board_snapshot.read_snapshot makes, to the
+#     microsecond -- and dashboard_snapshot_unchanged.
+_column_render_board_serve_current() {
     _column_render_board_serve_mtimes "$1" || return 1
-    (( _CRBS_NOW_US - _CRBS_MTIMES[0] < $2 * 1000000 ))
+    (( _CRBS_NOW_US - _CRBS_MTIMES[0] < $2 * 1000000 )) || return 1
+    dashboard_snapshot_unchanged "$1"
 }
 
 # _column_render_board_serve_print <snapshot> <prerender> <ttl>
 #     Print the label header and <prerender> when it is current (FLOW step
-#     2); return 1, printing nothing, otherwise.
+#     2); return 1, printing nothing, otherwise. Starts one program (stat).
 _column_render_board_serve_print() {
     local snapshot="$1" prerender="$2" ttl="$3" body=""
     _column_render_board_serve_mtimes "$snapshot" "$prerender" || return 1
     (( _CRBS_NOW_US - _CRBS_MTIMES[0] < ttl * 1000000 )) || return 1
     (( _CRBS_MTIMES[1] >= _CRBS_MTIMES[0] )) || return 1
+    dashboard_snapshot_unchanged "$snapshot" || return 1
     # Read the whole file with builtins (read stops at EOF with status 1),
     # then drop trailing newlines exactly as a $(...) capture of the
     # renderer's output does on the full path.
@@ -198,14 +207,15 @@ _column_render_board_serve_build() {
         pgai_lock_release "$lock_file" "$lock_fd"
         return 0
     fi
-    if _column_render_board_serve_fresh "$snapshot" "$ttl"; then
+    if _column_render_board_serve_current "$snapshot" "$ttl"; then
         pgai_lock_release "$lock_file" "$lock_fd"
         return 1
     fi
 
     local read_rc=3
-    [[ -e "$snapshot" ]] && read_rc=4
+    [[ -e "$snapshot" && -e "${snapshot}.inputs" ]] && read_rc=4
     _column_render_board_narrate_miss "$read_rc" "$ttl"
+    _column_render_board_start_stamp "$snapshot"
     column_render_config_layout
     column_render_config_ansi
     export GLYPH_DEFERRED_BUG GLYPH_DEFER_WARNING
@@ -213,6 +223,7 @@ _column_render_board_serve_build() {
     out="$(_column_render_board_py board-build "$snapshot" \
         "--gather=tree" "--kanban-root=${KANBAN_ROOT}" \
         "--dashboard-max-rows=${DASHBOARD_MAX_ROWS:-}" \
+        "--started=${snapshot}.started" \
         "--prerender=${BOARD_WIDTHS:-}")" || build_rc=$?
     pgai_lock_release "$lock_file" "$lock_fd"
     [[ "$build_rc" -eq 0 && -n "$out" ]] || return 1
@@ -241,6 +252,6 @@ column_render_board_serve() {
     prerender="${snapshot%.json}.${COLUMN_TYPE}.w${WIDTH}.txt"
 
     _column_render_board_serve_print "$snapshot" "$prerender" "$ttl" && return 0
-    _column_render_board_serve_fresh "$snapshot" "$ttl" && return 1
+    _column_render_board_serve_current "$snapshot" "$ttl" && return 1
     _column_render_board_serve_build "$snapshot" "$prerender" "$ttl"
 }

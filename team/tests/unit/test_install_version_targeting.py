@@ -47,6 +47,11 @@ WHAT IS TESTED
    was given ... is not a git checkout" refusal and its remedy, and creates
    no install root.
 
+9. **Forced downgrade over the same root leaves no newer files.**
+   ``install.sh vA --force`` over a root holding vB moves every file only
+   vB ships to ``retired/<UTC timestamp>/``, keeps an operator plugin
+   directory, and stamps vA.
+
 SANDBOX DESIGN
 --------------
 install.sh resolves the requested version against git tags in the
@@ -222,7 +227,11 @@ def _run_install(
     # Full sandbox: both roots and the temp dir repointed, and the two
     # pre-resolved live-install paths removed rather than repointed (see
     # docs/test-authoring-guidelines.md, "Live-install safety").
-    env = {key: value for key, value in os.environ.items() if key not in ("PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT")}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PGAI_PROJECT_NAME")
+    }
     env.update(
         {
             "PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban_root),
@@ -636,3 +645,36 @@ def test_version_targeted_install_from_tree_without_git_is_refused_with_remedy(
         f"No partial laydown: {kanban_root} must not be created when the "
         f"source tree is refused.\nOutput was:\n{output}"
     )
+
+
+@pytest.mark.skipif(
+    not _REAL_INSTALL_SH.exists(),
+    reason=f"Real install.sh not found at {_REAL_INSTALL_SH}; skipping.",
+)
+def test_forced_install_of_an_older_tag_over_the_same_root_moves_newer_files_aside(tmp_path: pathlib.Path) -> None:
+    repo = _build_tagged_source_repo(tmp_path, "source_repo", tags=[_TAG_A])
+    newer_only = repo / "team" / "scripts" / "only-in-newer.sh"
+    newer_only.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    (repo / "VERSION").write_text(f"{_TAG_B}\n", encoding="utf-8")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-m", f"Set VERSION to {_TAG_B} and add a script")
+    _run_git(repo, "tag", _TAG_B)
+    root = tmp_path / "kanban_root"
+    home = tmp_path / "home"
+    newer = _run_install(repo, kanban_root=root, home=home, version_arg=_TAG_B)
+    assert newer.returncode == 0, _combined_output(newer)
+    assert (root / "scripts" / "only-in-newer.sh").is_file()
+    plugin_cfg = root / "workflows" / "operator-plugin" / "workflow.cfg"
+    plugin_cfg.parent.mkdir(parents=True)
+    plugin_cfg.write_text("[workflow]\n", encoding="utf-8")
+
+    older = _run_install(repo, kanban_root=root, home=home, version_arg=_TAG_A)
+
+    output = _combined_output(older)
+    assert older.returncode == 0, output
+    assert _installed_version(root) == _TAG_A, output
+    assert not (root / "scripts" / "only-in-newer.sh").exists(), f"the newer release's file was left behind\n{output}"
+    moved = list((root / "retired").glob("*/scripts/only-in-newer.sh"))
+    assert len(moved) == 1, f"the newer release's file was not moved aside to retired/\n{output}"
+    assert "Orphan moved aside: scripts/only-in-newer.sh" in output, output
+    assert plugin_cfg.is_file(), f"an operator plugin directory was moved\n{output}"

@@ -259,5 +259,6 @@
   "raw": {
     "recommendation": "PASS",
     "systemic_risk": "low"
-  }
+  },
+  "integration_tests": null
 }

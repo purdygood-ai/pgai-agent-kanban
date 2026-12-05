@@ -130,13 +130,17 @@ from pgai_agent_kanban.cm.write_rc_state import (
 )
 from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.lib.atomic_write import atomic_write
+from pgai_agent_kanban.lib.branch_prefix import branch_prefix_from_cfg
 from pgai_agent_kanban.lib.error_contract import format_error_contract, parse_error_contract
 from pgai_agent_kanban.lib.git_remote import DEFAULT_REMOTE_NAME
 from pgai_agent_kanban.lib.palette import load_default_palette
+from pgai_agent_kanban.lib.project_cfg import read_cfg_key, strip_one_quote_each_side
+from pgai_agent_kanban.lib.temp_root import resolve_temp_root
 from pgai_agent_kanban.lib.version_ceiling import CEILING_DEFAULTS
 from pgai_agent_kanban.ops.context import OpsContext
 from pgai_agent_kanban.env import resolve_kanban_root
 from pgai_agent_kanban.ops.errors import IoError, OpsError, Refused
+from pgai_agent_kanban.ops.locks import _WAKE_BATCH_LOCK_PREFIX, _wake_batch_lock_project
 from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command
 
 __all__ = [
@@ -194,9 +198,11 @@ PROJECT_NAME_PLACEHOLDER = "<project_name>"
 #: [project], [versioning], [hooks], [debug] and [training] keys),
 #: defer_posture.sh / defer_posture.py (the deferral keys), ops/locks.py,
 #: overwatch/resolution_matrix.py, overwatch/block_requeue.py,
-#: overwatch/runaway.py, archive/config.py and pm-agent/pm_materialize.py (the
-#: [testing] runner commands). A key added to a reader is added here and to the
-#: template in the same change.
+#: overwatch/runaway.py, archive/config.py, codegraph/census.py and
+#: pm-agent/pm_materialize.py (the [testing] runner commands) and
+#: lib/integration_level.py ([testing] integration_tests, default standard).
+#: A key added to a reader is added here and to the template in the same
+#: change.
 PROJECT_CFG_KEYS: tuple[tuple[str, str], ...] = (
     ("project", "project_name"),
     ("project", "workflow_type"),
@@ -206,6 +212,7 @@ PROJECT_CFG_KEYS: tuple[tuple[str, str], ...] = (
     ("project", "branch_prefix"),
     ("project", "push_to_remote"),
     ("project", "temp_dir"),
+    ("project", "verify_project"),
     ("versioning", "max_patch"),
     ("versioning", "max_minor"),
     ("versioning", "max_major"),
@@ -221,7 +228,6 @@ PROJECT_CFG_KEYS: tuple[tuple[str, str], ...] = (
     ("release", "deep_verify"),
     ("release", "deep_verify_offhours_window"),
     ("release", "ship_posture"),
-    ("release", "ship_posture_confirm_remote"),
     ("release", "overwatch_resolve"),
     ("locks", "stale_lock_reap_after_wake_periods"),
     ("overwatch", "block_triage"),
@@ -232,18 +238,31 @@ PROJECT_CFG_KEYS: tuple[tuple[str, str], ...] = (
     ("overwatch", "runaway_inbox_entries_per_day"),
     ("overwatch", "halt_after_auto_resume"),
     ("archive", "archive_count"),
+    ("codegraph", "enabled"),
+    ("codegraph", "min_coverage_pct"),
+    ("codegraph", "map_budget_lines"),
+    ("codegraph", "pack_budget_lines"),
+    ("codegraph", "doc_list_budget_lines"),
+    ("codegraph", "doc_links"),
+    ("codegraph", "doc_paths"),
+    ("codegraph", "doc_exclude"),
+    ("hooks", "allow_in_repo_hooks"),
     ("hooks", "cm_release_pre_squash_hook"),
     ("hooks", "cm_release_pre_squash_hook_required"),
     ("hooks", "cm_release_pre_tag_hook"),
     ("hooks", "cm_release_pre_tag_hook_required"),
     ("hooks", "cm_release_post_tag_hook"),
     ("hooks", "cm_release_post_tag_hook_required"),
+    ("hooks", "deep_verify_hook"),
+    ("hooks", "deep_verify_hook_timeout_seconds"),
+    ("hooks", "deep_verify_scheduled_args"),
     ("debug", "verbose_mode"),
     ("debug", "verbose_agents"),
     ("training", "reasoning_trace"),
     ("training", "training_agents"),
     ("testing", "targeted_test_command"),
     ("testing", "pre_merge_command"),
+    ("testing", "integration_tests"),
 )
 
 # A section header and an active (uncommented) key line, read liberally.
@@ -446,9 +465,14 @@ def _trim(value: str) -> str:
 
 
 def _field(line: str) -> tuple[str, str]:
-    """Split a ``key = value`` line into its trimmed key and value."""
+    """Split a ``key = value`` line into its trimmed key and value.
+
+    The value loses a trailing inline comment as well
+    (:func:`pgai_agent_kanban.lib.ini.strip_inline_comment`), as
+    ``project_value`` (``scripts/lib/projects_cfg.sh``) reads it.
+    """
     key, _sep, value = line.partition("=")
-    return _trim(key), _trim(value)
+    return _trim(key), _trim(ini.strip_inline_comment(_trim(value)))
 
 
 def _awk_int(value: str) -> int:
@@ -882,25 +906,37 @@ class _Registry:
     def remove(self, name: str) -> None:
         """Unregister *name* (``projects_cfg_remove``); a no-op when it is not registered.
 
-        INI: the ``[project:name]`` header and every line after it up to
-        the next section header go. Colon-legacy: the ``name:...`` line goes.
+        INI: the ``[project:name]`` header through the section's last key
+        line goes, with the blank lines directly after it; from the first
+        comment line after the last key line on, the lines stay, so a
+        comment written directly above the next section survives with it.
+        Colon-legacy: the ``name:...`` line goes.
         """
         if not name or not self.exists() or not self.has(name):
             return
         kept: list[str] = []
         if self.format() == "ini":
             skip = False
+            # The lines after the removed section's last key line, from the
+            # first comment on: dropped if another key line follows, else kept.
+            after_last_key: list[str] = []
             for line in self.lines():
                 header = _project_header(line)
-                if header is not None:
+                if header is not None or _ANY_SECTION_RE.match(line):
+                    kept.extend(after_last_key)
+                    after_last_key = []
                     skip = header == name
                     if skip:
                         continue
-                elif _ANY_SECTION_RE.match(line):
-                    skip = False
                 elif skip:
+                    if _skippable(line):
+                        if after_last_key or not _BLANK_RE.match(line):
+                            after_last_key.append(line)
+                    else:
+                        after_last_key = []
                     continue
                 kept.append(line)
+            kept.extend(after_last_key)
         else:
             for line in self.lines():
                 if not _skippable(line) and _trim(_colon_fields(line)[0]) == name:
@@ -1503,6 +1539,99 @@ _PROJECT_README = "README.md"
 #: template is compared against. A dotfile at the project root, outside
 #: every intake directory, so no intake scan reads it.
 PROJECT_README_SNAPSHOT = ".readme-template.md"
+#: The worked deep-verify hook, relative to both templates/project/ and the
+#: project directory create_project copies it into. One template serves every
+#: workflow type. It keeps its .example suffix in the project, so the
+#: deep-verify hook resolver -- which looks for hooks/deep-verify.sh -- never
+#: finds or runs it; an operator adopts it by copying it to deep-verify.sh
+#: beside it. Seeded by create_project only: existing projects are not
+#: back-filled, and nothing refreshes or overwrites a seeded copy.
+DEEP_VERIFY_HOOK_EXAMPLE = "hooks/deep-verify.sh.example"
+
+
+def _readme_guide_pointer(root: str) -> str:
+    """The line pointing the operator at the guide to filling in a project README.
+
+    *root* is the kanban root as the calling verb resolved it; the guide is
+    the "The project README" section of the installed docs/OPERATIONS.md.
+    """
+    return f'What each field controls and what to write: {root}/docs/OPERATIONS.md, "The project README"'
+
+
+def _base_branch_step(cfg_file: str, name: str, remote: str, dev_tree: str) -> list[str]:
+    """The create-project next step that says how the chain's base branch comes to exist.
+
+    Returns the step's lines without its number: the title first, then its
+    indented continuation lines (:func:`_numbered_steps` numbers it).
+
+    Read from the project.cfg just written. A project that pushes
+    (``push_to_remote`` anything but the exact value ``false``, one
+    surrounding double quote stripped, as the push sites read it) is told to
+    run ``init-project-git-repo.sh``, which creates the base branch and
+    pushes it to *remote* (``origin`` when blank). A local-only project
+    (``push_to_remote = false``) is told to create ``<branch_prefix>main``
+    in its dev tree instead, since that script always pushes: with
+    *dev_tree* given the ``git -C`` command is printed whole, otherwise the
+    ``git branch`` to run inside the tree the project.cfg step (step 1,
+    printed whenever *dev_tree* was not given) names.
+    """
+    path = pathlib.Path(cfg_file)
+    push = strip_one_quote_each_side(read_cfg_key(path, "project", "push_to_remote"), '"')
+    if push != "false":
+        return [
+            f"Push the chain's base branches to {remote.strip() or DEFAULT_GIT_REMOTE} "
+            "(run once, before first release):",
+            f"     init-project-git-repo.sh --project {name}",
+        ]
+    main_branch = f"{branch_prefix_from_cfg(path)}main"
+    lines = [
+        f"Create the chain's base branch {main_branch} in the dev tree (run once, before first",
+        "     release; push_to_remote = false, so nothing is pushed):",
+    ]
+    if dev_tree:
+        lines.append(f"     git -C {shlex.quote(dev_tree)} branch {main_branch}")
+    else:
+        lines.append(f"     cd into the dev_tree_path set in step 1, then: git branch {main_branch}")
+    return lines
+
+
+def _numbered_steps(steps: list[list[str]]) -> list[str]:
+    """Number *steps* from 1: each step's title gets ``  N. ``, its other lines print as given."""
+    lines: list[str] = []
+    for number, (title, *rest) in enumerate(steps, 1):
+        lines.extend([f"  {number}. {title}", *rest])
+    return lines
+
+
+def _create_next_steps(root: str, project_dir: str, name: str, remote: str, dev_tree: str, git_repo: str) -> list[str]:
+    """The numbered "Next steps" create-project closes with.
+
+    The project.cfg step names only the location values the call did not
+    give (``dev_tree_path`` for no *dev_tree*, ``git_repo_url`` for no
+    *git_repo*) and is left out when both were given; the steps after it
+    are numbered on from there.
+    """
+    unset = [key for key, value in (("dev_tree_path", dev_tree), ("git_repo_url", git_repo)) if not value]
+    steps: list[list[str]] = []
+    if unset:
+        steps.append([f"Edit project.cfg to set {' and '.join(unset)}:", f"     $EDITOR {project_dir}/project.cfg"])
+    steps += [
+        [
+            "Fill in the project README -- this project's test runners, lints, coding",
+            "     standard and contracts, which every agent reads after its role file:",
+            f"     $EDITOR {project_dir}/{_PROJECT_README}",
+            f"     {_readme_guide_pointer(root)}",
+        ],
+        _base_branch_step(f"{project_dir}/project.cfg", name, remote, dev_tree),
+        [f"Drop requirements docs in: {project_dir}/requirements/"],
+        [
+            "The chain runs immediately (ceilings are operator checkpoints).",
+            f"     To raise or lower a ceiling: set-version-ceiling.sh --project {name} --minor <N>",
+        ],
+    ]
+    return _numbered_steps(steps)
+
+
 _LAYOUT_DIRS = (
     "",
     "tasks/queues",
@@ -1745,6 +1874,32 @@ def _project_readme_source(project_dir: str, scripts: str) -> str | None:
     return source
 
 
+def deep_verify_hook_example_template(scripts_dir: PathLike) -> str:
+    """The worked deep-verify hook template a new project's example hook is copied from.
+
+    ``<scripts_dir>/../templates/project/hooks/deep-verify.sh.example``:
+    shared by every workflow type, beside the per-workflow directories.
+    """
+    return f"{scripts_dir}/../templates/project/{DEEP_VERIFY_HOOK_EXAMPLE}"
+
+
+def _deep_verify_hook_example_source(project_dir: str, scripts: str) -> str | None:
+    """The template to seed ``<project_dir>/hooks/deep-verify.sh.example`` from, or None.
+
+    None when the template is missing, which is warned to stderr: the verb
+    still finishes, only the example hook is not seeded.
+    """
+    source = deep_verify_hook_example_template(scripts)
+    if not os.path.isfile(source):
+        _warn(
+            f"WARNING: deep-verify hook example template not found: {source}",
+            f"         {project_dir}/{DEEP_VERIFY_HOOK_EXAMPLE} was not seeded; the worked hook is also in "
+            'docs/OPERATIONS.md, "Writing one".',
+        )
+        return None
+    return source
+
+
 def workflow_template_dir(scripts_dir: PathLike, workflow: str) -> tuple[str | None, bool]:
     """The template directory a project of *workflow* is seeded from.
 
@@ -1821,9 +1976,17 @@ def create_project(
     warns, and the README is not seeded). Whenever the README is seeded,
     the same template is also copied byte for byte to
     :data:`PROJECT_README_SNAPSHOT` beside it; when it is not, no snapshot
-    is written. The closing "Next steps" tell the operator to fill it in,
-    and name the remote ``init-project-git-repo.sh`` pushes the base
-    branches to: *git_remote*, or ``origin`` when it is None or blank.
+    is written. The tree also includes the worked deep-verify hook as
+    :data:`DEEP_VERIFY_HOOK_EXAMPLE`, copied from
+    :func:`deep_verify_hook_example_template` (a missing template only
+    warns); its ``.example`` suffix keeps it from ever resolving or running
+    as the project's hook. The closing "Next steps" tell the operator to set the
+    location values the call did not give (*dev_tree*, *git_repo*), to fill
+    the README in, and how the chain's base branch comes to exist: for a project that
+    pushes, ``init-project-git-repo.sh``, naming the remote it pushes to
+    (*git_remote*, or ``origin`` when it is None or blank); for one whose
+    project.cfg sets ``push_to_remote = false``, a local ``git branch`` of
+    ``<branch_prefix>main`` instead (:func:`_base_branch_step`).
 
     Args:
         ctx:           Kanban root.
@@ -1842,8 +2005,9 @@ def create_project(
         no_migrate:    Append to a colon-legacy registry instead of migrating it.
         dry_run:       Print the plan only.
         scripts_dir:   The caller's ``scripts/`` directory; the workflow
-                       templates and the project README template are read
-                       from ``../templates/project/`` beside it, and plugins
+                       templates, the project README template and the
+                       deep-verify hook example are read from
+                       ``../templates/project/`` beside it, and plugins
                        from ``../workflows`` when the kanban root has none.
                        Default: this package's own tree.
 
@@ -1947,6 +2111,7 @@ def create_project(
 
     brief = os.path.isfile(f"{template_dir}/BRIEF-EXAMPLE.md")
     readme_source = _project_readme_source(project_dir, scripts)
+    hook_example_source = _deep_verify_hook_example_source(project_dir, scripts)
     if dry_run:
         _say(
             "[DRY-RUN] No changes will be made.",
@@ -1961,6 +2126,8 @@ def create_project(
         if readme_source:
             _say(f"  cp {readme_source} -> {project_dir}/{_PROJECT_README}")
             _say(f"  cp {readme_source} -> {project_dir}/{PROJECT_README_SNAPSHOT}")
+        if hook_example_source:
+            _say(f"  cp {hook_example_source} -> {project_dir}/{DEEP_VERIFY_HOOK_EXAMPLE}")
         return ProjectOutcome("create_project", name, pathlib.Path(project_dir), dry_run=True)
 
     try:
@@ -2015,6 +2182,14 @@ def create_project(
         _copy(readme_source, f"{project_dir}/{_PROJECT_README}")
         _copy(readme_source, f"{project_dir}/{PROJECT_README_SNAPSHOT}")
         _say("  + seeded README.md from the project README template")
+    if hook_example_source:
+        target = f"{project_dir}/{DEEP_VERIFY_HOOK_EXAMPLE}"
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+        except OSError as exc:
+            raise IoError(f"ERROR: cannot create {os.path.dirname(target)}: {exc}") from exc
+        _copy(hook_example_source, target)
+        _say(f"  + seeded {DEEP_VERIFY_HOOK_EXAMPLE} (an example; it never runs)")
 
     _seed_release_state(f"{project_dir}/release-state.md")
     _say("  + seeded release-state.md (includes Last Released field)")
@@ -2035,17 +2210,7 @@ def create_project(
         f"max_minor={ceilings[1][1]}, max_major={ceilings[2][1]}).",
         "",
         "Next steps:",
-        "  1. Edit project.cfg to set dev_tree_path and git_repo_url:",
-        f"     $EDITOR {project_dir}/project.cfg",
-        "  2. Fill in the project README -- this project's test runners, lints, coding",
-        "     standard and contracts, which every agent reads after its role file:",
-        f"     $EDITOR {project_dir}/{_PROJECT_README}",
-        f"  3. Push the chain's base branches to {remote.strip() or DEFAULT_GIT_REMOTE} "
-        "(run once, before first release):",
-        f"     init-project-git-repo.sh --project {name}",
-        f"  4. Drop requirements docs in: {project_dir}/requirements/",
-        "  5. The chain runs immediately (ceilings are operator checkpoints).",
-        f"     To raise or lower a ceiling: set-version-ceiling.sh --project {name} --minor <N>",
+        *_create_next_steps(root, project_dir, name, remote, dev_tree, git_repo),
     )
     return ProjectOutcome(
         "create_project",
@@ -2142,7 +2307,7 @@ def add_project(
     if not os.path.isdir(project_dir):
         raise ProjectRefusal(
             f"ERROR: project directory does not exist: {project_dir}\n"
-            f"       To create a new project, use: create-project.sh {name}",
+            f"       To create a new project, use: create-project.sh --project {name}",
             exit_code=2,
         )
 
@@ -2197,6 +2362,7 @@ def add_project(
         _say(
             "  + seeded README.md from the project README template; fill in this project's rules:",
             f"     $EDITOR {readme_target}",
+            f"     {_readme_guide_pointer(root)}",
         )
     if cfg_text is not None:
         if _write_new(cfg_target, cfg_text):
@@ -2287,6 +2453,45 @@ def _refuse_active_rc(kanban_root: PathLike, name: str, release_state: pathlib.P
     )
 
 
+#: The directory under the kanban root holding one ``<project>/`` per project
+#: of lock-starvation counts (``_wlw_starvation_file``, wake_lock_wait.sh).
+_LOCK_STARVATION_RELATIVE = pathlib.PurePosixPath("locks") / "lock-starvation"
+
+
+def _project_leftovers(ctx: OpsContext, name: str) -> list[str]:
+    """What the kanban keeps for *name* outside ``projects/<name>/``, for ``force`` to delete.
+
+    Its temp subtree ``<temp root>/projects/<name>`` (the temp root
+    pgai_project_temp_dir joins it to); each
+    ``locks/wake-batch-<agent>-<name>.record`` guard record and
+    ``.lock`` step lock whose own ``op`` (or its sibling's) names *name*
+    (wake_batch_guard.sh); its ``locks/lock-starvation/<name>/``
+    counts; and the task-liveness record of each of its task folders that no
+    other project's tasks directory also holds. Existing paths only, sorted.
+    """
+    # Imported here, not at module level: container.lifecycle imports
+    # ops.locks, whose package __init__ imports this module, so a module-level
+    # import would leave lifecycle unimportable as a first import.
+    from pgai_agent_kanban.container.lifecycle import task_liveness_dir
+
+    root = ctx.kanban_root
+    found = [os.path.join(resolve_temp_root(root), "projects", name), str(root / _LOCK_STARVATION_RELATIVE / name)]
+    locks_dir = str(root / "locks")
+    for entry in sorted(os.listdir(locks_dir)) if os.path.isdir(locks_dir) else ():
+        stem = entry.removesuffix(".record").removesuffix(".lock")
+        if stem != entry and stem.startswith(_WAKE_BATCH_LOCK_PREFIX):
+            if _wake_batch_lock_project(locks_dir, stem) == name:
+                found.append(f"{locks_dir}/{entry}")
+    projects_dir = root / "projects"
+    siblings = projects_dir.iterdir() if projects_dir.is_dir() else ()
+    others = [ctx.tasks_dir(p.name) for p in siblings if p.is_dir() and p.name != name]
+    tasks_dir = ctx.tasks_dir(name)
+    for task in sorted(e.name for e in os.scandir(tasks_dir) if e.is_dir()) if tasks_dir.is_dir() else ():
+        if not any((other / task).is_dir() for other in others):
+            found.append(str(task_liveness_dir(root) / f"{task}.record"))
+    return sorted(path for path in found if os.path.lexists(path))
+
+
 def remove_project(
     ctx: OpsContext,
     project: str | None,
@@ -2305,6 +2510,8 @@ def remove_project(
     dual-channel ``remove_project.active_rc`` /
     ``remove_project.release_state_invalid``).
 
+    With *force* the kanban's other pieces of the project go too: its temp
+    subtree, guard records and task-liveness records (:func:`_project_leftovers`).
     Without *force* the project directory is left in place. Removing a
     project that is not registered is a no-op for the registry, so a second
     call succeeds. A colon-legacy projects.cfg (or a missing one) gets a
@@ -2314,7 +2521,8 @@ def remove_project(
         ctx:     Kanban root.
         project: Project name. Not resolved by prefix: a project no longer
                  registered must still be nameable.
-        force:   Also delete ``projects/<project>/``.
+        force:   Also delete ``projects/<project>/`` and the project's
+                 temp subtree, guard and task-liveness records.
         dry_run: Print the plan only.
 
     Returns:
@@ -2339,11 +2547,13 @@ def remove_project(
     fmt = registry.format()
     dir_exists = os.path.isdir(project_dir)
     _say(f"Removing project: {name}")
+    leftovers = _project_leftovers(ctx, name) if force else []
     if force:
         if dir_exists:
             _say(f"  - will DELETE: {project_dir}")
         else:
             _say(f"  - directory absent: {project_dir} (skipping delete)")
+        _say(*(f"  - will DELETE: {path}" for path in leftovers))
     else:
         _say(f"  - directory will be left in place: {project_dir}", "  - to fully delete, re-run with --force")
     registered = registry.has(name)
@@ -2377,6 +2587,19 @@ def remove_project(
             raise IoError(f"ERROR: cannot delete {project_dir}: {exc}") from exc
         deleted = True
         _say(f"  + deleted: {project_dir}")
+    for path in leftovers:
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            # The project is already unregistered and its directory gone.
+            _warn(f"WARNING: cannot delete {path}: {exc}; remove it by hand")
+            continue
+        _say(f"  + deleted: {path}")
     _say("", "Done.")
     return ProjectOutcome("remove_project", name, pathlib.Path(project_dir), changed=True, deleted=deleted)
 

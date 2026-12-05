@@ -66,7 +66,7 @@ import subprocess
 import pytest
 
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
-from tests.fixtures.upgrade_sandbox import seed_provider_home_rule
+from tests.fixtures.upgrade_sandbox import copy_scripts_lib, seed_provider_home_rule
 
 # ---------------------------------------------------------------------------
 # Paths to the real scripts (dev-tree layout, relative to this test file)
@@ -76,25 +76,6 @@ _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _TEAM_SCRIPTS_DIR = _TEAM_DIR / "scripts"
 _REAL_UPGRADE_SH = _TEAM_SCRIPTS_DIR / "upgrade.sh"
 _REAL_RETIRED_FILES_TXT = _TEAM_DIR / "templates" / "retired-files.txt"
-
-# Helpers upgrade.sh sources from its own lib/ directory in either phase.
-_LIB_NAMES = [
-    "argparse.sh",
-    "env_bootstrap.sh",
-    "ini_parser.sh",
-    "project_paths.sh",
-    "git_remote_default.sh",
-    "error_contract.sh",
-    "temp.sh",
-    "retired_files_lint.sh",
-    "version_stamp.sh",
-    "subagent_deploy.sh",
-    "script_common.sh",
-    "config_loader.sh",
-    "dev_tree.sh",
-    "pp_run_ops.sh",
-    "semver.sh",
-]
 
 # team/ items the deposit loop lays down that the fixture dev tree carries.
 _TEAM_ROOT_DOCS = ["README.md", "DIRECTIVES.md", "OVERVIEW.md", "SOP-core.md"]
@@ -159,12 +140,7 @@ def _build_dev_tree(dev_tree: pathlib.Path) -> None:
     _write(team / "scripts" / "shipped-helper.sh", b"#!/usr/bin/env bash\nexit 0\n")
     _write(team / "scripts" / "cron-suggested.template.txt", b"# __KANBAN_ROOT__\n")
 
-    scripts_lib = team / "scripts" / "lib"
-    scripts_lib.mkdir(parents=True, exist_ok=True)
-    for name in _LIB_NAMES:
-        src = _TEAM_SCRIPTS_DIR / "lib" / name
-        if src.exists():
-            shutil.copy2(src, scripts_lib / name)
+    copy_scripts_lib(team / "scripts" / "lib")
     shutil.copy2(_REAL_UPGRADE_SH, team / "scripts" / "upgrade.sh")
     (team / "scripts" / "upgrade.sh").chmod(0o755)
     seed_provider_home_rule(team)

@@ -61,7 +61,8 @@ def _make_sandbox(
 ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     """Create a minimal sandbox kanban tree and dev tree.
 
-    Returns (kanban_root, project_kanban_dir, dev_tree_path).
+    Returns (kanban_root, project_kanban_dir, dev_tree_path). The project.cfg
+    allows in-repo hooks ([hooks] allow_in_repo_hooks = true).
     """
     kanban_root = root / "kanban"
     kanban_root.mkdir(parents=True, exist_ok=True)
@@ -74,7 +75,10 @@ def _make_sandbox(
 
     cfg_path = project_kanban_dir / "project.cfg"
     cfg_path.write_text(
-        "[project]\n" f"project_name = {project_name}\n" f"dev_tree_path = {dev_tree}\n",
+        "[project]\n"
+        f"project_name = {project_name}\n"
+        f"dev_tree_path = {dev_tree}\n"
+        "[hooks]\nallow_in_repo_hooks = true\n",
         encoding="utf-8",
     )
 

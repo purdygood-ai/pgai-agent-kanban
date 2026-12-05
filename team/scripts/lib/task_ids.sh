@@ -46,6 +46,7 @@
 #
 # Canonical-shape validation:
 #   kanban_task_id_pattern                                  # → the shape regex, on stdout
+#   kanban_approval_gate_id_pattern                         # → the approval-gate id shape, on stdout
 #   kanban_task_id_is_canonical "CODER-YYYYMMDD-NNN-slug"   # exit 0 iff the id has that shape
 #   kanban_task_id_role "CLAUDE-PM-YYYYMMDD-NNN-slug"       # → PM (legacy prefix dropped)
 #   kanban_task_ids_in_files FILE [FILE ...]                # → every task id the files mention
@@ -70,6 +71,25 @@
 # ---------------------------------------------------------------------------
 kanban_task_id_pattern() {
     printf '%s\n' '^(CLAUDE-)?[A-Z]+-[0-9]{8}-[0-9]{3}-[a-z0-9-]+$'
+}
+
+# ---------------------------------------------------------------------------
+# kanban_approval_gate_id_pattern  → stdout
+#
+# Print the shape of a human-approval gate task id, the form the
+# materializer writes for a release's approval gate:
+#   HUMAN-APPROVE-vX.Y.Z-NNN   (the leading 'v' optional)
+# It sits outside kanban_task_id_pattern (HUMAN is a participant, not an
+# agent, and the id carries no date), so a reader that must recognise a
+# gate as a prerequisite checks this shape too. The dots it admits sit
+# only between digits, so an id that passes contains no '/' and no '..'
+# and is as safe to join onto a directory path as a canonical one. Like
+# kanban_task_id_pattern, it is a POSIX ERE bash and Python read alike.
+#
+# Output: the pattern (stdout). Exit: always 0.
+# ---------------------------------------------------------------------------
+kanban_approval_gate_id_pattern() {
+    printf '%s\n' '^HUMAN-APPROVE-v?[0-9]+\.[0-9]+\.[0-9]+-[0-9]{3,}$'
 }
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -29,13 +30,14 @@ import pytest
 
 from pgai_agent_kanban.lib import ini
 from pgai_agent_kanban.ops.context import OpsContext
-from pgai_agent_kanban.overwatch import inbox, runaway
-from pgai_agent_kanban.overwatch.block_record import update_block_record, write_block_record
+from pgai_agent_kanban.overwatch import decision_wake, inbox, runaway
+from pgai_agent_kanban.overwatch.block_record import load_block_record, update_block_record, write_block_record
 from pgai_agent_kanban.overwatch.halt_provenance import (
     ORIGIN_CHAIN,
     WRITER_OVERWATCH_RUNAWAY,
     classify_halt,
 )
+from pgai_agent_kanban.task_status import read_section, set_or_append_section
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -374,6 +376,165 @@ def test_releases_of_another_project_do_not_count(ctx, root):
     assert runaway.run(ctx, OTHER, now=NOW).outcome == runaway.OUTCOME_TRIPPED
     assert not _halt(root).exists()
     assert _halt(root, OTHER).exists()
+
+
+# ---------------------------------------------------------------------------
+# A provider outage across firings: the wake, its retries and the decision wake
+# ---------------------------------------------------------------------------
+
+_LIB = _REPO_ROOT / "team" / "scripts" / "lib"
+_FAILING = "CODER-20260301-010-outage-task"
+_HEALTHY = "CODER-20260301-011-healthy-task"
+
+# One wake firing for the project, through the real wake functions: the
+# HALT check, the BLOCKED re-check (whose transient auto-retry returns the
+# task to BACKLOG), then the first pending task dispatched. The failing task
+# runs the stub provider and its exit goes to handle_working_after_exit; the
+# healthy task is only named, so the test can see it would be dispatched.
+# The firing's clock is FIRING_AT: the two calls that read the wall clock
+# (the Block Record write and the backoff window) are pinned to it, so the
+# firings can be half an hour apart without the test waiting.
+_WAKE_FIRING = r"""
+set -uo pipefail
+log() { printf 'LOG: %s\n' "$*" >&2; }
+get_release_state_field() { echo none; }
+source "$LIB/overwatch_protocol.sh"
+source "$LIB/provider_signatures.sh"
+source "$LIB/wake_task_state.sh"
+source "$LIB/wake_task_transition.sh"
+source "$LIB/wake_lifecycle.sh"
+block_record_write() { pp_run_ops pgai_agent_kanban.overwatch.block_record write --now "$FIRING_AT" "$@"; }
+transient_backoff_due() {
+  local out="" rc=0
+  out="$(pp_run_ops pgai_agent_kanban.overwatch.transient_backoff due "$1" --now "$FIRING_AT")" || rc=$?
+  (( rc != 3 )) || { printf '%s\n' "${out#not-before }"; return 1; }
+}
+if [[ -e "$PROJECT_DIR/HALT" ]]; then echo "HALTED"; exit 0; fi
+recheck_blocked_tasks
+task_id="$(get_first_pending_task)" || { echo "IDLE"; exit 0; }
+echo "DISPATCH $task_id"
+[[ "$task_id" == "$FAILING" ]] || exit 0
+status="$TASKS_ROOT/$task_id/status.md"
+transition_task_state "$task_id" "$status" WORKING
+agent_exit=0
+"$STUB_PROVIDER" >> "$BATCH_LOG" 2>&1 || agent_exit=$?
+handle_working_after_exit "$task_id" "$status" "$BATCH_LOG" "$agent_exit" >/dev/null
+"""
+
+
+def _outage_project(root: pathlib.Path, tmp_path: pathlib.Path) -> dict:
+    """The project the outage runs in: two CODER tasks in one queue, the
+    failing one first, a release-state.md for the decision wake's history,
+    and a stub provider that always fails with a transient error."""
+    project_dir = root / "projects" / PROJECT
+    tasks = project_dir / "tasks"
+    for task_id in (_FAILING, _HEALTHY):
+        (tasks / task_id / "logs").mkdir(parents=True)
+        (tasks / task_id / "README.md").write_text(
+            f"# Task\n\n## Task ID\n{task_id}\n\n## Role\nCODER\n\n## Goal\nDo the thing.\n"
+        )
+        (tasks / task_id / "status.md").write_text(
+            f"# Status\n\n## Task\n{task_id}\n\n## Role\nCODER\n\n## State\nBACKLOG\n\n## Summary\nQueued.\n\n"
+            "## Blockers\nnone\n\n## Blocked Reason\nnone\n\n## Needs Human\nno\n"
+        )
+    queue = tasks / "queues" / "coder_backlog.md"
+    queue.parent.mkdir(parents=True)
+    queue.write_text(f"# CODER Backlog\n\n## Queue\n\n- [ ] {_FAILING} — outage\n- [ ] {_HEALTHY} — healthy\n")
+    (project_dir / "project.cfg").write_text(f"[project]\nproject_name = {PROJECT}\n")
+    (root / "projects.cfg").write_text(f"[project:{PROJECT}]\npriority = 1\n[project:{OTHER}]\npriority = 2\n")
+    (root / "kanban.cfg").write_text("[wake]\n")
+    (root / "locks").mkdir()
+    (project_dir / "release-state.md").write_text(
+        "# Release State\n\n## Active RC\nv9.9.9\n\n## RC Opened At\n2026-03-01T00:00:00Z\n\n"
+        "## RC Opened By Task\nCM-20260301-001-open-rc\n"
+    )
+    stub = tmp_path / "stub-provider"
+    stub.write_text("#!/usr/bin/env bash\necho 'API Error: 529 Overloaded'\nexit 1\n")
+    stub.chmod(0o755)
+    return {
+        "LIB": str(_LIB),
+        "PROJECT_DIR": str(project_dir),
+        "TASKS_ROOT": str(tasks),
+        "BACKLOG": str(queue),
+        "FAILING": _FAILING,
+        "STUB_PROVIDER": str(stub),
+        "BATCH_LOG": str(root / "tmp" / "coder-batch.log"),
+        "TRANSIENT_RETRY_CAP": "3",
+    }
+
+
+def _wake_firing(env: dict, at: datetime.datetime) -> str:
+    done = subprocess.run(
+        ["bash", "-c", _WAKE_FIRING],
+        env={**os.environ, **env, "FIRING_AT": _iso(at)},
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout.strip().splitlines()[-1]
+
+
+def _task_field(root: pathlib.Path, task_id: str, heading: str) -> str:
+    text = (root / "projects" / PROJECT / "tasks" / task_id / "status.md").read_text()
+    return (read_section(text, heading) or "").strip()
+
+
+def test_a_transient_outage_across_eight_firings_ends_blocked_with_one_inbox_entry_and_no_halt(
+    ctx, root, tmp_path
+):
+    env = _outage_project(root, tmp_path)
+    start = NOW - datetime.timedelta(days=1)
+    dispatched = []
+    for firing in range(8):
+        at = start + datetime.timedelta(minutes=30 * firing)
+        dispatched.append(_wake_firing(env, at))
+        decision_wake.run_project(root, PROJECT, now=at)
+
+    # The wake retried twice, the decision wake reset the task once, and
+    # the block after that was parked in the inbox: one block counted.
+    assert not _halt(root).exists(), _halt(root).read_text()
+    assert not (root / "HALT").exists()
+    assert _task_field(root, _FAILING, "State") == "BLOCKED"
+    entries = _all_entries(ctx)
+    assert len(entries) == 1, entries
+    assert entries[0].source == _FAILING and "transient" in entries[0].question
+    record = load_block_record(root / "projects" / PROJECT / "tasks" / _FAILING / "status.md")
+    assert record.reason_code == "transient_api_error"
+    assert (record.requeues, record.requeue_reasons) == (3, ", ".join(["transient_api_error"] * 3)), record
+    assert runaway.evaluate(ctx, PROJECT, now=start + datetime.timedelta(hours=4)) == ()
+
+    # The failing task ran on four firings; the healthy one is dispatched
+    # on every firing after the failing one stopped for good.
+    assert dispatched[:4] == [f"DISPATCH {_FAILING}"] * 4, dispatched
+    assert dispatched[-1] == f"DISPATCH {_HEALTHY}", dispatched
+
+
+def test_a_task_the_wake_returns_without_a_requeue_still_trips_on_its_fourth_block(ctx, root, tmp_path):
+    env = _outage_project(root, tmp_path)
+    status = root / "projects" / PROJECT / "tasks" / _FAILING / "status.md"
+    start = NOW - datetime.timedelta(days=1)
+    for n in range(4):
+        at = start + datetime.timedelta(hours=n)
+        text = set_or_append_section(status.read_text(), "State", "BLOCKED")
+        status.write_text(set_or_append_section(text, "Blocked Reason", "waiting on the Active RC to close"))
+        (pathlib.Path(env["BACKLOG"])).write_text(f"# CODER Backlog\n\n## Queue\n\n- [B] {_FAILING} — outage\n")
+        write_block_record(status, "zero_progress", "CODER", now=at)
+        runaway.observe(ctx, PROJECT, now=at)
+        if n < 3:
+            # A non-transient return to BACKLOG (the blocker cleared) is not a requeue.
+            promoted = subprocess.run(
+                ["bash", "-c", 'source "$LIB/wake_task_state.sh"; promote_blocked_to_backlog "$FAILING" "$STATUS" x'],
+                env={**os.environ, **env, "STATUS": str(status)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert promoted.returncode == 0, promoted.stderr
+    assert load_block_record(status).requeues == 0
+    result = runaway.run(ctx, PROJECT, now=start + datetime.timedelta(hours=4))
+    body = _assert_one_stop(ctx, root, result, runaway.COUNTER_REASON_REPEATS, 3, 4)
+    assert f"# runaway-subject: {_FAILING}:zero_progress\n" in body
 
 
 # ---------------------------------------------------------------------------

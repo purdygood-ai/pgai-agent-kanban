@@ -52,7 +52,8 @@
 #   0 — archive written successfully
 #   1 — usage error or unknown option
 #   2 — project name is not registered (not found in projects.cfg)
-#   3 — kanban root not found (PGAI_AGENT_KANBAN_ROOT_PATH or $HOME/pgai_agent_kanban)
+#   3 — kanban root not found (PGAI_AGENT_KANBAN_ROOT_PATH, else the shell-env of
+#       the root this script is installed in; there is no default root)
 
 set -euo pipefail
 # shellcheck source=lib/env_bootstrap.sh
@@ -61,9 +62,10 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 # ---------------------------------------------------------------------------
 # Resolve kanban root
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run install.sh" >&2
     exit 3

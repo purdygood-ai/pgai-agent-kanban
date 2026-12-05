@@ -3,8 +3,9 @@
 tester_report.py -- the one parser for a TESTER verification report.
 
 ``parse_report`` reads a report (``artifacts/report.md``) into a
-``TesterReport``: the report-level ``recommendation``, ``systemic_risk`` and
-``summary``, and one ``Finding`` per finding the report carries. Every
+``TesterReport``: the report-level ``recommendation``, ``systemic_risk``,
+``summary`` and ``integration_tests``, and one ``Finding`` per finding the
+report carries. Every
 consumer reads these fields instead of matching the report text itself, so
 two consumers can never read one report two ways. The rules below are the
 whole contract; each is pinned by ``team/tests/unit/test_tester_report.py``.
@@ -150,8 +151,19 @@ level-2 heading. The line is read whole first, then as a
 field line, so ``SHIP-WITH-CONCERNS``, ``**Decision: PASS**`` and
 ``Recommendation: pass`` all read. ``summary`` is the text of the
 ``## Summary`` (or ``## Executive Summary``) section with comments removed
-and surrounding blank lines dropped, or ``None``. Nothing at report level is
-derived from the findings.
+and surrounding blank lines dropped, or ``None``.
+
+``integration_tests`` is the ``## Integration Tests`` section's value line,
+read like the two fields above, in the form ``<level>; <N|unknown> not run``
+(``standard; 69 not run``, ``full; 0 not run``): a dict ``{"level": ...,
+"not_run": ...}``. ``level`` is the token that leads the value, one of
+``pgai_agent_kanban.lib.integration_level.LEVELS`` (``off``, ``standard``,
+``full``) by Rule 4. ``not_run`` is the whole number written directly ahead
+of ``not run`` (other words may sit between them: ``69 slow-tier tests not
+run``), or ``None`` when the count reads ``unknown`` or is missing. With no
+section, or a value whose level is not one of those tokens (the template's
+``<level>`` placeholder included), the field is ``None``. Nothing at report
+level is derived from the findings.
 
 Usage (import):
     from pgai_agent_kanban.reports.tester_report import parse_report
@@ -159,9 +171,13 @@ Usage (import):
     high = [f for f in report.findings if f.systemic_risk == "high"]
 
 Usage (CLI):
-    python3 -m pgai_agent_kanban.reports.tester_report <report> [--json]
+    python3 -m pgai_agent_kanban.reports.tester_report <report> [--json | --integration-tests]
     <report> is a report path, or "-" for standard input. --json prints
-    TesterReport.to_json(); without it a short plain-text summary prints.
+    TesterReport.to_json(); --integration-tests prints the
+    ``integration_tests`` field as one line in the level-record form
+    ``<level> <N|unknown>`` (``standard 69``), or ``none`` when the report
+    carries no readable field; without either a short plain-text summary
+    prints.
     Exits 0 on any readable report (a report with no findings included),
     1 when the report cannot be read, 2 on a usage error.
 
@@ -192,6 +208,7 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.lib.html_comments import comment_spans  # noqa: E402
+from pgai_agent_kanban.lib.integration_level import LEVELS as INTEGRATION_LEVELS  # noqa: E402
 from pgai_agent_kanban.lib.markdown_fence import find_fence_close, match_fence_opener  # noqa: E402
 from pgai_agent_kanban.task_status import read_section  # noqa: E402
 
@@ -255,6 +272,9 @@ _ID_RE = re.compile(r"\b(BUG|PRIORITY)-(\d+)", re.IGNORECASE)
 _ALTERNATIVES_SPLIT_RE = re.compile(r"\s*[|/]\s*")
 # The report-level summary section names, in the order they are tried.
 _SUMMARY_HEADINGS = ("Summary", "Executive Summary")
+# The "## Integration Tests" count: a number (or "unknown") written ahead of
+# "not run", other words allowed between ("69 slow-tier tests not run").
+_NOT_RUN_COUNT_RE = re.compile(r"\b(\d+|unknown)\b[^\d;]*?\bnot[\s_-]+run\b", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +318,7 @@ class TesterReport:
     summary: str | None
     findings: list
     raw: dict = dataclasses.field(default_factory=dict)
+    integration_tests: dict | None = None
 
     def to_dict(self) -> dict:
         """The report as plain JSON-ready data, keys in declaration order."""
@@ -325,6 +346,14 @@ class TesterReport:
             tags = f" [{fields}]" if fields else ""
             out.append(f"finding {ident}{tags}: {finding.title}")
         return "\n".join(out) + "\n"
+
+    def integration_record(self) -> str:
+        """The ``integration_tests`` field as one level-record line,
+        ``<level> <N|unknown>``, or ``none`` when the report carries none."""
+        if self.integration_tests is None:
+            return "none"
+        not_run = self.integration_tests.get("not_run")
+        return f"{self.integration_tests['level']} {'unknown' if not_run is None else not_run}"
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +592,25 @@ def _report_token(raw: str | None, tokens) -> str | None:
     return token
 
 
+def _integration_tests(raw: str | None) -> dict | None:
+    """The ``## Integration Tests`` value line as ``{"level", "not_run"}``, or
+    None (see "Report level" in the module docstring). The line is read whole
+    first, then as a field line, as :func:`_report_token` reads one."""
+    if raw is None:
+        return None
+    values = [raw]
+    field = _split_field_line(raw)
+    if field is not None and field[1]:
+        values.append(field[1])
+    for value in values:
+        level = _enum_value(value, INTEGRATION_LEVELS)
+        if level is not None:
+            count = _NOT_RUN_COUNT_RE.search(value)
+            not_run = int(count.group(1)) if count and count.group(1).isdigit() else None
+            return {"level": level, "not_run": not_run}
+    return None
+
+
 def _summary(lines: list) -> str | None:
     """The ``## Summary`` (else ``## Executive Summary``) body, or None.
 
@@ -657,16 +705,20 @@ def parse_report_text(text: str) -> TesterReport:
     raw = {}
     recommendation_raw = _section_value(lines, "Recommendation")
     systemic_risk_raw = _section_value(lines, "Systemic Risk")
+    integration_tests_raw = _section_value(lines, "Integration Tests")
     if recommendation_raw is not None:
         raw["recommendation"] = recommendation_raw
     if systemic_risk_raw is not None:
         raw["systemic_risk"] = systemic_risk_raw
+    if integration_tests_raw is not None:
+        raw["integration_tests"] = integration_tests_raw
     return TesterReport(
         recommendation=_report_token(recommendation_raw, RECOMMENDATION_TOKENS),
         systemic_risk=_report_token(systemic_risk_raw, _REPORT_SYSTEMIC_RISK_TOKENS),
         summary=_summary(lines),
         findings=_findings(lines),
         raw=raw,
+        integration_tests=_integration_tests(integration_tests_raw),
     )
 
 
@@ -700,17 +752,26 @@ def main(argv: list | None = None) -> int:
         prog="python3 -m pgai_agent_kanban.reports.tester_report",
         description=(
             "Parse a TESTER verification report and print its recommendation, "
-            "systemic risk, summary and findings. Reads only."
+            "systemic risk, summary, integration tests field and findings. Reads only."
         ),
     )
     parser.add_argument(
         "report",
         help='Path to the TESTER report (artifacts/report.md), or "-" to read it from standard input.',
     )
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--json",
         action="store_true",
         help="Print the full parse as JSON (TesterReport.to_json) instead of the plain-text summary.",
+    )
+    output.add_argument(
+        "--integration-tests",
+        action="store_true",
+        help=(
+            "Print only the report's '## Integration Tests' field, as one line '<level> <N|unknown>' "
+            "(e.g. 'standard 69'), or 'none' when the report carries no readable field."
+        ),
     )
     args = parser.parse_args(argv)
     try:
@@ -723,7 +784,10 @@ def main(argv: list | None = None) -> int:
         )
         return 1
     report = parse_report_text(text)
-    sys.stdout.write(report.to_json() if args.json else report.to_text())
+    if args.integration_tests:
+        sys.stdout.write(report.integration_record() + "\n")
+    else:
+        sys.stdout.write(report.to_json() if args.json else report.to_text())
     return 0
 
 

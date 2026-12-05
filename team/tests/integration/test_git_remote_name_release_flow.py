@@ -24,9 +24,11 @@ Against each shape:
      deletes ``ai_rc/v0.2.0`` from the remote again;
   4. ``pgai_agent_kanban.lib.released_version.last_released_version`` and
      ``pp_last_released_version`` read the release from
-     ``<remote>/ai_main``: a local-only tag on the local ``ai_main``
-     (``ai_v0.5.0``) is what the local tier would answer, so ``v0.1.0``
-     proves the remote tier read the configured remote;
+     ``<remote>/ai_main``: with the local ``ai_main`` wound back to a commit
+     tagged ``ai_v0.0.9``, the local tier would answer ``v0.0.9``, so
+     ``v0.1.0`` proves the remote tier read the configured remote. With
+     ``ai_main`` restored and carrying a later, unpushed ``ai_v0.5.0``, both
+     answer ``v0.5.0``: the higher of the two floors wins;
   5. ``check-push-lag.sh --dry-run`` measures lag against ``<remote>/ai_main``
      and finds the unpushed ``ai_v0.5.0`` tag through ``ls-remote <remote>``.
 
@@ -284,19 +286,28 @@ def test_open_ship_cancel_and_lag_all_use_the_configured_remote(
     assert "ai_rc/v0.2.0" not in box.remote_heads(), cancelled
     assert f"Deleted ai_rc/v0.2.0 from {remote_name}." in cancelled
 
-    # 4. released-version reads <remote>/ai_main: the local ai_main carries a
-    #    later, unpushed release tag that only the local tier would answer.
+    # 4. released-version reads <remote>/ai_main: with the local ai_main wound
+    #    back to a lower release, only the remote tier can answer v0.1.0.
+    def _both_resolvers() -> dict[str, str]:
+        bash = subprocess.run(
+            ["bash", "-c", f'source "{_INI_PARSER}"; source "{_PROJECT_PATHS}"; pp_last_released_version "{_PROJECT}"'],
+            capture_output=True,
+            text=True,
+            env={**box.env, "PGAI_GIT_LOCAL_ONLY": "1"},
+            timeout=60,
+        )
+        assert bash.returncode == 0, _out(bash)
+        return {"python": released_version.last_released_version(box.root, _PROJECT), "bash": bash.stdout.strip()}
+
+    box.git("tag", "ai_v0.0.9", f"{_MAIN}~1")
+    box.git("reset", "-q", "--hard", f"{_MAIN}~1")
+    assert _both_resolvers() == {"python": "v0.1.0", "bash": "v0.1.0"}
+    box.git("reset", "-q", "--hard", "ai_v0.1.0")
+    box.git("tag", "-d", "ai_v0.0.9")
+    #    The local ai_main then carries a later release tag never pushed: it is the last release.
     box.commit_on(_MAIN, "local-only.txt", "not on the remote\n")
     box.git("tag", "ai_v0.5.0", _MAIN)
-    assert released_version.last_released_version(box.root, _PROJECT) == "v0.1.0"
-    bash = subprocess.run(
-        ["bash", "-c", f'source "{_INI_PARSER}"; source "{_PROJECT_PATHS}"; pp_last_released_version "{_PROJECT}"'],
-        capture_output=True,
-        text=True,
-        env={**box.env, "PGAI_GIT_LOCAL_ONLY": "1"},
-        timeout=60,
-    )
-    assert bash.stdout.strip() == "v0.1.0", _out(bash)
+    assert _both_resolvers() == {"python": "v0.5.0", "bash": "v0.5.0"}
 
     # 5. the push-lag check measures against <remote>/ai_main and asks the remote for tags.
     lag = box.run(_CHECK_PUSH_LAG, "--dry-run", extra_env={"OVERWATCH_PROJECT": _PROJECT})

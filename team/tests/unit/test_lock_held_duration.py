@@ -35,11 +35,14 @@ or written.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import os
 import pathlib
 import subprocess
 import textwrap
 import time
+
+import pytest
 
 from tests.unit.shell_harness import run_bash
 
@@ -77,10 +80,26 @@ def _fields(text: str) -> dict[str, str]:
     return out
 
 
+#: Descriptors through which this test process holds the flock of a lock it is recorded as holding.
+_HELD_FDS: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def _drop_held_flocks():
+    yield
+    while _HELD_FDS:
+        os.close(_HELD_FDS.pop())
+
+
 def _seed_lock(locks_dir: pathlib.Path, name: str, record: str) -> pathlib.Path:
+    """Write a lock record; one naming this process is flocked by it too, as a real holder's is."""
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_file = locks_dir / name
     lock_file.write_text(record, encoding="utf-8")
+    if f"pid={os.getpid()}\n" in record:
+        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _HELD_FDS.append(fd)
     return lock_file
 
 

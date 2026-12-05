@@ -51,10 +51,19 @@
 #                        read_md_field (lib/md_field.sh) with the
 #                        release-state reading, so python3 must be on PATH.
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_WAKE_AUTONOMOUS_SCAN_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WAKE_AUTONOMOUS_SCAN_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WAKE_AUTONOMOUS_SCAN_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WAKE_AUTONOMOUS_SCAN_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _WAKE_AUTONOMOUS_SCAN_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F release_state_section >/dev/null 2>&1; then
     # shellcheck source=cm/common.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cm/common.sh"
+    source "${_WAKE_AUTONOMOUS_SCAN_LIB_DIR}/cm/common.sh"
 fi
+unset _WAKE_AUTONOMOUS_SCAN_LIB_DIR
 
 # Sourced by wake_common.sh after wake_bootstrap.sh and semver.sh.
 

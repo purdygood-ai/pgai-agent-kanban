@@ -16,6 +16,13 @@
 # one of them, and rows are undone newest first, so a file two actions in
 # one firing touched ends at its pre-firing content.
 #
+# Each actions.log line is split at exactly its tabs into six fields, so an
+# empty field stays empty and never shifts the fields after it
+# (_or_read_record). A comma in the backup column separates two backups only
+# where the text before it names a backup file, so a backup path that itself
+# holds a comma -- under a kanban root such as /srv/k,root -- is restored
+# whole (_or_split_backups).
+#
 # Usage:
 #   overwatch-revert.sh [OPTIONS] <TIMESTAMP>
 #   overwatch-revert.sh --list
@@ -29,15 +36,28 @@
 # Options:
 #   --project <name>     OVERWATCH project name (required unless OVERWATCH_PROJECT
 #                        env var is set; no silent default)
-#   --kanban-root <path> Kanban root directory (default: $PGAI_AGENT_KANBAN_ROOT_PATH
-#                        or $HOME/pgai_agent_kanban)
+#   --kanban-root <path> Kanban root directory (default: $PGAI_AGENT_KANBAN_ROOT_PATH,
+#                        else read from this install's shell-env)
 #   --dry-run            Show what would be restored without making any changes
+#   --force              Restore even over a target changed since the firing
 #   -h, --help           Print the usage summary to stdout and exit 0
+#
+# Safety:
+#   - A live revert takes the project's repo lock (holder overwatch-revert,
+#     op overwatch-revert:<TIMESTAMP>, task none) and refuses, exit 2, while
+#     a wake chain or an OVERWATCH fix holds it.
+#   - A target modified more than a couple of seconds after the action-log
+#     row that backed it up has changed since the firing: the revert refuses,
+#     exit 2, naming every such file and restoring nothing, unless --force.
+#   - The operator inbox is never copied back. Only the entries the firing
+#     added (named by its rows, "inbox entry INBOX-NNNN written") are
+#     removed; entries and answers written later stay. An entry of the
+#     firing's that has been answered or closed since counts as changed.
 #
 # Idempotency:
 #   Running twice with the same TIMESTAMP is safe. On the second run the script
-#   detects that all files already match the backup content, logs a no-op revert
-#   entry, and exits 0.
+#   finds the first run's revert-completed row for that TIMESTAMP in actions.log,
+#   logs a revert-noop entry, and exits 0 without comparing any file contents.
 #
 # Constraints:
 #   - Refuses to run if backups/<TIMESTAMP>/ does not exist
@@ -48,14 +68,17 @@
 # Exit codes:
 #   0  success (or idempotent no-op)
 #   1  usage error (missing argument, bad option, etc.)
-#   2  runtime error (backup dir missing, log write failure, etc.)
+#   2  runtime error (backup dir missing, log write failure, etc.), or a
+#      refusal (repo lock held, a target changed since the firing)
 #
 # Environment variables:
 #   KANBAN_ROOT           — absolute path to kanban root (overrides default)
-#   OVERWATCH_PROJECT      — project name (overrides --project and default)
+#   OVERWATCH_PROJECT      — project name, used when --project is not given
+#                            (--project wins; there is no default)
 
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -69,6 +92,10 @@ source "${_OR_SCRIPT_DIR}/lib/project_paths.sh"
 source "${_OR_SCRIPT_DIR}/lib/projects.sh"
 # shellcheck source=lib/overwatch_protocol.sh
 source "${_OR_SCRIPT_DIR}/lib/overwatch_protocol.sh"
+# shellcheck source=lib/pp_run_ops.sh
+source "${_OR_SCRIPT_DIR}/lib/pp_run_ops.sh"
+# shellcheck source=lib/lock_provenance.sh
+source "${_OR_SCRIPT_DIR}/lib/lock_provenance.sh"
 unset _OR_SCRIPT_DIR
 
 # ---------------------------------------------------------------------------
@@ -76,6 +103,10 @@ unset _OR_SCRIPT_DIR
 # ---------------------------------------------------------------------------
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]:-$0}")"
 readonly SCRIPT_NAME
+
+# Results of the two record readers below, read by their callers.
+_OR_RECORD=()    # _or_read_record: the six fields of one actions.log line
+_OR_BACKUPS=()   # _or_split_backups: the backup paths one backup column lists
 
 # ---------------------------------------------------------------------------
 # _or_usage_text
@@ -98,7 +129,13 @@ Options:
   --project <name>     Project name (required unless \$OVERWATCH_PROJECT is set)
   --kanban-root <path> Kanban root directory
   --dry-run            Show what would be restored; make no changes
+  --force              Restore even over a target changed since the firing
   -h, --help           Print this help and exit 0
+
+A live revert takes the project's repo lock and refuses while it is held.
+It refuses, restoring nothing, when a target was modified after the firing
+wrote it, unless --force. The operator inbox is never copied back: only the
+entries the firing added are removed, and later entries and answers stay.
 
 Examples:
   ${SCRIPT_NAME} --list
@@ -152,7 +189,8 @@ _or_resolve_env() {
         return 1
     fi
 
-    # OVERWATCH_PROJECT: env var overrides command-line --project (set before call).
+    # OVERWATCH_PROJECT: --project, applied by the caller before this call,
+    # overrides the env var.
     # No silent default — a restore tool must never guess which project to restore.
     if [[ -z "${OVERWATCH_PROJECT:-}" ]]; then
         _or_err "no project specified and none resolvable from --project or \$OVERWATCH_PROJECT"
@@ -185,6 +223,103 @@ _or_backup_base_dir() {
 # ---------------------------------------------------------------------------
 _or_actions_log() {
     echo "$(_or_state_dir)/actions.log"
+}
+
+# ---------------------------------------------------------------------------
+# _or_read_record <line>
+# Split one actions.log line into its six fields --
+#   timestamp name target action backups reason
+# -- and store them in _OR_RECORD (indices 0..5). The line is cut at exactly
+# its first five tabs, so an empty field stays empty and the fields after it
+# keep their places; `IFS=$'\t' read` cannot do this, because tab is an IFS
+# whitespace character and a run of tabs is read as one separator. Every byte
+# of a field is kept, spaces and commas included. Anything after the fifth
+# tab is the reason. A line with fewer than five tabs leaves its missing
+# trailing fields empty, and one trailing CR (a CRLF-converted log) is
+# dropped. Always stores exactly six fields.
+# ---------------------------------------------------------------------------
+_or_read_record() {
+    local rest="${1%$'\r'}" i
+    _OR_RECORD=()
+    for (( i = 0; i < 5; i++ )); do
+        if [[ "${rest}" == *$'\t'* ]]; then
+            _OR_RECORD+=("${rest%%$'\t'*}")
+            rest="${rest#*$'\t'}"
+        else
+            _OR_RECORD+=("${rest}")
+            rest=""
+        fi
+    done
+    _OR_RECORD+=("${rest}")
+}
+
+# ---------------------------------------------------------------------------
+# _or_split_backups <backup_column>
+# Store in _OR_BACKUPS the backup paths a record's backup column lists. The
+# column holds one path, or several joined by commas when the fix backed up
+# more than one file -- and one path may itself hold a comma, because the
+# kanban root it sits under does. So the column is cut at every comma into
+# segments, and from each starting segment the LONGEST run of segments that,
+# rejoined with their commas, names an existing file is one backup: the
+# whole column is tried before any split, and a comma reads as a separator
+# only where the text before it names a backup file. Whitespace after a
+# separator comma is tolerated (a run that names no file as written is tried
+# again with its leading whitespace removed).
+#
+# A path that names no file in any run (its backup was cleaned up) is taken
+# up to the next segment that starts an absolute path, leading whitespace
+# removed, and is still listed, so the caller can report it missing. A
+# column naming no file at all -- "none", say -- is listed as one entry.
+# Always stores at least one entry.
+# ---------------------------------------------------------------------------
+_or_split_backups() {
+    local rest="$1"
+    local -a segments=() runs=()
+    while [[ "${rest}" == *,* ]]; do
+        segments+=("${rest%%,*}")
+        rest="${rest#*,}"
+    done
+    segments+=("${rest}")
+
+    _OR_BACKUPS=()
+    local count=${#segments[@]} start=0 j k taken piece candidate trimmed
+    while (( start < count )); do
+        # runs[k] is segments start..start+k rejoined with their commas.
+        runs=("${segments[start]}")
+        for (( j = start + 1; j < count; j++ )); do
+            runs+=("${runs[-1]},${segments[j]}")
+        done
+
+        taken=-1
+        for (( k = ${#runs[@]} - 1; k >= 0; k-- )); do
+            candidate="${runs[k]}"
+            trimmed="${candidate#"${candidate%%[![:space:]]*}"}"
+            if [[ -f "${candidate}" ]]; then
+                piece="${candidate}"
+            elif [[ "${trimmed}" != "${candidate}" && -f "${trimmed}" ]]; then
+                piece="${trimmed}"
+            else
+                continue
+            fi
+            taken=${k}
+            break
+        done
+
+        if (( taken < 0 )); then
+            # No run names a file: end the path where the next one starts.
+            taken=0
+            for (( j = start + 1; j < count; j++ )); do
+                trimmed="${segments[j]#"${segments[j]%%[![:space:]]*}"}"
+                [[ "${trimmed}" == /* ]] && break
+                taken=$(( taken + 1 ))
+            done
+            piece="${runs[taken]}"
+            piece="${piece#"${piece%%[![:space:]]*}"}"
+        fi
+
+        _OR_BACKUPS+=("${piece}")
+        start=$(( start + taken + 1 ))
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -253,7 +388,13 @@ _or_show_timestamp() {
     echo "TIMESTAMP                 NAME                          TARGET                         ACTION                  BACKUP_PATH"
     echo "$(printf '%0.s-' {1..120})"
 
-    while IFS=$'\t' read -r ts_field name target action backup_path reason; do
+    # Each record is read field for field (_or_read_record); the backup
+    # column is shown whole, every path it lists included.
+    local ts_field name target action backup_path
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        _or_read_record "${line}"
+        ts_field="${_OR_RECORD[0]}" name="${_OR_RECORD[1]}" target="${_OR_RECORD[2]}"
+        action="${_OR_RECORD[3]}" backup_path="${_OR_RECORD[4]}"
         # Filter: backup_path must contain /backups/<TIMESTAMP>/
         if [[ "${backup_path}" == *"/backups/${ts}/"* ]] || [[ "${backup_path}" == *"/backups/${ts}" ]]; then
             printf '%-26s  %-30s  %-31s  %-22s  %s\n' \
@@ -388,7 +529,9 @@ _or_find_original_path() {
 # Append one record to actions.log, built by overwatch_action_record
 # (lib/overwatch_protocol.sh) exactly as overwatch_log_action builds its own:
 # one LF-terminated line of six tab-separated fields, whatever any argument
-# holds -- a field with a tab, CR or LF is flattened to one line first.
+# holds -- name, action and reason are flattened to one line
+# (overwatch_flatten_field); target and backup_path are kept byte for byte
+# unless they hold a tab, CR or LF, and are flattened whole when they do.
 #
 # Format: timestamp<TAB>name<TAB>target<TAB>action<TAB>backup_path<TAB>reason
 # ---------------------------------------------------------------------------
@@ -434,12 +577,15 @@ _or_check_idempotent() {
     [[ -f "${log_file}" ]] || return 1
 
     # Look for a revert entry that references this timestamp in its backup_path
-    # or in its reason, with action = "revert-completed".
-    local line name target action backup_path reason
-    while IFS=$'\t' read -r _ name target action backup_path reason; do
-        if [[ "${name}" == "overwatch-revert" ]] \
-           && [[ "${action}" == "revert-completed" ]] \
-           && [[ "${reason}" == *"${ts}"* ]]; then
+    # or in its reason, with action = "revert-completed". Each record is read
+    # field for field (_or_read_record), so an empty field elsewhere in the
+    # log never shifts the name, action or reason read here.
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        _or_read_record "${line}"
+        if [[ "${_OR_RECORD[1]}" == "overwatch-revert" ]] \
+           && [[ "${_OR_RECORD[3]}" == "revert-completed" ]] \
+           && [[ "${_OR_RECORD[5]}" == *"${ts}"* ]]; then
             return 0
         fi
     done < "${log_file}"
@@ -448,19 +594,158 @@ _or_check_idempotent() {
 }
 
 # ---------------------------------------------------------------------------
-# _or_do_revert <TIMESTAMP> <dry_run>
+# What changed since the firing
+#
+# A firing's fix writes a file within moments of the action-log row that
+# lists its backup (just before or just after it), so a target modified more
+# than _OR_WRITE_SLACK_SECONDS after that row was written to by someone else
+# since. The operator inbox is shared: it is never copied back, and only the
+# entries the firing added are removed (pgai_agent_kanban.overwatch.inbox
+# undo-firing).
+# ---------------------------------------------------------------------------
+_OR_WRITE_SLACK_SECONDS=2
+
+# Set by _or_do_revert for _or_undo_inbox: whether the firing touched the
+# inbox at all, its (first) inbox backup -- none when the inbox did not
+# exist before the firing -- the entry IDs its rows say it wrote, and the
+# newest inbox row's epoch.
+_OR_INBOX_UNDO=0
+_OR_INBOX_BACKUP=""
+_OR_INBOX_IDS=()
+_OR_INBOX_WRITTEN_BY=""
+
+# _or_epoch <iso-time>
+# Echo the epoch seconds of an action-log timestamp, or nothing when it
+# cannot be read.
+_or_epoch() {
+    [[ -n "$1" ]] || return 0
+    date -u -d "$1" +%s 2>/dev/null || true
+}
+
+# _or_changed_since <file> <row-epoch>
+# Return 0 when <file> exists and was modified more than
+# _OR_WRITE_SLACK_SECONDS after <row-epoch>; 1 otherwise (no file, or no
+# readable row time, which cannot show a change).
+_or_changed_since() {
+    local file="$1" row_epoch="$2" mtime
+    [[ -f "${file}" && "${row_epoch}" =~ ^[0-9]+$ ]] || return 1
+    mtime="$(stat -c %Y "${file}" 2>/dev/null)" || return 1
+    (( mtime > row_epoch + _OR_WRITE_SLACK_SECONDS ))
+}
+
+# _or_inbox_ids_written <row-reason>
+# Echo, one per line, the inbox entries an action-log row says it wrote
+# ("inbox entry INBOX-0007 written"); an entry it found "still open" was
+# not the firing's.
+_or_inbox_ids_written() {
+    grep -oiE 'inbox entry +INBOX-[0-9]+ +written' <<< "$1" | grep -oiE 'INBOX-[0-9]+' || true
+}
+
+# _or_undo_inbox <dry_run> <force>
+# Run the inbox module's undo-firing for this firing and echo its report:
+# one "removed|would-remove|changed <ID>" line per entry it considered.
+# Returns non-zero when the module refused or failed (its message on stderr).
+_or_undo_inbox() {
+    local -a args=(undo-firing --kanban-root "${KANBAN_ROOT}" --project "${OVERWATCH_PROJECT}")
+    [[ -n "${_OR_INBOX_BACKUP}" ]] && args+=(--before "${_OR_INBOX_BACKUP}")
+    local id
+    for id in "${_OR_INBOX_IDS[@]}"; do
+        args+=(--id "${id}")
+    done
+    if (( ${#_OR_INBOX_IDS[@]} == 0 )) && [[ -n "${_OR_INBOX_WRITTEN_BY}" ]]; then
+        args+=(--written-by "$(date -u -d "@$(( _OR_INBOX_WRITTEN_BY + _OR_WRITE_SLACK_SECONDS ))" +%Y-%m-%dT%H:%M:%SZ)")
+    fi
+    (( $1 == 1 )) && args+=(--dry-run)
+    (( $2 == 1 )) && args+=(--force)
+    pp_run_ops pgai_agent_kanban.overwatch.inbox "${args[@]}"
+}
+
+# _or_refuse_changed_since <ts> <dry_run> <target>...
+# Refuse the revert of <ts> dual-channel, naming every target changed since
+# the firing; nothing has been restored. A dry run narrates the refusal it
+# would make and returns 0; a live run logs a revert-refused row and
+# returns 2.
+_or_refuse_changed_since() {
+    local ts="$1" dry_run="$2"
+    shift 2
+    local list
+    list="$(printf '%s; ' "$@")"
+    list="${list%; }"
+    if (( dry_run == 1 )); then
+        _or_info "[dry-run] Would refuse: changed since the firing: ${list} (re-run with --force to restore anyway)"
+        return 0
+    fi
+    # BLOCK-WORTHY: restoring a whole-file backup over a file written since
+    # the firing destroys that later work; the revert stops with nothing
+    # restored until the operator checks the file and forces it.
+    # CENSUS-ANCHOR: overwatch-revert-changed-since-01
+    pgai_emit_error_contract "overwatch_revert.changed_since_firing" \
+        "the revert of ${ts} would overwrite work written after the firing: ${list}. Nothing was restored." \
+        "$(printf '%q' "${KANBAN_ROOT}/scripts/overwatch-revert.sh") --project $(printf '%q' "${OVERWATCH_PROJECT}") --force $(printf '%q' "${ts}")" \
+        "${OVERWATCH_PROJECT}"
+    _or_append_log "overwatch-revert" "${ts}" "revert-refused" "none" \
+        "Revert for ${ts} refused: changed since the firing: ${list}" || true
+    return 2
+}
+
+# _or_take_repo_lock <ts>
+# Take the project's repo lock -- the one every wake chain and OVERWATCH
+# fix holds while it writes the project -- for the revert of <ts>,
+# recording holder/pid/op/task; the fd lands in _OR_LOCK_FD and the path in
+# _OR_LOCK_FILE. Refuses dual-channel and returns 2 when it is held or
+# cannot be taken.
+_OR_LOCK_FD=""
+_OR_LOCK_FILE=""
+_or_take_repo_lock() {
+    local ts="$1"
+    _OR_LOCK_FILE="$(pp_repo_lock_path "${OVERWATCH_PROJECT}")" || return 2
+    local rc=0
+    pgai_lock_acquire "${_OR_LOCK_FILE}" "overwatch-revert" "$$" "overwatch-revert:${ts}" "none" _OR_LOCK_FD || rc=$?
+    if (( rc != 0 )); then
+        # BLOCK-WORTHY: a wake chain or an OVERWATCH fix holds the project's
+        # repo lock and may be writing the very files the revert restores;
+        # copying over them now would race it. Nothing is restored.
+        # CENSUS-ANCHOR: overwatch-revert-lock-busy-01
+        pgai_emit_error_contract "overwatch_revert.repo_lock_busy" \
+            "the repo lock of project ${OVERWATCH_PROJECT} (${_OR_LOCK_FILE}) is held or could not be taken; the revert of ${ts} restored nothing. Re-run it once the holder is done." \
+            "cat $(printf '%q' "${_OR_LOCK_FILE}")" \
+            "${OVERWATCH_PROJECT}"
+        _OR_LOCK_FD=""
+        return 2
+    fi
+    return 0
+}
+
+# _or_release_repo_lock
+# Release the lock _or_take_repo_lock took, if any.
+_or_release_repo_lock() {
+    if [[ -n "${_OR_LOCK_FD}" ]]; then
+        pgai_lock_release "${_OR_LOCK_FILE}" "${_OR_LOCK_FD}" || true
+        _OR_LOCK_FD=""
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# _or_do_revert <TIMESTAMP> <dry_run> [force]
 # Core revert logic: scan actions.log for entries referencing backups/<TIMESTAMP>/,
 # restore each backed-up file to its original location.
 #
 # Args:
 #   $1  ts      — TIMESTAMP string (e.g. "2026-05-10T12:00:00Z")
 #   $2  dry_run — "1" for dry-run, "0" for live
+#   $3  force   — "1" to restore over targets changed since the firing
 #
-# Returns 0 on success, 2 on error.
+# A target whose modification time is later than the newest row that backed
+# it up (plus _OR_WRITE_SLACK_SECONDS) changed after the firing wrote it;
+# so did an inbox entry the firing added that has been answered or closed
+# since. Either refuses the whole revert, nothing restored, unless forced.
+#
+# Returns 0 on success, 2 on error or refusal.
 # ---------------------------------------------------------------------------
 _or_do_revert() {
     local ts="$1"
     local dry_run="$2"
+    local force="${3:-0}"
     local backup_base log_file backup_dir
 
     backup_base="$(_or_backup_base_dir)"
@@ -499,29 +784,43 @@ _or_do_revert() {
     local restore_count=0
     local error_count=0
     local skipped_count=0
+    # Backups the log lists under this timestamp, whether or not the file is
+    # still there: zero means no row references the timestamp at all.
+    local referenced_count=0
 
-    # Build a list of (backup_path, target) pairs from the log
-    local restore_pairs=()   # interleaved: restore_pairs[i]=backup_path, restore_pairs[i+1]=target
-    local line ts_field name target action backup_path reason
+    # Build a list of (backup_path, target, row time, row reason) records
+    # from the log, four array slots per record, in log order.
+    local restore_pairs=()
+    local line name target backup_list backup_path row_time row_reason
 
-    local backup_list one_backup
-    local -a row_backups=()
-    while IFS=$'\t' read -r ts_field name target action backup_list reason; do
+    # Each record is read field for field (_or_read_record): an empty name,
+    # target or action stays empty and the backup column stays field 5.
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        _or_read_record "${line}"
+        name="${_OR_RECORD[1]}" target="${_OR_RECORD[2]}" backup_list="${_OR_RECORD[4]}"
+        row_time="${_OR_RECORD[0]}" row_reason="${_OR_RECORD[5]}"
+
         # Skip entries that are themselves revert actions (don't recurse)
         if [[ "${name}" == "overwatch-revert" ]]; then
             continue
         fi
 
+        # A row naming no backup under this timestamp has nothing to split.
+        if [[ "${backup_list}" != *"/backups/${ts}"* ]]; then
+            continue
+        fi
+
         # A row's backup column holds one backup path, or several separated
-        # by commas when the fix backed up more than one file.
-        IFS=',' read -r -a row_backups <<< "${backup_list}"
-        for one_backup in "${row_backups[@]}"; do
-            backup_path="${one_backup#"${one_backup%%[![:space:]]*}"}"
+        # by commas when the fix backed up more than one file; a comma
+        # inside one path is kept (_or_split_backups).
+        _or_split_backups "${backup_list}"
+        for backup_path in "${_OR_BACKUPS[@]}"; do
             # Skip entries that don't reference this timestamp's backup dir
             if [[ "${backup_path}" != *"/backups/${ts}/"* ]] && \
                [[ "${backup_path}" != *"/backups/${ts}" ]]; then
                 continue
             fi
+            referenced_count=$(( referenced_count + 1 ))
 
             # Skip entries where backup_path doesn't exist (file may have been cleaned up)
             if [[ ! -f "${backup_path}" ]]; then
@@ -530,12 +829,16 @@ _or_do_revert() {
                 continue
             fi
 
-            restore_pairs+=("${backup_path}" "${target}")
+            restore_pairs+=("${backup_path}" "${target}" "${row_time}" "${row_reason}")
         done
     done < "${log_file}"
 
-    # If no log entries found, still try to restore files directly from backup dir
-    if (( ${#restore_pairs[@]} == 0 )); then
+    # No row references this timestamp: report what the backup directory
+    # holds, since its files cannot be restored without a recorded source.
+    # Rows that reference it but whose every backup is missing skip this and
+    # reach the summary below, which counts them as skipped and records the
+    # revert as nothing to restore.
+    if (( referenced_count == 0 )); then
         _or_info "No action-log entries reference timestamp ${ts}."
         _or_info "Checking backup directory for files to restore..."
 
@@ -557,22 +860,83 @@ _or_do_revert() {
         return 2
     fi
 
-    # Process each (backup_path, target) pair, newest row first: undoing the
-    # firing's actions in reverse order leaves a file that two actions
-    # touched at the content its earliest backup holds.
-    local i=$(( ${#restore_pairs[@]} - 2 ))
+    # Resolve where each backup goes. The project's operator inbox is never
+    # copied back (later entries and answers would go with it): its backup
+    # only tells _or_undo_inbox which entries the firing added. For every
+    # other file, remember the newest row that backed it up -- the end of
+    # what the firing wrote to it.
+    local project_root="${KANBAN_ROOT}/projects/${OVERWATCH_PROJECT}"
+    local inbox_file="${project_root}/operator-inbox.md"
+    local -a orig_paths=()
+    local -A newest_row=()
+    _OR_INBOX_BACKUP="" _OR_INBOX_IDS=() _OR_INBOX_WRITTEN_BY="" _OR_INBOX_UNDO=0
+    local j bp tgt orig_path epoch id
+    for (( j = 0; j < ${#restore_pairs[@]}; j += 4 )); do
+        bp="${restore_pairs[j]}" tgt="${restore_pairs[j + 1]}"
+        if ! orig_path="$(_or_find_original_path "${bp}" "${tgt}" "${backup_dir}")"; then
+            orig_path=""
+        fi
+        orig_paths+=("${orig_path}")
+        epoch="$(_or_epoch "${restore_pairs[j + 2]}")"
+        # A row that wrote an inbox entry names it, whether or not the inbox
+        # existed (and so was backed up) before the firing.
+        while IFS= read -r id; do
+            [[ -n "${id}" ]] && _OR_INBOX_IDS+=("${id}") && _OR_INBOX_UNDO=1
+        done < <(_or_inbox_ids_written "${restore_pairs[j + 3]}")
+        [[ -n "${orig_path}" ]] || continue
+        if [[ "${orig_path}" == "${inbox_file}" ]]; then
+            _OR_INBOX_BACKUP="${_OR_INBOX_BACKUP:-${bp}}"
+            _OR_INBOX_UNDO=1
+            [[ -n "${epoch}" ]] && _OR_INBOX_WRITTEN_BY="${epoch}"
+        else
+            newest_row["${orig_path}"]="${epoch}"
+        fi
+    done
+
+    # Refuse, unless forced, when a target changed after the firing wrote it.
+    local -a changed=()
+    for orig_path in "${!newest_row[@]}"; do
+        if _or_changed_since "${orig_path}" "${newest_row[${orig_path}]}"; then
+            changed+=("${orig_path}")
+        fi
+    done
+    local inbox_report="" inbox_line
+    if (( _OR_INBOX_UNDO == 1 )); then
+        inbox_report="$(_or_undo_inbox 1 0)" || {
+            _or_err "cannot read the operator inbox ${inbox_file}; nothing was restored"
+            return 2
+        }
+        while IFS= read -r inbox_line; do
+            [[ "${inbox_line}" == "changed "* ]] \
+                && changed+=("${inbox_file} (entry ${inbox_line#changed } was answered or closed since the firing)")
+        done <<< "${inbox_report}"
+    fi
+    if (( ${#changed[@]} > 0 && force == 0 )); then
+        _or_refuse_changed_since "${ts}" "${dry_run}" "${changed[@]}"
+        return $?
+    fi
+    if (( ${#changed[@]} > 0 )); then
+        _or_info "--force: restoring over ${#changed[@]} target(s) changed since the firing: ${changed[*]}"
+    fi
+
+    # Process each record, newest row first: undoing the firing's actions in
+    # reverse order leaves a file that two actions touched at the content its
+    # earliest backup holds.
+    local i=$(( ${#restore_pairs[@]} - 4 ))
     while (( i >= 0 )); do
-        local bp="${restore_pairs[$i]}"
-        local tgt="${restore_pairs[$((i + 1))]}"
-        i=$(( i - 2 ))
+        bp="${restore_pairs[$i]}"
+        tgt="${restore_pairs[$((i + 1))]}"
+        orig_path="${orig_paths[$(( i / 4 ))]}"
+        i=$(( i - 4 ))
 
         # Determine the original file path
-        local orig_path
-        if ! orig_path="$(_or_find_original_path "${bp}" "${tgt}" "${backup_dir}")"; then
+        if [[ -z "${orig_path}" ]]; then
             _or_info "Cannot determine original path for backup: ${bp} (target: ${tgt}) — skipping"
             skipped_count=$(( skipped_count + 1 ))
             continue
         fi
+        # The inbox is undone entry by entry below, never copied back.
+        [[ "${orig_path}" == "${inbox_file}" ]] && continue
 
         if (( dry_run == 1 )); then
             _or_info "[dry-run] Would restore: ${bp} -> ${orig_path}"
@@ -589,8 +953,12 @@ _or_do_revert() {
             continue
         fi
 
-        # Perform the restore: copy backup -> original location
-        if ! cp "${bp}" "${orig_path}"; then
+        # Perform the restore: copy backup -> original location, keeping the
+        # backup's times. A restored file then carries its pre-firing time,
+        # so after an interrupted revert, running the same command again
+        # does not read the files the first run restored as changed since
+        # the firing (_or_changed_since).
+        if ! cp -p "${bp}" "${orig_path}"; then
             _or_err "Copy failed: ${bp} -> ${orig_path}"
             error_count=$(( error_count + 1 ))
             continue
@@ -600,10 +968,34 @@ _or_do_revert() {
         restore_count=$(( restore_count + 1 ))
     done
 
+    # The inbox: remove only the entries the firing added.
+    local inbox_removed=0
+    if (( _OR_INBOX_UNDO == 1 )); then
+        if ! inbox_report="$(_or_undo_inbox "${dry_run}" "${force}")"; then
+            _or_err "Inbox undo failed for ${inbox_file}"
+            error_count=$(( error_count + 1 ))
+            inbox_report=""
+        fi
+        while IFS= read -r inbox_line; do
+            case "${inbox_line}" in
+                "removed "*)
+                    _or_info "Inbox entry removed: ${inbox_line#removed } (entries and answers written since are kept)"
+                    inbox_removed=$(( inbox_removed + 1 ))
+                    ;;
+                "would-remove "*)
+                    _or_info "[dry-run] Would remove inbox entry: ${inbox_line#would-remove }"
+                    inbox_removed=$(( inbox_removed + 1 ))
+                    ;;
+            esac
+        done <<< "${inbox_report}"
+        restore_count=$(( restore_count + inbox_removed ))
+    fi
+
     # Summary
     echo ""
     echo "Revert summary for timestamp: ${ts}"
-    echo "  Files restored: ${restore_count}"
+    echo "  Files restored: $(( restore_count - inbox_removed ))"
+    (( _OR_INBOX_UNDO == 1 )) && echo "  Inbox entries removed: ${inbox_removed}"
     echo "  Skipped:        ${skipped_count}"
     echo "  Errors:         ${error_count}"
 
@@ -643,7 +1035,7 @@ _or_do_revert() {
         "${ts}" \
         "revert-completed" \
         "none" \
-        "Revert for ${ts}: ${restore_count} file(s) restored, ${skipped_count} skipped" \
+        "Revert for ${ts}: $(( restore_count - inbox_removed )) file(s) restored, ${inbox_removed} inbox entr(ies) removed, ${skipped_count} skipped" \
     || {
         _or_err "Revert succeeded but failed to write to actions.log"
         return 2
@@ -661,6 +1053,7 @@ main() {
     local mode=""           # "revert" | "list" | "show"
     local timestamp=""
     local dry_run=0
+    local force=0
     local project_override=""
     local kanban_root_override=""
 
@@ -688,6 +1081,9 @@ main() {
                 ;;
             --dry-run)
                 dry_run=1
+                ;;
+            --force)
+                force=1
                 ;;
             --project)
                 i=$(( i + 1 ))
@@ -763,7 +1159,15 @@ main() {
                 _or_err "Revert mode requires a TIMESTAMP argument"
                 _or_usage
             fi
-            _or_do_revert "${timestamp}" "${dry_run}"
+            if (( dry_run == 1 )); then
+                _or_do_revert "${timestamp}" 1 "${force}"
+            else
+                _or_take_repo_lock "${timestamp}" || exit 2
+                local revert_rc=0
+                _or_do_revert "${timestamp}" 0 "${force}" || revert_rc=$?
+                _or_release_repo_lock
+                return "${revert_rc}"
+            fi
             ;;
         *)
             _or_err "Internal error: unknown mode: ${mode}"

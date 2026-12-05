@@ -352,6 +352,7 @@ class TestApprovalsShape:
         assert _PROJ_ALPHA in record["reject_cmd"]
         assert _TASK_ALPHA in record["reject_cmd"]
         assert "wontdo.sh" in record["reject_cmd"]
+        assert record["reject_cmd"].endswith("--note '<reason>'"), record["reject_cmd"]
 
     def test_record_state_is_waiting_or_backlog(
         self,

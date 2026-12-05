@@ -3,9 +3,10 @@
 #
 # Discovery release-state guard stage: the RC-in-flight, ceiling, chain-idle,
 # PM-ticket-in-flight, and git-tag primitives that decide whether a discovery
-# step is allowed to act. Sourced by team/scripts/lib/discovery.sh; extracted
-# from that file's former inline "Internal helpers" section so discovery.sh's
-# own body stays a thin driver over sourced lib stages. This is a
+# step is allowed to act. Sourced by team/scripts/lib/discovery.sh, and by
+# team/scripts/lib/discovery_steps.sh when _disc_git_tag_exists is undefined;
+# extracted from discovery.sh's former inline "Internal helpers" section so
+# discovery.sh's own body stays a thin driver over sourced lib stages. This is a
 # behavior-preserving move: no stdout/stderr line, exit code, or on-disk
 # write changes as a result of this file existing — it is one stage of a
 # driver that was split into single-purpose stage libraries so each stays
@@ -27,29 +28,40 @@
 #       _disc_chain_idle's own header comments for the full
 #       status-vs-marker rationale.
 #
-# Other functions in this file (_disc_get_release_field, _disc_task_terminal,
-# _disc_backlog_task_states, _disc_active_rc_blocks,
-# _disc_check_ceiling_and_log, _disc_pm_ticket_in_flight,
-# _disc_git_tag_exists) are shared primitives, not private helpers of
-# _disc_chain_idle alone:
+# Other functions in this file (_disc_get_release_field, _disc_active_rc_value,
+# _disc_inbox_bad_file, _disc_task_terminal, _disc_backlog_task_states,
+# _disc_active_rc_blocks, _disc_check_ceiling_and_log,
+# _disc_pm_ticket_in_flight, _disc_git_tag_exists) are shared primitives,
+# not private helpers of _disc_chain_idle alone:
 #   - _disc_get_release_field is called directly by
+#     team/scripts/lib/wake_blocked_ledger.sh (a wake stage that finds it
+#     already defined because wake_bootstrap.sh sources discovery.sh before
+#     it), in addition to being used internally here by
+#     _disc_active_rc_blocks and _disc_active_rc_value.
+#   - _disc_active_rc_value (the Active RC read that counts an unreadable
+#     release-state.md as busy) is called by _disc_chain_idle; by
 #     team/scripts/pm-agent.sh (which sources discovery.sh, which in turn
 #     sources this file); by team/scripts/lib/discovery_step_requirements.sh
 #     (a sibling stage discovery.sh sources after this file); and by
-#     team/scripts/lib/wake_blocked_ledger.sh and
-#     team/scripts/lib/wake_driver_discovery.sh (wake stages that find it
-#     already defined because wake_bootstrap.sh sources discovery.sh before
-#     them), in addition to being used internally here by
-#     _disc_active_rc_blocks and _disc_chain_idle.
-#   - _disc_active_rc_blocks and _disc_check_ceiling_and_log are called
-#     directly by discovery_step_bugs and discovery_step_priority in
-#     discovery.sh.
+#     team/scripts/lib/wake_driver_discovery.sh's post-discovery safety
+#     gate (found defined the same way as above).
+#   - _disc_inbox_bad_file writes the operator inbox entry for a file that
+#     keeps the chain busy because it cannot be read; the two busy tests
+#     here call it.
+#   - _disc_active_rc_blocks is called directly by discovery_step_bugs and
+#     discovery_step_priority, both defined in
+#     team/scripts/lib/discovery_steps.sh.
+#   - _disc_check_ceiling_and_log is called directly by discovery_step_bugs
+#     and discovery_step_priority (team/scripts/lib/discovery_steps.sh), and
+#     by _disc_resolve_auto_target_version, the auto-sentinel Target Version
+#     resolver discovery_step_requirements runs (both defined in
+#     team/scripts/lib/discovery_step_requirements.sh).
 #   - _disc_pm_ticket_in_flight is called directly by discovery_run_pipeline's
 #     GUARD 4 (pending PM ticket) in discovery.sh.
 #   - _disc_backlog_task_states is the batched status.md reader both
 #     _disc_chain_idle and _disc_pm_ticket_in_flight use.
 #   - _disc_git_tag_exists is called directly by discovery_compute_next_patch
-#     in discovery.sh (the bump-around loop).
+#     (the bump-around loop), defined in team/scripts/lib/discovery_steps.sh.
 # They are defined at source time (available as soon as this file is
 # sourced, independent of when _disc_chain_idle itself is invoked).
 #
@@ -61,6 +73,9 @@
 #     pp_max_patch, pp_git_remote_name.
 #   team/scripts/lib/discovery.sh itself — the log() shim (falls back to a
 #     stderr printer when the caller has not defined its own).
+#     _disc_log_invalid_tag_remote alone prints that shim's line itself when
+#     log() is undefined, so its diagnostic still reaches stderr when
+#     discovery_steps.sh is loaded without discovery.sh.
 #   team/scripts/lib/error_contract.sh — self-sourced below (mirrors
 #     lib/lock_provenance.sh's own self-sourcing idiom) so
 #     pgai_emit_error_contract is available whether this file is sourced
@@ -71,6 +86,9 @@
 #     release_state_section: _disc_get_release_field reads release-state.md
 #     through read_md_field (lib/md_field.sh) with the release-state
 #     reading, so python3 must be on PATH.
+#   team/scripts/lib/operator_inbox_notice.sh — self-sourced below, for
+#     the one operator inbox entry _disc_inbox_bad_file writes per file
+#     that keeps the chain busy because it cannot be read.
 #   team/scripts/lib/pp_run_ops.sh — self-sourced below, for
 #     _disc_task_terminal's read of a task's ## State
 #     (pgai_agent_kanban.discovery.items task-state) and
@@ -82,20 +100,37 @@ if declare -F _disc_chain_idle >/dev/null 2>&1; then
     return 0
 fi
 
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory twice: as `dirname` prints it
+# (_DISC_GUARDS_SOURCE_DIR) and as an absolute path (_DISC_GUARDS_LIB_DIR).
+_DISC_GUARDS_SOURCE_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_GUARDS_SOURCE_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_GUARDS_SOURCE_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_GUARDS_SOURCE_DIR}/path_builtins.sh"
+path_dirname_into _DISC_GUARDS_SOURCE_DIR "${BASH_SOURCE[0]}"
+path_abs_dir_into _DISC_GUARDS_LIB_DIR "${BASH_SOURCE[0]}"
+
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/pp_run_ops.sh"
+    source "${_DISC_GUARDS_SOURCE_DIR}/pp_run_ops.sh"
 fi
 
 if ! declare -F pgai_emit_error_contract >/dev/null 2>&1; then
     # shellcheck source=error_contract.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/error_contract.sh"
+    source "${_DISC_GUARDS_LIB_DIR}/error_contract.sh"
 fi
 
 if ! declare -F release_state_section >/dev/null 2>&1; then
     # shellcheck source=cm/common.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cm/common.sh"
+    source "${_DISC_GUARDS_LIB_DIR}/cm/common.sh"
 fi
+
+if ! declare -F operator_inbox_notice >/dev/null 2>&1; then
+    # shellcheck source=operator_inbox_notice.sh
+    source "${_DISC_GUARDS_LIB_DIR}/operator_inbox_notice.sh"
+fi
+unset _DISC_GUARDS_SOURCE_DIR _DISC_GUARDS_LIB_DIR
 
 # _disc_active_rc_blocks <step_name> <project_name>
 #
@@ -210,7 +245,7 @@ _disc_check_ceiling_and_log() {
         return 1
     fi
 
-    if [[ -n "$max_major" ]] && (( ver_major > max_major )); then
+    if [[ -n "$max_major" ]] && (( 10#$ver_major > 10#$max_major )); then
         log "PM not queued for ${version}: major version ${ver_major} exceeds max_major=${max_major}"
         pgai_emit_error_contract \
             "discovery.ceiling-major-exceeded" \
@@ -225,7 +260,7 @@ _disc_check_ceiling_and_log() {
         return 1
     fi
 
-    if [[ -n "$max_minor" ]] && (( ver_minor > max_minor )); then
+    if [[ -n "$max_minor" ]] && (( 10#$ver_minor > 10#$max_minor )); then
         log "PM not queued for ${version}: minor version ${ver_minor} exceeds max_minor=${max_minor}"
         pgai_emit_error_contract \
             "discovery.ceiling-minor-exceeded" \
@@ -239,7 +274,7 @@ _disc_check_ceiling_and_log() {
         return 1
     fi
 
-    if [[ -n "$max_patch" ]] && (( ver_patch > max_patch )); then
+    if [[ -n "$max_patch" ]] && (( 10#$ver_patch > 10#$max_patch )); then
         log "PM not queued for ${version}: patch version ${ver_patch} exceeds max_patch=${max_patch}"
         pgai_emit_error_contract \
             "discovery.ceiling-patch-exceeded" \
@@ -268,6 +303,41 @@ _disc_get_release_field() {
     printf '%s\n' "$value"
 }
 
+# _disc_active_rc_value <project_name>
+#
+# The Active RC as the chain-busy tests read it: the field's value ("none"
+# when it is empty), or "none" when release-state.md does not exist -- the
+# project has not opened an RC yet. Returns 1, printing nothing, when the
+# file exists but cannot be read or has no ## Active RC heading: callers
+# count that as busy, never as "no RC in flight".
+_disc_active_rc_value() {
+    local project_name="$1" file value
+    file="$(pp_release_state "$project_name" 2>/dev/null)" || return 1
+    [[ -e "$file" ]] || { printf 'none\n'; return 0; }
+    value="$(_disc_get_release_field "$project_name" "Active RC" 2>/dev/null)" || return 1
+    printf '%s\n' "${value:-none}"
+}
+
+# _disc_inbox_bad_file <project_name> <source> <file> <fault>
+#
+# One operator inbox entry naming <file>, a file that keeps the chain busy
+# because <fault> (e.g. "cannot be read"). Written once: the inbox module's
+# --once leaves one open entry for the same source and question however
+# many wakes meet the file. Logs the entry's ID, or why none was written;
+# always returns 0.
+_disc_inbox_bad_file() {
+    local project_name="$1" source="$2" file="$3" fault="$4" entry
+    if entry="$(operator_inbox_notice "${KANBAN_ROOT:-${PGAI_AGENT_KANBAN_ROOT_PATH:-}}" "$project_name" "$source" \
+        "Discovery counts project '${project_name}' busy because ${file} ${fault}, so it bundles no new work until the file is repaired." \
+        "Discovery skips its scans on every PM wake while the file stays this way; the other roles' queues keep running." \
+        "Repair ${file}: iconv -f utf-8 -t utf-8 -c drops bytes that are not valid UTF-8, and a ## State needs one of BACKLOG WAITING WORKING BLOCKED DONE WONT-DO. Then close this entry.")"; then
+        log "discovery_run_pipeline [${project_name}]: operator inbox ${entry} names ${file}"
+    else
+        log "discovery_run_pipeline [${project_name}]: WARNING: ${entry} for ${file}"
+    fi
+    return 0
+}
+
 # _disc_task_terminal <project_name> <task_id>
 #
 # Single-task status.md reader. The two decision functions below read a
@@ -279,7 +349,9 @@ _disc_get_release_field() {
 #                       value the state machine grows), meaning the task
 #                       still occupies the chain
 #   NO-FOLDER        — <tasks_dir>/<task_id>/status.md does not exist
-#   UNPARSEABLE      — status.md exists but no ## State block could be parsed
+#   UNPARSEABLE      — status.md exists but no ## State value could be read
+#                       (no heading, an empty value, or a file that cannot
+#                       be read or is not valid UTF-8)
 #
 # This is the pattern get_first_pending_task (wake_task_state.sh) already
 # uses for BACKLOG pulls: read status.md, never the queue marker, because
@@ -413,6 +485,15 @@ _disc_backlog_task_states() {
 # folder); UNPARSEABLE entries do block idle. See _disc_task_terminal's
 # header for the full rationale behind the split.
 #
+# Every input that cannot be read counts as busy, never as idle: a
+# release-state.md that exists but cannot be read (a missing one reads as
+# no RC), a backlog whose state reader fails, and an UNPARSEABLE entry (a
+# status.md with no State value, or one that cannot be read or decoded).
+# Every backlog is read to the end, so each UNPARSEABLE entry is logged with
+# its file named and gets one operator inbox entry (_disc_inbox_bad_file),
+# even when an earlier entry already made the chain busy; the first other
+# busy entry is logged as before.
+#
 # Usage:
 #   if _disc_chain_idle "$project_name"; then
 #       # safe to queue PM
@@ -421,9 +502,14 @@ _disc_chain_idle() {
     local project_name="$1"
     project_name="$(pp_require_project_context "${project_name:-}")" || return 1
 
-    # Check 1: Active RC must be "none"
-    local active_rc
-    active_rc="$(_disc_get_release_field "$project_name" "Active RC" 2>/dev/null || echo "none")"
+    # Check 1: Active RC must be "none"; an unreadable release-state.md is busy.
+    local active_rc release_state
+    if ! active_rc="$(_disc_active_rc_value "$project_name")"; then
+        release_state="$(pp_release_state "$project_name" 2>/dev/null)" || release_state="release-state.md"
+        log "discovery_run_pipeline [${project_name}]: chain busy — cannot read Active RC from ${release_state}"
+        _disc_inbox_bad_file "$project_name" "release-state" "$release_state" "cannot be read or has no ## Active RC heading"
+        return 1
+    fi
     if [[ -n "$active_rc" && "$active_rc" != "none" ]]; then
         log "discovery_run_pipeline [${project_name}]: chain busy — Active RC=${active_rc}"
         return 1
@@ -433,36 +519,45 @@ _disc_chain_idle() {
     # a terminal status.md state. Use pp_queue_path for each agent so queue
     # paths resolve correctly; each backlog is read in one batched call.
     local _backlog_agents=("pm" "cm" "coder" "tester" "writer")
-    local _agent _backlog_file _task_id _task_state
+    local _agent _backlog_file _task_id _task_state _states _status_file _busy=false _reader_rc
+    local _tasks_dir
+    _tasks_dir="$(pp_tasks_dir "$project_name" 2>/dev/null)" || _tasks_dir=""
 
     for _agent in "${_backlog_agents[@]}"; do
         _backlog_file="$(pp_queue_path "$project_name" "$_agent" 2>/dev/null)" || continue
         [[ -f "$_backlog_file" ]] || continue
 
+        _reader_rc=0
+        _states="$(_disc_backlog_task_states "$project_name" "$_backlog_file")" || _reader_rc=$?
+        if [[ $_reader_rc -ne 0 ]]; then
+            log "discovery_run_pipeline [${project_name}]: chain busy — the task-state reader failed (exit ${_reader_rc}) for ${_backlog_file}"
+            return 1
+        fi
         while IFS=$'\t' read -r _task_id _task_state; do
             [[ -z "$_task_id" ]] && continue
             case "$_task_state" in
                 DONE|WONT-DO)
-                    continue
                     ;;
                 NO-FOLDER)
                     log "discovery_run_pipeline [${project_name}]: NOTE — ${_agent}_backlog names ${_task_id} with no task folder; treating as terminal (does not block idle)"
-                    continue
                     ;;
                 UNPARSEABLE|"")
-                    log "discovery_run_pipeline [${project_name}]: chain busy — ${_agent}_backlog names ${_task_id} with unparseable status.md"
-                    return 1
+                    _status_file="${_tasks_dir}/${_task_id}/status.md"
+                    log "discovery_run_pipeline [${project_name}]: chain busy — ${_agent}_backlog names ${_task_id} with unparseable status.md ${_status_file}"
+                    _disc_inbox_bad_file "$project_name" "$_task_id" "$_status_file" "has no readable ## State (unreadable, not valid UTF-8, or no State value)"
+                    _busy=true
                     ;;
                 *)
-                    log "discovery_run_pipeline [${project_name}]: chain busy — ${_agent}_backlog task ${_task_id} is ${_task_state}"
-                    return 1
+                    [[ "$_busy" == true ]] \
+                        || log "discovery_run_pipeline [${project_name}]: chain busy — ${_agent}_backlog task ${_task_id} is ${_task_state}"
+                    _busy=true
                     ;;
             esac
-        done < <(_disc_backlog_task_states "$project_name" "$_backlog_file")
+        done <<< "$_states"
     done
 
-    # All checks passed — chain is idle
-    return 0
+    # Idle only when every check passed.
+    [[ "$_busy" == false ]]
 }
 
 # _disc_pm_ticket_in_flight <project_name>
@@ -511,7 +606,13 @@ _disc_pm_ticket_in_flight() {
     # No backlog file → nothing in flight
     [[ -f "$pm_backlog_file" ]] || return 1
 
-    local _task_id _task_state
+    # A reader that fails answers "in flight": nothing is known to be terminal.
+    local _task_id _task_state _states _reader_rc=0 _tasks_dir
+    _states="$(_disc_backlog_task_states "$project_name" "$pm_backlog_file" 'decompose-v[0-9]')" || _reader_rc=$?
+    if [[ $_reader_rc -ne 0 ]]; then
+        log "discovery_run_pipeline [${project_name}]: the task-state reader failed (exit ${_reader_rc}) for ${pm_backlog_file}; treating a pm decompose ticket as in flight"
+        return 0
+    fi
     while IFS=$'\t' read -r _task_id _task_state; do
         [[ -z "$_task_id" ]] && continue
         case "$_task_state" in
@@ -524,10 +625,14 @@ _disc_pm_ticket_in_flight() {
                 ;;
             *)
                 log "discovery_run_pipeline [${project_name}]: pm decompose ticket ${_task_id} is ${_task_state:-UNPARSEABLE} (RC opening soon)"
+                if [[ "${_task_state:-UNPARSEABLE}" == "UNPARSEABLE" ]]; then
+                    _tasks_dir="$(pp_tasks_dir "$project_name" 2>/dev/null)" || _tasks_dir=""
+                    _disc_inbox_bad_file "$project_name" "$_task_id" "${_tasks_dir}/${_task_id}/status.md" "has no readable ## State (unreadable, not valid UTF-8, or no State value)"
+                fi
                 return 0  # in-flight (includes UNPARSEABLE — active corruption, conservative)
                 ;;
         esac
-    done < <(_disc_backlog_task_states "$project_name" "$pm_backlog_file" 'decompose-v[0-9]')
+    done <<< "$_states"
 
     return 1  # every decompose-v* entry is terminal, or there are none
 }
@@ -547,6 +652,11 @@ _disc_pm_ticket_in_flight() {
 # default). An invalid git_remote_name skips the remote check with one log
 # line and answers "not found", so git is never handed a value that cannot
 # name a remote.
+#
+# The remote check runs through pp_git_remote_contact (project_paths.sh):
+# inside the wake's own pass it is bounded by [wake] remote_timeout_seconds,
+# and a remote that does not answer in time is logged once and answers "not
+# found", as any failed ls-remote does. Elsewhere it runs unbounded.
 _disc_git_tag_exists() {
     local tag="$1"
     local dev_tree="${2:-${PGAI_DEV_TREE_PATH:-}}"
@@ -567,20 +677,24 @@ _disc_git_tag_exists() {
     # behavior is unchanged: a tag not found locally still falls through to
     # the remote check.
     #
-    # Each git listing feeds grep through process substitution, not a pipe:
-    # callers run under `set -euo pipefail`, where grep -q exiting on its
-    # first match could SIGPIPE a git still writing and turn a found tag into
-    # "not found". A process substitution's exit status never reaches the
-    # verdict, which is grep's alone.
-    local _local_only="${PGAI_GIT_LOCAL_ONLY:-}"
+    # No git listing feeds grep through a pipe: callers run under
+    # `set -euo pipefail`, where grep -q exiting on its first match could
+    # SIGPIPE a git still writing and turn a found tag into "not found". The
+    # local listing uses process substitution; the remote listing is captured
+    # whole first, so the contact has ended (answered or given up) before
+    # grep reads it. Either way the verdict is grep's alone.
+    local _local_only="${PGAI_GIT_LOCAL_ONLY:-}" _remote_listing
 
-    # Prefer dev tree if set and valid
-    if [[ -n "$dev_tree" && -d "$dev_tree/.git" ]]; then
+    # Prefer the dev tree when it is a repository. git itself answers, as
+    # pp_last_released_version asks it: a linked worktree or a submodule
+    # keeps a .git file rather than a directory, and is a repository too.
+    if [[ -n "$dev_tree" ]] && git -C "$dev_tree" rev-parse --git-dir >/dev/null 2>&1; then
         grep -qx "$tag" < <(git -C "$dev_tree" tag -l "$tag" 2>/dev/null) && return 0
         [[ -n "$_local_only" ]] && return 1
         # Also check the project's remote (cheap if refs already fetched recently)
         remote="$(pp_git_remote_name --quiet "$project")" || { _disc_log_invalid_tag_remote "$project" "$tag"; return 1; }
-        grep -q "refs/tags/$tag" < <(git -C "$dev_tree" ls-remote --tags "$remote" "refs/tags/$tag" 2>/dev/null) && return 0
+        _remote_listing="$(pp_git_remote_contact -C "$dev_tree" ls-remote --tags "$remote" "refs/tags/$tag")" || true
+        grep -q "refs/tags/$tag" <<< "$_remote_listing" && return 0
         return 1
     fi
 
@@ -589,15 +703,23 @@ _disc_git_tag_exists() {
         grep -qx "$tag" < <(git tag -l "$tag" 2>/dev/null) && return 0
         [[ -n "$_local_only" ]] && return 1
         remote="$(pp_git_remote_name --quiet "$project")" || { _disc_log_invalid_tag_remote "$project" "$tag"; return 1; }
-        grep -q "refs/tags/$tag" < <(git ls-remote --tags "$remote" "refs/tags/$tag" 2>/dev/null) && return 0
+        _remote_listing="$(pp_git_remote_contact ls-remote --tags "$remote" "refs/tags/$tag")" || true
+        grep -q "refs/tags/$tag" <<< "$_remote_listing" && return 0
     fi
     return 1
 }
 
 # _disc_log_invalid_tag_remote <project> <tag> — the one line
 # _disc_git_tag_exists logs when the project's git_remote_name is invalid
-# and its remote tag check is skipped.
+# and its remote tag check is skipped. Written through the caller's log()
+# when one is defined; otherwise (discovery_steps.sh loaded without
+# discovery.sh) printed to stderr in the shape discovery.sh's log() shim uses.
 _disc_log_invalid_tag_remote() {
     local project="${1:-${PGAI_PROJECT_NAME:-}}"
-    log "discovery: [project] git_remote_name for project '${project}' is not a valid git remote name; skipped the remote check for tag $2 (pp_git_remote_name ${project} names the fault)"
+    local line="discovery: [project] git_remote_name for project '${project}' is not a valid git remote name; skipped the remote check for tag $2 (pp_git_remote_name ${project} names the fault)"
+    if declare -F log >/dev/null 2>&1; then
+        log "$line"
+    else
+        echo "[$(date -Iseconds)] discovery: ${line}" >&2
+    fi
 }

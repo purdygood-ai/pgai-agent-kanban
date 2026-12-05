@@ -16,6 +16,8 @@
 #   "is there nothing else left in the requirements queue for the chain to
 #    do, so the hygiene sweep may bundle the litter?"
 #                          -> _disc_requirements_queue_empty
+#   "is a priority item waiting to be bundled ahead of the litter?"
+#                          -> _disc_priority_item_waiting
 #   "have the deferred bugs waited past a configured bound?"
 #                          -> _disc_deferral_bound_exceeded
 #   "given this tick's candidate bug files, which ones does
@@ -52,7 +54,7 @@
 #   _disc_requirements_queue_empty <project_name>
 #       Returns 0 when the requirements queue holds no unprocessed
 #       requirement (nothing eligible, or every eligible file is either
-#       ceiling-blocked, auto-invalid or superseded, none of which Step 3
+#       ceiling-blocked, auto-invalid, version-mismatched or superseded, none of which Step 3
 #       can ever act on). Returns 1 when at least one file is real pending
 #       or in-flight work, and when a version ceiling is unreadable (its
 #       accessor narrates it). Eligibility -- and with it each file's
@@ -65,6 +67,14 @@
 #       priority_backlog.md. This is what lets discovery_step_bugs answer
 #       "is there nothing else for the chain to do" without duplicating
 #       discovery_step_requirements's own eligibility scan or racing it.
+#   _disc_priority_item_waiting <project_name>
+#       Echoes the file name of the first priority item discovery_step_priority
+#       would bundle and returns 0, when priority ingest is on
+#       ([versioning] max_priorities_per_run is not 0) and the priority scan
+#       (pgai_agent_kanban.discovery.items scan) offers at least one item.
+#       Returns 1, echoing nothing, otherwise -- no priority/ directory, ingest
+#       off, or nothing to bundle. Read-only: the scan's narration is
+#       discarded and nothing is quarantined, marked or written.
 #   _disc_bug_deferral_filter <project_name> <candidate_files>
 #       Resolves the deferral posture via defer_posture.sh's
 #       resolve_defer_posture, then partitions the newline-separated
@@ -100,8 +110,10 @@
 #           (_disc_deferral_bound_exceeded: more than deferred_max_count
 #           bugs deferred, or the oldest older than deferred_max_age_days)
 #           whatever the requirements queue holds, or else when
-#           _disc_requirements_queue_empty holds (the hygiene sweep
-#           firing); otherwise echoes nothing, so the caller bundles
+#           _disc_requirements_queue_empty holds and no priority item is
+#           waiting (_disc_priority_item_waiting) -- the hygiene sweep
+#           firing; otherwise echoes nothing, with one line naming what
+#           withheld the sweep, so the caller bundles
 #           nothing this tick and every deferred bug stays untouched. With
 #           neither bound key set, only the hygiene sweep can fire. A
 #           deferred bug never becomes a trigger, so the piggyback carry
@@ -118,8 +130,9 @@
 # file's functions are called)
 # -----------------------------------------------------------------------
 #   team/scripts/lib/project_paths.sh — pp_require_project_context,
-#     pp_requirements_dir, pp_last_released_version, pp_max_minor,
-#     pp_max_major, pp_max_patch, pp_workflow_type.
+#     pp_requirements_dir, pp_priority_dir, pp_max_priorities_per_run,
+#     pp_last_released_version, pp_max_minor, pp_max_major, pp_max_patch,
+#     pp_workflow_type.
 #   team/scripts/lib/workflow.sh — wf_load_plugin, wf_version_semantics.
 #   team/scripts/lib/discovery_eligibility.sh — _disc_list_all_eligible_requirements.
 #   team/scripts/lib/discovery.sh itself — the log() shim.
@@ -132,6 +145,9 @@
 # wake/claude.sh, wake/codex.sh, tests) should not have to remember to
 # source it separately just because discovery_step_bugs now consumes it.
 #
+# It sources team/scripts/lib/discovery_hold_ends.sh the same way, for
+# _disc_note_hold_end and _disc_age_bound_end.
+#
 # python3 must be on PATH (_disc_bug_severity reads the field through
 # pgai_agent_kanban.discovery.items severity, via pp_run_ops, self-sourced
 # below).
@@ -141,7 +157,14 @@ if declare -F _disc_bug_deferral_filter >/dev/null 2>&1; then
     return 0
 fi
 
-_DISC_DEFER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_DISC_DEFER_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_DISC_DEFER_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _DISC_DEFER_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_DISC_DEFER_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _DISC_DEFER_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
     source "${_DISC_DEFER_LIB_DIR}/pp_run_ops.sh"
@@ -149,6 +172,10 @@ fi
 if ! declare -F resolve_defer_posture >/dev/null 2>&1; then
     # shellcheck source=defer_posture.sh
     source "${_DISC_DEFER_LIB_DIR}/defer_posture.sh"
+fi
+if ! declare -F _disc_note_hold_end >/dev/null 2>&1; then
+    # shellcheck source=discovery_hold_ends.sh
+    source "${_DISC_DEFER_LIB_DIR}/discovery_hold_ends.sh"
 fi
 unset _DISC_DEFER_LIB_DIR
 
@@ -305,7 +332,7 @@ _disc_requirements_queue_empty() {
 
     [[ -z "$all_eligible" ]] && return 0
 
-    # Ceiling-blocked and auto-invalid entries can never be picked up by
+    # Ceiling-blocked, auto-invalid and version-mismatch entries can never be picked up by
     # Step 3 -- it skips them forever with a named reason -- so they are
     # not "something else for the chain to do." Neither is a superseded
     # bundle: an unwind renamed it and closed it, even when the file
@@ -314,7 +341,8 @@ _disc_requirements_queue_empty() {
     # unprocessed-or-in-flight work: the queue is not empty.
     while IFS= read -r file_raw; do
         [[ -z "$file_raw" ]] && continue
-        if [[ "$file_raw" == *:ceiling-blocked:* || "$file_raw" == *:ceiling-blocked || "$file_raw" == *:auto-invalid ]]; then
+        if [[ "$file_raw" == *:ceiling-blocked:* || "$file_raw" == *:ceiling-blocked || "$file_raw" == *:auto-invalid \
+            || "$file_raw" == *:version-mismatch:* ]]; then
             continue
         fi
         if [[ "$file_raw" == *.SUPERSEDED-on-cancel-* ]]; then
@@ -323,6 +351,32 @@ _disc_requirements_queue_empty() {
         return 1
     done <<< "$all_eligible"
 
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _disc_priority_item_waiting <project_name>
+# See "Public entry points" above.
+# ---------------------------------------------------------------------------
+_disc_priority_item_waiting() {
+    local project_name="$1"
+    project_name="$(pp_require_project_context "${project_name:-}")" || return 1
+
+    local priority_dir cap
+    priority_dir="$(pp_priority_dir "$project_name")"
+    [[ -d "$priority_dir" ]] || return 1
+    # The cap reads as discovery_step_priority reads it: 0 turns ingest off,
+    # anything else (absent included) leaves it on.
+    cap="$(pp_max_priorities_per_run "$project_name")"
+    if [[ "$cap" =~ ^[0-9]+$ ]] && (( 10#$cap == 0 )); then
+        return 1
+    fi
+
+    local waiting
+    waiting="$(pp_run_ops pgai_agent_kanban.discovery.items scan "$priority_dir" "PRIORITY-" 2>/dev/null)" || return 1
+    waiting="${waiting%%$'\n'*}"
+    [[ -n "$waiting" ]] || return 1
+    printf '%s\n' "${waiting##*/}"
     return 0
 }
 
@@ -344,6 +398,11 @@ _disc_requirements_queue_empty() {
 # Every bound that fires narrates one line naming the key and its value, so
 # the run says which bound opened the bundle. Narration only: nothing is
 # written to stdout, since the caller's stdout is the bundle list.
+#
+# When DISCOVERY_HOLD_ENDS_FILE is set and the age bound is configured, the
+# moment it ends is reported there (discovery_hold_ends.sh): the moment the
+# oldest dated bug is first more than <max_age_days> old, or "unknown" when
+# a deferred bug's age could not be read.
 # ---------------------------------------------------------------------------
 _disc_deferral_bound_exceeded() {
     local deferred_files="$1" deferred_count="$2" max_count="$3" max_age_days="$4"
@@ -355,13 +414,14 @@ _disc_deferral_bound_exceeded() {
     fi
 
     if [[ -n "$max_age_days" ]]; then
-        local ages oldest_age="" oldest_file="" oldest_date=""
+        local ages oldest_age="" oldest_file="" oldest_date="" undated_file=""
         ages="$(printf '%s\n' "$deferred_files" | pp_run_ops pgai_agent_kanban.discovery.items bug-ages)"
         local _path _age _date
         while IFS=$'\t' read -r _path _age _date; do
             [[ -z "$_path" ]] && continue
             if [[ "$_age" == "-" || -z "$_age" ]]; then
                 log "discovery_step_bugs: WARNING Date field in $(basename "$_path") is missing or unparseable ('${_date}'); it never fires deferred_max_age_days"
+                [[ -n "$undated_file" ]] || undated_file="$_path"
                 continue
             fi
             if [[ -z "$oldest_age" ]] || (( _age > oldest_age )); then
@@ -373,6 +433,18 @@ _disc_deferral_bound_exceeded() {
         if [[ -n "$oldest_age" ]] && (( oldest_age > 10#$max_age_days )); then
             log "discovery_step_bugs: deferral bound deferred_max_age_days=${max_age_days} exceeded -- oldest deferred bug $(basename "${oldest_file%.md}") dated ${oldest_date} is ${oldest_age} day(s) old"
             fired=0
+        fi
+        if [[ -n "${DISCOVERY_HOLD_ENDS_FILE:-}" ]]; then
+            local _end="unknown" _what
+            if [[ -n "$undated_file" ]]; then
+                _what="deferred_max_age_days=${max_age_days}: the age of ${undated_file##*/} is unknown"
+            elif [[ -z "$oldest_file" ]]; then
+                _what="deferred_max_age_days=${max_age_days}: no deferred bug's age could be read"
+            else
+                _what="deferred_max_age_days=${max_age_days} for ${oldest_file##*/}"
+                _end="$(_disc_age_bound_end "$oldest_date" "$max_age_days")" || _end="unknown"
+            fi
+            _disc_note_hold_end "$_end" "$_what"
         fi
     fi
 
@@ -506,14 +578,21 @@ _disc_bug_deferral_filter() {
 
     # Otherwise the hygiene sweep bundles the held-back litter, but only
     # when there is truly nothing else for the chain to do -- the
-    # requirements queue must also hold no unprocessed requirement.
-    # Deferral sets the tempo down; it does not set it to zero.
-    if _disc_requirements_queue_empty "$project_name"; then
-        log "discovery_step_bugs: hygiene sweep -- bug queue and requirements queue both empty; bundling ${deferred_count} deferred bug(s) held at level=${deferred_level}"
-        printf '%s\n' "$deferred"
+    # requirements queue must also hold no unprocessed requirement, and no
+    # priority item may be waiting: discovery_step_priority bundles that
+    # first. Deferral sets the tempo down; it does not set it to zero.
+    if ! _disc_requirements_queue_empty "$project_name"; then
+        log "discovery_step_bugs: ${deferred_count} bug(s) remain deferred at level=${deferred_level}; requirements queue not empty, hygiene sweep withheld"
         return 0
     fi
 
-    log "discovery_step_bugs: ${deferred_count} bug(s) remain deferred at level=${deferred_level}; requirements queue not empty, hygiene sweep withheld"
+    local _waiting_priority
+    if _waiting_priority="$(_disc_priority_item_waiting "$project_name")"; then
+        log "discovery_step_bugs: ${deferred_count} bug(s) remain deferred at level=${deferred_level}; priority item ${_waiting_priority} is waiting to be bundled first, hygiene sweep withheld"
+        return 0
+    fi
+
+    log "discovery_step_bugs: hygiene sweep -- bug queue and requirements queue both empty; bundling ${deferred_count} deferred bug(s) held at level=${deferred_level}"
+    printf '%s\n' "$deferred"
     return 0
 }

@@ -62,8 +62,9 @@
 #
 #   1. Stands up a throwaway kanban root under the framework temp root
 #      (via team/scripts/harness/lib/throwaway-root.sh) and a throwaway
-#      scratch git repo inside that same space (the demo's "make a local
-#      scratch repo" step).
+#      scratch git repo inside that same space, built by running the
+#      demo README's own "make a local scratch repo" block (Setup step 1),
+#      so a README step that stops creating the main branch fails setup.
 #   2. Registers pgai-helloworld inside that throwaway root ONLY, via the
 #      real team/scripts/create-project.sh (the demo's "create the project"
 #      step), pointed at the scratch repo, with push_to_remote patched to
@@ -256,7 +257,7 @@ normalize_text() {
   python3 "$_NORMALIZE_PY" "$scratch_prefix" "$TEMP_ROOT"
 }
 
-_USAGE_TEXT="$(grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed -n '2,194p')"
+_USAGE_TEXT="$(grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed -n '2,195p')"
 
 # ---------------------------------------------------------------------------
 # run_isolated <NAME=value>... -- <command> [args...]
@@ -329,6 +330,7 @@ done
 PROJECT_NAME="pgai-helloworld"
 VERSION="v0.1.0"
 INTAKE_FILE="${TEAM_DIR}/demos/helloworld-demo/intake/v0.1.0-helloworld.md"
+DEMO_README="${TEAM_DIR}/demos/helloworld-demo/README.md"
 
 STAGE_DECOMPOSE="not-attempted"
 STAGE_VERIFY="not-attempted"
@@ -489,16 +491,15 @@ REPO_PATH="${ROOT}/scratch-repo/pgai-helloworld-src"
 # $KANBAN_ROOT/pgai_agent_kanban/cm/*.py — the live-install layout install.sh
 # deploys alongside a real kanban root. A throwaway root needs the same
 # layout seeded, or those scripts fail with "can't open file ...read_state_
-# field.py". read_state_field.py reads sections through task_status.py, so
-# that module and the lib modules it imports are seeded too. Mirrors
-# engine-behavior-baseline.sh's capture_ship_summary.
+# field.py". read_state_field.py reads sections through task_status.py, and
+# the release-state write compares versions through lib/semver.py, so those
+# modules are seeded too, from the one list
+# tests/fixtures/section_reader_modules.py keeps for every such sandbox.
+# Mirrors engine-behavior-baseline.sh's capture_ship_summary.
 mkdir -p "${ROOT}/pgai_agent_kanban/cm" "${ROOT}/pgai_agent_kanban/lib"
 cp "${TEAM_DIR}/pgai_agent_kanban/cm/"*.py "${ROOT}/pgai_agent_kanban/cm/"
-cp "${TEAM_DIR}/pgai_agent_kanban/task_status.py" "${ROOT}/pgai_agent_kanban/"
-cp "${TEAM_DIR}/pgai_agent_kanban/lib/atomic_write.py" \
-   "${TEAM_DIR}/pgai_agent_kanban/lib/error_contract.py" \
-   "${TEAM_DIR}/pgai_agent_kanban/lib/markdown_fence.py" \
-   "${ROOT}/pgai_agent_kanban/lib/"
+python3 "${TEAM_DIR}/tests/fixtures/section_reader_modules.py" "${ROOT}/pgai_agent_kanban" \
+  || fail_setup "could not seed the section reader modules into ${ROOT}/pgai_agent_kanban"
 
 log "throwaway root: ${ROOT}"
 log "scratch repo:   ${REPO_PATH}"
@@ -540,7 +541,10 @@ RELEASE_TAG="$(pp_prefix_tag "$PROJECT_NAME" "$VERSION")"
 
 log "main branch: ${MAIN_BRANCH}  rc branch: ${RC_BRANCH}  release tag: ${RELEASE_TAG}"
 
-harness_init_scratch_repo "$REPO_PATH" "$MAIN_BRANCH"
+# The scratch repo is built by the demo README's own Setup step 1 block, so a
+# README step that stops creating the main branch fails here.
+harness_init_scratch_repo "$REPO_PATH" "$MAIN_BRANCH" "$DEMO_README" \
+  || fail_setup "the demo README's setup step did not build a scratch repo with branch ${MAIN_BRANCH} (${DEMO_README})"
 
 # ---------------------------------------------------------------------------
 # Step 3 — deposit the intake doc via the real intake path (demo Run step)

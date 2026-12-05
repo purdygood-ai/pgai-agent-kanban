@@ -79,7 +79,10 @@
 #     remedy=<sentence fragment>
 #     line=<the full sentence why.sh would print for this project>
 #     task_id=<value>              -- present only for RUNNING and BLOCKED
-#     task_state=<WORKING|BLOCKED> -- present only for RUNNING and BLOCKED
+#     task_state=<WORKING|BLOCKED|DONE|WONT-DO>
+#                                  -- present only for RUNNING and BLOCKED;
+#                                     DONE/WONT-DO: a RUNNING task whose
+#                                     agent session still runs
 #     minutes_in_state=<int>       -- present only for RUNNING
 #
 #   Unresolved verdict block (the project has no directory on disk --

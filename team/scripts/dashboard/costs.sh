@@ -5,8 +5,14 @@
 #   Block 2: Current RC's per-LLM cost breakdown for projects with an active RC.
 #
 # Reads per-project token rollups from:
-#   projects/<name>/usage/daily/$(date +%Y-%m-%d).json  (today's block)
-#   projects/<name>/usage/rc/<active-rc>-tokens.json    (RC block)
+#   projects/<name>/usage/daily/$(date -u +%Y-%m-%d).json  (today's block: the UTC day)
+#   projects/<name>/usage/rc/<active-rc>-tokens.json       (RC block)
+#
+# A roll-up that is stale -- missing while tasks have recorded costs for it,
+# older than a task tokens.json it counts, or still counting a task now
+# recorded on another day or release -- is shown as it stands, followed by a
+# WARNING line naming it and the cost-report.sh command that rebuilds it
+# (the same check GET /costs makes).
 #
 # Converts tokens to dollar costs using team/scripts/lib/token_pricing.json.
 #
@@ -36,6 +42,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -175,9 +182,26 @@ _cost_block() {
 }
 
 # ---------------------------------------------------------------------------
+# _stale_rollup_notes <project_root> <rollup_path>
+# Prints a WARNING line, in yellow and indented four spaces, when the
+# roll-up is stale: pgai_agent_kanban.lib.metrics.stale_rollup_warnings().
+# ---------------------------------------------------------------------------
+_stale_rollup_notes() {
+  local proj_root="$1"
+  local rollup_file="$2"
+  local _note
+  [[ -n "$proj_root" ]] || return 0
+  while IFS= read -r _note; do
+    [[ -n "$_note" ]] && printf '    %s%s%s\n' "$YELLOW" "$_note" "$RESET"
+  done < <(pp_run_ops pgai_agent_kanban.lib.metrics stale_rollups "$proj_root" "$rollup_file" 2>/dev/null || true)
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Render today's cost block (Block 1)
 # ---------------------------------------------------------------------------
-TODAY="$(date +%Y-%m-%d)"
+# Day roll-ups are UTC days, so "today" is the UTC date.
+TODAY="$(date -u +%Y-%m-%d)"
 
 section_header "Costs — today (${TODAY})"
 printf '\n'
@@ -198,10 +222,10 @@ else
     printf '  %s%s%s\n' "${BOLD}" "$_proj" "$RESET"
 
     _rollup_file="$(_day_rollup_file "$_proj" "$TODAY")"
+    _proj_root="$(KANBAN_ROOT="$KANBAN_ROOT" pp_project_root "$_proj" 2>/dev/null)" || _proj_root=""
 
     if [[ -z "$_rollup_file" ]]; then
       # No rollup file at all — check if project has any task activity
-      _proj_root="$(KANBAN_ROOT="$KANBAN_ROOT" pp_project_root "$_proj" 2>/dev/null)" || _proj_root=""
       _tasks_dir="${_proj_root}/tasks"
       if [[ -n "$_proj_root" && -d "$_tasks_dir" ]]; then
         printf '    %s(no activity yet today)%s\n' "$DIM" "$RESET"
@@ -214,6 +238,7 @@ else
       DAY_TOTALS+=("${_block_output%%$'\n'*}")
       printf '%s\n' "${_block_output#*$'\n'}"
     fi
+    _stale_rollup_notes "$_proj_root" "${_proj_root}/usage/daily/${TODAY}.json"
     printf '\n'
   done
 
@@ -280,6 +305,7 @@ else
         _rc_total="${_rc_block_output%%$'\n'*}"
         printf '  %sRC total: $%s%s\n' "${BOLD}" "$_rc_total" "$RESET"
       fi
+      _stale_rollup_notes "$_proj_root" "${_proj_root}/usage/rc/${_rc}-tokens.json"
       printf '\n'
     done
   fi

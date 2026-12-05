@@ -7,13 +7,22 @@
 # at its host path and exported as PGAI_AGENT_KANBAN_ROOT_PATH, the operator's
 # home is bind-mounted at its host path and exported as HOME, and the
 # directory presented as the kanban root is one install.sh has populated —
-# never a raw repository checkout. This script enforces all three at startup
-# and refuses loud, naming the unmet condition, the offending path, and a
+# never a raw repository checkout. This script enforces all three at startup,
+# with this user's read and write access to the kanban root, and refuses
+# loud, naming the unmet condition, the offending path, and a
 # remedy the reader can run on the host, before it does anything else. It
 # does not pick a startup mode: once the contract holds, it cd's into the
-# kanban root and execs an interactive login bash. Starting pseudocron and
-# the dashboard is the operator's job, using the same commands as running
-# the kanban on a host.
+# kanban root and execs the shell. Starting pseudocron and the dashboard is
+# the operator's job, using the same commands as running the kanban on a
+# host.
+#
+# On a terminal (stdin and stderr both a tty) the shell is
+#   bash --rcfile /team/scripts/lib/container_prompt.sh -i
+# which reads the start-up files a login shell reads and then sets the
+# container's prompt (kanban.cfg [docker] shell_prompt; that file's header
+# has the rules). Otherwise, or when the image carries no such file, it is
+# "bash -l", unchanged. container-shell.sh runs this script again when it
+# attaches to the running container, so both shells get the same prompt.
 #
 # Usage:
 #   entrypoint.sh            # the container invokes this script directly
@@ -22,10 +31,10 @@
 set -euo pipefail
 
 # -h/--help prints the header comment above and exits 0 before any condition
-# is checked or any shell starts. The image carries this file alone, without
-# the scripts lib tree, so the header is printed here rather than through
-# lib/header_help.sh: every line after the shebang up to the first line that
-# is not a comment.
+# is checked or any shell starts. The image carries this file and the shared
+# emitter only, without the rest of the scripts lib tree, so the header is
+# printed here rather than through lib/header_help.sh: every line after the
+# shebang up to the first line that is not a comment.
 for _arg in "$@"; do
     case "$_arg" in
         -h|--help)
@@ -37,12 +46,123 @@ done
 unset _arg
 
 # ---------------------------------------------------------------------------
-# Condition 1: PGAI_AGENT_KANBAN_ROOT_PATH names an existing directory.
+# The shared dual-channel emitter (team/scripts/lib/error_contract.sh).
+#
+# It is found at one place relative to this file: team/scripts/lib/ under
+# the parent of the directory holding this script. In the repository that
+# parent is the repository root (docker/entrypoint.sh). In the image this
+# file is /entrypoint.sh, whose directory and parent are both /, and every
+# Dockerfile copies the emitter to /team/scripts/lib/error_contract.sh, so
+# the same rule finds the image's own copy. Nothing is read from the
+# mounted kanban root, which may be missing or a checkout. The emitter
+# loads without its optional sibling helpers, which the image does not
+# carry.
 # ---------------------------------------------------------------------------
+_ENTRYPOINT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The trailing / is stripped before joining and after resolving: for / the
+# parent is then the empty prefix, giving /team/scripts/lib rather than a
+# path starting //, which bash's pwd would otherwise keep.
+_LAYOUT_ROOT="$(cd "${_ENTRYPOINT_DIR%/}/.." && pwd)"
+_LAYOUT_ROOT="${_LAYOUT_ROOT%/}"
+# shellcheck source=../team/scripts/lib/error_contract.sh
+source "${_LAYOUT_ROOT}/team/scripts/lib/error_contract.sh"
+
+# Where install.sh puts a kanban install by default; the remedies below name
+# it as the concrete example. It is written for the host shell to expand.
+# shellcheck disable=SC2016
+_DEFAULT_INSTALL='"$HOME/pgai_agent_kanban"'
+# The image docker/build.sh tags by default. The launcher's own default tag
+# is not one docker/build.sh produces, so every remedy names this one.
+_IMAGE_TAG='pgai-kanban:latest'
+
+# _launch_remedy ROOT: the host command that starts the launcher on ROOT,
+# with the root both exported and passed as --kanban-root and the image tag
+# named. ROOT is inserted as given (already quoted for the host shell).
+_launch_remedy() {
+    printf 'PGAI_AGENT_KANBAN_ROOT_PATH=%s team/scripts/container-shell.sh --kanban-root %s --image-tag %s' \
+        "$1" "$1" "${_IMAGE_TAG}"
+}
+
+# Every refusal below fires before any project is resolved, so it records
+# into no project's refusal ledger: the emitter is called with
+# PGAI_PROJECT_NAME empty. Each exits 1 and its remedy runs on the host.
+
+# ---------------------------------------------------------------------------
+# Condition 1: PGAI_AGENT_KANBAN_ROOT_PATH names an existing directory this
+# user can read and write.
+#
+# Three faults are told apart. The variable is unset, or the path does not
+# exist in the container: entrypoint.kanban_root_missing. The path exists
+# but this user cannot reach, read or write it -- under docker the image's
+# fixed user id differs from the host user's, so a mode-700 home or the
+# root itself is closed to it: entrypoint.kanban_root_access_denied, naming
+# both numeric ids. A path is "unreachable" rather than absent when an
+# ancestor of it exists and this user cannot search it.
+# ---------------------------------------------------------------------------
+
+# _unsearchable_ancestor PATH: echoes the nearest existing ancestor of PATH
+# this user cannot search (which hides PATH from it), or nothing when PATH
+# is simply absent.
+_unsearchable_ancestor() {
+    local dir="$1"
+    while :; do
+        dir="$(dirname -- "${dir}")"
+        if [[ -e "${dir}" ]]; then
+            [[ -d "${dir}" && ! -x "${dir}" ]] && printf '%s\n' "${dir}"
+            return 0
+        fi
+        [[ "${dir}" == "/" || "${dir}" == "." ]] && return 0
+    done
+}
+
+# _owner_uid PATH: the numeric owner id of PATH, or "unknown".
+_owner_uid() {
+    stat -c '%u' -- "$1" 2>/dev/null || ls -nd -- "$1" 2>/dev/null | awk '{ print $3 }' || echo unknown
+}
+
 _KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+_DENIED_DIR=""
+if [[ -n "${_KANBAN_ROOT}" ]]; then
+    if [[ -d "${_KANBAN_ROOT}" ]]; then
+        if [[ ! -r "${_KANBAN_ROOT}" || ! -w "${_KANBAN_ROOT}" || ! -x "${_KANBAN_ROOT}" ]]; then
+            _DENIED_DIR="${_KANBAN_ROOT}"
+        fi
+    else
+        _DENIED_DIR="$(_unsearchable_ancestor "${_KANBAN_ROOT}")"
+    fi
+fi
+
+if [[ -n "${_DENIED_DIR}" ]]; then
+    _uid="$(id -u)"
+    _owner="$(_owner_uid "${_DENIED_DIR}")"
+    _mode="$(stat -c '%A' -- "${_DENIED_DIR}" 2>/dev/null || echo unknown)"
+    if [[ "${_DENIED_DIR}" == "${_KANBAN_ROOT}" ]]; then
+        _what="the kanban root '${_KANBAN_ROOT}' exists, but this container user (uid ${_uid}) cannot read and write it"
+    else
+        _what="the kanban root '${_KANBAN_ROOT}' is hidden from this container user (uid ${_uid}), which cannot search the folder '${_DENIED_DIR}' above it"
+    fi
+    if [[ "${_owner}" == "${_uid}" ]]; then
+        _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by uid ${_owner} (this user) and its mode ${_mode} denies it. Run the remedy on the host to give the owner read, write and search permission."
+        _remedy="$(printf 'chmod u+rwx %q' "${_DENIED_DIR}")"
+    else
+        _message="entrypoint.sh refused: ${_what}. '${_DENIED_DIR}' is owned by uid ${_owner} (mode ${_mode}). Under docker the image's user id must equal your host user's id (id -u on the host). Two ways out: run the container with podman (kanban.cfg [docker] docker_exe = podman), whose launcher maps your host user onto the image's user; or build the image for uid ${_owner} with docker/build.sh --uid and start it again -- the remedy, run on the host from a pgai-agent-kanban checkout, does that for the debian flavor."
+        _remedy="$(printf 'docker/build.sh debian --uid %q' "${_owner}") && $(_launch_remedy "$(printf '%q' "${_KANBAN_ROOT}")")"
+    fi
+    # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
+    # a root this user cannot write fails on the first write of any shell
+    # or scheduler started in it, so nothing is started.
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract "entrypoint.kanban_root_access_denied" "${_message}" "${_remedy}"
+    # CENSUS-ANCHOR: entrypoint-kanban-root-access-01
+    exit 1
+fi
+
 if [[ -z "${_KANBAN_ROOT}" || ! -d "${_KANBAN_ROOT}" ]]; then
-    echo "ERROR: entrypoint.sh — PGAI_AGENT_KANBAN_ROOT_PATH is not set to an existing directory: '${_KANBAN_ROOT}'" >&2
-    echo "Remedy (on the host): export PGAI_AGENT_KANBAN_ROOT_PATH=<kanban-install-dir> before running team/scripts/container-shell.sh, or pass --kanban-root <kanban-install-dir>." >&2
+    _message="entrypoint.sh refused: PGAI_AGENT_KANBAN_ROOT_PATH is not set to an existing directory: '${_KANBAN_ROOT}'. The launcher bind-mounts the kanban install at its host path and exports this variable. Run the remedy on the host, from a pgai-agent-kanban checkout, naming your kanban install (install.sh's default is shown)."
+    _remedy="$(_launch_remedy "${_DEFAULT_INSTALL}")"
+    # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
+    # with no kanban root there is no directory to start the shell in.
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract "entrypoint.kanban_root_missing" "${_message}" "${_remedy}"
+    # CENSUS-ANCHOR: entrypoint-kanban-root-01
     exit 1
 fi
 
@@ -56,8 +176,14 @@ fi
 # ---------------------------------------------------------------------------
 _CONTAINER_HOME="${HOME:-}"
 if [[ -z "${_CONTAINER_HOME}" || ! -d "${_CONTAINER_HOME}" ]]; then
-    echo "ERROR: entrypoint.sh — HOME is not set to an existing directory: '${_CONTAINER_HOME}'" >&2
-    echo "Remedy (on the host): run team/scripts/container-shell.sh, which mounts and exports your host \$HOME automatically; if invoking the container engine directly, pass -v \"\$HOME:\$HOME\" -e \"HOME=\$HOME\"." >&2
+    # shellcheck disable=SC2016
+    _message="entrypoint.sh refused: HOME is not set to an existing directory: '${_CONTAINER_HOME}'. team/scripts/container-shell.sh mounts and exports your host \$HOME automatically; when invoking the container engine directly, pass -v \"\$HOME:\$HOME\" -e \"HOME=\$HOME\". Run the remedy on the host, from a pgai-agent-kanban checkout."
+    _remedy="$(_launch_remedy "$(printf '%q' "${_KANBAN_ROOT}")")"
+    # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
+    # without the operator's home the login shell has no dotfiles or
+    # provider credentials.
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract "entrypoint.home_missing" "${_message}" "${_remedy}"
+    # CENSUS-ANCHOR: entrypoint-home-01
     exit 1
 fi
 
@@ -73,14 +199,31 @@ fi
 # commands in docs/docker.md resolve.
 # ---------------------------------------------------------------------------
 if [[ ! -e "${_KANBAN_ROOT}/scripts/pseudocron.py" ]]; then
+    _install_then_launch="PGAI_AGENT_KANBAN_ROOT_PATH=${_DEFAULT_INSTALL} ./install.sh --no-system-cron && $(_launch_remedy "${_DEFAULT_INSTALL}")"
     if [[ -d "${_KANBAN_ROOT}/team/scripts" ]]; then
-        echo "ERROR: entrypoint.sh — '${_KANBAN_ROOT}' looks like a raw repository checkout, not an install.sh-populated kanban install: helpers were found at team/scripts/ (checkout layout) instead of scripts/ (install layout, e.g. scripts/pseudocron.py)." >&2
+        _error_key="entrypoint.root_is_checkout"
+        _message="entrypoint.sh refused: '${_KANBAN_ROOT}' looks like a raw repository checkout, not an install.sh-populated kanban install: helpers were found at team/scripts/ (checkout layout) instead of scripts/ (install layout, e.g. scripts/pseudocron.py). Run the remedy on the host: it installs from this checkout into install.sh's default location and mounts that install instead of the checkout."
+        _remedy="$(printf 'cd %q' "${_KANBAN_ROOT}") && ${_install_then_launch}"
     else
-        echo "ERROR: entrypoint.sh — '${_KANBAN_ROOT}' is not an install.sh-populated kanban install: scripts/pseudocron.py is missing." >&2
+        _error_key="entrypoint.root_not_install"
+        _message="entrypoint.sh refused: '${_KANBAN_ROOT}' is not an install.sh-populated kanban install: scripts/pseudocron.py is missing. Run the remedy on the host, from a pgai-agent-kanban checkout: it installs into install.sh's default location and mounts that install instead."
+        _remedy="${_install_then_launch}"
     fi
-    echo "Remedy (on the host, before mounting): PGAI_AGENT_KANBAN_ROOT_PATH=<install-dir> ./install.sh --no-system-cron — then mount <install-dir> instead of the checkout." >&2
+    # BLOCK-WORTHY: invariant by design -- the launcher's mount contract;
+    # a checkout or a non-install has none of the install-layout helpers
+    # the container's runbook commands call.
+    PGAI_PROJECT_NAME="" pgai_emit_error_contract "${_error_key}" "${_message}" "${_remedy}"
+    # CENSUS-ANCHOR: entrypoint-install-root-01
     exit 1
 fi
 
 cd "${_KANBAN_ROOT}"
+
+# The container prompt is applied only to a shell on a terminal; a shell
+# reading piped or closed stdin is the login shell it always was, so no
+# script's output changes. The start-up file sits beside the emitter.
+_PROMPT_RC="${_LAYOUT_ROOT}/team/scripts/lib/container_prompt.sh"
+if [[ -t 0 && -t 2 && -r "${_PROMPT_RC}" ]]; then
+    exec bash --rcfile "${_PROMPT_RC}" -i
+fi
 exec bash -l

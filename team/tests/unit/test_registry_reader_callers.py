@@ -18,7 +18,10 @@ The bash scripts that read the projects.cfg registry do it through
     and ``logs/training`` for every name ``projects_cfg_list`` reads, from an
     INI or a colon-legacy registry alike;
   * ``import-project.sh --register`` skips a name the registry already
-    holds, a colon-legacy entry included, leaving projects.cfg unchanged.
+    holds, a colon-legacy entry included, leaving projects.cfg unchanged;
+  * with neither ``KANBAN_ROOT`` nor ``PGAI_AGENT_KANBAN_ROOT_PATH`` set, the
+    registry readers and writers refuse naming both, and never read or write
+    a kanban under ``$HOME``.
 
 Every script runs as a subprocess against a sandbox kanban root under
 ``tmp_path`` with an environment built by ``build_scrubbed_env``; nothing
@@ -44,9 +47,12 @@ _EXPORT_SH = _TEAM_DIR / "scripts" / "export-project.sh"
 _IMPORT_SH = _TEAM_DIR / "scripts" / "import-project.sh"
 _INSTALL_SH = _TEAM_DIR.parent / "install.sh"
 
-# upgrade.sh's resolver definition, from its opening line to the first
-# lone closing brace. Liberal about spacing around the parentheses.
-_RESOLVER_RE = re.compile(r"^_upg_resolve_branch_prefix\s*\(\s*\)\s*\{.*?^\}\s*$", re.M | re.S)
+# upgrade.sh's resolver definition and the project lookup it calls, each from
+# its opening line to the first lone closing brace. Liberal about spacing
+# around the parentheses.
+_RESOLVER_RE = re.compile(
+    r"^_upg_(?:resolve_branch_prefix|first_registered_project)\s*\(\s*\)\s*\{.*?^\}\s*$", re.M | re.S
+)
 
 # Priority order and file order disagree: zeta is first in the file,
 # alpha has the best priority.
@@ -163,9 +169,11 @@ printf 'prefix=[%s]\n' "$(_upg_resolve_branch_prefix)"
 
 
 def _resolver_source() -> str:
-    match = _RESOLVER_RE.search(_UPGRADE_SH.read_text(encoding="utf-8"))
-    assert match is not None, f"_upg_resolve_branch_prefix() not found in {_UPGRADE_SH}"
-    return match.group(0)
+    matches = [m.group(0) for m in _RESOLVER_RE.finditer(_UPGRADE_SH.read_text(encoding="utf-8"))]
+    assert (
+        len(matches) == 2
+    ), f"_upg_resolve_branch_prefix() and _upg_first_registered_project() not both found in {_UPGRADE_SH}"
+    return "\n".join(matches)
 
 
 def test_upgrade_prefix_comes_from_the_first_project_in_file_order(tmp_path: pathlib.Path) -> None:
@@ -389,3 +397,55 @@ def test_upgrade_seeds_project_log_dirs_from_the_registry_reader(tmp_path: pathl
         "v0.0.1-sandbox-test",
     )
     _assert_seeded(root, result)
+
+
+_NO_ROOT_DRIVER = r"""
+source "$LIB_DIR/project_paths.sh"
+source "$LIB_DIR/projects.sh"
+for call in "projects_cfg_path" "projects_cfg_list" "projects_cfg_has decoy" "projects_cfg_add fresh 2" \
+        "projects_cfg_remove decoy" "projects_cfg_ensure" "projects_cfg_field decoy priority"; do
+    out="$($call 2>>"$ERR_LOG")"; echo "$call rc=$? out=[$out]"
+done
+projects_kanban_root_into r; echo "into rc=$? r=[${r:-}]"
+KANBAN_ROOT=/k projects_kanban_root_into r; echo "into-k rc=$? r=[$r]"
+PGAI_AGENT_KANBAN_ROOT_PATH=/p projects_kanban_root_into r; echo "into-p rc=$? r=[$r]"
+"""
+
+
+def test_registry_readers_refuse_without_a_kanban_root_and_never_touch_home(tmp_path: pathlib.Path) -> None:
+    home = tmp_path / "home"
+    decoy = home / "pgai_agent_kanban"
+    decoy.mkdir(parents=True)
+    decoy_registry = "[project:decoy]\npriority = 1\n"
+    (decoy / "projects.cfg").write_text(decoy_registry, encoding="utf-8")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    err_log = tmp_path / "err.log"
+    env = build_scrubbed_env(
+        home_dir=home,
+        extra_path_dirs=[pathlib.Path(sys.executable).parent],
+        extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(scratch), "LIB_DIR": str(_LIB_DIR), "ERR_LOG": str(err_log)},
+    )
+    result = subprocess.run(
+        ["bash", "-c", _NO_ROOT_DRIVER],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(scratch),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    calls = ("projects_cfg_path", "projects_cfg_list", "projects_cfg_has decoy", "projects_cfg_add fresh 2")
+    calls += ("projects_cfg_remove decoy", "projects_cfg_ensure", "projects_cfg_field decoy priority")
+    expected = "".join(f"{call} rc=1 out=[]\n" for call in calls)
+    expected += "into rc=1 r=[]\ninto-k rc=0 r=[/k]\ninto-p rc=0 r=[/p]\n"
+    assert result.stdout == expected, _say(result)
+    errors = err_log.read_text(encoding="utf-8") + result.stderr
+    # One refusal per call: each stops at the first unresolved root.
+    assert errors.count("error:   projects.kanban_root_unset\n") == len(calls) + 1, errors
+    assert "message: projects.sh: KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH are both unset" in errors
+    assert f"remedy:  export PGAI_AGENT_KANBAN_ROOT_PATH={_TEAM_DIR}  " in errors
+    assert sorted(p.name for p in decoy.iterdir()) == ["projects.cfg"]
+    assert (decoy / "projects.cfg").read_text(encoding="utf-8") == decoy_registry
+    assert not list(scratch.iterdir()), "nothing may be written in the working directory"

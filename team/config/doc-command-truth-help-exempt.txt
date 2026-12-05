@@ -38,6 +38,14 @@
 # suggest running it standalone.
 team/scripts/lib/wake_bootstrap.sh
 # ---------------------------------------------------------------------------
+# process-internal: the shared entry-point prelude every operator script
+# sources to resolve the kanban root and read shell-env and claude-env. It
+# has no --help branch by design: run directly it is not a command, and its
+# top-level `return` statements fail outside a sourcing shell. HOW_TO.md and
+# docs/OPERATIONS.md cite it to name the sourcing order, never to suggest
+# running it.
+team/scripts/lib/env_bootstrap.sh
+# ---------------------------------------------------------------------------
 # process-internal: a container entrypoint execed by `docker run`/the
 # container runtime, not invoked from an operator's shell. Cited at
 # docs/docker.md:281 (the "what ships in docker/" reference table) and
@@ -72,3 +80,32 @@ team/tests/fixtures/read_parity_cases.py
 # cannot succeed by design. Cited at docs/OPERATIONS.md:1024 to name what
 # checks a plan's ride_along list, never to suggest running it.
 team/pm-agent/lib/ride_along_lint.py
+# ---------------------------------------------------------------------------
+# process-internal: the git network stub, a test fixture library whose
+# install_git_network_stub() a test imports to put a stand-in git first on
+# PATH. No __main__; it imports from the tests package. Cited at
+# docs/test-authoring-guidelines.md:139 to name how a remote git verb is
+# exercised, never to run it.
+team/tests/fixtures/git_network_stub.py
+# ---------------------------------------------------------------------------
+# process-internal: the wake entry library, sourced by the provider wake
+# shims (wake/claude.sh, wake/codex.sh) after they set WAKE_ENTRY_PROVIDER;
+# run on its own it refuses for want of those names, by design. Cited in
+# docs/coding-standards.md ("Start-up files use builtins and read each
+# config file once") to name a start-up-path file, never to run it.
+team/scripts/lib/wake_entry.sh
+# ---------------------------------------------------------------------------
+# process-internal: the pp_run_ops library, sourced by scripts that call a
+# Python module through pp_run_ops; run on its own it hands its arguments
+# to python3 -m, so --help is not a flag it reads. Cited in
+# docs/coding-standards.md ("Start-up files use builtins and read each
+# config file once") to name a start-up-path file, never to run it.
+team/scripts/lib/pp_run_ops.sh
+# ---------------------------------------------------------------------------
+# process-internal: this repository's in-repo deep-verify hook, run by
+# scripts/deep-verify.sh with the checkout under test as its working
+# directory; it finds the harness from that directory, so a --help run from
+# anywhere else cannot reach it. Cited in docs/OPERATIONS.md ("The kanban's
+# own hook") to name where the kanban's own project keeps its hook, never to
+# run it directly.
+.pgai/hooks/deep-verify.sh

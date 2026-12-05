@@ -57,6 +57,7 @@ import contextlib
 import os
 import pathlib
 import shlex
+import shutil
 import subprocess
 import uuid
 from typing import NamedTuple
@@ -85,7 +86,6 @@ from tests.fixtures.process_progress import (
 # team/:      .../team
 # ---------------------------------------------------------------------------
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
-_REPO_ROOT = _TEAM_DIR.parent
 _CREATE_SH = _TEAM_DIR / "scripts" / "dashboard" / "create.sh"
 _KILL_SH = _TEAM_DIR / "scripts" / "dashboard" / "kill.sh"
 
@@ -196,7 +196,13 @@ def _count_panes(private_tmux: PrivateTmux) -> int | None:
     return len(listed.stdout.split()) if listed.returncode == 0 else None
 
 
-def _run_create_sh(private_tmux: PrivateTmux, env: dict[str, str], session: str, work_dir: pathlib.Path) -> str:
+def _run_create_sh(
+    private_tmux: PrivateTmux,
+    env: dict[str, str],
+    session: str,
+    work_dir: pathlib.Path,
+    create_sh: pathlib.Path = _CREATE_SH,
+) -> str:
     """Run create.sh to completion and return its combined output. Waits
     for the process itself to exit -- however long a loaded host takes to
     build every window and arm every pane -- guarded only against a stall:
@@ -204,10 +210,10 @@ def _run_create_sh(private_tmux: PrivateTmux, env: dict[str, str], session: str,
     create.sh or the tmux commands it runs, for the shared stall bound
     (tests/fixtures/process_progress.py STALL_SECONDS)."""
     log_path = work_dir / f"create-{session}.log"
-    armed_dir = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"]) / "dashboard" / "armed" / session
+    armed_dir = pathlib.Path(env["PGAI_AGENT_KANBAN_ROOT_PATH"]) / "logs" / "dashboard" / "armed" / session
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            ["bash", str(_CREATE_SH), "--kanban-root", str(_REPO_ROOT), "--session", session],
+            ["bash", str(create_sh), "--kanban-root", env["PGAI_AGENT_KANBAN_ROOT_PATH"], "--session", session],
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -234,10 +240,13 @@ def _run_create_sh(private_tmux: PrivateTmux, env: dict[str, str], session: str,
 
 def _dashboard_env(private_tmux: PrivateTmux, kanban_temp: pathlib.Path) -> dict[str, str]:
     """The env create.sh, the senders and kill.sh run under: the private tmux
-    server, the repo as kanban root, a scratch temp dir, and the test-scoped
-    arm stall bound (_ARM_STALL_BACKSTOP_SECONDS)."""
+    server, an empty fixture kanban root beside the scratch temp dir (its
+    logs/dashboard holds the dashboard state), and the test-scoped arm stall
+    bound (_ARM_STALL_BACKSTOP_SECONDS)."""
+    kanban_root = kanban_temp.parent / "kanban-root"
+    kanban_root.mkdir(exist_ok=True)
     env = dict(private_tmux.env)
-    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(_REPO_ROOT)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(kanban_root)
     env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(kanban_temp)
     env["TERM"] = "xterm-256color"
     env["PGAI_DASHBOARD_ARM_TIMEOUT_SECONDS"] = str(_ARM_STALL_BACKSTOP_SECONDS)
@@ -381,7 +390,7 @@ def test_thirty_immediate_window_switches_leave_every_pane_alive(
         )
     finally:
         kill_result = subprocess.run(
-            ["bash", str(_KILL_SH), "--kanban-root", str(_REPO_ROOT), "--session", session],
+            ["bash", str(_KILL_SH), "--kanban-root", env["PGAI_AGENT_KANBAN_ROOT_PATH"], "--session", session],
             capture_output=True,
             text=True,
             timeout=20,
@@ -394,7 +403,7 @@ def test_thirty_immediate_window_switches_leave_every_pane_alive(
 
     # kill.sh stays idempotent on the already-gone session.
     kill_again = subprocess.run(
-        ["bash", str(_KILL_SH), "--kanban-root", str(_REPO_ROOT), "--session", session],
+        ["bash", str(_KILL_SH), "--kanban-root", env["PGAI_AGENT_KANBAN_ROOT_PATH"], "--session", session],
         capture_output=True,
         text=True,
         timeout=20,
@@ -456,7 +465,7 @@ def test_signaling_the_same_pane_twice_in_overlap_leaves_it_alive(
                     "bash",
                     str(_SENDER_SH),
                     "--kanban-root",
-                    str(_REPO_ROOT),
+                    env["PGAI_AGENT_KANBAN_ROOT_PATH"],
                     "--session",
                     session,
                     "--window",
@@ -502,7 +511,7 @@ def test_signaling_the_same_pane_twice_in_overlap_leaves_it_alive(
         )
     finally:
         kill_result = subprocess.run(
-            ["bash", str(_KILL_SH), "--kanban-root", str(_REPO_ROOT), "--session", session],
+            ["bash", str(_KILL_SH), "--kanban-root", env["PGAI_AGENT_KANBAN_ROOT_PATH"], "--session", session],
             capture_output=True,
             text=True,
             timeout=20,
@@ -539,3 +548,35 @@ def test_teardown_leaves_no_process_create_started_alive(tmp_path: pathlib.Path)
     ), "processes started under the private tmux socket are still alive after teardown:\n" + "\n".join(
         f"{pid} {cmdline}" for pid, cmdline in survivors
     )
+
+
+def test_a_root_with_a_space_builds_a_dashboard_whose_panes_run(tmp_path: pathlib.Path, private_tmux: PrivateTmux) -> None:
+    """An install whose root path holds a space -- the scripts under it too,
+    as install.sh lays them out -- builds a complete session: every pane
+    arms, the refresh loops run from that root, and no pane shows a path
+    error."""
+    require_procfs(_TMUX_SKIP_LABEL)
+    root = tmp_path / "kanban root"
+    for name in ("scripts", "pgai_agent_kanban", "pm-agent", "config", "templates"):
+        shutil.copytree(_TEAM_DIR / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    kanban_temp = tmp_path / "kanban-temp"
+    kanban_temp.mkdir()
+    env = _dashboard_env(private_tmux, kanban_temp)
+    env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(root)
+    session = f"space-{uuid.uuid4().hex[:6]}"
+
+    output = _run_create_sh(private_tmux, env, session, tmp_path, create_sh=root / "scripts" / "dashboard" / "create.sh")
+
+    _assert_all_panes_armed(output)
+    assert private_tmux.run("show-options", "-qv", "-t", f"={session}:", "@pgai_build_complete").stdout.strip() == "1"
+    panes = private_tmux.run("list-panes", "-s", "-t", f"={session}", "-F", "#{window_name}.#{pane_index}").stdout.split()
+    assert panes, output
+    path_errors = {}
+    for pane in panes:
+        text = private_tmux.run("capture-pane", "-p", "-t", f"={session}:{pane}").stdout
+        if "No such file or directory" in text or "command not found" in text:
+            path_errors[pane] = text
+    assert path_errors == {}, path_errors
+    loop = f"{root}/scripts/dashboard/cadence-loop.sh "
+    loops = [cmd for _pid, cmd in processes_carrying_env(_SOCKET_MARKER_ENV, private_tmux.socket_name) if loop in cmd]
+    assert len(loops) >= len(panes) // 2, f"{len(loops)} refresh loops for {len(panes)} panes:\n{output}"

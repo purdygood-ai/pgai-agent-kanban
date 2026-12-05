@@ -1,6 +1,7 @@
 """
 locks.py — the advisory-lock operator verb: list every lock under the kanban
-root's ``locks/`` directory with its provenance, and release one named lock.
+root's ``locks/`` directory and each project's own ``projects/<name>/locks/``
+folder with its provenance, and release one named lock.
 
 One implementation behind ``team/scripts/release-locks.sh`` (which reaches
 :func:`list_locks` and :func:`release_lock` through ``pp_run_ops``),
@@ -14,7 +15,9 @@ The provenance record
 ---------------------
 Every lock file ``team/scripts/lib/lock_provenance.sh`` writes carries plain
 ``key=value`` lines: ``holder``, ``pid``, ``op``, ``task`` and
-``acquired_at`` (ISO-8601 UTC). The readers below are the line-for-line
+``acquired_at`` (ISO-8601 UTC), then ``pid_start`` -- the recorded pid's
+start time in clock ticks since boot -- when it could be read. A record
+written before ``pid_start`` existed is read exactly as before. The readers below are the line-for-line
 Python form of that file's ``pgai_lock_field``,
 ``pgai_lock_describe_provenance``, ``pgai_lock_pid_liveness_verdict``,
 ``pgai_lock_describe_held``, ``pgai_lock_held_verdict`` and
@@ -29,9 +32,18 @@ with no pid at all (an empty, garbled or pre-provenance file) is
 differs from what this host reports now -- the pid answering is then a
 later process that reused the number -- and a blank field, or a host that
 cannot answer, is not compared. A pid owned by another account reads as ``stale``, exactly
-as ``kill -0`` reads it. A pid that is not a positive integer is never
+as ``kill -0`` reads it. :func:`lock_file_verdict` adds the lock file's own
+evidence: a ``held`` record whose flock a probe is granted (nothing holds
+the lock) is ``stale`` -- the leftover of a dead holder whose pid now
+answers for some other process. A pid that is not a positive integer is never
 probed (zero and negatives name process groups, not a process) and reads as
-``stale``.
+``stale``. The other way round, a ``stale`` record whose flock is held is
+``held-elsewhere``: something holds the lock, but not the process this host
+knows by the recorded pid -- a holder in another pid namespace (the kanban
+container, seen from the host) or one that inherited the holder's lock
+descriptor. The listing and ``why.sh`` report it as held by a process this
+host cannot see, never as dead or stale, and point at
+``scripts/container-shell.sh``, which runs a command where the kanban runs.
 
 Taking a lock from Python
 -------------------------
@@ -53,15 +65,19 @@ wake chain it runs inside -- rather than an unrelated process.
 What release does
 -----------------
 The kernel releases a dead holder's ``flock`` the moment it exits, so a dead
-holder's record blocks nothing; release only clears it. A live holder's
+holder's record blocks nothing; release only clears it. The verdict is
+:func:`lock_file_verdict`'s, so a record whose pid answers while nothing
+holds the lock's flock is cleared as a dead holder's, and nobody is
+signalled. A ``held-elsewhere`` lock is released exactly as a dead holder's
+is (below), so its flock probe refuses it. A live holder's
 lock is never removed or replaced: removing its file does not stop it (its
 flock lives on the old inode) and only lets the next acquirer flock a fresh
 inode beside it -- two chains each believing they hold "the" lock.
 
-- Dead holder (``stale``): the lock file's flock is probed first
+- Dead holder (``stale`` or ``held-elsewhere``): the lock file's flock is probed first
   (``LOCK_EX|LOCK_NB`` on a descriptor of this call's own). Granted, the
-  file is atomically replaced with an empty one (a temp file in ``locks/``
-  renamed over it) while the probe still holds that flock, so the next
+  file is atomically replaced with an empty one (a temp file in the lock's
+  own folder renamed over it) while the probe still holds that flock, so the next
   acquirer's recovery sweep completes the removal. Refused, the lock is
   held by a process the record does not name -- a child that inherited the
   dead holder's lock descriptor, a holder in another pid namespace, an
@@ -77,7 +93,11 @@ inode beside it -- two chains each believing they hold "the" lock.
 - Live holder (``held``), no ``force``: refused dual-channel
   (``release_locks.holder_alive``, exit 4) naming the holder's
   ``holder``, ``pid``, ``op`` and ``task``; the file is left in place.
-- Live holder with ``force``: the record is first re-read through a
+- Live holder with ``force``: the holder is first verified -- the record's
+  ``pid_start`` matches the pid's start time now, or, for a record without
+  one, the pid has a descriptor open on the lock file. An unverified pid is
+  refused (``release_locks.holder_unverified``, exit 5) and nobody is
+  signalled. Then the record is re-read through a
   descriptor opened on the lock file; if the file's inode or recorded pid
   changed since the listing read it, the holder it named has already let go
   (the next chain may hold the lock now) and nobody is signalled. Otherwise
@@ -128,6 +148,7 @@ import fcntl
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -146,6 +167,8 @@ from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command
 __all__ = [
     "ACQUIRE_MAX_ATTEMPTS",
     "CLI_VERBS",
+    "HELD_ELSEWHERE",
+    "HELD_ELSEWHERE_WORDING",
     "HeldLock",
     "LockContended",
     "LockEntry",
@@ -159,20 +182,24 @@ __all__ = [
     "describe_held",
     "StaleThreshold",
     "describe_provenance",
+    "flock_free",
     "flock_held",
     "format_age_seconds",
     "force_wait_seconds",
     "format_held_seconds",
+    "held_elsewhere_note",
     "held_seconds",
     "held_verdict",
     "list_locks",
     "lock_field",
+    "lock_file_verdict",
     "locks_exit_code",
     "pid_in_own_ancestry",
     "pid_liveness_verdict",
     "boot_id",
     "proc_start_time",
     "project_lock_files",
+    "project_locks_dir",
     "project_stale_age_threshold",
     "read_provenance",
     "release_lock",
@@ -189,6 +216,12 @@ CLI_VERBS: tuple[str, ...] = ("list_locks", "release_lock")
 
 #: What a record with no recognisable field describes as.
 NO_PROVENANCE = "(no provenance recorded)"
+#: The verdict of a lock whose recorded pid is not its holder here while its flock is held.
+HELD_ELSEWHERE = "held-elsewhere"
+#: How the listing and ``why.sh`` name a ``held-elsewhere`` lock's holder.
+HELD_ELSEWHERE_WORDING = "held by a process this host cannot see"
+#: The installed script that runs a command where the kanban runs.
+_CONTAINER_SHELL_SCRIPT = "container-shell.sh"
 #: The held-line wording for a record without a parseable acquired_at.
 NO_ACQUIRED_AT = "acquired_at not recorded (pre-upgrade lock)"
 
@@ -240,7 +273,7 @@ _PROC_ROOT = pathlib.Path("/proc")
 
 @dataclasses.dataclass(frozen=True)
 class LockEntry:
-    """One lock file under ``locks/`` as the listing reports it.
+    """One lock file under ``locks/`` (or a project's ``locks/``) as the listing reports it.
 
     Attributes:
         name:         The lock's name: its file basename without ``.lock``.
@@ -251,11 +284,14 @@ class LockEntry:
                       The record's fields (``""`` when absent).
         provenance:   The one-line ``holder=... pid=... op=... task=...``
                       description, or ``(no provenance recorded)``.
-        verdict:      ``held``, ``stale`` or ``unparseable``.
+        verdict:      ``held``, ``held-elsewhere``, ``stale`` or ``unparseable``.
         held_line:    ``held: <duration> (since <acquired_at>) by <holder>
                       pid <pid> — <task>`` (or the not-recorded wording).
         held_verdict: ``live``, ``long (Nm past floor)`` or ``dead (pid N not
-                      running)``; None when acquired_at is not recorded.
+                      running)``, the first two followed by ``(held by a
+                      process this host cannot see)`` for a
+                      ``held-elsewhere`` lock; None when acquired_at is not
+                      recorded.
     """
 
     name: str
@@ -274,7 +310,7 @@ class LockEntry:
 
 @dataclasses.dataclass(frozen=True)
 class LockListing:
-    """Every lock under ``locks/``, in name order.
+    """Every lock under ``locks/`` and the projects' ``locks/`` folders, in name order.
 
     Attributes:
         locks_dir:               ``<kanban root>/locks``.
@@ -438,6 +474,16 @@ def proc_start_time(pid: str) -> str:
     return value if _DIGITS_RE.fullmatch(value) else ""
 
 
+def pid_start_line(pid: object) -> str:
+    """The ``pid_start=<ticks>`` record line for *pid*, newline-terminated, or ``""``.
+
+    ``""`` when *pid* is not a live process this host can read the start time
+    of; the record is then written without the field, as before it existed.
+    """
+    start = proc_start_time(str(pid if pid is not None else "").strip())
+    return f"pid_start={start}\n" if start else ""
+
+
 def boot_id() -> str:
     """Return this boot's id, or ``""`` where the kernel exposes none (``pgai_boot_id``)."""
     try:
@@ -540,20 +586,53 @@ def describe_held(record: str, now: int | None = None) -> str:
     return f"held: {format_held_seconds(secs)} (since {lock_field(record, 'acquired_at')}) {who}"
 
 
-def held_verdict(record: str, threshold_seconds: int, now: int | None = None) -> str | None:
-    """``live``, ``long (Nm past floor)`` or ``dead (pid N not running)``; None without acquired_at.
+def held_verdict(
+    record: str, threshold_seconds: int, now: int | None = None, *, liveness: str | None = None
+) -> str | None:
+    """``live``, ``long (Nm past floor)`` or ``dead (...)``; None without acquired_at.
 
     ``long`` when held longer than *threshold_seconds*, N the overage in
-    whole minutes rounded up; ``dead`` when the recorded pid does not answer.
+    whole minutes rounded up; ``dead`` when the recorded holder is gone.
+    *liveness* is the verdict to judge by (default: :func:`pid_liveness_verdict`
+    of *record*; pass :func:`lock_file_verdict`'s to count the flock). A
+    ``stale`` verdict whose pid still answers reads ``dead (leftover record:
+    nothing holds the lock; pid N is not its holder)``, otherwise ``dead (pid
+    N not running)``. A ``held-elsewhere`` verdict is judged as live --
+    something holds the lock -- and reads ``live (held by a process this
+    host cannot see)`` or ``long (...) (held by ...)``.
     """
     secs = held_seconds(record, now)
     if secs is None:
         return None
-    if pid_liveness_verdict(record) == "stale":
-        return f"dead (pid {lock_field(record, 'pid')} not running)"
-    if secs > threshold_seconds:
-        return f"long ({(secs - threshold_seconds + 59) // 60}m past floor)"
-    return "live"
+    verdict = liveness or pid_liveness_verdict(record)
+    if verdict == "stale":
+        pid = lock_field(record, "pid")
+        if _pid_answers(pid):
+            return f"dead (leftover record: nothing holds the lock; pid {pid} is not its holder)"
+        return f"dead (pid {pid} not running)"
+    word = f"long ({(secs - threshold_seconds + 59) // 60}m past floor)" if secs > threshold_seconds else "live"
+    if verdict == HELD_ELSEWHERE:
+        return f"{word} ({HELD_ELSEWHERE_WORDING})"
+    return word
+
+
+def held_elsewhere_note(record: str, kanban_root: os.PathLike | str) -> str:
+    """The note line for a ``held-elsewhere`` lock, without its leading ``note: ``.
+
+    Names the recorded holder and task, says the recorded pid is not this
+    lock's holder on this host, and gives the command that runs a shell where
+    the kanban runs (``<kanban_root>/scripts/container-shell.sh``) -- the
+    listing and ``why.sh --details`` print the same text.
+    """
+    holder, pid, _op, task = _fields(record)
+    if not task or task == "none":
+        task = "chain, no task yet"
+    shell = installed_script_command(kanban_root, _CONTAINER_SHELL_SCRIPT)
+    return (
+        f"{HELD_ELSEWHERE_WORDING} (another pid namespace, such as the kanban container): its flock is held, "
+        f"but recorded pid {pid or '<unknown>'} is not its holder here; recorded holder "
+        f"{holder or '<unknown>'}, task {task}; run this command where the kanban runs, in the shell {shell} opens"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -725,17 +804,26 @@ def project_lock_files(locks_dir: str, project: str) -> list[str]:
       project directory under ``<locks_dir>/../projects/`` belongs to that
       other project.
 
+    Every ``*.lock`` in the project's own lock folder,
+    ``<locks_dir>/../projects/<project>/locks/`` (:func:`project_locks_dir`;
+    the operator inbox lock lives there), follows, in name order: all of
+    them are the project's.
+
     Hidden files are not locks; an entry that does not resolve to an
     existing file or directory (a dangling link) is skipped. Returns
-    ``<locks_dir>/<name>`` strings; empty when *locks_dir* is absent.
+    ``<folder>/<name>`` strings; empty when neither folder exists.
     ``pgai_lock_files_for_project`` (lock_provenance.sh) is the bash form.
     """
     repo_id = _repo_id(project)
     owners = (project, repo_id)
+    own = []
+    if ini.is_project_name(project):
+        own_dir = project_locks_dir(os.path.dirname(os.path.normpath(locks_dir)), project)
+        own = [str(path) for path in _lock_files(own_dir) if not path.name.startswith(".") and path.exists()]
     try:
         names = sorted(entry.name for entry in os.scandir(locks_dir))
     except OSError:
-        return []
+        return own
     others = [name for name in _project_dir_names(locks_dir) if name not in owners]
     found = []
     for name in names:
@@ -755,7 +843,7 @@ def project_lock_files(locks_dir: str, project: str) -> list[str]:
         if any(len(other) > len(matched) and stem.endswith(f"-{other}") for other in others):
             continue
         found.append(path)
-    return found
+    return found + own
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +873,18 @@ def repo_lock_path(kanban_root: os.PathLike | str, project: str) -> pathlib.Path
     exclude each other.
     """
     return pathlib.Path(kanban_root) / "locks" / f"{_REPO_LOCK_PREFIX}{_repo_id(project)}{_LOCK_SUFFIX}"
+
+
+def project_locks_dir(kanban_root: os.PathLike | str, project: str) -> pathlib.Path:
+    """Return ``<kanban_root>/projects/<project>/locks``, the project's own lock folder.
+
+    A lock kept here needs only the project directory to be writable, not
+    the root ``locks/`` folder -- the operator inbox lock lives here, so the
+    inbox can still record that ``locks/`` cannot be written. Its lock names
+    end ``-<project>`` like every root lock, so :func:`list_locks` and
+    :func:`release_lock` keep one name space across both kinds of folder.
+    """
+    return pathlib.Path(kanban_root) / "projects" / project / "locks"
 
 
 class LockProvenanceIncomplete(OpsError):
@@ -921,7 +1021,8 @@ def acquire_lock(
     (``holder``, ``pid``, ``op``, ``task``, ``acquired_at``) is staged in
     ``<lock_file>.tmp.<pid>``, flocked there, and then linked onto the lock
     path (nothing there) or renamed over it (after winning the flock on
-    the file that is there). A reader of the lock path never sees an empty
+    the file that is there), followed by ``pid_start`` when *pid*'s start
+    time can be read. A reader of the lock path never sees an empty
     or partial record. A previous holder that died released its flock with
     its last descriptor, so the provenance it left never blocks this
     acquisition.
@@ -963,6 +1064,7 @@ def acquire_lock(
         )
     record = "".join(f"{name}={str(values[name]).strip()}\n" for name in _PROVENANCE_FIELDS)
     record += f"acquired_at={datetime.datetime.now(datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+    record += pid_start_line(values["pid"])
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1136,26 +1238,44 @@ def _lock_name(path: pathlib.Path) -> str:
     return path.name[: -len(_LOCK_SUFFIX)]
 
 
+def _listed_lock_files(ctx: OpsContext) -> list[pathlib.Path]:
+    """Every lock the verb lists: ``<root>/locks/*.lock`` and each project's ``locks/*.lock``, in name order.
+
+    Projects are the directories under ``<root>/projects/`` whose names are
+    project names. A name both folders hold lists the root lock first.
+    """
+    files = _lock_files(_locks_dir(ctx))
+    projects_dir = ctx.kanban_root / "projects"
+    try:
+        projects = sorted(e.name for e in os.scandir(projects_dir) if ini.is_project_name(e.name) and e.is_dir())
+    except OSError:
+        projects = []
+    for project in projects:
+        files.extend(_lock_files(project_locks_dir(ctx.kanban_root, project)))
+    return sorted(files, key=lambda path: path.name)
+
+
 def list_locks(ctx: OpsContext, *, now: int | None = None) -> LockListing:
-    """List every lock under ``<kanban root>/locks`` with its provenance. Read-only.
+    """List every lock under ``<kanban root>/locks`` and each project's ``locks/`` with its provenance. Read-only.
 
     Args:
         ctx: Kanban root.
         now: Epoch second every held duration is measured to (default: now).
 
     Returns:
-        The :class:`LockListing`; empty when ``locks/`` is absent or holds no
+        The :class:`LockListing`; empty when no lock folder holds a
         ``*.lock`` file. An unreadable or empty record is listed, never
         dropped, with verdict ``unparseable``.
     """
     locks_dir = _locks_dir(ctx)
     current = int(time.time()) if now is None else now
-    files = _lock_files(locks_dir)
+    files = _listed_lock_files(ctx)
     threshold = stale_age_threshold_seconds(ctx)
     entries = []
     for path in files:
         record = read_provenance(path)
         holder, pid, op, task = _fields(record)
+        verdict = lock_file_verdict(path, record)
         entries.append(
             LockEntry(
                 name=_lock_name(path),
@@ -1167,9 +1287,9 @@ def list_locks(ctx: OpsContext, *, now: int | None = None) -> LockListing:
                 task=task,
                 acquired_at=lock_field(record, "acquired_at"),
                 provenance=describe_provenance(record),
-                verdict=pid_liveness_verdict(record),
+                verdict=verdict,
                 held_line=describe_held(record, current),
-                held_verdict=held_verdict(record, threshold, current),
+                held_verdict=held_verdict(record, threshold, current, liveness=verdict),
             )
         )
     return LockListing(locks_dir, tuple(entries), threshold, current)
@@ -1187,7 +1307,14 @@ def render_lock_listing(listing: LockListing) -> str:
             lines.append(f"  held verdict: {lock.held_verdict}")
         lines.append(f"  provenance: {lock.provenance}")
         lines.append(f"  verdict: {lock.verdict}")
-        if lock.verdict == "stale":
+        if lock.verdict == HELD_ELSEWHERE:
+            lines.append(f"  note: {held_elsewhere_note(lock.record, listing.locks_dir.parent)}")
+        elif lock.verdict == "stale" and _pid_answers(lock.pid):
+            lines.append(
+                f"  note: no process holds this lock; the record is a leftover of a dead holder "
+                f"(pid {lock.pid} is running but is not its holder)"
+            )
+        elif lock.verdict == "stale":
             lines.append(f"  note: recorded pid {lock.pid} does not correspond to a live process")
     return "\n".join(lines) + "\n"
 
@@ -1259,6 +1386,50 @@ def flock_held(path: str | pathlib.Path) -> bool:
         return _inode_flock_held(fd)
     finally:
         os.close(fd)
+
+
+def flock_free(path: str | pathlib.Path) -> bool:
+    """True only when a probe flock on the lock file at *path* is granted: nothing holds it.
+
+    The probe runs on a descriptor of this call's own and is dropped at once
+    (see :func:`_inode_flock_held`). A missing or unopenable file, or a probe
+    that fails for any reason, is not proof the lock is free and reads False.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        return not _inode_flock_held(fd)
+    finally:
+        os.close(fd)
+
+
+def lock_file_verdict(path: str | pathlib.Path, record: str | None = None) -> str:
+    """``held``, ``held-elsewhere``, ``stale`` or ``unparseable`` for the lock file at *path*, counting its flock.
+
+    :func:`pid_liveness_verdict` of *record* (read from *path* when None),
+    except that the flock is probed for a ``held`` or ``stale`` record:
+
+    - a ``held`` record whose flock a probe is granted is ``stale``: no
+      process holds the lock, so the record is a dead holder's leftover
+      whatever process its pid now names;
+    - a ``stale`` record whose flock is held is ``held-elsewhere``: a
+      process holds the lock that this host does not know by the recorded
+      pid -- one in another pid namespace, such as the kanban container
+      seen from the host, or one that inherited the holder's lock
+      descriptor.
+
+    An ``unparseable`` record is never probed.
+    """
+    if record is None:
+        record = read_provenance(path)
+    verdict = pid_liveness_verdict(record)
+    if verdict == "held" and flock_free(path):
+        return "stale"
+    if verdict == "stale" and flock_held(path):
+        return HELD_ELSEWHERE
+    return verdict
 
 
 def _take_flock(fd: int) -> bool:
@@ -1425,7 +1596,10 @@ def release_lock(
             f"then re-run: {_release_locks_command(ctx.kanban_root, '--release', 'repo-wake-my-app')}",
             EXIT_USAGE,
         )
-    names = [_lock_name(path) for path in _lock_files(locks_dir)]
+    paths: dict[str, pathlib.Path] = {}
+    for path in _listed_lock_files(ctx):
+        paths.setdefault(_lock_name(path), path)
+    names = list(paths)
     matches = resolve_lock_name(names, typed)
 
     if not matches:
@@ -1452,10 +1626,12 @@ def release_lock(
         )
 
     target_name = matches[0]
-    target = locks_dir / f"{target_name}{_LOCK_SUFFIX}"
+    target = paths[target_name]
     read_inode = _inode(target)
     record = read_provenance(target)
-    verdict = pid_liveness_verdict(record)
+    # The flock is probed before any signal: a record whose pid answers while
+    # nothing holds the lock is a dead holder's leftover, never a live holder.
+    verdict = lock_file_verdict(target, record)
 
     if verdict == "unparseable":
         emit(f"release-locks: lock {target_name} is already gone (no provenance recorded); nothing to release.")
@@ -1478,13 +1654,57 @@ def release_lock(
         )
 
     if verdict == "held":
+        _verify_holder(ctx, target_name, target, record, pid, holder)
         released = _signal_live_holder(
             ctx, target_name, target, record, pid, holder, emit, grace_seconds, read_inode=read_inode
         )
         if released is not None:
             return released
 
-    return _release_dead_holder(ctx, locks_dir, target_name, target, pid, holder, force, emit, grace_seconds)
+    return _release_dead_holder(ctx, target.parent, target_name, target, pid, holder, force, emit, grace_seconds)
+
+
+def _verify_holder(
+    ctx: OpsContext, name: str, target: pathlib.Path, record: str, pid: str, holder: str
+) -> None:
+    """Refuse unless *pid* is shown to be the process holding *target*'s lock.
+
+    Shown when the record's ``pid_start`` equals *pid*'s start time now, or,
+    for a record without a readable ``pid_start``, when *pid* has a
+    descriptor open on the lock file (``/proc``). Otherwise the pid may be
+    any process that reused the number while something else holds the
+    flock, and it is never signalled.
+    """
+    recorded = lock_field(record, "pid_start")
+    current = proc_start_time(pid)
+    if recorded and current:
+        if recorded == current:
+            return
+    else:
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                if pid in _inode_holder_pids(fd):
+                    return
+            finally:
+                os.close(fd)
+    holders_cmd = f"find -L /proc/[0-9]*/fd -maxdepth 1 -samefile {shlex.quote(str(target))} 2>/dev/null"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): the lock is held, but the
+    # recorded pid cannot be shown to be its holder -- signalling it could
+    # stop an unrelated process that reused the number.
+    # CENSUS-ANCHOR: locks-release-holder-unverified-01
+    raise LockRefusal(
+        "release_locks.holder_unverified",
+        f"release-locks.sh: lock '{name}' is held, but its record {holder} cannot be shown to name the "
+        f"holder: pid {pid}'s start time does not match the record's pid_start and it has no descriptor "
+        "open on the lock file. Nobody was signalled; the lock file was left in place.",
+        f"List the processes that hold the lock file open: {holders_cmd} -- stop the holder yourself if it "
+        f"is wedged, then re-run {_release_locks_command(ctx.kanban_root, '--release', name)}.",
+        EXIT_HOLDER_NOT_RELEASED,
+    )
 
 
 def _release_dead_holder(

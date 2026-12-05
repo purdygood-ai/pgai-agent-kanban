@@ -4,7 +4,9 @@ test_wake_task_state_section_readers.py
 Behavioral fixtures for the status.md section readers in
 team/scripts/lib/wake_task_state.sh: get_state, get_first_pending_task,
 recheck_waiting_tasks, recheck_blocked_tasks, and recheck_blocked_tasks'
-own ## Needs Human and ## Blocked Reason reads.
+own ## Needs Human and ## Blocked Reason reads, and its read of the
+project's release-state.md ## Active RC, which fails closed: a file that
+exists but cannot be read keeps an Active-RC block in place.
 
 A reader must stop a section's body at the next ``##`` line exactly as the
 writers in the same file do, so a section whose body is empty reads as
@@ -35,6 +37,8 @@ import textwrap
 
 import pytest
 
+from tests.fixtures.section_reader_starts import install_start_log, section_reader_starts
+
 # This file lives at team/tests/unit/, so three parents up is team/.
 _TEAM_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent.parent / "scripts"
 _WAKE_TASK_STATE_LIB = _TEAM_SCRIPTS_DIR / "lib" / "wake_task_state.sh"
@@ -48,23 +52,39 @@ _EMPTY_STATE_FIXTURE = "## State\n\n## Summary\nDONE\n\n## Blockers\nnone\n"
 _POPULATED_STATES = ["BACKLOG", "WAITING", "BLOCKED", "WORKING"]
 
 
-def _run(tmp_path: pathlib.Path, calls: str) -> subprocess.CompletedProcess:
+def _run(tmp_path: pathlib.Path, calls: str, *, real_release_state: bool = False) -> subprocess.CompletedProcess:
     """Source the real lib against a tmp_path queue and tasks root, then run
     *calls* (bash). The environment is built from an explicit base so no
-    operator export reaches the lib."""
+    operator export reaches the lib. With *real_release_state* the real
+    release-state reader runs against tmp_path/projects/demo/release-state.md
+    instead of the stub that reads ## Active RC as none."""
     temp_dir = tmp_path / "kanban_temp"
     temp_dir.mkdir(exist_ok=True)
-    script = textwrap.dedent(f"""\
+    if real_release_state:
+        release_state = textwrap.dedent(f"""\
+            source "{_TEAM_SCRIPTS_DIR / 'lib' / 'project_paths.sh'}"
+            source "{_TEAM_SCRIPTS_DIR / 'lib' / 'wake_autonomous_scan.sh'}"
+            _CURRENT_PROJECT=demo
+        """)
+    else:
+        release_state = "get_release_state_field() { echo none; }\n"
+    script = (
+        textwrap.dedent(f"""\
         #!/usr/bin/env bash
         set -euo pipefail
         BACKLOG="{tmp_path / 'coder_backlog.md'}"
         TASKS_ROOT="{tmp_path / 'tasks'}"
         log() {{ printf 'LOG: %s\\n' "$*"; }}
-        get_release_state_field() {{ echo none; }}
+    """)
+        + release_state
+        + textwrap.dedent(f"""\
         transient_retry_field() {{ printf '%s\\n' "${{3:-}}"; }}
         transient_retry_limit() {{ echo 3; }}
         source "{_WAKE_TASK_STATE_LIB}"
-    """) + calls + "\n"
+    """)
+        + calls
+        + "\n"
+    )
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
@@ -72,6 +92,8 @@ def _run(tmp_path: pathlib.Path, calls: str) -> subprocess.CompletedProcess:
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(temp_dir),
         "KANBAN_ROOT": str(temp_dir),
     }
+    if real_release_state:
+        env["PGAI_AGENT_KANBAN_ROOT_PATH"] = env["KANBAN_ROOT"] = str(tmp_path)
     return subprocess.run(
         ["bash", "-c", script], capture_output=True, text=True, timeout=60, env=env, cwd=str(tmp_path)
     )
@@ -268,3 +290,95 @@ def test_blocked_scan_reads_blocked_reason(tmp_path: pathlib.Path, blocked_reaso
     assert proc.returncode == 0, _explain(proc)
     first_body = status_file.read_text(encoding="utf-8").split("\n")[1]
     assert first_body == ("BACKLOG" if promoted else "BLOCKED"), _explain(proc)
+
+
+def test_blocked_scan_reads_every_task_in_one_section_reader_start(tmp_path: pathlib.Path) -> None:
+    # Three BLOCKED tasks: one cleared (Active RC none), one waiting on a
+    # human, one on another reason. Needs Human and Blocked Reason of all
+    # three come from one reader start, and each is decided as alone.
+    third = "CODER-20260101-003-demo"
+    cleared = _task(tmp_path, _TASK_ID, _blocked_status("BLOCKED", "no", "waiting on Active RC"))
+    human = _task(tmp_path, _OTHER_TASK_ID, _blocked_status("BLOCKED", "yes", "waiting on Active RC"))
+    other = _task(tmp_path, third, _blocked_status("BLOCKED", "no", "waiting on a credential"))
+    _queue(tmp_path, f"- [B] {_TASK_ID}", f"- [B] {_OTHER_TASK_ID}", f"- [B] {third}")
+    bin_dir, log = install_start_log(tmp_path)
+    proc = _run(tmp_path, f'PATH="{bin_dir}:$PATH"\nrecheck_blocked_tasks')
+    assert proc.returncode == 0, _explain(proc)
+    states = [path.read_text(encoding="utf-8").split("\n")[1] for path in (cleared, human, other)]
+    assert states == ["BACKLOG", "BLOCKED", "BLOCKED"], _explain(proc)
+    assert f"BLOCKED task {_OTHER_TASK_ID}: Needs Human=yes, skipping auto-resolve" in proc.stdout, _explain(proc)
+    assert "promoted 1 BLOCKED task(s)" in proc.stdout, _explain(proc)
+    assert proc.stderr == "", _explain(proc)
+    assert section_reader_starts(log) == 1, log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file, so the unreadable case cannot be built")
+def test_blocked_scan_names_an_unreadable_status_once_and_skips_it(tmp_path: pathlib.Path) -> None:
+    unreadable = _task(tmp_path, _TASK_ID, _blocked_status("BLOCKED", "no", "waiting on Active RC"))
+    _task(tmp_path, _OTHER_TASK_ID, _blocked_status("BLOCKED", "no", "waiting on Active RC"))
+    _queue(tmp_path, f"- [B] {_TASK_ID}", f"- [B] {_OTHER_TASK_ID}")
+    # The queue scan reads ## State first: its stub serves the mode-000 file
+    # as BLOCKED (and leaves promotion unwritten, so the decision is the log).
+    scan_stub = f"pp_run_ops() {{ printf '%s\\n' {_TASK_ID} {_OTHER_TASK_ID}; }}\n"
+    unreadable.chmod(0o000)
+    try:
+        proc = _run(tmp_path, scan_stub + "recheck_blocked_tasks")
+    finally:
+        unreadable.chmod(0o644)
+    assert proc.returncode == 0, _explain(proc)
+    assert f"BLOCKED task {_TASK_ID}: Needs Human=yes, skipping auto-resolve" in proc.stdout, _explain(proc)
+    errors = [line for line in proc.stderr.splitlines() if line.startswith("cannot read ")]
+    assert len(errors) == 1 and str(unreadable) in errors[0], _explain(proc)
+    assert f"BLOCKED task {_OTHER_TASK_ID}: blocker cleared (Active RC=none)" in proc.stdout, _explain(proc)
+
+
+# --- recheck_blocked_tasks: the release-state.md ## Active RC read ------------
+
+_RELEASE_STATE_TAIL = "## Last Released\nv1.1.0\n\n## RC Opened At\nnone\n\n## RC Opened By Task\nnone\n"
+
+
+def _active_rc_blocked_task(tmp_path: pathlib.Path) -> pathlib.Path:
+    (tmp_path / "projects" / "demo").mkdir(parents=True, exist_ok=True)
+    status_file = _task(tmp_path, _TASK_ID, _blocked_status("BLOCKED", "no", "Active RC v1.2.0 open"))
+    _queue(tmp_path, f"- [B] {_TASK_ID}")
+    return status_file
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file, so the unreadable case cannot be built")
+def test_an_unreadable_release_state_keeps_an_active_rc_block(tmp_path: pathlib.Path) -> None:
+    status_file = _active_rc_blocked_task(tmp_path)
+    release_state = tmp_path / "projects" / "demo" / "release-state.md"
+    release_state.write_text("## Active RC\nnone\n\n" + _RELEASE_STATE_TAIL, encoding="utf-8")
+    release_state.chmod(0o000)
+    try:
+        proc = _run(tmp_path, "recheck_blocked_tasks", real_release_state=True)
+    finally:
+        release_state.chmod(0o644)
+    assert proc.returncode == 0, _explain(proc)
+    assert status_file.read_text(encoding="utf-8").split("\n")[1] == "BLOCKED", _explain(proc)
+    warnings = [line for line in proc.stdout.splitlines() if "WARNING" in line]
+    assert len(warnings) == 1 and str(release_state) in warnings[0], _explain(proc)
+    assert "promoted 0 BLOCKED task(s)" in proc.stdout, _explain(proc)
+
+
+@pytest.mark.parametrize(
+    ("release_state_text", "promoted"),
+    [
+        ("## Active RC\nnone\n\n" + _RELEASE_STATE_TAIL, True),
+        ("## Active RC\n\n" + _RELEASE_STATE_TAIL, True),
+        (None, True),
+        ("## Active RC\nv1.2.0\n\n" + _RELEASE_STATE_TAIL, False),
+    ],
+    ids=["active-rc-none", "active-rc-empty", "no-release-state", "active-rc-open"],
+)
+def test_a_readable_or_absent_release_state_decides_an_active_rc_block(
+    tmp_path: pathlib.Path, release_state_text: str | None, promoted: bool
+) -> None:
+    status_file = _active_rc_blocked_task(tmp_path)
+    if release_state_text is not None:
+        (tmp_path / "projects" / "demo" / "release-state.md").write_text(release_state_text, encoding="utf-8")
+    proc = _run(tmp_path, "recheck_blocked_tasks", real_release_state=True)
+    assert proc.returncode == 0, _explain(proc)
+    first_body = status_file.read_text(encoding="utf-8").split("\n")[1]
+    assert first_body == ("BACKLOG" if promoted else "BLOCKED"), _explain(proc)
+    assert "WARNING" not in proc.stdout, _explain(proc)

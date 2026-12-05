@@ -16,9 +16,10 @@
 # reconcile_terminal_worktrees and reconcile_terminal_liveness_records, run
 # before the model preflight), then releases it before the WAITING/BLOCKED
 # re-checks and the intake census, which read and write task and intake
-# state only. Their scans run unlocked,
-# here and again after the chain's task loop, in the same order and with the
-# same lines as a locked pass; each write they make -- a WAITING promotion,
+# state only. Their scans run unlocked, once
+# per chain -- an idle pass that ends here is not re-checked after the task
+# loop (run_project_chain reads _idle_pass_done) -- in the same order and with
+# the same lines as a locked pass; each write they make -- a WAITING promotion,
 # a BLOCKED promotion, an intake-item closure -- goes through
 # wd_queue_write_under_lock, which retakes the repo lock for that one write
 # and releases it straight after, so no two writers interleave on a queue
@@ -26,7 +27,11 @@
 # write cannot get the lock it is not made, nor is any later write in this
 # chain, and the pass ends; the next firing retries. A re-check that makes a
 # task dispatchable sends the pass back for the lock, and the task runs
-# under it exactly as on a busy pass.
+# under it exactly as on a busy pass -- after the provider model preflight,
+# which the chain skipped while it had no task to dispatch. A failed
+# preflight is refused as the chain's own is (wd_model_preflight_or_refuse,
+# wake_dispatch_gates.sh), releases the lock again and ends the pass with
+# the task left queued.
 #
 # Public entry points
 # -------------------
@@ -35,8 +40,9 @@
 #       before its task loop; a no-op unless the pass is idle (no
 #       dispatchable task, dispatch not held, no discovery to come). Sets
 #       STOP_REASON and _idle_pass_done (true: the pass is over; false: it
-#       retook the lock and the loop dispatches), and the chain's
-#       _project_lock_* state.
+#       retook the lock, the model preflight passed, and the loop
+#       dispatches), and the chain's _project_lock_* state. Reads the
+#       chain's _preflight_model.
 #   _wd_release_chain_lock <project_name>
 #       The chain's one release of its repo lock (abandon when it was lost
 #       mid-chain); logs the measured hold. A second call is a no-op.
@@ -182,11 +188,19 @@ wd_run_idle_pass() {
         _project_lock_held=true
         _project_lock_acquired_at="${EPOCHREALTIME:-}"
         _idle_pass_done=false
+        # The chain skipped the preflight with nothing to dispatch; run it now,
+        # once, before this dispatch. A failure is logged and refused
+        # (wake_dispatch_gates.sh).
+        if ! wd_model_preflight_or_refuse "$project_name" "${_preflight_model:-}"; then
+          _wd_release_chain_lock "$project_name"
+          _idle_pass_done=true
+          STOP_REASON="model-preflight failed before the task the idle re-checks made dispatchable"
+        fi
       else
         STOP_REASON="repo lock held by another chain after the idle re-checks; the dispatchable ${AGENT} task waits for the next firing"
       fi
     else
-      log "no pending Claude task found in ${AGENT} queue"
+      log "no pending task found in ${AGENT} queue"
       STOP_REASON="no more BACKLOG tasks in ${AGENT} queue"
     fi
   fi

@@ -1,0 +1,159 @@
+{
+  "fixture": "rust",
+  "state": "available",
+  "depth": 3,
+  "answers": {
+    "add": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.rs::add", "file": "src/util.rs", "line": 3, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 17, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "src/util.rs::scale", "file": "src/util.rs", "line": 10, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/util.rs::add"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::add_sums_two_numbers", "file": "tests/tally_test.rs", "line": 14, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::add_sums_two_numbers", "file": "tests/tally_test.rs", "line": 14, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "add"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "scale": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.rs::scale", "file": "src/util.rs", "line": 7, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "scale"},
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/util.rs::add", "file": "src/util.rs", "line": 3, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/util.rs::scale"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 15, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.rs", "line": 17, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "src/tally.rs::Tally.record": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.record", "file": "src/tally.rs", "line": 15, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"},
+        {"kind": "external", "qualified_name": "scale", "file": "src/tally.rs", "line": 16, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"},
+        {"kind": "external", "qualified_name": "add", "file": "src/tally.rs", "line": 17, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Tally.record"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "record"}
+      ]}
+    },
+    "describe": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.describe", "file": "src/tally.rs", "line": 31, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Describe.headline", "file": "src/tally.rs", "line": 25, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/tally.rs::Tally.describe"},
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"},
+        {"kind": "function", "qualified_name": "src/report.rs::print_total", "file": "src/report.rs", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 7, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "answered", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "describe"}
+      ]}
+    },
+    "headline": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Describe.headline", "file": "src/tally.rs", "line": 24, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.rs::print_total", "file": "src/report.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 7, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "to_uppercase", "file": "src/tally.rs", "line": 26, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/tally.rs::Describe.headline"},
+        {"kind": "method", "qualified_name": "src/tally.rs::Tally.describe", "file": "src/tally.rs", "line": 31, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": true, "via": "src/tally.rs::Describe.headline"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "print_total": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/report.rs::print_total", "file": "src/report.rs", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "headline", "file": "src/report.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/report.rs::print_total"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "main": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 4, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "new", "file": "src/main.rs", "line": 5, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.rs::main"},
+        {"kind": "external", "qualified_name": "record", "file": "src/main.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.rs::main"},
+        {"kind": "external", "qualified_name": "print_total", "file": "src/main.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "src/main.rs::main"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "record_adds_the_scaled_value": {
+      "where": {"outcome": "answered", "hits": [
+        {"kind": "function", "qualified_name": "tests/tally_test.rs::record_adds_the_scaled_value", "file": "tests/tally_test.rs", "line": 5, "confidence": "clean"}
+      ]},
+      "callers": {"outcome": "answered", "hits": []},
+      "callees": {"outcome": "answered", "hits": [
+        {"kind": "external", "qualified_name": "new", "file": "tests/tally_test.rs", "line": 6, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally_test.rs::record_adds_the_scaled_value"},
+        {"kind": "external", "qualified_name": "record", "file": "tests/tally_test.rs", "line": 7, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally_test.rs::record_adds_the_scaled_value"},
+        {"kind": "external", "qualified_name": "describe", "file": "tests/tally_test.rs", "line": 8, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "tests/tally_test.rs::record_adds_the_scaled_value"}
+      ]},
+      "tests-for": {"outcome": "answered", "hits": []}
+    },
+    "to_uppercase": {
+      "where": {"outcome": "not_indexed", "hits": []},
+      "callers": {"outcome": "answered", "hits": [
+        {"kind": "method", "qualified_name": "src/tally.rs::Describe.headline", "file": "src/tally.rs", "line": 26, "confidence": "clean", "depth": 1, "relation": "calls", "resolved": false, "via": "to_uppercase"},
+        {"kind": "function", "qualified_name": "src/report.rs::print_total", "file": "src/report.rs", "line": 6, "confidence": "clean", "depth": 2, "relation": "calls", "resolved": false, "via": "headline"},
+        {"kind": "function", "qualified_name": "src/main.rs::main", "file": "src/main.rs", "line": 7, "confidence": "clean", "depth": 3, "relation": "calls", "resolved": false, "via": "print_total"}
+      ]},
+      "callees": {"outcome": "not_indexed", "hits": []},
+      "tests-for": {"outcome": "answered", "hits": []}
+    }
+  },
+  "imports": [
+    {"file": "src/main.rs", "source": "src/main.rs", "target": "ledger::report::print_total", "line": 1, "resolved": false},
+    {"file": "src/main.rs", "source": "src/main.rs", "target": "ledger::tally::Tally", "line": 2, "resolved": false},
+    {"file": "src/report.rs", "source": "src/report.rs", "target": "crate::tally::{Describe, Tally}", "line": 3, "resolved": false},
+    {"file": "src/tally.rs", "source": "src/tally.rs", "target": "crate::util::{add, scale}", "line": 3, "resolved": false},
+    {"file": "tests/tally_test.rs", "source": "tests/tally_test.rs", "target": "ledger::tally::{Describe, Tally}", "line": 1, "resolved": false},
+    {"file": "tests/tally_test.rs", "source": "tests/tally_test.rs", "target": "ledger::util::add", "line": 2, "resolved": false}
+  ]
+}

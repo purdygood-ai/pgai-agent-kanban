@@ -194,12 +194,13 @@ cm_release_generate_notes() {
   _cm_bundle_file_for_notes=""
   _cm_notes_project_root="$(KANBAN_ROOT="$KANBAN_ROOT" pp_project_root "$PROJECT_NAME" 2>/dev/null)" || _cm_notes_project_root=""
   _cm_notes_requirements_dir="${_cm_notes_project_root}/requirements"
+  # The first match in code-point order (LC_ALL=C), the file every other lookup picks.
   if [[ -n "$_cm_notes_project_root" && -d "$_cm_notes_requirements_dir" ]]; then
     while IFS= read -r -d '' _f; do
       _cm_bundle_file_for_notes="$_f"
       break
     done < <(find "$_cm_notes_requirements_dir" -maxdepth 1 -type f \
-              -name "${ACTIVE_RC}-*.md" -print0 2>/dev/null | sort -z)
+              -name "${ACTIVE_RC}-*.md" -print0 2>/dev/null | LC_ALL=C sort -z)
   fi
 
   # Directory this file itself lives in -- resolved at load, never

@@ -12,8 +12,9 @@ Resolution order (mirrors the bash implementation in operator_ops.sh):
     3. priority/<KEY>.md      — priority intake file
     4. requirements/<KEY>.md  — requirement intake file
 
-Each step tries an exact match first, then a prefix-glob (KEY-*) that enforces
-a hyphen boundary so ROLE-YYYYMMDD-002 never matches ROLE-YYYYMMDD-0020.
+Each step tries an exact match first -- when it exists it is the step's only
+match -- then a prefix-glob (KEY-*) that enforces a hyphen boundary so
+ROLE-YYYYMMDD-002 never matches ROLE-YYYYMMDD-0020.
 
 Confinement (before anything is read, written or deleted):
     - PROJECT and KEY must each be one plain name
@@ -494,8 +495,10 @@ def _collect_prefix_matches(
 ) -> list[pathlib.Path]:
     """Collect sorted matching paths for KEY under BASE_DIR.
 
-    Tries an exact match (BASE_DIR/KEY<suffix>) first, then a prefix-glob
-    (BASE_DIR/KEY-*<suffix>).  The trailing hyphen in the glob enforces a key
+    Tries an exact match (BASE_DIR/KEY<suffix>) first; when it exists it is
+    the only match, so a key that names one item whole is never ambiguous
+    with the longer names it prefixes.  Otherwise a prefix-glob
+    (BASE_DIR/KEY-*<suffix>) runs.  The trailing hyphen in the glob enforces a key
     boundary: ROLE-YYYYMMDD-002 matches ROLE-YYYYMMDD-002-<slug> but NOT
     ROLE-YYYYMMDD-0020-<slug>, because the latter does not start with
     ROLE-YYYYMMDD-002 followed by a hyphen.  KEY is escaped before it is
@@ -522,12 +525,13 @@ def _collect_prefix_matches(
 
     candidates: list[pathlib.Path] = []
 
-    # Exact match: BASE_DIR/KEY<suffix>
+    # Exact match: BASE_DIR/KEY<suffix> -- the whole answer when it exists,
+    # still held to the confinement check every match is.
     exact = base_dir / f"{key}{suffix}"
-    if is_dir and exact.is_dir():
-        candidates.append(exact)
-    elif not is_dir and exact.is_file():
-        candidates.append(exact)
+    exact_found = exact.is_dir() if is_dir else exact.is_file()
+    if exact_found:
+        _require_inside(exact, base_dir if tree is None else tree)
+        return [exact]
 
     # Prefix-glob: BASE_DIR/KEY-*<suffix>, the key itself matched literally.
     glob_pattern = f"{glob.escape(key)}-*{suffix}"
@@ -537,8 +541,7 @@ def _collect_prefix_matches(
         elif not is_dir and hit.is_file():
             candidates.append(hit)
 
-    # Sort for determinism; deduplicate (exact and glob cannot produce the
-    # same path because the trailing - prevents KEY itself matching KEY-*).
+    # Sort for determinism; deduplicate defensively.
     seen: set[pathlib.Path] = set()
     unique: list[pathlib.Path] = []
     for p in sorted(candidates):

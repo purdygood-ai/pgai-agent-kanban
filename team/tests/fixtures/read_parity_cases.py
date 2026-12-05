@@ -105,6 +105,19 @@ SEEDED_LEDGER_ENTRIES: tuple[dict, ...] = (
         "verdict": "could-not-attempt",
         "detail": "no container engine on the host",
     },
+    {
+        "timestamp": "2026-01-03T01:00:00+00:00",
+        "project": PROJECT_NAME,
+        "version": SEEDED_ACTIVE_RC,
+        "commit": "0a1b2c3",
+        "verdict": "partial",
+        "hook": "/srv/kanban/projects/demo/hooks/deep-verify.sh",
+        "hook_source": "kanban-side",
+        "hook_args": ["--image", "two words"],
+        "failed_checks": [],
+        "partial_reasons": ["container tier not authorized"],
+        "notes": ["docker/debian: built"],
+    },
 )
 
 # A value the release-state schema refuses for '## Active RC' ('none' is a
@@ -361,15 +374,16 @@ SEEDED_OPERATOR_SKILL = "my-skill"
 def skills_provider_env(root: pathlib.Path) -> dict[str, str | None]:
     """Provider skill homes inside the board: claude under
     ``<board>/claude-config`` (CLAUDE_CONFIG_DIR), codex under
-    ``<board>/user-home`` (HOME), so no surface reads a real home."""
-    return {"HOME": str(root / "user-home"), "CLAUDE_CONFIG_DIR": str(root / "claude-config")}
+    ``<board>/user-home`` (HOME, with CODEX_HOME unset), so no surface reads
+    a real home."""
+    return {"HOME": str(root / "user-home"), "CLAUDE_CONFIG_DIR": str(root / "claude-config"), "CODEX_HOME": None}
 
 
 def skills_provider_env_without_claude_config_dir(root: pathlib.Path) -> dict[str, str | None]:
     """Provider skill homes inside the board with CLAUDE_CONFIG_DIR unset:
     claude under ``<board>/user-home/.claude``, codex under
-    ``<board>/user-home/.codex`` (HOME)."""
-    return {"HOME": str(root / "user-home"), "CLAUDE_CONFIG_DIR": None}
+    ``<board>/user-home/.codex`` (HOME, with CODEX_HOME unset)."""
+    return {"HOME": str(root / "user-home"), "CLAUDE_CONFIG_DIR": None, "CODEX_HOME": None}
 
 
 def seed_skills_staging(root: pathlib.Path, project_dir: pathlib.Path) -> None:
@@ -504,6 +518,116 @@ def install_skills_cli_expectations(resolved: dict) -> tuple[str, ...]:
     return (json.dumps(resolved, indent=2, sort_keys=True) + "\n",)
 
 
+def seed_agents_staging(root: pathlib.Path, project_dir: pathlib.Path) -> None:
+    """A staging directory at ``<board>/subagents`` holding the repository's
+    agent files and manifest, and agent homes where claude holds an
+    identical ``coder.md`` (``same``) and codex an edited ``pm.md``
+    (``changed``); every other file stays ``new``. The homes resolve from the
+    process environment the case's ``env`` has already set."""
+    import shutil
+
+    from pgai_agent_kanban.lib import agents_install
+
+    staging = root / agents_install.STAGING_DIR
+    shutil.copytree(_REPO_ROOT / "subagents", staging)
+    claude_home = agents_install.provider_agents_home("claude")
+    codex_home = agents_install.provider_agents_home("codex")
+    claude_home.mkdir(parents=True)
+    codex_home.mkdir(parents=True)
+    shutil.copyfile(staging / "coder.md", claude_home / "coder.md")
+    (codex_home / "pm.md").write_text((staging / "pm.md").read_text(encoding="utf-8") + "\nAn operator edit.\n")
+
+
+def resolve_install_agents(root: pathlib.Path) -> dict:
+    """``pgai_agent_kanban.lib.agents_install.list_agents`` over the board's
+    staging directory -- the one function install-agents.sh --list and
+    GET /agents both call. Homes resolve from the process environment, which
+    the case's ``env`` set."""
+    from pgai_agent_kanban.lib import agents_install
+
+    return agents_install.list_agents(root / agents_install.STAGING_DIR).to_dict()
+
+
+def install_agents_rest_view(resolved: dict) -> dict:
+    """GET /agents' documented success body is the module's list object
+    itself (``source`` and ``providers``), plus ``warnings``."""
+    return resolved
+
+
+def install_agents_cli_expectations(resolved: dict) -> tuple[str, ...]:
+    """install-agents.sh --list --json prints the list object as
+    ``render_list_json`` renders it: keys sorted, two-space indent, one
+    trailing newline -- the whole document is the one expected block."""
+    import json
+
+    return (json.dumps(resolved, indent=2, sort_keys=True) + "\n",)
+
+
+# Stub provider CLIs a seeded board carries in <board>/provider-tools, the
+# only place provider_env lets any surface look a provider tool up: a
+# logged-in claude and a logged-out codex, so both login readers are
+# exercised and no real provider tool is ever run.
+SEEDED_PROVIDER_VERSIONS = {"claude": "9.8.7", "codex": "1.23.4"}
+_PROVIDER_STUBS = {
+    "claude": (
+        "#!/bin/bash\n"
+        'case "$1 $2" in\n'
+        '  "--version "*) echo "9.8.7 (Claude Code)" ;;\n'
+        '  "auth status") echo \'{"loggedIn": true, "authMethod": "oauth_token"}\' ;;\n'
+        "  *) exit 64 ;;\n"
+        "esac\n"
+    ),
+    "codex": (
+        "#!/bin/bash\n"
+        'case "$1 $2" in\n'
+        '  "--version "*) echo "codex-cli 1.23.4" ;;\n'
+        '  "login status") echo "Not logged in" >&2; exit 1 ;;\n'
+        "  *) exit 64 ;;\n"
+        "esac\n"
+    ),
+}
+
+
+def provider_env(root: pathlib.Path) -> dict[str, str | None]:
+    """Provider tools are looked up in ``<board>/provider-tools`` alone
+    (``PGAI_PROVIDER_TOOL_PATH``), on the CLI, the server and the resolver."""
+    from pgai_agent_kanban.ops.provider_status import TOOL_PATH_ENV
+
+    return {TOOL_PATH_ENV: str(root / "provider-tools")}
+
+
+def seed_provider_tools(root: pathlib.Path, project_dir: pathlib.Path) -> None:
+    """The stub provider CLIs, executable, in ``<board>/provider-tools``."""
+    tools = root / "provider-tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    for name, text in _PROVIDER_STUBS.items():
+        (tools / name).write_text(text, encoding="utf-8")
+        (tools / name).chmod(0o755)
+
+
+def resolve_provider_status(root: pathlib.Path) -> dict:
+    """``pgai_agent_kanban.ops.provider_status.provider_status`` over the
+    board -- the one function provider-status.sh --json and GET /providers
+    both report through."""
+    from pgai_agent_kanban.ops.provider_status import provider_status
+
+    return provider_status(root).to_dict()
+
+
+def provider_status_rest_view(resolved: dict) -> dict:
+    """GET /providers' body is the report object; the runner strips
+    ``warnings`` from the response, so it is left out here too."""
+    return {key: value for key, value in resolved.items() if key != "warnings"}
+
+
+def provider_status_cli_expectations(resolved: dict) -> tuple[str, ...]:
+    """provider-status.sh --json prints the report object with keys sorted
+    and a two-space indent -- the whole document is the one expected block."""
+    import json
+
+    return (json.dumps(resolved, indent=2, sort_keys=True) + "\n",)
+
+
 # ---------------------------------------------------------------------------
 # argv builders
 # ---------------------------------------------------------------------------
@@ -626,6 +750,48 @@ READ_PARITY_CASES: tuple = (
             (skills_provider_env_without_claude_config_dir, "CLAUDE_CONFIG_DIR unset"),
         )
     ),
+    ResolvedReadCase(
+        verb="install-agents",
+        script="install-agents.sh",
+        cli_args=_args("--list", "--json"),
+        rest_route="/agents",
+        rest_query={},
+        resolve=resolve_install_agents,
+        rest_view=install_agents_rest_view,
+        cli_expectations=install_agents_cli_expectations,
+        expect_stdout_contains=(
+            '"name": "coder",\n          "state": "same"',
+            '"name": "pm",\n          "state": "changed"',
+            '"name": "po",\n          "state": "new"',
+        ),
+        seed=seed_agents_staging,
+        env=skills_provider_env,
+        note=(
+            "both surfaces call agents_install.list_agents over <board>/subagents; the CLI's "
+            "--list --json is the route's body minus warnings"
+        ),
+    ),
+    ResolvedReadCase(
+        verb="provider-status",
+        script="provider-status.sh",
+        cli_args=_args("--json"),
+        rest_route="/providers",
+        rest_query={},
+        resolve=resolve_provider_status,
+        rest_view=provider_status_rest_view,
+        cli_expectations=provider_status_cli_expectations,
+        expect_stdout_contains=(
+            f'"version": "{SEEDED_PROVIDER_VERSIONS["claude"]}"',
+            f'"version": "{SEEDED_PROVIDER_VERSIONS["codex"]}"',
+            '"state": "logged-out"',
+        ),
+        seed=seed_provider_tools,
+        env=provider_env,
+        note=(
+            "both surfaces call provider_status.provider_status over the board with the provider tools "
+            "looked up in <board>/provider-tools; the CLI's --json is the route's body"
+        ),
+    ),
     # --- Pairs that parse bespoke CLI text, shipped in their own module ----
     DelegatedReadCase(
         verb="why",
@@ -644,6 +810,15 @@ READ_PARITY_CASES: tuple = (
         note=(
             "the compact pane carries wall-clock elapsed time, so only the --details "
             "listing is a stable pair; it is parsed into the resolver's own shape there"
+        ),
+    ),
+    DelegatedReadCase(
+        verb="code-graph",
+        module="pgai_agent_kanban/api/tests/test_codegraph.py",
+        test="test_every_question_answers_the_same_json_on_the_cli_and_the_route",
+        note=(
+            "the pair needs a built code graph of a checkout fixture: code-graph.sh ... --json and each "
+            "GET /projects/{name}/codegraph/<question> are compared as parsed JSON, the body minus warnings"
         ),
     ),
     DelegatedReadCase(
@@ -683,6 +858,18 @@ READ_PARITY_CASES: tuple = (
         module="tests/integration/test_agent_metrics_rest_parity.py",
         test="test_last_span_selects_the_same_rows_and_values_on_cli_and_rest",
         note="--last N / last=N: the same newest-N shipped rows, values and footer counts",
+    ),
+    DelegatedReadCase(
+        verb="agent-metrics",
+        module="tests/integration/test_agent_metrics_rest_parity.py",
+        test="test_code_graph_rows_match_the_module_for_the_same_span",
+        note="code_graph: one row per registered project, equal to code_graph_rows() for the same span",
+    ),
+    DelegatedReadCase(
+        verb="agent-metrics",
+        module="tests/integration/test_agent_metrics_rest_parity.py",
+        test="test_the_pane_and_the_rest_rows_show_the_same_health_for_healthy_degraded_and_unchecked",
+        note="code_graph health: the pane's Health cell equals each REST row's health, read from the record",
     ),
 )
 

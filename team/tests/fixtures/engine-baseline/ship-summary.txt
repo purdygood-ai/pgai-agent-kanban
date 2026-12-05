@@ -5,6 +5,7 @@ Local release preparation complete.
 Summary of what was done:
   - rc/v0.1.0 squashed to main (single-lane squash commit)
   - Post-squash fidelity gate passed: rc/v0.1.0 and main trees are identical
+  - Verification: integration tests not reported.
   - Tag v0.1.0 created locally only (push_to_remote=false; not pushed)
   - rc/v0.1.0 deleted locally; origin not touched (local only, push_to_remote=false)
   - release-state.md updated: Active RC -> none

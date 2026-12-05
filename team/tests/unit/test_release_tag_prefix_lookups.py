@@ -15,6 +15,10 @@ Covered:
   - cm/open-rc.sh Guard 1 refuses a version whose prefixed release tag
     already exists locally (and the bare tag on an unprefixed project, as
     before);
+  - cm/open-rc.sh Guard 2 counts a release tag on local main that never
+    reached the remote: with origin holding ai_v1.2.0 and local ai_main
+    ai_v1.3.0, v1.2.1 is refused as not above v1.3.0, with push_to_remote
+    true and false;
   - cm/push-watchdog.sh, against a local bare repository standing in as
     origin, reports an unpushed prefixed release tag as missing and pushes
     exactly that ref, never an unrelated local vA.B.C tag.
@@ -42,6 +46,7 @@ from pgai_agent_kanban.overwatch.resolution_matrix import (
 from tests.fixtures.binary_guard import require_binary
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.fixtures.section_reader_modules import copy_section_reader_modules
+from tests.fixtures.unpushed_release_tree import UNPUSHED_RELEASE, cut_unpushed_release
 from tests.unit.shell_harness import run_bash
 from tests.unit.test_resolution_matrix import _git, _golden_evidence
 
@@ -238,6 +243,26 @@ def test_open_rc_on_an_unprefixed_project_refuses_its_bare_release_tag(tmp_path:
     assert result.returncode != 0, result.stdout + result.stderr
     assert "git tag 'v1.2.3' already exists" in result.stderr, result.stderr
     assert "rc/v1.2.3" not in box.branches()
+
+
+# ---------------------------------------------------------------------------
+# cm/open-rc.sh Guard 2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("push", [True, False], ids=["push-to-remote", "local-only"])
+def test_open_rc_refuses_a_version_below_an_unpushed_local_release(tmp_path: pathlib.Path, push: bool) -> None:
+    box = _Sandbox(tmp_path, prefix="ai_", push=push, with_origin=True)
+    cut_unpushed_release(box.dev)
+    state_before = box.release_state()
+
+    result = box.open_rc("v1.2.1")
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert f"not strictly greater than the last released version '{UNPUSHED_RELEASE}'" in result.stderr, result.stderr
+    assert "cm-open-rc.version-not-greater" in result.stderr, result.stderr
+    assert "ai_rc/v1.2.1" not in box.branches()
+    assert box.release_state() == state_before
 
 
 # ---------------------------------------------------------------------------

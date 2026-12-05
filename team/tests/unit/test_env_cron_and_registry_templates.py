@@ -33,6 +33,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 
 import pytest
@@ -236,6 +237,31 @@ def test_cron_suggested_uses_the_agent_flag_and_schedules_only_the_overwatch_swe
     assert not positional, f"deprecated positional wake-batch.sh calls: {positional}"
     assert any("overwatch-sweep.sh" in line for line in jobs)
     assert not any("--agent=overwatch" in line for line in jobs)
+
+
+_CRONTAB_TEMPLATES = (*(_INSTALL / f"crontab-{t}.example" for t in _TIERS), _INSTALL / "crontab.example", _CRON_SUGGESTED)
+_SPACED_ROOT = "/srv/my kanban/root dir"
+_CRON_SCHEDULE = re.compile(r"^(@[a-z]+|(\S+\s+){4}\S+)\s+(?P<command>.+)$")
+
+
+@pytest.mark.parametrize("path", _CRONTAB_TEMPLATES, ids=lambda p: p.name)
+def test_crontab_job_lines_run_under_a_root_holding_a_space(path: pathlib.Path) -> None:
+    rendered = path.read_text(encoding="utf-8").replace("__KANBAN_ROOT__", _SPACED_ROOT)
+    checked = 0
+    for raw in rendered.splitlines():
+        active = not raw.lstrip().startswith("#")
+        body = raw.lstrip().lstrip("#").strip()
+        match = _CRON_SCHEDULE.match(body)
+        if not match or ">>" not in body:
+            continue
+        command = match.group("command")
+        check = subprocess.run(["/bin/sh", "-n", "-c", command], capture_output=True, text=True, timeout=30)
+        assert check.returncode == 0, f"{path.name}: {command!r}: {check.stderr}"
+        assert f"{_SPACED_ROOT}/logs/" in shlex.split(command)[-2], f"{path.name}: log path split: {command!r}"
+        if active:
+            assert shlex.split(command)[0].startswith(f"{_SPACED_ROOT}/scripts/"), f"{path.name}: {command!r}"
+            checked += 1
+    assert checked, f"{path.name} has no job line"
 
 
 @pytest.mark.parametrize("tier", _TIERS)

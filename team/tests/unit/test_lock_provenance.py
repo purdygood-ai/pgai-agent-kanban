@@ -91,6 +91,26 @@ def test_acquire_writes_all_four_fields_and_release_clears_them(
     ), f"Expected the lock file to be empty after release.\nstdout: {result.stdout}"
 
 
+def test_acquire_records_the_holders_start_time_and_set_task_keeps_it(tmp_path: pathlib.Path) -> None:
+    lock_file = tmp_path / "locks" / "test-repo.lock"
+    script = textwrap.dedent(f"""\
+        set -euo pipefail
+        source {_LOCK_PROVENANCE_SH}
+        the_fd=""
+        pgai_lock_acquire "{lock_file}" coder "$$" "wake-chain:demo" none the_fd
+        echo "START=$(pgai_proc_start_time "$$")"
+        pgai_lock_set_task "{lock_file}" "$the_fd" TASK-2
+        cat "{lock_file}"
+        pgai_lock_release "{lock_file}" "$the_fd"
+    """)
+    result = run_bash(tmp_path, script)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    start = result.stdout.split("START=", 1)[1].split("\n", 1)[0]
+    assert start.isdigit(), result.stdout
+    assert f"pid_start={start}\n" in result.stdout, result.stdout
+    assert "task=TASK-2\n" in result.stdout, result.stdout
+
+
 # ---------------------------------------------------------------------------
 # (2) A contended acquisition names the holder, pid, op, and task.
 # ---------------------------------------------------------------------------
@@ -529,3 +549,37 @@ def test_bash_and_python_liveness_verdicts_agree_on_every_record(tmp_path: pathl
     assert verdicts["live"] == verdicts["identity-matches"] == "held"
     assert verdicts["zero"] == verdicts["minus-one"] == verdicts["other-boot"] == "stale"
     assert verdicts["no-pid"] == verdicts["empty"] == "unparseable"
+
+
+# ---------------------------------------------------------------------------
+# (8) pgai_lock_pid_in_own_ancestry: this shell and its ancestors only.
+# ---------------------------------------------------------------------------
+
+_ANCESTRY_DRIVER = f"""
+source {_LOCK_PROVENANCE_SH}
+for pid in "$BASHPID" "$PPID" "$TEST_PID" " $TEST_PID " "$SIBLING_PID" {_DEAD_PID} 1 0 -1 abc ""; do
+    if pgai_lock_pid_in_own_ancestry "$pid"; then echo "[$pid] yes"; else echo "[$pid] no"; fi
+done
+"""
+
+
+def test_pid_in_own_ancestry_names_this_shell_and_its_ancestors_only(tmp_path: pathlib.Path) -> None:
+    """The shell itself, its parent and the test process that started it (a
+    grandparent or further) are ancestors; a sibling process, a dead pid, pid 1,
+    zero, a negative and a word are not -- the same answers the Python form
+    gives from its own process."""
+    sibling = subprocess.Popen(["sleep", "30"])
+    try:
+        result = run_bash(
+            tmp_path,
+            _ANCESTRY_DRIVER,
+            extra_env={"TEST_PID": str(os.getpid()), "SIBLING_PID": str(sibling.pid)},
+        )
+    finally:
+        sibling.kill()
+        sibling.wait()
+
+    assert result.returncode == 0, result.stderr
+    answers = [line.rsplit(" ", 1)[1] for line in result.stdout.splitlines()]
+    assert answers == ["yes", "yes", "yes", "yes", "no", "no", "no", "no", "no", "no", "no"], result.stdout
+    assert ops_locks.pid_in_own_ancestry(os.getpid()) and not ops_locks.pid_in_own_ancestry(sibling.pid)

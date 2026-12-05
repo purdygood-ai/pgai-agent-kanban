@@ -186,3 +186,69 @@ def test_cors_preflight_operations_halt(cors_client: TestClient) -> None:
     assert "POST" in allow_methods_header, (
         f"Expected 'POST' in Access-Control-Allow-Methods, " f"got {allow_methods_header!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# [api] allowed_origins: the default, one exact origin, and off
+# ---------------------------------------------------------------------------
+
+
+def _client_with_origins(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, origins: tuple[str, ...]):
+    """Return a TestClient whose app was built with ``allowed_origins`` = *origins*."""
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    sandbox = tmp_path / "cors_origins_sandbox"
+    sandbox.mkdir()
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(sandbox))
+    monkeypatch.setenv("KANBAN_ROOT", str(sandbox))
+    cfg = ApiConfig(host="127.0.0.1", port=0, kanban_root=_TEAM_DIR, allowed_origins=origins)
+    return TestClient(create_app(cfg=cfg), raise_server_exceptions=False)
+
+
+def _intake_preflight(client: TestClient, origin: str):
+    return client.options(
+        "/operations/intake",
+        headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+    )
+
+
+def test_default_config_allows_localhost_preflight_for_intake(cors_client: TestClient) -> None:
+    """With the default allowed_origins a localhost:3000 preflight for POST /operations/intake is allowed."""
+    response = _intake_preflight(cors_client, "http://localhost:3000")
+    assert response.status_code == 200, response.text
+    assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_exact_origin_list_allows_only_that_origin(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """allowed_origins naming one exact origin allows it and nothing else, localhost included."""
+    client = _client_with_origins(tmp_path, monkeypatch, ("http://192.168.1.20:3000",))
+
+    allowed = _intake_preflight(client, "http://192.168.1.20:3000")
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.headers.get("access-control-allow-origin") == "http://192.168.1.20:3000"
+
+    for other in ("http://localhost:3000", "http://192.168.1.20:3001", "http://evil.example"):
+        refused = _intake_preflight(client, other)
+        assert "access-control-allow-origin" not in refused.headers, (other, dict(refused.headers))
+        simple = client.get("/health", headers={"Origin": other})
+        assert "access-control-allow-origin" not in simple.headers, (other, dict(simple.headers))
+
+
+def test_exact_origin_beside_localhost_allows_both(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The localhost word and an exact origin can be listed together."""
+    client = _client_with_origins(tmp_path, monkeypatch, ("localhost", "https://ui.example:8443"))
+    for origin in ("http://localhost:3000", "https://ui.example:8443"):
+        response = _intake_preflight(client, origin)
+        assert response.headers.get("access-control-allow-origin") == origin, (origin, dict(response.headers))
+    assert "access-control-allow-origin" not in _intake_preflight(client, "http://evil.example").headers
+
+
+def test_origins_off_sends_no_allow_origin_header(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """allowed_origins = none: no response carries access-control-allow-origin, preflight or not."""
+    client = _client_with_origins(tmp_path, monkeypatch, ())
+    preflight = _intake_preflight(client, "http://localhost:3000")
+    assert "access-control-allow-origin" not in preflight.headers, dict(preflight.headers)
+    simple = client.get("/health", headers={"Origin": "http://127.0.0.1:8000"})
+    assert simple.status_code == 200, simple.text
+    assert "access-control-allow-origin" not in simple.headers, dict(simple.headers)

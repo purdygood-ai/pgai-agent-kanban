@@ -65,6 +65,7 @@ import pathlib
 import re
 from collections.abc import Iterable, Sequence
 
+from ..agent_metrics import normalise_rollup_agents
 from ..number_format import format_int
 from .common import Colors, TextOutput, TextResult, colors_for, load_json_object, registered_projects
 
@@ -282,9 +283,9 @@ def latest_rc_rollup(rc_dir: pathlib.Path) -> pathlib.Path | None:
 
 
 def render_per_agent(data: dict, project: str, colors: Colors) -> list[str]:
-    """The per-agent token table for one per-RC metrics roll-up."""
+    """The per-agent token table for one per-RC metrics roll-up, one row per agent name as it normalises."""
     rc_version = data.get("rc", "unknown")
-    by_agent = data.get("tokens", {}).get("by_agent", {})
+    by_agent = normalise_rollup_agents(data).get("tokens", {}).get("by_agent", {})
     lines = [f"{colors.cyan}{colors.bold}=== RC Metrics: {project} — per-agent ({rc_version}) ==={colors.reset}", ""]
     lines.append(f"{colors.bold}{_AGENT_ROW.format(*_AGENT_HEADER)}{colors.reset}")
     for agent in sorted(by_agent.keys()):

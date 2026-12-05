@@ -19,28 +19,29 @@ The commands assume `PGAI_AGENT_KANBAN_ROOT_PATH` is exported in your shell. Sub
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/why.sh" --project my-app --details
 ```
 
-Run bare, it walks every registered project and prints one line each, carrying the verdict word, its cause, and a runnable remedy in the same sentence. The verdict word is one of four:
+Run bare, it walks every registered project and prints one line each, carrying the verdict word, its cause, and its remedy in the same sentence — a command printed runnable where there is something to run, `none needed` where there is not. The verdict word is one of five:
 
 | Verdict | What it means | Where it sends you |
 |---|---|---|
-| `RUNNING` | A task is WORKING. The line names the task, its state, and how many whole minutes it has held that state — so a lane that keeps picking work up and putting it down again does not read as healthy just because something is technically running. | Nowhere, unless the minute count is implausible. Then "Chain seems slow." |
+| `RUNNING` | A task is WORKING, or a task that reached DONE or WONT-DO still has its agent session running (the line says when the wake stops it). The line names the task, its state, and how many whole minutes it has held that state — so a lane that keeps picking work up and putting it down again does not read as healthy just because something is technically running. | Nowhere, unless the minute count is implausible. Then "Chain seems slow." |
 | `IDLE` | Nothing is WORKING and nothing is BLOCKED. This covers a project disabled in `projects.cfg`, a project holding only queued work, and a project with no non-terminal tasks at all; the line names which. | "Where did my work go?", if you expected something to be moving. |
-| `BLOCKED` | A task named an obstacle and stopped. The remedy half of the line names the task to open. | That task's `status.md`. |
-| `HALTED` | A project-scoped `HALT` file is holding the whole project. | "Where did my work go?", the HALT flow. |
+| `BLOCKED` | A task named an obstacle and stopped. The line names the task, and its remedy half is the `task-status.sh` command that returns the task to `BACKLOG` once the obstacle is resolved. | That task's `status.md`. |
+| `HALTED` | A project-scoped `HALT` file, the fleet-wide one at the kanban root, the operator stop file or a provider usage-limit pause is holding the whole project. | "Where did my work go?", the HALT flow. |
+| `STUCK-LOCK` | Nothing is WORKING or BLOCKED, work is queued, and the project's own lock is stale or carries no provenance record, so nothing can pick the work up. The remedy half is the `release-locks.sh --release` command to run. | Run the printed command as printed; it already carries `--force` when the release needs it. |
 
-`IDLE` and a healthy `RUNNING` are ordinary operation. `BLOCKED` and `HALTED` want you, and both name the file or task to open next.
+`IDLE` and a healthy `RUNNING` are ordinary operation. `BLOCKED`, `HALTED` and `STUCK-LOCK` want you, and each names the file, task or lock behind it.
 
-**One scope caveat that applies to every flow below.** `HALTED` names a *project-scoped* halt — a `HALT` file at `projects/<name>/HALT`. The fleet-wide `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT` is a different file at a different scope, and it produces no `HALTED` verdict at all: while it holds, each lane still reports whatever its own task state says, which settles to `IDLE` once in-flight work finishes. So `HALTED` on some projects and not others means a per-project halt, while `IDLE` everywhere means either nothing is queued or the fleet-wide flag is set. One command tells you which:
+**One scope note that applies to every flow below.** `HALTED` names every halt holding the lane: a project-scoped `HALT` file at `projects/<name>/HALT`, the fleet-wide `$PGAI_AGENT_KANBAN_ROOT_PATH/HALT`, or both, each with the unhalt command for its scope (`unhalt.sh --project <name>` or `unhalt-global.sh`), and beside them the operator stop file (with its `rm -f` remedy) or a provider usage-limit pause (with the time it ends) when either is stopping dispatch. So `HALTED` on some projects and not others means a per-project halt, while `HALTED` everywhere, naming the root `HALT`, means the fleet-wide flag is set. To check the fleet-wide flag directly:
 
 ```bash
 ls "$PGAI_AGENT_KANBAN_ROOT_PATH/HALT" 2>/dev/null
 ```
 
-`--details` adds the diagnostic pane for one project: every lock held for it with holder, age and provenance; the last five entries of every task queue with their raw markers; the dashboard's queue pane embedded verbatim; the whole posture in force (HALT/HALT-AFTER, the resolved deferral posture and the tier each value came from, the Active RC, and every pending requirements bundle with its status); and the project's most recent discovery or gate refusal.
+`--details` adds the diagnostic pane for one project: every lock held for it with holder, age and provenance; the last five entries of every task queue with their raw markers; the dashboard's queue pane embedded verbatim; the whole posture in force (HALT/HALT-AFTER, the resolved deferral posture and the tier each value came from, the Active RC, and every pending requirements bundle with its status); the project's most recent discovery or gate refusal; the install's last docker use; and one line per agent provider (CLI version, login, model, effort, running sessions).
 
 Two cautions about that pane, both of which matter when you are trying to prove a lane is clean. A project that has never recorded a refusal says so in words — but a refusal ledger that cannot be parsed makes the pane refuse outright rather than report an absence it cannot confirm, so a missing pane is never evidence of a clean lane. And the pane is all-or-nothing: every section is computed before anything prints, so you never read a half-rendered answer.
 
-The exit codes are ordered by severity — `0` RUNNING, `2` IDLE, `3` RUNNING but stalled past the threshold, `4` BLOCKED, `5` HALTED, with `1` reserved for a pre-flight refusal where no verdict could be reached at all. An all-projects walk exits with the worst code it saw, which is what makes a single cron line a whole-fleet monitor. The full exit-code table and every flag are in `docs/operator-commands.md` under "why — one verdict per project, with its cause, its remedy, and an exit code"; the walkthrough around the verb is `docs/OPERATIONS.md` under "Why is this lane not moving?".
+The exit codes are ordered by severity — `0` RUNNING, `2` IDLE, `3` RUNNING but stalled past the threshold, `4` BLOCKED, `5` HALTED, `6` STUCK-LOCK, with `1` reserved for a pre-flight refusal where no verdict could be reached at all. An all-projects walk exits with the worst code it saw, which is what makes a single cron line a whole-fleet monitor. The full exit-code table and every flag are in `docs/operator-commands.md` under "why — one verdict per project, with its cause, its remedy, and an exit code"; the walkthrough around the verb is `docs/OPERATIONS.md` under "Why is this lane not moving?".
 
 ## Chain seems slow
 
@@ -176,7 +177,7 @@ An RC that sits open past its expected ship time is signaling one of four things
 
 The verdict word routes you directly:
 
-- **`HALTED`** — a project-scoped `HALT` file is holding this project, and the remedy half of the line names it. Jump to step 4; you can skip steps 2 and 3 entirely.
+- **`HALTED`** — a project-scoped `HALT` file, the fleet-wide one, the operator stop file or a provider usage-limit pause is holding this project, and the line names it with its remedy. For a `HALT`, jump to step 4; you can skip steps 2 and 3 entirely.
 - **`BLOCKED`** — a task named an obstacle and stopped, and the remedy half of the line names that task. If it is a CM task, go to step 3 and read its `status.md`. If it is a CODER, WRITER or TESTER task, the RC is not stuck on release mechanics at all — it is stuck on the work, and the named task tells you on what.
 - **`RUNNING`** — the chain is still working the RC. Check the minute count before concluding anything is wrong; an RC that is merely long is not an RC that will not ship.
 - **`IDLE`** — nothing is WORKING and nothing is BLOCKED, yet an RC is open. That is the case step 2 and step 5 exist for: TESTER has already spoken, or CM's push is failing silently.
@@ -208,14 +209,14 @@ Read the most recent BLOCKED CM task's status.md. CM records the trigger, and th
 Three release failures do not halt and leave no BLOCKED CM task. Look for their record instead:
 
 - **Squash conflict** — `release.sh` exits 5. The RC is cancelled and its cargo rebundled, its open tasks (the CM release task included) are closed `WONT-DO`, and one operator inbox entry names every conflicting path. It halts only when the cancel is not allowed or fails.
-- **Push refused after the tag** — the release exits 0 and ships locally. `release-state.md` gains a `## Push Lag Event`, and the push-lag check pushes main and the tag once the remote accepts.
+- **Push refused after the tag** — the release exits 0 and ships locally. `release-state.md` gains a `## Push Lag Event`. With `push_to_remote = true` the push-lag check pushes main and the tag once the remote accepts; for any other value, an absent key included, nothing retries it and the release names `scripts/cm/push-watchdog.sh`, which you run by hand.
 - **Tag already on the remote** — `release.sh` exits 6 and changes nothing locally. One operator inbox entry names the tag.
 
 Read inbox entries with `"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/inbox.sh" --project my-app list`.
 
 ### 4. Check whether HALT is set
 
-Check both scopes — a `HALTED` verdict in step 1 already named the project-scoped one, and the fleet-wide file produces no verdict at all:
+Check both scopes — a `HALTED` verdict in step 1 already named whichever is set:
 
 ```bash
 cat "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/my-app/HALT" 2>/dev/null
@@ -226,21 +227,22 @@ If either file exists, the chain is paused. CM-written HALTs carry a comment hea
 
 ### 5. Check git push permissions for CM
 
-If TESTER said ship, CM is not blocked, and HALT is not set, but the RC has still not shipped, CM may be failing silently on the push step. Verify origin is reachable and CM has push permission:
+If TESTER said ship, CM is not blocked, and HALT is not set, but the RC has still not shipped, CM may be failing silently on the push step. Verify the project's git remote is reachable and CM has push permission:
 
 ```bash
 cd "$PGAI_DEV_TREE_PATH"
 git remote -v
-git ls-remote origin >/dev/null && echo "origin reachable" || echo "origin unreachable"
+# <remote> is the project's [project] git_remote_name, origin when absent or blank
+git ls-remote <remote> >/dev/null && echo "remote reachable" || echo "remote unreachable"
 ```
 
-If origin is unreachable or rejects credentials, fix that at the git-config or SSH-key layer. Once push works, CM will retry on the next cron tick.
+If the remote is unreachable or rejects credentials, fix that at the git-config or SSH-key layer. Once push works, CM will retry on the next cron tick.
 
 ## The requirements queue is full of near-identical bundles
 
 You opened a project's `requirements/` directory and found a long run of bundle files that all look the same: consecutive patch versions, the same dateline in every filename, and — when you open two or three of them — a `## Bundled Items` section carrying pipeline log lines instead of bug or priority files. Each of those files is a release the chain still intends to ship, and each one that reaches PM is decomposed into an RC with no work in it.
 
-The cost is the version line. A bundle claims its target version the moment discovery writes it, so a run of thirty empty bundles has already spent thirty patch numbers. The chain works through them one RC at a time, the patch component climbs, and the lane eventually stops queuing PM at all because the next target exceeds the project's `max_patch` ceiling. From the outside that reads as an idle lane with a full queue, which is the least informative symptom the kanban produces.
+The cost is the version line. A bundle claims its target version the moment discovery writes it, so a run of thirty empty bundles has already spent thirty patch numbers. The chain works through them one RC at a time, the patch component climbs, and the lane eventually stops queuing PM at all because the next target exceeds the project's `max_patch` ceiling. From the outside that reads as an idle lane with a full queue; by then the `IDLE` line names the ceiling that holds it, but not the empty bundles that spent the version line.
 
 `list-stale-requirements.sh` will not find these. It excludes bundle files by design — they are ordinarily legitimate history — so the inventory it prints is empty while the queue is anything but.
 
@@ -271,10 +273,10 @@ A run that fails the third test is ordinary backlog, not this condition. Do not 
 If the lane has already gone quiet, check the ceiling against the versions in the run:
 
 ```bash
-"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/set-version-ceiling.sh" --project my-app --show
+grep -n -E '^[[:space:]]*max_(patch|minor|major)[[:space:]]*=' "$PGAI_AGENT_KANBAN_ROOT_PATH/projects/my-app/project.cfg"
 ```
 
-When the highest bundle in the run sits above `max_patch`, discovery is refusing to queue PM for it and saying so in the cron log. `docs/OPERATIONS.md` under "Version Ceilings" has the check, the rejection log lines, and how to move a ceiling. Raising the ceiling is not the fix here — it buys the empty bundles more room to consume. Clear them first, then decide whether the ceiling still needs to move.
+This prints every ceiling line as written, `max_patch` included; `set-version-ceiling.sh --show` prints the value in effect for all three. No `max_patch` line means the default, 21. When the highest bundle in the run sits above `max_patch`, discovery is refusing to queue PM for it and saying so in the cron log, and once no task is left `why.sh`'s `IDLE` line names the ceiling, its value and the refused version. `docs/OPERATIONS.md` under "Version Ceilings" has the check, the rejection log lines, and how to move a ceiling. Raising the ceiling is not the fix here — it buys the empty bundles more room to consume. Clear them first, then decide whether the ceiling still needs to move.
 
 ### 4. Dry-run the retirement
 
@@ -579,5 +581,5 @@ In the tmux dashboard, the debug-logs pane is Window 8. When more than one proje
 - `disk-hygiene.md` — the purge script, retention defaults, cron integration.
 - `dashboard.md` — dashboard layout and panes.
 - `DASHBOARD-PANES.md` — per-pane script and standalone-command reference.
-- `docs/operator-commands.md` — the `why.sh` reference: every flag, the four verdicts, and the full exit-code table.
+- `docs/operator-commands.md` — the `why.sh` reference: every flag, the five verdicts, and the full exit-code table.
 - `docs/OPERATIONS.md` — full operator walkthrough, including "Why is this lane not moving?" and the "When the chain halts" reference.

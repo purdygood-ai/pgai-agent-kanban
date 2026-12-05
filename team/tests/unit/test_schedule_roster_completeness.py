@@ -468,8 +468,10 @@ def _remove_crontab() -> None:
     assert result.returncode == 0, _diagnostic(result)
 
 
-def _run(args: list) -> subprocess.CompletedProcess:
+def _run(args: list, path_prefix: pathlib.Path | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
     env["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(_SYNTHETIC_KANBAN_ROOT)
     env["PGAI_DEV_TREE_PATH"] = str(_REPO_ROOT)
     env["PGAI_PROJECT_NAME"] = _SYNTHETIC_PROJECT_NAME
@@ -485,8 +487,23 @@ def _run(args: list) -> subprocess.CompletedProcess:
     )
 
 
-def _run_next_cron_firings() -> subprocess.CompletedProcess:
-    return _run(["bash", str(_NEXT_CRON_FIRINGS_SH), "--kanban-root", str(_SYNTHETIC_KANBAN_ROOT)])
+def _run_next_cron_firings(path_prefix: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+    return _run(["bash", str(_NEXT_CRON_FIRINGS_SH), "--kanban-root", str(_SYNTHETIC_KANBAN_ROOT)], path_prefix)
+
+
+def _failing_roster_reader_bin(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A bin dir whose python3 exits 1 for a roster_entries.py run and runs the real interpreter otherwise."""
+    real_python = shutil.which("python3")
+    assert real_python, "python3 must be on PATH"
+    bin_dir = tmp_path / "failing-roster-bin"
+    bin_dir.mkdir()
+    _write_stub(
+        bin_dir / "python3",
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do [[ "$arg" == *roster_entries* ]] && exit 1; done\n'
+        f'exec "{real_python}" "$@"\n',
+    )
+    return bin_dir
 
 
 def _run_show_multi_header() -> subprocess.CompletedProcess:
@@ -1006,6 +1023,26 @@ class TestRosterCountDegradesToZero:
         result = _run_roster_count(_CRON_PARSER_LIB)
         assert result.returncode == 0, _diagnostic(result)
         assert result.stdout.strip() == "0", _diagnostic(result)
+
+
+class TestRosterReadFailureIsNotManualMode:
+    """A roster_entries.py run that fails leaves the roster unread: the CRON
+    pane says so, while "manual mode only" stays for a crontab that holds no
+    wake entries."""
+
+    def test_failed_roster_read_with_wake_entries_says_roster_unreadable(self, tmp_path: pathlib.Path) -> None:
+        _install_crontab(_FULL_ROSTER_CRONTAB)
+        result = _run_next_cron_firings(path_prefix=_failing_roster_reader_bin(tmp_path))
+        assert result.returncode == 0, _diagnostic(result)
+        assert "roster could not be read" in result.stdout, _diagnostic(result)
+        assert "manual mode only" not in result.stdout, _diagnostic(result)
+
+    def test_crontab_without_wake_entries_still_reads_manual_mode(self) -> None:
+        _install_crontab("# no kanban wake entries\n0 1 * * * /usr/bin/true\n")
+        result = _run_next_cron_firings()
+        assert result.returncode == 0, _diagnostic(result)
+        assert "no cron entries found \u2014 manual mode only" in result.stdout, _diagnostic(result)
+        assert "roster could not be read" not in result.stdout, _diagnostic(result)
 
 
 # ---------------------------------------------------------------------------

@@ -25,18 +25,23 @@
 #   constraint is unchanged.  Do not invoke this script from any agent path.
 #
 # Usage:
-#   init-project-git-repo.sh --project <project-name>
+#   init-project-git-repo.sh --project <project-name> [--kanban-root DIR]
 #
 # Arguments:
-#   --project NAME   Name of the project registered in projects.cfg.
-#                    Reads dev_tree_path and branch_prefix from its project.cfg.
+#   --project NAME     Name of the project registered in projects.cfg.
+#                      Reads dev_tree_path and branch_prefix from its project.cfg.
+#   --kanban-root DIR  Kanban root to act on, anywhere on the command line
+#                      (taken out by lib/env_bootstrap.sh).
 #
 # Behavior:
 #   For the chain base branch (main — prefixed when branch_prefix is set):
 #     1. Check if the branch already exists on origin (git ls-remote).
 #        If already present: skip with "already present" message.
 #     2. Check if the branch exists locally.
-#        If missing locally: create it from HEAD (git checkout -b <branch>).
+#        If missing locally: create it from HEAD (git branch <branch>; the
+#        checked-out branch is not changed). A repository with no commits
+#        yet refuses here (init_project_git_repo.no_first_commit, exit 3):
+#        make a first commit, then re-run.
 #     3. Push the branch to origin with upstream tracking (-u).
 #   After processing the branch, print a summary and exit 0.
 #
@@ -46,9 +51,20 @@
 #   0  — the required branch is present on the remote (created/pushed or
 #         already existed); repo is ready for the chain's first release.
 #   1  — usage error or missing required arguments
-#   2  — project.cfg not found, required fields missing, or git_remote_name
-#         is not a valid remote name
-#   3  — git operations failed (push error, invalid dev_tree_path, etc.)
+#   2  — project.cfg not found, required fields missing, dev_tree_path does
+#         not exist or is not a git repository, or git_remote_name is not a
+#         valid remote name
+#   3  — git operations failed (no first commit yet, push error, no current
+#         HEAD branch, etc.)
+
+# --- Bootstrap: self-locate → source shell-env → fail loud ---
+# Sourced at the top level before the argument parser: it resolves the root
+# (--kanban-root DIR anywhere on the command line first) and takes the
+# option out of "$@", so the parser below never sees it. With --help and no
+# root it returns 0 and leaves the root unset; the help exits before the
+# root is used.
+# shellcheck source=lib/env_bootstrap.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
 
 # --- Source helpers and parse arguments (before strict mode for clean error messages) ---
 _INIT_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -93,15 +109,8 @@ if [[ -z "$PROJECT_ARG" ]]; then
     exit 1
 fi
 
-# --- Bootstrap: self-locate → source shell-env → fail loud ---
-# Must happen before the first use of PGAI_AGENT_KANBAN_ROOT_PATH so the
-# script runs from a fresh shell without manual pre-sourcing.  Explicit
-# operator exports win via env_bootstrap.sh's idempotency guard.
-# shellcheck source=lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh" || exit 1
-
 # --- Resolve script and kanban root ---
-# PGAI_AGENT_KANBAN_ROOT_PATH is now set by env_bootstrap.sh or the operator.
+# PGAI_AGENT_KANBAN_ROOT_PATH was set by env_bootstrap.sh above.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 
@@ -183,7 +192,7 @@ echo ""
 # --- Process each base branch ---
 # Returns:
 #   0 — branch present on the remote (existed or just pushed)
-#   3 — push failed
+#   3 — the repository has no commits yet, git branch failed, or push failed
 _ensure_branch_on_remote() {
     local branch="$1"
     local dev_tree="$2"
@@ -206,7 +215,28 @@ _ensure_branch_on_remote() {
             echo "ERROR: cannot determine current HEAD branch in $dev_tree" >&2
             return 3
         fi
-        git -C "$dev_tree" branch "$branch"
+        if ! git -C "$dev_tree" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
+            # BLOCK-WORTHY: a repository with no commits has nothing a
+            # branch can point at, so there is nothing to create or push;
+            # refused before git branch rather than reported as created.
+            pgai_emit_error_contract "init_project_git_repo.no_first_commit" \
+                "init-project-git-repo.sh: the repository at ${dev_tree} has no commits yet (its branch '${current_branch}' is unborn), so '${branch}' cannot be created from HEAD. Nothing was created or pushed." \
+                "git -C '${dev_tree}' commit --allow-empty -m 'Initial commit' && bash '${SCRIPT_DIR}/init-project-git-repo.sh' --project '${PROJECT_NAME}'" \
+                "$PROJECT_NAME"
+            # CENSUS-ANCHOR: init-project-git-repo-no-first-commit-01
+            return 3
+        fi
+        if ! git -C "$dev_tree" branch "$branch"; then
+            # BLOCK-WORTHY: the branch the chain needs does not exist, so
+            # pushing it would fail on a missing ref; git's own reason is
+            # printed above this block.
+            pgai_emit_error_contract "init_project_git_repo.branch_create_failed" \
+                "init-project-git-repo.sh: git could not create branch '${branch}' from HEAD (${current_branch}) in ${dev_tree}; git's reason is printed above. Nothing was pushed." \
+                "git -C '${dev_tree}' status && git -C '${dev_tree}' branch '${branch}' && bash '${SCRIPT_DIR}/init-project-git-repo.sh' --project '${PROJECT_NAME}'" \
+                "$PROJECT_NAME"
+            # CENSUS-ANCHOR: init-project-git-repo-branch-create-01
+            return 3
+        fi
         echo "  [CREATE] created branch '$branch' from HEAD ($current_branch)."
     else
         echo "  [EXISTS] branch '$branch' exists locally."

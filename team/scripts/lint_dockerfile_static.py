@@ -3,11 +3,11 @@
 lint_dockerfile_static.py
 ==========================
 Engine-free static Dockerfile lint for the fast per-RC suite -- the
-fast-suite counterpart to the cold-build failure the DEEP-VERIFY lane
-recorded when a malformed image definition reached it undetected.
+fast-suite counterpart to the DEEP-VERIFY cold-build lane, catching a
+malformed image definition before a cold build does.
 Reads every ``Dockerfile`` under ``--docker-dir`` as plain text, with no
 container engine on PATH and no image pulled, and refuses the two shapes
-that previously broke the DEEP-VERIFY cold-build lane:
+that break a cold build:
 
   1. A malformed ``FROM`` instruction -- wrong argument arity, including the
      duplicated-keyword form (``FROM FROM <image>``) that produced
@@ -54,9 +54,10 @@ probed, or required on PATH. Two independent checks run per file:
   duplicated-keyword form ``FROM FROM <image>``, which leaves a two-token
   remainder whose second token is not ``AS`` -- is a violation.
   Multi-stage Dockerfiles with more than one well-formed ``FROM`` line
-  (e.g. ``docker/debian/Dockerfile``'s ``FROM node:20-bookworm AS nodejs``
-  followed by ``FROM python:3.12-bookworm``) are unaffected: each ``FROM``
-  line is validated independently.
+  (e.g. ``docker/debian/Dockerfile``'s
+  ``FROM docker.io/library/node:20-bookworm AS nodejs``
+  followed by ``FROM docker.io/library/python:3.12-bookworm``) are unaffected:
+  each ``FROM`` line is validated independently.
 
   CHECK 2 -- CHMOD OCTAL MODE.  Every non-comment line whose first token is
   ``COPY`` or ``ADD`` (case-insensitive) is scanned for a
@@ -268,7 +269,7 @@ def _print_findings(findings: list[_Finding], lint_script: Path) -> None:
         "Rule: every Dockerfile under the scanned directory must use a "
         "well-formed FROM instruction (one or three arguments) and, for "
         "COPY/ADD, an octal --chmod mode -- these are the two shapes that "
-        "previously broke the DEEP-VERIFY cold-build lane undetected.",
+        "break the DEEP-VERIFY cold-build lane.",
         flush=True,
     )
 

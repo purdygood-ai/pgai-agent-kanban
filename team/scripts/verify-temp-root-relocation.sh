@@ -33,8 +33,8 @@
 #                                                [--help]
 #
 # Options:
-#   --kanban-root     Kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH or
-#                     $HOME/pgai_agent_kanban).
+#   --kanban-root     Kanban root (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else
+#                     read from this install's shell-env).
 #   --relocated-root  The tmp_root value to inject (default: $HOME/tmp).
 #   --verbose         Pass --verbose through to the test runners.
 #   --help, -h        Show this help and exit.
@@ -51,6 +51,7 @@
 #     (sourced from the UNMODIFIED env/config before any relocation write).
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -84,7 +85,7 @@ source "${_SCRIPT_DIR}/lib/dev_tree.sh"
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 RELOCATED_ROOT="${HOME}/tmp"
 VERBOSE=false
 # PASS_COUNT / FAIL_COUNT, the C_* colours and pass / fail / warn
@@ -133,8 +134,8 @@ Usage: $(basename "$0") [--kanban-root <path>] [--relocated-root <path>] [--verb
 End-to-end verification for the configurable tmp_root / tmp_subdir feature.
 
 Options:
-  --kanban-root <path>      Kanban root (default: \$PGAI_AGENT_KANBAN_ROOT_PATH
-                            or \$HOME/pgai_agent_kanban)
+  --kanban-root <path>      Kanban root (default: \$PGAI_AGENT_KANBAN_ROOT_PATH,
+                            else read from this install's shell-env)
   --relocated-root <path>   The tmp_root to inject for the suite run
                             (default: \$HOME/tmp)
   --verbose, -v             Pass --verbose through to the test runners

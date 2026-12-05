@@ -24,6 +24,10 @@ Coverage:
     judged not idle, for the same reason.
   - _disc_pm_ticket_in_flight mirrors the same status-based decision for
     the decompose-v* PM-ticket gate.
+  - Inputs that cannot be read count as busy, never idle: a status.md that
+    is not valid UTF-8 (logged with its file named and given one operator
+    inbox entry however often it is met), a task-state reader that fails,
+    and a release-state.md that exists but cannot be read.
 
 Design notes:
   - All tests use two_project_root for scratch. No bare /tmp paths.
@@ -41,6 +45,10 @@ import os
 import pathlib
 import subprocess
 import textwrap
+
+import pytest
+
+from tests.fixtures import scripted_task_status
 
 
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent  # team/
@@ -124,6 +132,36 @@ def _write_backlog(
     header = f"# {agent.upper()} Backlog\n\n"
     backlog_file.write_text(header + "\n".join(entries) + "\n", encoding="utf-8")
     return backlog_file
+
+
+class TestChainIdleReadsAScriptedCmTasksStatus:
+    """_disc_chain_idle reads the status a scripted CM run recorded as it reads an agent-run one."""
+
+    @pytest.mark.parametrize("exit_code, idle", [(0, True), (6, True), (5, True), (4, False), (7, False)])
+    def test_a_scripted_release_task_opens_or_closes_the_gate_as_the_agent_run_one(
+        self, two_project_root: pathlib.Path, monkeypatch, exit_code: int, idle: bool
+    ) -> None:
+        """A release task in cm_backlog.md whose outcome the wake's scripted run recorded -- DONE for
+        exits 0 and 6, WONT-DO for 5, WAITING for 4, BLOCKED for 7 -- gives the idle gate's answer
+        for the agent-run task in the same state: a terminal task opens it, any other closes it."""
+        root = two_project_root
+        monkeypatch.setenv("KANBAN_ROOT", str(root))
+        monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(root))
+        (root / "projects" / "project-a" / "project.cfg").write_text(
+            "[project]\nbranch_prefix = ai_\npush_to_remote = false\n", encoding="utf-8"
+        )
+        exits = {}
+        for writer, task_id in (
+            (scripted_task_status.write_agent_run_task, "CM-20260101-008-release-agent"),
+            (scripted_task_status.write_scripted_task, "CM-20260101-009-release-scripted"),
+        ):
+            writer(root, "project-a", task_id, exit_code)
+            _write_backlog(root, "project-a", "cm", [f"- [x] {task_id} -- release"])
+            result = _run_guard(root, "project-a", '_disc_chain_idle "project-a"')
+            assert result.returncode == 0, f"stderr: {result.stderr}"
+            exits[task_id] = result.stdout.strip().splitlines()[-1]
+
+        assert set(exits.values()) == {f"GUARD_EXIT={0 if idle else 1}"}, exits
 
 
 class TestChainIdleReadsTaskStatus:
@@ -288,6 +326,78 @@ class TestChainIdleReadsTaskStatus:
         )
         combined = result.stdout + result.stderr
         assert "CODER-5" in combined, f"Expected the log line to name the earlier in-flight task.\ncombined: {combined}"
+
+
+class TestChainIdleCountsUnreadableInputsBusy:
+    """An input the chain-busy guards cannot read makes the chain busy."""
+
+    def test_undecodable_status_is_busy_named_and_given_one_inbox_entry(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _write_task_status(root, "project-a", "TASK-A", "WORKING")
+        bad = root / "projects" / "project-a" / "tasks" / "TASK-B" / "status.md"
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(b"\xff")
+        _write_backlog(root, "project-a", "coder", ["- [A] TASK-A -- working", "- [x] TASK-B -- bad bytes"])
+
+        twice = '_disc_chain_idle "project-a"; echo "FIRST_EXIT=$?"; _disc_chain_idle "project-a"'
+        result = _run_guard(root, "project-a", twice)
+
+        assert "FIRST_EXIT=1" in result.stdout and "GUARD_EXIT=1" in result.stdout, result.stdout + result.stderr
+        combined = result.stdout + result.stderr
+        assert str(bad) in combined, f"the bad file is not named:\n{combined}"
+        assert "TASK-A is WORKING" in combined, combined
+        inbox = (root / "projects" / "project-a" / "operator-inbox.md").read_text(encoding="utf-8")
+        assert inbox.count("### INBOX-") == 1, inbox
+        assert str(bad) in inbox, inbox
+
+    def test_failing_state_reader_is_busy_and_a_ticket_in_flight(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        task_id = "PM-20260601-005-decompose-v0-0-6-reader-fails"
+        _write_task_status(root, "project-a", task_id, "DONE")
+        _write_backlog(root, "project-a", "pm", [f"- [x] {task_id} -- done"])
+        stub = "_disc_backlog_task_states() { return 1; }\n"
+
+        idle = _run_guard(root, "project-a", stub + '_disc_chain_idle "project-a"')
+        in_flight = _run_guard(root, "project-a", stub + '_disc_pm_ticket_in_flight "project-a"')
+
+        assert "GUARD_EXIT=1" in idle.stdout, idle.stdout + idle.stderr
+        assert "reader failed" in idle.stdout + idle.stderr
+        assert "GUARD_EXIT=0" in in_flight.stdout, in_flight.stdout + in_flight.stderr
+
+    def test_unreadable_release_state_is_busy(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        release_state = root / "projects" / "project-a" / "release-state.md"
+        release_state.write_text("# Release State\n\n## Active RC\nv1.2.3\n", encoding="utf-8")
+        release_state.chmod(0)
+        try:
+            if os.access(release_state, os.R_OK):
+                pytest.skip("running with privileges that ignore file modes")
+            result = _run_guard(root, "project-a", '_disc_chain_idle "project-a"')
+        finally:
+            release_state.chmod(0o644)
+
+        assert "GUARD_EXIT=1" in result.stdout, result.stdout + result.stderr
+        assert str(release_state) in result.stdout + result.stderr
+
+    def test_missing_release_state_and_missing_queue_still_read_idle(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        (root / "projects" / "project-a" / "release-state.md").unlink()
+        (root / "projects" / "project-a" / "tasks" / "queues" / "coder_backlog.md").unlink(missing_ok=True)
+
+        result = _run_guard(root, "project-a", '_disc_chain_idle "project-a"')
+
+        assert "GUARD_EXIT=0" in result.stdout, result.stdout + result.stderr
+
+    def test_all_done_queue_with_a_missing_folder_reads_idle(self, two_project_root: pathlib.Path) -> None:
+        root = two_project_root
+        _write_task_status(root, "project-a", "CODER-8", "DONE")
+        _write_task_status(root, "project-a", "CODER-9", "WONT-DO")
+        _write_backlog(root, "project-a", "coder", ["- [x] CODER-8", "- [x] CODER-9", "- [x] CODER-GHOST"])
+
+        result = _run_guard(root, "project-a", '_disc_chain_idle "project-a"')
+
+        assert "GUARD_EXIT=0" in result.stdout, result.stdout + result.stderr
+        assert not (root / "projects" / "project-a" / "operator-inbox.md").exists()
 
 
 class TestPmTicketInFlightReadsTaskStatus:

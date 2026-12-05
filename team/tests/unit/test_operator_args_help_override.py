@@ -12,7 +12,10 @@ built-in line for that flag only:
     flag keeps its built-in line;
   - an indexed (non-associative) array of that name is ignored;
   - close.sh's rendered --help uses the override: --state reads
-    done|wont-do|duplicate, never the task-state list.
+    done|wont-do|duplicate, never the task-state list;
+  - halt-after.sh's rendered --help uses the override: --key names the drain
+    tokens, never the shared arbitrary-key line, while delete.sh, which has
+    no override, keeps the shared line.
 
 Each accepted option is listed once, with a description:
 
@@ -43,6 +46,8 @@ _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _TEAM_DIR / "scripts"
 _OPERATOR_ARGS = _SCRIPTS_DIR / "lib" / "operator_args.sh"
 _CLOSE = _SCRIPTS_DIR / "close.sh"
+_HALT_AFTER = _SCRIPTS_DIR / "halt-after.sh"
+_DELETE = _SCRIPTS_DIR / "delete.sh"
 
 _BUILTIN_STATE = "  --state STATE      Task state: BACKLOG|WAITING|WORKING|BLOCKED|DONE|WONT-DO"
 _BUILTIN_KEY = "  --key KEY          Arbitrary key or identifier"
@@ -137,6 +142,26 @@ def test_close_help_state_line_names_the_closed_states(tmp_path: pathlib.Path) -
     options = _options(result.stdout.splitlines())
     assert "  --state STATE      Closed state: done|wont-do|duplicate (default: done)" in options
     assert _BUILTIN_STATE not in options
+
+
+def test_halt_after_help_key_line_names_the_drain_tokens(tmp_path: pathlib.Path) -> None:
+    result = run_bash(tmp_path, f"bash '{_HALT_AFTER}' --help\n")
+
+    assert result.returncode == 0, _diagnostic(result)
+    options = _options(result.stdout.splitlines())
+    key_lines = [line for line in options if line.startswith("  --key ")]
+    assert key_lines == [
+        "  --key TOKEN        Drain event token: rc (default), rc:vX.Y.Z, pm, coder, writer, tester or cm;"
+        " any other token is refused (exit 2)"
+    ], _diagnostic(result)
+    assert "Arbitrary key" not in result.stdout, _diagnostic(result)
+
+
+def test_a_script_without_an_override_keeps_the_shared_key_line(tmp_path: pathlib.Path) -> None:
+    result = run_bash(tmp_path, f"bash '{_DELETE}' --help\n")
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert _BUILTIN_KEY in _options(result.stdout.splitlines()), _diagnostic(result)
 
 
 @pytest.mark.parametrize(

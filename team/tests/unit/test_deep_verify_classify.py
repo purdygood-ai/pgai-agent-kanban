@@ -39,6 +39,15 @@ Coverage:
     the same shape keeps the run built.
   - extract_failing_tests() reads FAILED/ERROR node ids from pytest's
     short test summary and tells image-build tests from the rest.
+  - cold_lane_result_lines() and the CLI's --result-lines mode turn a lane
+    run into deep-verify result lines that hook_result reads back: a note
+    per pair, one cold-build fail line per pair that failed to build (its
+    other tests' errors folded in), one cold-test fail line per failing cold
+    test, and a partial line, never a fail line, for a reason of the host.
+    The cold module's own unreachable-base self-test adds no skipped note
+    and no partial line: a run with every declared pair built reads as
+    passed, and a declared pair's skip beside it is still the only one
+    reported.
 
 Every assertion is against the pure classify_cold_build_result() function --
 no subprocess, no container engine, no filesystem. Function names describe
@@ -48,16 +57,26 @@ Guidelines, anti-pattern 6).
 
 from __future__ import annotations
 
+import pathlib
+
+import pytest
+
 from pgai_agent_kanban.deep_verify.classify import (
     VALID_VERDICTS,
     VERDICT_BUILT,
     VERDICT_COULD_NOT_ATTEMPT,
     VERDICT_FAILED_TO_BUILD,
     classify_cold_build_result,
+    cold_lane_result_lines,
     extract_failing_tests,
+    main,
     shows_build_evidence,
 )
+from pgai_agent_kanban.deep_verify.hook_result import classify_hook_run
 from tests.fixtures.deep_verify_lane_output import (
+    ALL_PAIRS_BUILT_OUTPUT,
+    ALL_PAIRS_BUILT_PAIRS,
+    ALL_PAIRS_BUILT_WITH_SELF_TEST_OUTPUT,
     BUILD_TEST_FAILURE_WITHOUT_STEP_OUTPUT,
     DOCKERFILE_FAILURE_WITH_NON_BUILD_FAILURE_OUTPUT,
     ENGINE_UNAVAILABLE_ALL_SKIPPED_OUTPUT,
@@ -67,6 +86,13 @@ from tests.fixtures.deep_verify_lane_output import (
     ENGINE_UNAVAILABLE_SKIP_REASON,
     NON_BUILD_TEST_FAILURE_OUTPUT,
     NON_BUILD_TEST_NODEID,
+    ONE_DECLARED_PAIR_SKIPPED_WITH_SELF_TEST_OUTPUT,
+    ONE_PAIR_FAILED_ENGINE,
+    ONE_PAIR_FAILED_FLAVOR,
+    ONE_PAIR_FAILED_OUTPUT,
+    ONE_PAIR_FAILED_STEP,
+    REGISTRY_UNREACHABLE_OUTPUT,
+    REGISTRY_UNREACHABLE_SKIP_REASON,
 )
 
 
@@ -343,3 +369,164 @@ def test_extract_failing_tests_reads_error_lines_and_collection_errors_once_each
         "tests/cold/test_container_shell_launcher.py",
     ]
     assert tests[1].test_id == ""
+
+
+# ---------------------------------------------------------------------------
+# cold_lane_result_lines: the lane's outcome as deep-verify result lines
+# ---------------------------------------------------------------------------
+
+_LOG = "/runs/7/cold-build-lane.log"
+
+
+def _kinds(lines: list) -> tuple:
+    fails = [line for line in lines if line.startswith("DEEP-VERIFY-FAIL ")]
+    partials = [line for line in lines if line.startswith("DEEP-VERIFY-PARTIAL ")]
+    notes = [line for line in lines if line.startswith("DEEP-VERIFY-NOTE ")]
+    return fails, partials, notes
+
+
+def _verdict(exit_code: int, lines: list) -> str:
+    """The verdict deep-verify gives a hook that printed *lines* and exited
+    1 with a fail line, else 0 -- the kanban hook's own exit rule."""
+    hook_exit = 1 if any(line.startswith("DEEP-VERIFY-FAIL ") for line in lines) else 0
+    return classify_hook_run(exit_code=hook_exit, timed_out=False, output="\n".join(lines)).verdict
+
+
+def test_every_pair_built_prints_one_note_per_pair_and_reads_as_passed() -> None:
+    lines = cold_lane_result_lines(0, ALL_PAIRS_BUILT_OUTPUT, _LOG)
+    fails, partials, notes = _kinds(lines)
+    assert notes == [f"DEEP-VERIFY-NOTE {pair}: built" for pair in ALL_PAIRS_BUILT_PAIRS]
+    assert fails == [] and partials == []
+    assert _verdict(0, lines) == "passed"
+
+
+def test_one_pair_failing_to_build_prints_exactly_one_cold_build_fail_line() -> None:
+    lines = cold_lane_result_lines(1, ONE_PAIR_FAILED_OUTPUT, _LOG)
+    fails, partials, notes = _kinds(lines)
+    pair = f"{ONE_PAIR_FAILED_ENGINE}/{ONE_PAIR_FAILED_FLAVOR}"
+    assert fails == [f"DEEP-VERIFY-FAIL cold-build/{pair} :: failed at step: {ONE_PAIR_FAILED_STEP} :: {_LOG}"]
+    assert f"DEEP-VERIFY-NOTE {pair}: failed at step: {ONE_PAIR_FAILED_STEP}" in notes
+    assert "DEEP-VERIFY-NOTE docker/rocky9: built" in notes
+    assert partials == []
+    assert _verdict(1, lines) == "failed"
+
+
+def test_a_failing_cold_test_prints_exactly_one_cold_test_fail_line() -> None:
+    lines = cold_lane_result_lines(1, NON_BUILD_TEST_FAILURE_OUTPUT, _LOG)
+    fails, partials, _ = _kinds(lines)
+    assert fails == [
+        "DEEP-VERIFY-FAIL cold-test/test_strangers_path_check_harness.py/"
+        "test_seeded_break_in_install_step_fails_and_cites_doc_and_line"
+        f" :: AssertionError: expected exit 1 with a brok... :: {_LOG}"
+    ]
+    assert partials == []
+
+
+def test_a_pair_failure_and_a_cold_test_failure_give_one_fail_line_each() -> None:
+    fails, _, _ = _kinds(cold_lane_result_lines(1, DOCKERFILE_FAILURE_WITH_NON_BUILD_FAILURE_OUTPUT, _LOG))
+    names = [line.split(" :: ")[0] for line in fails]
+    assert names == [
+        "DEEP-VERIFY-FAIL cold-build/docker/debian",
+        "DEEP-VERIFY-FAIL cold-test/test_strangers_path_check_harness.py/"
+        "test_seeded_break_in_install_step_fails_and_cites_doc_and_line",
+    ]
+
+
+def test_a_build_test_failing_without_a_step_line_is_a_cold_test_fail_line() -> None:
+    fails, _, _ = _kinds(cold_lane_result_lines(1, BUILD_TEST_FAILURE_WITHOUT_STEP_OUTPUT, _LOG))
+    assert fails == [
+        "DEEP-VERIFY-FAIL cold-test/test_docker_cold_build.py/"
+        "test_tmux_version_meets_floor_in_built_image[podman-rocky9]"
+        f" :: AssertionError: tmux 3.1 is below the floor 3.2 :: {_LOG}"
+    ]
+
+
+def test_fail_line_check_names_hold_no_separator() -> None:
+    for output in (ONE_PAIR_FAILED_OUTPUT, NON_BUILD_TEST_FAILURE_OUTPUT, BUILD_TEST_FAILURE_WITHOUT_STEP_OUTPUT):
+        fails, _, _ = _kinds(cold_lane_result_lines(1, output, _LOG))
+        for line in fails:
+            check, reason, log = line.removeprefix("DEEP-VERIFY-FAIL ").split(" :: ")
+            assert "::" not in check and reason and log == _LOG
+
+
+def test_registry_unreachable_is_one_partial_line_naming_the_reason_and_no_fail_line() -> None:
+    lines = cold_lane_result_lines(0, REGISTRY_UNREACHABLE_OUTPUT, _LOG)
+    fails, partials, notes = _kinds(lines)
+    assert fails == []
+    assert len(partials) == 1 and REGISTRY_UNREACHABLE_SKIP_REASON in partials[0]
+    assert "DEEP-VERIFY-NOTE docker/debian: built" in notes
+    assert _verdict(0, lines) == "partial"
+
+
+def test_every_declared_pair_built_beside_the_unreachable_base_self_test_reads_as_passed() -> None:
+    lines = cold_lane_result_lines(0, ALL_PAIRS_BUILT_WITH_SELF_TEST_OUTPUT, _LOG)
+    fails, partials, notes = _kinds(lines)
+    assert notes == [f"DEEP-VERIFY-NOTE {pair}: built" for pair in ALL_PAIRS_BUILT_PAIRS]
+    assert not [note for note in notes if note.startswith("DEEP-VERIFY-NOTE skipped:")]
+    assert fails == [] and partials == []
+    assert _verdict(0, lines) == "passed"
+
+
+def test_a_declared_pair_skipped_beside_the_unreachable_base_self_test_is_the_only_skip_reported() -> None:
+    lines = cold_lane_result_lines(0, ONE_DECLARED_PAIR_SKIPPED_WITH_SELF_TEST_OUTPUT, _LOG)
+    fails, partials, notes = _kinds(lines)
+    skipped = [note for note in notes if note.startswith("DEEP-VERIFY-NOTE skipped:")]
+    assert skipped == [f"DEEP-VERIFY-NOTE skipped: {REGISTRY_UNREACHABLE_SKIP_REASON}"]
+    assert skipped[0].removeprefix("DEEP-VERIFY-NOTE skipped: ").startswith("rocky9 ")
+    assert len(partials) == 1 and REGISTRY_UNREACHABLE_SKIP_REASON in partials[0]
+    assert fails == []
+    assert not [line for line in lines if "synthetic-unreachable-base" in line]
+    assert _verdict(0, lines) == "partial"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "output", "reason"),
+    [
+        (0, ENGINE_UNAVAILABLE_ALL_SKIPPED_OUTPUT, "engine 'docker' is not available on this host"),
+        (0, ENGINE_UNAVAILABLE_OTHER_TESTS_PASSED_OUTPUT, ENGINE_UNAVAILABLE_SKIP_REASON),
+        (2, "", "pytest is not installed on the verifying host"),
+        (137, "Killed\n", "run-cold-build-tests.sh exited 137"),
+    ],
+    ids=["engine-absent-nothing-collected", "engine-absent-other-tests-passed", "pytest-missing", "undocumented-exit"],
+)
+def test_a_reason_of_the_host_is_one_partial_line_never_a_fail_line(exit_code: int, output: str, reason: str) -> None:
+    lines = cold_lane_result_lines(exit_code, output, _LOG)
+    fails, partials, _ = _kinds(lines)
+    assert fails == []
+    assert len(partials) == 1 and reason in partials[0]
+    assert _verdict(exit_code, lines) == "partial"
+
+
+def test_engine_absent_with_a_failing_cold_test_keeps_the_partial_and_fails_the_test() -> None:
+    fails, partials, _ = _kinds(cold_lane_result_lines(1, ENGINE_UNAVAILABLE_NON_BUILD_FAILURE_OUTPUT, _LOG))
+    assert [line.split(" :: ")[0] for line in fails] == [
+        "DEEP-VERIFY-FAIL cold-test/test_dashboard_operator_window.py/test_create_sh_exists"
+    ]
+    assert len(partials) == 1 and ENGINE_UNAVAILABLE_SKIP_REASON in partials[0]
+
+
+@pytest.mark.parametrize(
+    ("output", "check"),
+    [
+        ("run-cold-build-tests.cli-versions-env-missing\n", "cold-build/cli-versions"),
+        ("Cold-build lane FAILED (exit code: 1)\n", "cold-build/lane"),
+    ],
+    ids=["cli-versions-missing", "nothing-named"],
+)
+def test_exit_one_naming_no_pair_or_test_is_one_lane_level_fail_line(output: str, check: str) -> None:
+    fails, _, _ = _kinds(cold_lane_result_lines(1, output, _LOG))
+    assert len(fails) == 1 and fails[0].startswith(f"DEEP-VERIFY-FAIL {check} :: ")
+
+
+def test_result_lines_cli_prints_the_lines_naming_the_log_path(tmp_path: pathlib.Path, capsys) -> None:
+    captured = tmp_path / "lane.out"
+    captured.write_text(ONE_PAIR_FAILED_OUTPUT, encoding="utf-8")
+
+    assert main(["--result-lines", "1", str(captured), _LOG]) == 0
+    assert capsys.readouterr().out.splitlines() == cold_lane_result_lines(1, ONE_PAIR_FAILED_OUTPUT, _LOG)
+
+    assert main(["--result-lines", "1", str(captured)]) == 0
+    assert f":: {captured}" in capsys.readouterr().out
+
+    assert main(["--result-lines", "x", str(captured)]) == 2
+    assert main(["--result-lines", "1", str(tmp_path / "missing")]) == 2

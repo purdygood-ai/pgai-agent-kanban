@@ -15,7 +15,28 @@ accepted equivalent for wake-family entry points).
 
 A file that references the root env var without sourcing one of the two
 approved preludes is a violation — it means the script may fail silently
-on unsourced shells, exactly the class of bug this RC closes.
+on unsourced shells.
+
+An entry point named in ``_BASH_ROOT_ENTRY_POINTS`` (``task-status.sh``)
+must source a prelude even though it never names the variable: the
+Python it runs reads the root.
+
+A file that sources ``env_bootstrap.sh`` and then sources a ``shell-env``
+itself is a violation too: the prelude has already sourced the root's
+shell-env once, with nounset lifted, and a second source under the
+script's own strict mode stops on a shell-env that tests an unset variable.
+
+A top-level source of ``env_bootstrap.sh`` that would let the script run
+on after the prelude returns non-zero is a violation as well: the prelude's
+refusals ``return 1`` and rely on the caller to stop. A source line counts
+as stopping when it carries an ``||`` branch that exits or returns
+(``|| exit 1``, ``|| return 1``, ``|| { ...; exit 2; }``), or when a
+top-level ``set`` line before it turns errexit on (``set -e``,
+``set -euo pipefail``, ``set -o errexit``) and no later top-level
+``set +e`` turns it off again. "Top-level" means the line starts in
+column 0; an indented source or ``set`` (inside a function or a block) is
+not judged. A source behind ``if ! source ...; then`` is not a bare source
+line and is not reported.
 
 PYTHON-SIDE CHECK
 -----------------
@@ -38,8 +59,10 @@ Bash directories scanned (non-recursive in each, then recursive into
   scripts/cm/               CM scripts
   scripts/dashboard/        dashboard pane scripts
 
-Directories NOT in scope (cleanup/, harness/) were not part of the
-env-bootstrap adoption sweep and still use conventional defaults by design.
+Directories NOT in scope (cleanup/, harness/) are not scanned. In cleanup/,
+cleanup.sh, cleanup_logs.sh and purge-old-files.sh source env_bootstrap.sh
+on every run, and test-stale-artifact-branches.sh sources it when neither
+--kanban-root nor PGAI_AGENT_KANBAN_ROOT_PATH names a root.
 
 Python scope:
 
@@ -52,7 +75,8 @@ CONVERT (quality class, team/SOP-core.md "Gates and Refusals"): a script
 that reads the kanban root without the canonical resolver is a contract
 gap, not a failure of the run that finds it.  Each violation is printed
 and recorded as one finding (``kind`` is ``bash-missing-prelude``,
-``bash-prelude-order`` or ``python-direct-env-read``); with
+``bash-prelude-order``, ``bash-second-shell-env``,
+``bash-unguarded-prelude`` or ``python-direct-env-read``); with
 --findings-file the findings are written as a JSON array (the shape
 pgai_agent_kanban.lint.findings defines), which the gated runners merge
 per instance with gated_runner_merge_findings_file.  The pre-merge
@@ -124,6 +148,8 @@ _LINT_NAME = "env_bootstrap"
 # Violation kinds, carried on each finding as its ``kind`` key.
 _KIND_BASH_MISSING_PRELUDE = "bash-missing-prelude"
 _KIND_BASH_PRELUDE_ORDER = "bash-prelude-order"
+_KIND_BASH_SECOND_SHELL_ENV = "bash-second-shell-env"
+_KIND_BASH_UNGUARDED_PRELUDE = "bash-unguarded-prelude"
 _KIND_PYTHON_DIRECT_READ = "python-direct-env-read"
 
 # ---------------------------------------------------------------------------
@@ -139,6 +165,27 @@ _BASH_APPROVED_PRELUDES: tuple[str, ...] = (
     "env_bootstrap.sh",
     "wake_common.sh",
 )
+
+# Entry points, relative to team/scripts/, that need the root through the
+# Python they run without naming the root variable themselves; each must
+# source an approved prelude all the same.
+_BASH_ROOT_ENTRY_POINTS: tuple[str, ...] = ("task-status.sh",)
+
+# A line that sources a shell-env file as a command of its own, optionally
+# behind a `[[ -f ... ]] &&` test. A shell-env named inside a string (an
+# echoed hint, a line typed into a pane) is not a source.
+_BASH_SHELL_ENV_SOURCE_RE = re.compile(
+    r"""^\s*(?:\[\[[^]]*\]\]\s*&&\s*)?(?:source|\.)\s+["']?[^"'\s]*shell-env["']?\s*(?:\|\|.*)?$"""
+)
+
+# A top-level (column 0) command that sources env_bootstrap.sh, and the
+# `|| exit` / `|| return` branch that makes such a source stop on failure.
+_BASH_TOP_PRELUDE_SOURCE_RE = re.compile(r"^(?:source|\.)\s+.*env_bootstrap\.sh")
+_BASH_PRELUDE_STOP_RE = re.compile(r"env_bootstrap\.sh.*\|\|.*\b(?:exit|return)\b")
+
+# A top-level `set` command; its arguments stop at a command separator or
+# a comment.
+_BASH_TOP_SET_RE = re.compile(r"^set\s+(?P<args>[^;#&|]*)")
 
 # Bash script directories to sweep, relative to team/scripts/.
 # Each tuple is (base_dir_relative_to_scripts, recursive).
@@ -362,6 +409,79 @@ def _source_precedes_first_usage(text: str) -> tuple[bool, int, int]:
     return first_source_line < first_usage_line, first_source_line, first_usage_line
 
 
+def _second_shell_env_source_lines(text: str) -> list[int]:
+    """1-based lines that source a shell-env in a file that sources env_bootstrap.sh.
+
+    Empty when the file does not source env_bootstrap.sh (wake_common.sh
+    sources shell-env on its own terms) or sources no shell-env itself.
+    Comment lines and heredoc bodies are not code and are skipped.
+    """
+    lines = text.splitlines()
+    heredoc_body = _heredoc_body_line_numbers(lines)
+    code = [
+        (lineno, line)
+        for lineno, line in enumerate(lines, start=1)
+        if lineno not in heredoc_body and not _line_is_comment(line)
+    ]
+    if not any(re.search(r"\b(source|\.)\b.*env_bootstrap\.sh", line) for _, line in code):
+        return []
+    return [lineno for lineno, line in code if _BASH_SHELL_ENV_SOURCE_RE.match(line)]
+
+
+def _set_line_errexit(line: str) -> bool | None:
+    """The errexit state a top-level ``set`` line leaves, or None when it does not touch it.
+
+    ``-e`` in an option cluster (``-e``, ``-eu``, ``-euo pipefail``) or
+    ``-o errexit`` turns errexit on; the ``+`` forms turn it off. The last
+    such option on the line wins, as it does in bash.
+    """
+    m = _BASH_TOP_SET_RE.match(line)
+    if not m:
+        return None
+    tokens = m.group("args").split()
+    state: bool | None = None
+    for i, tok in enumerate(tokens):
+        if not re.fullmatch(r"[-+][A-Za-z]+", tok):
+            continue
+        letters = tok[1:]
+        if "e" in letters or (letters.endswith("o") and i + 1 < len(tokens) and tokens[i + 1] == "errexit"):
+            state = tok[0] == "-"
+    return state
+
+
+def _unguarded_prelude_source_lines(text: str) -> list[int]:
+    """1-based lines of top-level env_bootstrap.sh sources that do not stop on failure.
+
+    A source stops on failure when its own line carries an ``||`` branch
+    that exits or returns, or when errexit is on at that point from the
+    top-level ``set`` lines above it. Only column-0 lines are judged;
+    comment lines and heredoc bodies are skipped. A source line continued
+    with a trailing backslash is read together with its continuation.
+    """
+    lines = text.splitlines()
+    heredoc_body = _heredoc_body_line_numbers(lines)
+    errexit = False
+    unguarded: list[int] = []
+    for idx, line in enumerate(lines):
+        lineno = idx + 1
+        if lineno in heredoc_body or _line_is_comment(line):
+            continue
+        state = _set_line_errexit(line)
+        if state is not None:
+            errexit = state
+            continue
+        if not _BASH_TOP_PRELUDE_SOURCE_RE.match(line):
+            continue
+        command = line
+        follow = idx
+        while command.rstrip().endswith("\\") and follow + 1 < len(lines):
+            follow += 1
+            command = command.rstrip()[:-1] + " " + lines[follow]
+        if not errexit and not _BASH_PRELUDE_STOP_RE.search(command):
+            unguarded.append(lineno)
+    return unguarded
+
+
 def check_bash_side(
     scripts_dir: Path,
     *,
@@ -372,7 +492,10 @@ def check_bash_side(
     For each executable ``.sh`` file in ``scripts/``, ``scripts/cm/``, and
     ``scripts/dashboard/`` (non-recursive within each), if the file contains
     a non-comment reference to ``PGAI_AGENT_KANBAN_ROOT_PATH``, assert that
-    it sources ``env_bootstrap.sh`` or ``wake_common.sh``.
+    it sources ``env_bootstrap.sh`` or ``wake_common.sh``. Every such file,
+    whether or not it names the root, is also checked for a second
+    shell-env source and for a top-level ``env_bootstrap.sh`` source that
+    does not stop on the prelude's failure.
 
     Parameters
     ----------
@@ -421,7 +544,35 @@ def check_bash_side(
 
             text = sh_path.read_text(encoding="utf-8", errors="replace")
 
-            if not _file_references_root_var(text):
+            for lineno in _second_shell_env_source_lines(text):
+                violations.append(
+                    Violation(
+                        path=sh_path,
+                        message=(
+                            f"sources a shell-env at line {lineno} after env_bootstrap.sh, which "
+                            f"already sourced the root's shell-env once; remove the second source"
+                        ),
+                        line=lineno,
+                        kind=_KIND_BASH_SECOND_SHELL_ENV,
+                    )
+                )
+
+            for lineno in _unguarded_prelude_source_lines(text):
+                violations.append(
+                    Violation(
+                        path=sh_path,
+                        message=(
+                            f"sources env_bootstrap.sh at line {lineno} without stopping on its "
+                            f"failure (no '|| exit 1' on the line and no 'set -e' above it), so a "
+                            f"prelude refusal lets the script run on"
+                        ),
+                        line=lineno,
+                        kind=_KIND_BASH_UNGUARDED_PRELUDE,
+                    )
+                )
+
+            rel_name = sh_path.relative_to(scripts_dir).as_posix()
+            if not _file_references_root_var(text) and rel_name not in _BASH_ROOT_ENTRY_POINTS:
                 # Script does not use the root env var — exempt.
                 continue
 
@@ -430,8 +581,8 @@ def check_bash_side(
                     Violation(
                         path=sh_path,
                         message=(
-                            f"references {_ROOT_VAR} but does not source an approved prelude "
-                            f"(env_bootstrap.sh or wake_common.sh)"
+                            f"references {_ROOT_VAR} (or runs Python that reads it) but does not "
+                            f"source an approved prelude (env_bootstrap.sh or wake_common.sh)"
                         ),
                         kind=_KIND_BASH_MISSING_PRELUDE,
                     )
@@ -643,19 +794,28 @@ def _remedy(v: Violation, *, scripts_dir: Path, relint: str) -> str:
     """A runnable remedy for one violation, ending with the re-check.
 
     A bash script with no prelude gets the ``sed`` that inserts the
-    canonical ``source`` line, with the prelude path relative to the
-    script's own directory, after its first line (the shebang). A late
-    prelude or a direct Python read needs an edit no command can make
+    canonical ``source ... || exit 1`` line, with the prelude path relative
+    to the script's own directory, after its first line (the shebang). An
+    unguarded prelude source gets the ``sed`` that appends ``|| exit 1``
+    after the prelude path on its line. A late prelude, a second shell-env
+    source or a direct Python read needs an edit no command can make
     safely, so the remedy names the exact file and lines, then re-checks.
     """
     if v.kind == _KIND_BASH_MISSING_PRELUDE:
         prelude = os.path.relpath(scripts_dir / "lib" / "env_bootstrap.sh", v.path.parent)
-        source_line = f'source "$(dirname "$(readlink -f "${{BASH_SOURCE[0]}}")")/{prelude}"'
+        source_line = f'source "$(dirname "$(readlink -f "${{BASH_SOURCE[0]}}")")/{prelude}" || exit 1'
         return f"sed -i '1a {source_line}' \"{v.path}\" && {relint}"
+    if v.kind == _KIND_BASH_UNGUARDED_PRELUDE:
+        return f"sed -i '{v.line}s/\\(env_bootstrap\\.sh\"\\?\\)/\\1 || exit 1/' \"{v.path}\" && {relint}"
     if v.kind == _KIND_BASH_PRELUDE_ORDER:
         return (
             f"in {v.path}, move the prelude source on line {v.prelude_line} above line "
             f"{v.line} (the first use of {_ROOT_VAR}), then re-check: {relint}"
+        )
+    if v.kind == _KIND_BASH_SECOND_SHELL_ENV:
+        return (
+            f"in {v.path}, remove the shell-env source on line {v.line} (and any if-block "
+            f"around it); env_bootstrap.sh has already sourced it. Then re-check: {relint}"
         )
     return (
         f"in {v.path}, replace the os.environ read of {_ROOT_VAR} on line {v.line} with "
@@ -690,7 +850,9 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="lint_env_bootstrap",
         description=(
             "Class-closer lint: assert the env-bootstrap contract on bash entry points "
-            "(must source env_bootstrap.sh or wake_common.sh) and Python entry points "
+            "(must source env_bootstrap.sh or wake_common.sh, and that source must stop "
+            "the script when the prelude fails: '|| exit 1' on the source line or "
+            "'set -e' above it) and Python entry points "
             "(must not read PGAI_AGENT_KANBAN_ROOT_PATH via os.environ directly).  "
             "Quality class: each violation is a finding, and the lint exits 0 "
             "whatever it finds."
@@ -806,8 +968,9 @@ def main(argv: list[str] | None = None) -> int:
         # as findings; returns 0.
         emit_error_contract(
             "lint.env-bootstrap",
-            f"{len(findings)} kanban-root access(es) under {team_dir} bypass the canonical "
-            "resolver (env_bootstrap.sh / resolve_kanban_root); each is listed above.",
+            f"{len(findings)} kanban-root access(es) under {team_dir} break the env-bootstrap "
+            "contract (env_bootstrap.sh / resolve_kanban_root, sourced first and stopped on "
+            "failure); each is listed above.",
             findings[0]["remedy"],
         )
         return 0

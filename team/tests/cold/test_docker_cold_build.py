@@ -1,8 +1,9 @@
 """
 test_docker_cold_build.py
 ==========================
-Cold-build lane: builds every image flavor declared in
-team/config/container-images.txt (docker/<flavor>/Dockerfile), under every container engine present on the host (docker and podman
+Cold-build lane: builds the selected image flavors -- by default every flavor
+declared in team/config/container-images.txt (docker/<flavor>/Dockerfile) --
+under every container engine present on the host (docker and podman
 at minimum), with no layer cache and a forced base-image re-pull.
 
 This module is NOT collected by run-unit-tests.sh or run-integration-tests.sh
@@ -18,9 +19,10 @@ Flavor list
 Flavors come from the declared manifest team/config/container-images.txt
 (read by tests.fixtures.container_images.load_container_images; see
 _discover_flavors), never from scanning docker/. A directory under docker/
-that the manifest does not name is never built, so a stale experiment left
-there cannot join the sweep; a new supported flavor joins by adding its
-name to the manifest.
+that the manifest does not name joins no sweep, so a stale experiment left
+there cannot join one; it is built only when the operator names it
+(--image NAME, which reaches this lane as PGAI_CONTAINER_IMAGES). A new
+supported flavor joins the sweep by adding its name to the manifest.
 
 Engine discovery
 -----------------
@@ -136,26 +138,31 @@ def _discover_flavors(repo_root: pathlib.Path) -> list[_FlavorConfig]:
     ]
 
 
+# The flavors this run builds: the operator's selection, which is the
+# declared list unless a flavor outside it was named explicitly.
 _FLAVORS: list[_FlavorConfig] = [
-    flavor for flavor in _discover_flavors(_REPO_ROOT) if flavor.name in load_selected_container_images(_REPO_ROOT)
+    _FlavorConfig(name=name, dockerfile=_REPO_ROOT / "docker" / name / "Dockerfile", build_context=_REPO_ROOT)
+    for name in load_selected_container_images(_REPO_ROOT)
 ]
 
 
-def _flavor_by_name(name: str) -> _FlavorConfig:
+def _first_selected_flavor(flavors: list[_FlavorConfig] | None = None) -> _FlavorConfig:
     """
-    Return the discovered _FlavorConfig for docker/<name>/Dockerfile.
+    Return the first flavor of this run's image selection (*flavors*, default _FLAVORS).
 
-    Used by tests that target one specific real, shipped flavor (rather
-    than every discovered flavor) to prove a behavior against an actual
-    file in the tree instead of a hand-written stand-in.
+    Used by tests that prove a behavior against one real, shipped
+    Dockerfile (rather than every selected flavor) instead of a
+    hand-written stand-in. Every shipped flavor's Dockerfile carries the
+    behavior, so whichever flavor the run selects first serves, and a run
+    that selects one flavor alone still exercises it.
     """
-    for flavor in _FLAVORS:
-        if flavor.name == name:
-            return flavor
-    pytest.fail(
-        f"flavor {name!r} is not declared in team/config/container-images.txt; "
-        f"declared flavors: {[f.name for f in _FLAVORS]}"
-    )
+    selected = _FLAVORS if flavors is None else flavors
+    if not selected:
+        pytest.fail(
+            "this run's image selection is empty, so there is no real flavor to build; "
+            "select one with PGAI_CONTAINER_IMAGES=debian or declare a flavor in team/config/container-images.txt"
+        )
+    return selected[0]
 
 
 # Container engines this lane checks for. Every current pgai-agent-kanban
@@ -470,7 +477,7 @@ def test_flavor_list_is_the_declared_manifest_and_each_dockerfile_exists() -> No
     """The sweep builds exactly the manifest's flavors, and each one ships a Dockerfile."""
     flavors = _discover_flavors(_REPO_ROOT)
     assert [f.name for f in flavors] == load_container_images(_REPO_ROOT)
-    assert {"debian", "rocky9"} <= {f.name for f in flavors}
+    assert {"debian", "rocky9", "claude-abliterated"} <= {f.name for f in flavors}
     missing = [str(f.dockerfile) for f in flavors if not f.dockerfile.is_file()]
     assert not missing, f"manifest names flavors with no Dockerfile: {missing}"
 
@@ -554,7 +561,10 @@ def test_broken_run_step_fails_loud_on_reachable_base_image(
 
 @pytest.mark.parametrize("engine", _ENGINES)
 def test_unreachable_base_image_skips_naming_the_probe(
-    tmp_path: pathlib.Path, engine: str, operator_container_tier: None
+    tmp_path: pathlib.Path,
+    engine: str,
+    operator_container_tier: None,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """
     An unreachable base image registry skips (does not fail) under every
@@ -564,6 +574,11 @@ def test_unreachable_base_image_skips_naming_the_probe(
     host networking outright, so the test exercises the exact discriminator
     the lane uses without altering the network environment the rest of the
     suite runs in.
+
+    The narrated skip line is captured, not printed: the lane runs with
+    capture off, and the deep-verify classifier reads every "[cold-build]
+    SKIP" line in its output as a declared (engine, flavor) pair the host
+    kept from building. This test's flavor is its own, not a declared image.
     """
     if not _engine_available(engine):
         pytest.skip(f"{engine} not available; cannot demonstrate build behavior")
@@ -577,6 +592,9 @@ def test_unreachable_base_image_skips_naming_the_probe(
     with pytest.raises(pytest.skip.Exception) as exc_info:
         _build_flavor_image(engine, flavor, tag=tag)
     assert "reachability probe" in str(exc_info.value)
+    assert f"[cold-build] SKIP — {flavor.name} base-image reachability probe failed under {engine}" in (
+        capsys.readouterr().out
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -662,12 +680,12 @@ def test_bad_codex_version_fails_the_smoke_check_layer_naming_codex(
 # ---------------------------------------------------------------------------
 # Real-flavor pin enforcement — proves both new refusals against an actual
 # shipped flavor's own Dockerfile, not the hand-written throwaway Dockerfile
-# above. "debian" is named directly rather than picked from _FLAVORS by
-# position: any discovered flavor would demonstrate the same guard (every
-# docker/<flavor>/Dockerfile carries an identical ARG guard and smoke-check
-# split), and naming one explicitly keeps these two tests' cost to a single
-# flavor instead of multiplying the already-expensive cold-build cost by
-# every flavor this lane discovers.
+# above. Each takes the first flavor of the run's selection: any shipped
+# flavor demonstrates the same guard (every docker/<flavor>/Dockerfile
+# carries an identical ARG guard and smoke-check split), a run that selects
+# one flavor alone still exercises them, and one flavor keeps these two
+# tests' cost to a single build instead of multiplying the already-expensive
+# cold-build cost by every flavor this lane selects.
 # ---------------------------------------------------------------------------
 
 _REAL_SMOKE_CHECK_START = re.compile(r"^RUN\s+claude\s+--version\b")
@@ -748,7 +766,7 @@ def test_real_flavor_build_without_pins_fails_naming_the_unset_arg(engine: str, 
     if not _engine_available(engine):
         pytest.skip(f"{engine} not available; cannot demonstrate build behavior")
 
-    flavor = _flavor_by_name("debian")
+    flavor = _first_selected_flavor()
     tag = _image_tag(engine, flavor.name, "unpinned-guard")
     with pytest.raises(pytest.fail.Exception) as exc_info:
         _build_flavor_image(engine, flavor, tag=tag, build_arg_flags=[])
@@ -777,7 +795,7 @@ def test_real_flavor_bad_codex_version_fails_the_smoke_check_layer_naming_codex(
     if not _engine_available(engine):
         pytest.skip(f"{engine} not available; cannot demonstrate build behavior")
 
-    flavor = _flavor_by_name("debian")
+    flavor = _first_selected_flavor()
     dockerfile = _write_real_smoke_check_dockerfile(flavor, tmp_path, "alpine:3")
     synthetic_flavor = _FlavorConfig(
         name="synthetic-real-flavor-bad-codex-version",
@@ -837,6 +855,34 @@ def test_image_builds_without_error(cold_built_image: tuple[str, str, str]) -> N
     assert result.returncode == 0, (
         f"Built image tag '{image_tag}' not found under {engine} after build; " f"inspect stderr: {result.stderr}"
     )
+
+
+def test_entrypoint_starts_as_the_image_user_and_speaks_through_its_emitter(
+    cold_built_image: tuple[str, str, str],
+) -> None:
+    """
+    The image's own entrypoint runs as the image's own user.
+
+    Every other check here replaces the entrypoint, so none of them notices
+    an image whose entrypoint cannot start. Run with nothing mounted and no
+    kanban root named, the entrypoint must get as far as its first refusal
+    and print it through the emitter it sources at start: the
+    ``entrypoint.kanban_root_missing`` key, exit 1. An emitter the non-root
+    user cannot read shows instead as a bare shell "Permission denied".
+    """
+    engine, _flavor_name, image_tag = cold_built_image
+    result = subprocess.run(
+        [engine, "run", "--rm", image_tag],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    assert "Permission denied" not in output, f"the entrypoint could not read a file it needs: {output}"
+    assert "entrypoint.kanban_root_missing" in output, (
+        f"the entrypoint did not reach its own refusal (rc={result.returncode}): {output}"
+    )
+    assert result.returncode == 1, f"expected the refusal's exit 1, got {result.returncode}: {output}"
 
 
 def test_tmux_version_meets_floor_in_built_image(cold_built_image: tuple[str, str, str]) -> None:
@@ -902,6 +948,36 @@ def test_package_available_in_built_image(
         f"{' '.join(command_args)} failed inside built image (rc={result.returncode}, "
         f"package={package}): {result.stderr.strip()}"
     )
+
+
+def test_shell_and_core_utilities_are_not_packed_in_built_image(cold_built_image: tuple[str, str, str]) -> None:
+    """
+    /usr/bin/bash and /usr/bin/coreutils inside the built image hold no UPX! packer marker.
+
+    A packed shell or coreutils binary unpacks itself on every start, so every
+    shell and basic command the kanban runs starts several times slower. A
+    flavor whose base ships them packed reinstalls them from its distribution;
+    this checks the result on the image itself. A file the flavor does not
+    have (Debian ships no single coreutils binary) is not checked, but the
+    shell always is.
+    """
+    engine, _flavor_name, image_tag = cold_built_image
+    script = (
+        "for f in /usr/bin/bash /usr/bin/coreutils; do "
+        'if [ -e "$f" ]; then echo "checked $f"; if grep -q "UPX!" "$f"; then echo "packed $f"; fi; fi; '
+        "done"
+    )
+    result = subprocess.run(
+        [engine, "run", "--rm", "--entrypoint", "", image_tag, "/bin/sh", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"marker check inside built image failed (rc={result.returncode}): {result.stderr}"
+    lines = result.stdout.splitlines()
+    assert "checked /usr/bin/bash" in lines, f"/usr/bin/bash is missing from the built image: {result.stdout!r}"
+    packed = [line.removeprefix("packed ") for line in lines if line.startswith("packed ")]
+    assert not packed, f"{', '.join(packed)} inside {image_tag} still hold the UPX! packer marker"
 
 
 def test_python3_available_in_built_image(cold_built_image: tuple[str, str, str]) -> None:

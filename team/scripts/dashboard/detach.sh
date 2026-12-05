@@ -4,6 +4,10 @@
 #
 # Idempotent: exits 0 if the session does not exist (nothing to detach).
 #
+# Refuses (exit 1, error dashboard_detach.session_of_another_install) a
+# session create.sh stamped with another install's kanban root; a session
+# with no stamp (built by an earlier version) is detached as this install's.
+#
 # Usage:
 #   detach.sh [--kanban-root <path>] [--session <name>] [-h|--help]
 #
@@ -20,6 +24,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -32,6 +37,9 @@ source "${_SCRIPT_DIR}/../lib/dev_tree.sh"
 # The one session-name resolution create, attach, detach and kill share.
 # shellcheck source=lib/session_name.sh
 source "${_SCRIPT_DIR}/lib/session_name.sh"
+# The dual-channel error-contract emitter for the another-install refusal.
+# shellcheck source=../lib/error_contract.sh
+source "${_SCRIPT_DIR}/../lib/error_contract.sh"
 unset _SCRIPT_DIR
 
 # ---------------------------------------------------------------------------
@@ -88,12 +96,28 @@ fi
 # ---------------------------------------------------------------------------
 # Detach all clients from the session (idempotent)
 # ---------------------------------------------------------------------------
-if ! tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+# "=NAME" targets exactly that session; a bare name would prefix-match another.
+if ! tmux has-session -t "=$SESSION_NAME" 2>/dev/null; then
   echo "Session '$SESSION_NAME' does not exist — nothing to detach."
   exit 0
 fi
 
+# A session stamped with another install's root (@pgai_kanban_root, which
+# create.sh sets) is that install's dashboard; an unstamped session, built
+# by an earlier version, is read as this install's (lib/session_name.sh).
+if _foreign_root="$(dashboard_session_foreign_root "$SESSION_NAME" "$KANBAN_ROOT")"; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): detaching would act on
+  # another install's dashboard under this install's name. The remedy names
+  # this install's own session, runnable as printed.
+  pgai_emit_error_contract \
+    "dashboard_detach.session_of_another_install" \
+    "$(dashboard_foreign_session_message "$SESSION_NAME" "$_foreign_root" "$KANBAN_ROOT" "detaching its clients")" \
+    "$(dashboard_foreign_session_remedy detach.sh "$KANBAN_ROOT" "$SESSION_NAME")"
+  # CENSUS-ANCHOR: dashboard-detach-session-of-another-install-01
+  exit 1
+fi
+
 # detach-client -s detaches ALL clients connected to the named session.
 # It does not error if no clients are currently attached.
-tmux detach-client -s "$SESSION_NAME" 2>/dev/null || true
+tmux detach-client -s "=$SESSION_NAME" 2>/dev/null || true
 echo "Detached all clients from session '${SESSION_NAME}'."

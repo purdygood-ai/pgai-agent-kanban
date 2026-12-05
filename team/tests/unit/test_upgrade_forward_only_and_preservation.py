@@ -15,7 +15,9 @@ WHAT IS TESTED
    vC.
 
 2. **Identity-summary narration.** A successful version-targeted upgrade's
-   stdout narrates ``upgraded <installed> -> <target> (from tag <tag>)``.
+   stdout narrates ``upgraded <installed> -> <target> (from tag <tag>)``,
+   and its summary's ``Dev tree:`` line names the ``--dev-tree`` given and
+   the tag, never the temporary worktree the tag was laid down from.
 
 3. **Protected-file preservation.** secrets, shell-env, kanban.cfg,
    pseudocron.env, projects.cfg, and the entire projects/ tree (including a
@@ -47,10 +49,9 @@ test_install_version_targeting.py:
     team/templates/retired-files.txt, etc.), not a synthetic stand-in.
 
   - An "installed kanban root": a minimal live-layout install containing
-    only the installed upgrade.sh (phase-1 bootstrap) plus the library
-    helpers it sources directly (argparse.sh, env_bootstrap.sh,
-    ini_parser.sh, project_paths.sh, temp.sh, version_stamp.sh,
-    subagent_deploy.sh) and a committed VERSION file recording the
+    only the installed upgrade.sh (phase-1 bootstrap) plus the whole
+    ``scripts/lib/`` it sources from, as a real install deposits it, and
+    a committed VERSION file recording the
     "currently installed" version. This mirrors
     _build_two_phase_sandbox's kanban_root in
     test_upgrade_two_phase_behavioral.py.
@@ -72,11 +73,13 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 
 import pytest
 from tests.fixtures.binary_guard import require_binary
+from tests.fixtures.upgrade_sandbox import copy_scripts_lib
 
 
 @pytest.fixture(autouse=True)
@@ -97,22 +100,6 @@ def _require_git() -> None:
 _TEAM_DIR = pathlib.Path(__file__).parent.parent.parent
 _REPO_ROOT = _TEAM_DIR.parent
 _REAL_UPGRADE_SH = _TEAM_DIR / "scripts" / "upgrade.sh"
-
-_REAL_LIBS = [
-    _TEAM_DIR / "scripts" / "lib" / "argparse.sh",
-    _TEAM_DIR / "scripts" / "lib" / "env_bootstrap.sh",
-    _TEAM_DIR / "scripts" / "lib" / "ini_parser.sh",
-    _TEAM_DIR / "scripts" / "lib" / "project_paths.sh",
-    _TEAM_DIR / "scripts" / "lib" / "git_remote_default.sh",
-    _TEAM_DIR / "scripts" / "lib" / "error_contract.sh",
-    _TEAM_DIR / "scripts" / "lib" / "temp.sh",
-    _TEAM_DIR / "scripts" / "lib" / "version_stamp.sh",
-    _TEAM_DIR / "scripts" / "lib" / "subagent_deploy.sh",
-    _TEAM_DIR / "scripts" / "lib" / "script_common.sh",
-    _TEAM_DIR / "scripts" / "lib" / "config_loader.sh",
-    _TEAM_DIR / "scripts" / "lib" / "dev_tree.sh",
-    _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh",
-]
 
 _TIMEOUT = 120
 
@@ -200,8 +187,8 @@ def _build_tagged_source_repo(
 def _build_installed_kanban_root(tmp_path: pathlib.Path, subdir: str, installed_version: str) -> pathlib.Path:
     """Build a minimal live-layout install rooted at *subdir* under *tmp_path*.
 
-    Contains the installed (phase-1) upgrade.sh plus the library helpers it
-    sources directly, and a committed VERSION file recording the version
+    Contains the installed (phase-1) upgrade.sh plus the whole
+    ``scripts/lib/`` it sources from, and a committed VERSION file recording the version
     the fixture pretends is "currently installed". Mirrors
     _build_two_phase_sandbox's kanban_root builder in
     test_upgrade_two_phase_behavioral.py.
@@ -210,14 +197,7 @@ def _build_installed_kanban_root(tmp_path: pathlib.Path, subdir: str, installed_
     lib_dir = kanban_root / "scripts" / "lib"
     lib_dir.mkdir(parents=True)
 
-    for lib_src in _REAL_LIBS:
-        assert lib_src.exists(), (
-            f"fixture setup: expected library source file missing: {lib_src} "
-            f"(the installed sandbox would silently omit it, producing a "
-            f"confusing 'No such file or directory' from the sourcing "
-            f"script instead of a clear fixture-setup failure)"
-        )
-        shutil.copy2(lib_src, lib_dir / lib_src.name)
+    copy_scripts_lib(lib_dir)
 
     installed_upgrade = kanban_root / "scripts" / "upgrade.sh"
     shutil.copy2(_REAL_UPGRADE_SH, installed_upgrade)
@@ -281,6 +261,7 @@ def _run_upgrade(
     version_arg: str | None = None,
     home: pathlib.Path | None = None,
     pgai_temp: pathlib.Path | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     """Run the real installed upgrade.sh out of *kanban_root* against *dev_tree*.
 
@@ -304,7 +285,7 @@ def _run_upgrade(
     args = ["bash", str(kanban_root / "scripts" / "upgrade.sh")]
     if version_arg is not None:
         args.append(version_arg)
-    args += ["--force", "--no-backup", "--dev-tree", str(dev_tree)]
+    args += ["--force", "--no-backup", "--dev-tree", str(dev_tree), *extra_args]
 
     env = dict(os.environ)
     env.pop("PGAI_DEV_TREE_PATH", None)
@@ -465,6 +446,51 @@ def test_forward_only_sequence_lands_vb_refuses_older_and_equal_relay_then_lands
     )
 
 
+@pytest.mark.skipif(
+    not _REAL_UPGRADE_SH.exists(),
+    reason=f"Real upgrade.sh not found at {_REAL_UPGRADE_SH}; skipping.",
+)
+@pytest.mark.parametrize(
+    "agent_flags,provider,verb_installed",
+    [
+        (("--add-codex-agents",), "codex", True),
+        (("--add-claude-agents", "--add-codex-agents"), "all", True),
+        (("--add-codex-agents",), None, False),
+        ((), None, True),
+    ],
+    ids=["codex-flag", "both-flags", "verb-not-installed", "no-agent-flag"],
+)
+def test_equal_relay_refusal_names_install_agents_when_an_agents_flag_was_passed(
+    tmp_path: pathlib.Path, agent_flags: tuple[str, ...], provider: str | None, verb_installed: bool
+) -> None:
+    """The same-version refusal is dual-channel. With an --add-*-agents flag
+    and scripts/install-agents.sh installed, its remedy is that verb for the
+    flagged providers (with --force, as the run was given --force); otherwise
+    it is install.sh --force from the dev tree. Nothing is deposited."""
+    source_repo = _build_tagged_source_repo(tmp_path, "source_repo", tags=[_TAG_A])
+    kanban_root = _build_installed_kanban_root(tmp_path, "kanban_root", installed_version=_TAG_A)
+    verb = kanban_root / "scripts" / "install-agents.sh"
+    if verb_installed:
+        shutil.copy2(_TEAM_DIR / "scripts" / "install-agents.sh", verb)
+
+    result = _run_upgrade(kanban_root, source_repo, tmp_path, version_arg=_TAG_A, extra_args=agent_flags)
+    output = _combined_output(result)
+    assert result.returncode == 1, output
+    assert "is ALREADY the installed version" in output, output
+    # One line per field: the EXIT trap prints its own line after the block.
+    contract = {k: v.strip() for k, v in re.findall(r"^(error|message|remedy):\s*(.*)$", result.stderr, re.M)}
+    assert contract.get("error") == "upgrade.same-version-relay", output
+    if provider is not None:
+        expected = f"PGAI_AGENT_KANBAN_ROOT_PATH={kanban_root} {verb} --provider {provider} --force"
+        assert "To deploy only the provider agent files of the installed version" in output, output
+    else:
+        expected = f"PGAI_AGENT_KANBAN_ROOT_PATH={kanban_root} {source_repo}/install.sh --force"
+        assert "To deploy only the provider agent files" not in output, output
+    assert contract["remedy"] == expected, output
+    assert not (kanban_root / "subagents").exists(), "a refused re-lay deposited the agent-file staging"
+    assert _installed_version(kanban_root) == _TAG_A
+
+
 # ---------------------------------------------------------------------------
 # Acceptance 2 (upgrade-side AC4/identity): the success summary narrates
 # "upgraded <installed> -> <target> (from tag <tag>)".
@@ -492,6 +518,12 @@ def test_upgrade_summary_narrates_installed_arrow_target_from_tag(
     expected_narration = f"upgraded {_TAG_A} -> {_TAG_B} (from tag {_TAG_B})"
     assert expected_narration in output, (
         f"Expected the upgrade summary to narrate {expected_narration!r}.\n" f"Full output:\n{output}"
+    )
+    dev_tree_lines = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("Dev tree:")]
+    summary_line = f"Dev tree:          {source_repo.resolve()} (tag {_TAG_B})"
+    assert dev_tree_lines and dev_tree_lines[-1] == summary_line, (
+        f"Expected the summary's Dev tree line to name the --dev-tree and the tag, {summary_line!r}, "
+        f"never the temporary worktree; got {dev_tree_lines!r}.\nFull output:\n{output}"
     )
 
 

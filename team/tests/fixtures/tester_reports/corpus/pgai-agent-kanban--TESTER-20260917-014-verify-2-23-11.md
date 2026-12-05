@@ -174,7 +174,7 @@ only — no path, field, or enum was removed, so the additive-only promise holds
 **Category:** pass
 
 No crontab is installed in this environment (`crontab -l` → "no crontab for
-rocky"), so the renderer was exercised against a PATH-shimmed fixture crontab
+op"), so the renderer was exercised against a PATH-shimmed fixture crontab
 carrying the seven documented roster entries, the same mechanism the suite's own
 `_sandbox_crontab` fixture uses.
 
@@ -568,7 +568,7 @@ Manual interventions required: none. All four checks answer NO.
   numbers are per-agent in practice and the full task IDs are distinct, so no
   folder or queue entry collides.
 - **No crontab is installed in this environment.** `crontab -l` reports "no
-  crontab for rocky", so window-4 ordering could not be observed against the
+  crontab for op", so window-4 ordering could not be observed against the
   operator's own installed schedule as BUG-0308's reproduction steps describe.
   Everything in Findings 6 and 7 was exercised against a PATH-shimmed fixture
   crontab carrying the seven documented roster entries, which is the same

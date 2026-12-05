@@ -1,0 +1,246 @@
+{
+  "halted batch": [
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 384,
+      "programs_total": 183,
+      "programs": {
+        "dirname": 71,
+        "awk": 70,
+        "tr": 11,
+        "realpath": 10,
+        "date": 4,
+        "basename": 3,
+        "mkdir": 3,
+        "grep": 2,
+        "python3": 2,
+        "bash": 1,
+        "cat": 1,
+        "claude.sh": 1,
+        "readlink": 1,
+        "sort": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 2,
+      "python_starts": {
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1
+      }
+    },
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 384,
+      "programs_total": 183,
+      "programs": {
+        "dirname": 71,
+        "awk": 70,
+        "tr": 11,
+        "realpath": 10,
+        "date": 4,
+        "basename": 3,
+        "mkdir": 3,
+        "grep": 2,
+        "python3": 2,
+        "bash": 1,
+        "cat": 1,
+        "claude.sh": 1,
+        "readlink": 1,
+        "sort": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 2,
+      "python_starts": {
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1
+      }
+    },
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 384,
+      "programs_total": 183,
+      "programs": {
+        "dirname": 71,
+        "awk": 70,
+        "tr": 11,
+        "realpath": 10,
+        "date": 4,
+        "basename": 3,
+        "mkdir": 3,
+        "grep": 2,
+        "python3": 2,
+        "bash": 1,
+        "cat": 1,
+        "claude.sh": 1,
+        "readlink": 1,
+        "sort": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 2,
+      "python_starts": {
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1
+      }
+    }
+  ],
+  "full-idle batch": [
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 716,
+      "programs_total": 326,
+      "programs": {
+        "dirname": 103,
+        "awk": 93,
+        "date": 36,
+        "realpath": 31,
+        "python3": 16,
+        "tr": 14,
+        "mkdir": 6,
+        "basename": 5,
+        "cat": 3,
+        "bash": 2,
+        "head": 2,
+        "rm": 2,
+        "stat": 2,
+        "claude": 1,
+        "claude.sh": 1,
+        "flock": 1,
+        "ln": 1,
+        "readlink": 1,
+        "sed": 1,
+        "sleep": 1,
+        "sort": 1,
+        "timeout": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 16,
+      "python_starts": {
+        "pgai_agent_kanban.lib.queue_task_id_scan": 5,
+        "pgai_agent_kanban.ops": 5,
+        "pgai_agent_kanban.task_status": 3,
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1,
+        "pgai_agent_kanban.overwatch.block_storm": 1
+      }
+    },
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 716,
+      "programs_total": 326,
+      "programs": {
+        "dirname": 103,
+        "awk": 93,
+        "date": 36,
+        "realpath": 31,
+        "python3": 16,
+        "tr": 14,
+        "mkdir": 6,
+        "basename": 5,
+        "cat": 3,
+        "bash": 2,
+        "head": 2,
+        "rm": 2,
+        "stat": 2,
+        "claude": 1,
+        "claude.sh": 1,
+        "flock": 1,
+        "ln": 1,
+        "readlink": 1,
+        "sed": 1,
+        "sleep": 1,
+        "sort": 1,
+        "timeout": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 16,
+      "python_starts": {
+        "pgai_agent_kanban.lib.queue_task_id_scan": 5,
+        "pgai_agent_kanban.ops": 5,
+        "pgai_agent_kanban.task_status": 3,
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1,
+        "pgai_agent_kanban.overwatch.block_storm": 1
+      }
+    },
+    {
+      "target": "batch coder demo",
+      "command": [
+        "<SANDBOX>/kanban/scripts/wake/claude.sh",
+        "--agent=coder"
+      ],
+      "exit_status": 0,
+      "timed_out": false,
+      "process_starts": 716,
+      "programs_total": 326,
+      "programs": {
+        "dirname": 103,
+        "awk": 93,
+        "date": 36,
+        "realpath": 31,
+        "python3": 16,
+        "tr": 14,
+        "mkdir": 6,
+        "basename": 5,
+        "cat": 3,
+        "bash": 2,
+        "head": 2,
+        "rm": 2,
+        "stat": 2,
+        "claude": 1,
+        "claude.sh": 1,
+        "flock": 1,
+        "ln": 1,
+        "readlink": 1,
+        "sed": 1,
+        "sleep": 1,
+        "sort": 1,
+        "timeout": 1,
+        "wc": 1,
+        "xargs": 1
+      },
+      "python_starts_total": 16,
+      "python_starts": {
+        "pgai_agent_kanban.lib.queue_task_id_scan": 5,
+        "pgai_agent_kanban.ops": 5,
+        "pgai_agent_kanban.task_status": 3,
+        "--version": 1,
+        "pgai_agent_kanban.lib.dev_tree": 1,
+        "pgai_agent_kanban.overwatch.block_storm": 1
+      }
+    }
+  ]
+}

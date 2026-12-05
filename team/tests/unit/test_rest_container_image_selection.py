@@ -1,30 +1,34 @@
 """
 test_rest_container_image_selection.py
 ======================================
-The optional ``image`` body field on POST /operations/deep-verify and
-POST /operations/cold-build-now: the REST form of the container tier's
-``--image`` flag.
+The optional ``image`` body field on POST /operations/cold-build-now: the
+REST form of the container tier's ``--image`` flag. POST /operations/deep-verify
+takes no ``image`` field; its hook arguments are ``args``, so the same
+selection reaches the hook as ``"args": ["--image", "all"]``.
 
-Behaviour exercised, on both routes:
+Behaviour exercised:
 
-  1. ``image`` maps onto the dispatched script's argv as one
-     ``--image <entry>`` pair per entry, in order: ``["debian"]`` gives
-     ``--image debian``, ``"all"`` gives ``--image all``, a two-name list
-     gives two pairs.
-  2. A name team/config/container-images.txt does not declare is refused
-     before anything is spawned -- on a ``dry_run`` and on a real call --
-     with the harness's own machine key ``container_tier.unknown_image``
-     and a non-empty message and remedy.
-  3. A body without ``image`` (or with an empty list) dispatches exactly
-     the argv the route built before the field existed, so the script's
-     own fallback applies: kanban.cfg [release] container_images, else
-     list the images and build nothing.
+  1. ``image`` maps onto cold-build-now.sh's argv as one ``--image <entry>``
+     pair per entry, in order, after a bare ``--``: ``["debian"]`` gives
+     ``-- --image debian``, ``"all"`` gives ``-- --image all``, a two-name
+     list gives two pairs. On deep-verify an ``image`` key is an unknown
+     field: a warning names it and no ``--image`` is produced.
+  2. A name team/config/container-images.txt does not declare is accepted
+     when the tree has a docker/<flavor>/Dockerfile for it; a name of
+     neither kind is refused before
+     anything is spawned -- on a ``dry_run`` and on a real call -- with the
+     harness's own machine key ``container_tier.unknown_image`` and a
+     message naming the declared and the other buildable flavors.
+  3. A body without a selection (no ``image``, an empty list, no ``args``)
+     dispatches the plain ``--project`` argv, so the project's own default
+     applies; a project with no deep-verify hook runs nothing.
   4. No body field grants the container tier's operator authorization:
      with PGAI_CONTAINER_TIER unset in the server's environment a call
-     carrying ``image`` (and a stray ``operator_approved``) is SKIPPED by
-     the harness, and ``--operator-approved`` never reaches the argv.
-  5. End to end through the real scripts with a stubbed cold lane, the
-     selection reaches the lane as ``--image`` flags, and docker/podman
+     carrying a selection (and a stray ``operator_approved``) reaches the
+     hook without it, and ``--operator-approved`` never reaches the argv --
+     on deep-verify an ``args`` entry ``--operator-approved`` is refused.
+  5. End to end through the real scripts with a recording project hook,
+     the selection reaches the hook as ``--image`` flags, and docker/podman
      stubs on PATH record zero container-engine calls.
 
 The library the routes validate with (pgai_agent_kanban.lib.container_images)
@@ -68,17 +72,32 @@ _ROUTES = {
     "/operations/deep-verify": "deep-verify.sh",
     "/operations/cold-build-now": "cold-build-now.sh",
 }
+_COLD_BUILD_NOW = "/operations/cold-build-now"
+_DEEP_VERIFY = "/operations/deep-verify"
+
+
+def _selection(route: str, image) -> dict:
+    """The body field that selects *image* on *route*: ``image`` on
+    cold-build-now, the hook arguments ``args`` on deep-verify."""
+    if route == _COLD_BUILD_NOW:
+        return {"image": image}
+    entries = [image] if isinstance(image, str) else list(image)
+    args: list[str] = []
+    for entry in entries:
+        args.extend(["--image", entry])
+    return {"args": args}
+
+
 _PROJECT = "proj"
 _REFUSAL_KEYS = ("error", "message", "remedy")
 
-# Stub cold lane: records the argv deep-verify.sh hands it and the selection
-# it exported, then reports a green build. No engine command anywhere.
-_STUB_LANE = """\
+# The project's deep-verify hook: records the arguments deep-verify.sh hands
+# it and whether the container tier is authorized, then passes. No engine
+# command anywhere.
+_RECORDING_HOOK = """\
 #!/usr/bin/env bash
-printf 'argv=%s\\n' "$*" >> "{lane_log}"
-printf 'selection=%s\\n' "${{PGAI_CONTAINER_IMAGES:-}}" >> "{lane_log}"
-echo "[cold-build] [docker] [claude-code] Image built successfully: tag:test"
-echo "Cold-build lane PASSED"
+printf 'argv=%s\\n' "$*" >> "{hook_log}"
+printf 'authorized=%s\\n' "${{PGAI_CONTAINER_TIER:-}}" >> "{hook_log}"
 exit 0
 """
 
@@ -97,16 +116,18 @@ exit 0
 
 @pytest.fixture
 def sandbox(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, pathlib.Path]:
-    """A sandbox kanban root with one registered project, a stubbed cold lane
-    and recording docker/podman stubs, under operator authorization."""
+    """A sandbox kanban root with one registered project, its recording
+    deep-verify hook and recording docker/podman stubs, under operator
+    authorization."""
     root = tmp_path / "root"
     (root / "projects" / _PROJECT).mkdir(parents=True)
     (root / "projects.cfg").write_text(f"[project:{_PROJECT}]\npriority=1\n\n", encoding="utf-8")
 
-    lane_log = tmp_path / "lane.log"
-    lane = tmp_path / "stub_cold_lane.sh"
-    lane.write_text(_STUB_LANE.format(lane_log=lane_log), encoding="utf-8")
-    lane.chmod(0o755)
+    hook_log = tmp_path / "hook.log"
+    hook = root / "projects" / _PROJECT / "hooks" / "deep-verify.sh"
+    hook.parent.mkdir(parents=True)
+    hook.write_text(_RECORDING_HOOK.format(hook_log=hook_log), encoding="utf-8")
+    hook.chmod(0o755)
 
     engine_log = tmp_path / "engine.log"
     bin_dir = tmp_path / "bin"
@@ -122,14 +143,12 @@ def sandbox(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> dict[str
     monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(tmp_path / "tmp"))
     monkeypatch.delenv("PGAI_PROJECT_NAME", raising=False)
     monkeypatch.delenv("PGAI_CONTAINER_IMAGES", raising=False)
-    monkeypatch.setenv("PGAI_DEEP_VERIFY_COLD_LANE_CMD", str(lane))
     monkeypatch.setenv("PGAI_DEV_TREE_PATH", str(_REPO_ROOT))
-    # The stubbed lane stands in for the container tier, which runs only
-    # with the operator's authorization in the server's environment and
-    # never inside an agent wake.
+    # The operator's authorization in the server's environment, which the
+    # hook inherits; never inside an agent wake.
     monkeypatch.setenv("PGAI_CONTAINER_TIER", "1")
     monkeypatch.delenv("PGAI_AGENT_WAKE_ACTIVE", raising=False)
-    return {"root": root, "lane_log": lane_log, "engine_log": engine_log}
+    return {"root": root, "hook": hook, "hook_log": hook_log, "engine_log": engine_log}
 
 
 @pytest.fixture
@@ -143,11 +162,6 @@ def client(sandbox: dict[str, pathlib.Path]) -> Generator:
     cfg = ApiConfig(host="127.0.0.1", port=0, kanban_root=_TEAM_DIR)
     with TestClient(create_app(cfg=cfg), raise_server_exceptions=True) as c:
         yield c
-
-
-def _set_cfg_default(root: pathlib.Path, value: str) -> None:
-    with (root / "kanban.cfg").open("a", encoding="utf-8") as cfg:
-        cfg.write(f"\n[release]\ncontainer_images = {value}\n")
 
 
 def _log_path_from(stdout: str) -> pathlib.Path:
@@ -177,29 +191,50 @@ def _assert_no_engine_calls(engine_log: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. image -> --image argv (dry_run reports the planned argv)
+# 1. image -> --image argv after a bare -- (dry_run reports the planned argv)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("route", sorted(_ROUTES))
 @pytest.mark.parametrize(
     ("image", "expected_tail"),
     [
         (["debian"], "--image debian"),
         ("all", "--image all"),
         (["debian", "rocky9"], "--image debian --image rocky9"),
+        (["claude-abliterated"], "--image claude-abliterated"),
+        ("debian,claude-abliterated", "--image debian,claude-abliterated"),
     ],
-    ids=["one-name", "all", "two-names"],
+    ids=["one-name", "all", "two-names", "third-declared", "mixed-entry"],
 )
-def test_image_field_becomes_one_image_flag_per_entry(client, sandbox, route: str, image, expected_tail: str) -> None:
+def test_image_field_becomes_one_image_flag_per_entry(client, sandbox, image, expected_tail: str) -> None:
     with patch("subprocess.Popen") as mock_popen, patch("subprocess.run") as mock_run:
-        resp = client.post(route, json={"project": _PROJECT, "image": image, "dry_run": True})
+        resp = client.post(_COLD_BUILD_NOW, json={"project": _PROJECT, "image": image, "dry_run": True})
         mock_popen.assert_not_called()
         mock_run.assert_not_called()
 
     assert resp.status_code == 200, resp.json()
-    expected = f"dry-run: would execute {_ROUTES[route]} --project {_PROJECT} {expected_tail}"
+    expected = f"dry-run: would execute cold-build-now.sh --project {_PROJECT} -- {expected_tail}"
     assert resp.json()["stdout"] == expected, resp.json()
+    _assert_no_engine_calls(sandbox["engine_log"])
+
+
+@pytest.mark.parametrize("image", [["debian"], "all", ["no-such-image"]], ids=["one-name", "all", "undeclared"])
+def test_deep_verify_never_turns_an_image_field_into_an_image_argument(client, sandbox, image) -> None:
+    """deep-verify declares no ``image``: the key is an unknown field, a
+    warning names it, and the argv carries no ``--image`` (and no ``--``)."""
+    with patch("subprocess.Popen") as mock_popen:
+        mock_popen.return_value.pid = 4242
+        preview = client.post(_DEEP_VERIFY, json={"project": _PROJECT, "image": image, "dry_run": True})
+        resp = client.post(_DEEP_VERIFY, json={"project": _PROJECT, "image": image})
+        assert mock_popen.call_count == 1
+        argv = mock_popen.call_args.args[0]
+
+    assert preview.status_code == 200, preview.json()
+    assert preview.json()["stdout"] == f"dry-run: would execute deep-verify.sh --project {_PROJECT}", preview.json()
+    assert resp.status_code == 200, resp.json()
+    assert argv == [str(_TEAM_DIR / "scripts" / "deep-verify.sh"), "--project", _PROJECT], argv
+    for body in (preview.json(), resp.json()):
+        assert any(w.startswith("unknown field: image") for w in body["warnings"]), body
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
@@ -208,7 +243,7 @@ def test_image_field_becomes_one_image_flag_per_entry(client, sandbox, route: st
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("route", sorted(_ROUTES))
+@pytest.mark.parametrize("route", [_COLD_BUILD_NOW])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real-call"])
 def test_undeclared_image_is_refused_before_dispatch(client, sandbox, route: str, dry_run: bool) -> None:
     body = {"project": _PROJECT, "image": ["debian", "no-such-image"], "dry_run": dry_run}
@@ -226,15 +261,18 @@ def test_undeclared_image_is_refused_before_dispatch(client, sandbox, route: str
     assert "'debian'" not in payload["message"], (
         "only the undeclared name should be named as refused: " + payload["message"]
     )
-    for declared in container_images.declared_container_images(container_images.manifest_path(_TEAM_DIR)):
-        assert declared in payload["message"], payload["message"]
+    declared = container_images.declared_container_images(container_images.manifest_path(_TEAM_DIR))
+    assert f"Declared images: {' '.join(declared)}." in payload["message"], payload["message"]
+    # Every flavor the repository ships is declared, so none is buildable-only.
+    assert container_images.buildable_container_images(_REPO_ROOT, declared) == []
+    assert "Other buildable flavors (named explicitly only): (none)." in payload["message"], payload["message"]
     assert payload["remedy"].startswith("curl "), payload["remedy"]
     assert route in payload["remedy"] and '"image": "all"' in payload["remedy"], payload["remedy"]
     assert not (sandbox["root"] / "projects" / _PROJECT / "deep-verify-ledger.md").exists()
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
-@pytest.mark.parametrize("route", sorted(_ROUTES))
+@pytest.mark.parametrize("route", [_COLD_BUILD_NOW])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real-call"])
 @pytest.mark.parametrize(
     "image",
@@ -262,7 +300,7 @@ def test_entry_with_an_empty_comma_slot_is_refused_before_dispatch(
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
-@pytest.mark.parametrize("route", sorted(_ROUTES))
+@pytest.mark.parametrize("route", [_COLD_BUILD_NOW])
 def test_entry_naming_no_image_is_refused(client, route: str) -> None:
     with patch("subprocess.Popen") as mock_popen:
         resp = client.post(route, json={"project": _PROJECT, "image": ""})
@@ -272,13 +310,14 @@ def test_entry_naming_no_image_is_refused(client, route: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Omitting image keeps the argv, and so the script's own fallback
+# 3. Omitting the selection keeps the argv, and so the script's own fallback
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("route", sorted(_ROUTES))
-@pytest.mark.parametrize("body_extra", [{}, {"image": []}], ids=["omitted", "empty-list"])
-def test_body_without_image_dispatches_the_unchanged_argv(client, route: str, body_extra: dict) -> None:
+@pytest.mark.parametrize("empty", [False, True], ids=["omitted", "empty-list"])
+def test_body_without_a_selection_dispatches_the_plain_argv(client, route: str, empty: bool) -> None:
+    body_extra = _selection(route, []) if empty else {}
     with patch("subprocess.Popen") as mock_popen:
         mock_popen.return_value.pid = 4242
         resp = client.post(route, json={"project": _PROJECT, **body_extra})
@@ -286,30 +325,20 @@ def test_body_without_image_dispatches_the_unchanged_argv(client, route: str, bo
         argv = mock_popen.call_args.args[0]
 
     assert resp.status_code == 200, resp.json()
+    assert resp.json()["warnings"] == [], resp.json()
     assert argv == [str(_TEAM_DIR / "scripts" / _ROUTES[route]), "--project", _PROJECT], argv
 
 
 @pytest.mark.parametrize("route", sorted(_ROUTES))
-def test_omitted_image_with_no_default_lists_images_and_builds_nothing(client, sandbox, route: str) -> None:
+def test_omitted_image_for_a_project_with_no_hook_runs_nothing(client, sandbox, route: str) -> None:
+    sandbox["hook"].unlink()
     resp = client.post(route, json={"project": _PROJECT})
     assert resp.status_code == 200, resp.json()
 
     log = _log_path_from(resp.json()["stdout"])
-    text = _wait_for_text(log, "nothing was built")
-    assert "no container image selected -- nothing was built" in text, text
-    assert not sandbox["lane_log"].exists(), "the lane ran although no image was selected"
+    text = _wait_for_text(log, "none configured")
+    assert "deep-verify hook: none configured" in text, text
     assert not (sandbox["root"] / "projects" / _PROJECT / "deep-verify-ledger.md").exists()
-    _assert_no_engine_calls(sandbox["engine_log"])
-
-
-def test_omitted_image_falls_back_to_the_kanban_cfg_default(client, sandbox) -> None:
-    _set_cfg_default(sandbox["root"], "rocky9")
-    resp = client.post("/operations/deep-verify", json={"project": _PROJECT})
-    assert resp.status_code == 200, resp.json()
-
-    lane_text = _wait_for_text(sandbox["lane_log"], "selection=")
-    assert "argv=--image rocky9" in lane_text, lane_text
-    assert "selection=rocky9" in lane_text, lane_text
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
@@ -319,11 +348,11 @@ def test_omitted_image_falls_back_to_the_kanban_cfg_default(client, sandbox) -> 
 
 
 @pytest.mark.parametrize("route", sorted(_ROUTES))
-def test_image_field_does_not_authorize_the_container_tier(
+def test_a_selection_does_not_authorize_the_container_tier(
     client, sandbox, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     monkeypatch.delenv("PGAI_CONTAINER_TIER", raising=False)
-    body = {"project": _PROJECT, "image": "all", "operator_approved": True}
+    body = {"project": _PROJECT, **_selection(route, "all"), "operator_approved": True}
 
     preview = client.post(route, json={**body, "dry_run": True})
     assert preview.status_code == 200, preview.json()
@@ -333,44 +362,70 @@ def test_image_field_does_not_authorize_the_container_tier(
     assert resp.status_code == 200, resp.json()
     assert any("operator_approved" in w for w in resp.json()["warnings"]), resp.json()
 
-    log = _log_path_from(resp.json()["stdout"])
-    text = _wait_for_text(log, "SKIPPED")
-    assert "SKIPPED key=container_tier.operator_only" in text, text
-    assert not sandbox["lane_log"].exists(), "the lane ran without operator authorization"
-    assert not (sandbox["root"] / "projects" / _PROJECT / "deep-verify-ledger.md").exists()
+    hook_text = _wait_for_text(sandbox["hook_log"], "authorized=")
+    assert "argv=--image all\n" in hook_text, hook_text
+    assert "authorized=\n" in hook_text, "a body field must not authorize the container tier: " + hook_text
+    assert "--operator-approved" not in hook_text, hook_text
+    _assert_no_engine_calls(sandbox["engine_log"])
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real-call"])
+@pytest.mark.parametrize("word", ["--operator-approved", "--operator-approved=1"])
+def test_operator_approval_in_deep_verify_args_is_refused_before_dispatch(
+    client, sandbox, monkeypatch: pytest.MonkeyPatch, dry_run: bool, word: str
+) -> None:
+    """The hook would read --operator-approved as the operator's
+    authorization, so the route refuses it before anything is spawned."""
+    monkeypatch.delenv("PGAI_CONTAINER_TIER", raising=False)
+    body = {"project": _PROJECT, "args": ["--image", "all", word], "dry_run": dry_run}
+    with patch("subprocess.Popen") as mock_popen, patch("subprocess.run") as mock_run:
+        resp = client.post(_DEEP_VERIFY, json=body)
+        mock_popen.assert_not_called()
+        mock_run.assert_not_called()
+
+    assert resp.status_code == 422, resp.text
+    payload = resp.json()
+    for key in _REFUSAL_KEYS:
+        assert isinstance(payload.get(key), str) and payload[key].strip(), payload
+    assert payload["error"] == "deep_verify.operator_approved_in_args"
+    assert "PGAI_CONTAINER_TIER=1" in payload["message"], payload["message"]
+    assert payload["remedy"].startswith("curl "), payload["remedy"]
+    assert _DEEP_VERIFY in payload["remedy"], payload["remedy"]
+    assert '"args": ["--image", "all"]' in payload["remedy"], payload["remedy"]
+    assert "operator-approved" not in payload["remedy"], payload["remedy"]
+    assert not sandbox["hook_log"].exists()
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
 # ---------------------------------------------------------------------------
-# 5. End to end: the selection reaches the lane, with zero engine calls
+# 5. End to end: the selection reaches the hook, with zero engine calls
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("route", "image", "lane_argv", "selection"),
+    ("route", "image", "hook_argv"),
     [
-        ("/operations/deep-verify", ["debian"], "--image debian", "debian"),
-        ("/operations/cold-build-now", ["rocky9", "debian"], "--image debian --image rocky9", "debian rocky9"),
-        ("/operations/cold-build-now", "all", "--image debian --image rocky9", "debian rocky9"),
+        ("/operations/deep-verify", ["debian"], "--image debian"),
+        ("/operations/cold-build-now", ["rocky9", "debian"], "--image rocky9 --image debian"),
+        ("/operations/cold-build-now", "all", "--image all"),
+        ("/operations/deep-verify", ["claude-abliterated"], "--image claude-abliterated"),
     ],
-    ids=["deep-verify-one", "cold-build-now-two", "cold-build-now-all"],
+    ids=["deep-verify-one", "cold-build-now-two", "cold-build-now-all", "deep-verify-third-declared"],
 )
-def test_selected_images_reach_the_lane_and_the_ledger_records_the_run(
-    client, sandbox, route: str, image, lane_argv: str, selection: str
+def test_selected_images_reach_the_hook_and_the_ledger_records_the_run(
+    client, sandbox, route: str, image, hook_argv: str
 ) -> None:
-    # A kanban.cfg default the field must override.
-    _set_cfg_default(sandbox["root"], "no-default-should-apply")
-    resp = client.post(route, json={"project": _PROJECT, "image": image})
+    resp = client.post(route, json={"project": _PROJECT, **_selection(route, image)})
     assert resp.status_code == 200, resp.json()
     assert "started for proj" in resp.json()["stdout"], resp.json()
 
-    lane_text = _wait_for_text(sandbox["lane_log"], "selection=")
-    assert f"argv={lane_argv}\n" in lane_text, lane_text
-    assert f"selection={selection}\n" in lane_text, lane_text
+    hook_text = _wait_for_text(sandbox["hook_log"], "authorized=")
+    assert f"argv={hook_argv}\n" in hook_text, hook_text
+    assert "authorized=1\n" in hook_text, hook_text
 
     ledger = sandbox["root"] / "projects" / _PROJECT / "deep-verify-ledger.md"
-    ledger_text = _wait_for_text(ledger, "Verdict: built")
-    assert "Verdict: built" in ledger_text, ledger_text
+    ledger_text = _wait_for_text(ledger, "Verdict: passed")
+    assert "Verdict: passed" in ledger_text, ledger_text
     _assert_no_engine_calls(sandbox["engine_log"])
 
 
@@ -410,6 +465,30 @@ class TestContainerImagesLibrary:
     def test_request_entries_split_like_the_harness(self, entries, expected) -> None:
         assert container_images.split_image_request(entries) == expected
 
+    def test_buildable_flavors_are_the_dockerfiles_the_manifest_leaves_out(self, tmp_path: pathlib.Path) -> None:
+        for name in ("debian", "extra", "zeta"):
+            (tmp_path / "docker" / name).mkdir(parents=True)
+            (tmp_path / "docker" / name / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (tmp_path / "docker" / "no-dockerfile").mkdir()
+        assert container_images.buildable_container_images(tmp_path, ["debian", "rocky9"]) == ["extra", "zeta"]
+        assert container_images.buildable_container_images(None, ["debian"]) == []
+        assert container_images.buildable_container_images(tmp_path / "absent", ["debian"]) == []
+
+    def test_unknown_names_are_neither_declared_buildable_nor_all(self) -> None:
+        declared, buildable = ["debian", "rocky9"], ["extra"]
+        assert container_images.unknown_image_names(["extra", "all,debian"], declared, buildable) == []
+        assert container_images.unknown_image_names(["nosuch,extra", ""], declared, buildable) == ["nosuch", ""]
+
+    def test_selection_puts_declared_first_and_all_adds_no_buildable(self) -> None:
+        declared, buildable = ["debian", "rocky9"], ["extra"]
+        assert container_images.selected_image_names(["extra,rocky9"], declared, buildable) == ["rocky9", "extra"]
+        assert container_images.selected_image_names(["all"], declared, buildable) == ["debian", "rocky9"]
+        assert container_images.selected_image_names(["all", "extra"], declared, buildable) == [
+            "debian",
+            "rocky9",
+            "extra",
+        ]
+
     def test_all_and_declared_names_are_accepted_others_are_named(self) -> None:
         declared = ["debian", "rocky9"]
         assert container_images.undeclared_image_names(["all"], declared) == []
@@ -433,6 +512,7 @@ _HARNESS_DRIVER = """\
 set -u
 source "$CT_LIB"
 if [[ -n "${CT_MANIFEST:-}" ]]; then CONTAINER_TIER_MANIFEST="$CT_MANIFEST"; fi
+if [[ -n "${CT_DOCKER_DIR:-}" ]]; then CONTAINER_TIER_DOCKER_DIR="$CT_DOCKER_DIR"; fi
 container_tier_take_args --project proj "$@"
 container_tier_select_images /fake/deep-verify.sh --project proj "$@"
 printf 'SELECTED=%s\\n' "${CONTAINER_TIER_IMAGES[*]}"
@@ -462,11 +542,15 @@ _PARITY_CASES = [
     [" ", "\t"],
     ["a,", ",b"],
     ["b", "a"],
+    ["claude-abliterated"],
+    ["a,claude-abliterated"],
+    ["all", "claude-abliterated"],
+    ["claude-abliterated,nope"],
 ]
 
 
 def _harness_decision(
-    entries: list[str], tmp_path: pathlib.Path, manifest: pathlib.Path | None
+    entries: list[str], tmp_path: pathlib.Path, manifest: pathlib.Path | None, docker_dir: pathlib.Path | None = None
 ) -> tuple[str, list[str]]:
     """Run the harness's selection step on *entries*; return its decision.
 
@@ -488,6 +572,8 @@ def _harness_decision(
     }
     if manifest is not None:
         env["CT_MANIFEST"] = str(manifest)
+    if docker_dir is not None:
+        env["CT_DOCKER_DIR"] = str(docker_dir)
     proc = subprocess.run(
         ["bash", "-c", _HARNESS_DRIVER, "driver", *argv],
         env=env,
@@ -511,15 +597,15 @@ def _harness_decision(
 
 
 def _library_decision(entries: list[str], declared: list[str]) -> tuple[str, list[str]]:
-    """The same decision, computed by pgai_agent_kanban.lib.container_images."""
-    unknown = container_images.undeclared_image_names(entries, declared)
+    """The same decision, computed by pgai_agent_kanban.lib.container_images
+    against this checkout's docker/ (the harness library's own default)."""
+    buildable = container_images.buildable_container_images(_REPO_ROOT, declared)
+    unknown = container_images.unknown_image_names(entries, declared, buildable)
     if unknown:
         return "refused", unknown
-    names = container_images.split_image_request(entries)
-    if not names:
+    if not container_images.split_image_request(entries):
         return "none", []
-    wanted = set(declared) if container_images.SELECT_ALL in names else set(names)
-    return "selected", [name for name in declared if name in wanted]
+    return "selected", container_images.selected_image_names(entries, declared, buildable)
 
 
 def _case_id(entries: list[str]) -> str:
@@ -549,3 +635,16 @@ def test_library_decides_like_the_harness_on_the_shipped_manifest(tmp_path: path
 
     expected = _harness_decision(real, tmp_path, None)
     assert _library_decision(real, declared) == expected, real
+
+
+def test_harness_and_library_refuse_an_undeclared_flavor_the_tree_has_no_dockerfile_for(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Without a docker/<flavor>/Dockerfile the name is unknown to both."""
+    declared = container_images.declared_container_images(container_images.manifest_path(_TEAM_DIR))
+    bare_tree = tmp_path / "bare-tree"
+    (bare_tree / "docker").mkdir(parents=True)
+    entries = ["experimental"]
+    assert _harness_decision(entries, tmp_path, None, bare_tree / "docker") == ("refused", entries)
+    buildable = container_images.buildable_container_images(bare_tree, declared)
+    assert container_images.unknown_image_names(entries, declared, buildable) == entries

@@ -26,7 +26,7 @@ temp root, so temp-tree cleanup cannot orphan a running server.
 
 Env-absent fail-loud contract
 ------------------------------
-When PGAI_AGENT_KANBAN_ROOT_PATH is absent and --kanban-root is not supplied:
+When PGAI_AGENT_KANBAN_ROOT_PATH and KANBAN_ROOT are both absent and --kanban-root is not supplied:
   - start exits non-zero before creating any pidfile
   - The exact source-instruction message is printed on stderr
   - No pidfile is created under any candidate location
@@ -46,6 +46,13 @@ to a non-API process (a reused pid) reads as not running for status and stop.
 Every fake server process these tests start therefore carries that module
 name as a trailing, ignored argv entry (see _fake_process_argv), and the
 tests for the refusal paths start their fakes WITHOUT it.
+
+Install ownership
+-----------------
+start puts the kanban root on the server's command line (--kanban-root).
+An untracked server is stopped only when that root is the caller's own:
+another install's server on the same port is left running, stop refuses it
+dual-channel, and status names its root and the [api] port setting.
 
 Launch environment
 ------------------
@@ -75,6 +82,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -124,18 +133,25 @@ def _find_free_port() -> int:
     raise RuntimeError(f"Could not obtain a free port that is not {_PRODUCTION_DEFAULT_PORT} after 10 attempts.")
 
 
-def _fake_process_argv(script: str, as_api_server: bool = True) -> list[str]:
+def _fake_process_argv(
+    script: str, as_api_server: bool = True, kanban_root: pathlib.Path | None = None
+) -> list[str]:
     """Build the argv for a fake process running *script* under python -c.
 
     With *as_api_server* true (the default) the argv ends with the API
     entrypoint module name — an argument the script never reads, but one that
     makes the process's command line name the module, which is what
     api-server.sh checks before it signals a pid.  Pass False to build a
-    process that api-server.sh must treat as NOT the server.
+    process that api-server.sh must treat as NOT the server.  With
+    *kanban_root* the argv also carries ``--kanban-root <root>``, the label
+    start puts on a real server's command line and stop reads back before it
+    signals an untracked server.
     """
     argv = [sys.executable, "-c", script]
     if as_api_server:
         argv.append(_API_ENTRYPOINT)
+    if kanban_root is not None:
+        argv += ["--kanban-root", str(kanban_root)]
     return argv
 
 
@@ -148,7 +164,9 @@ def _start_idle_process(as_api_server: bool = True) -> subprocess.Popen:
     return subprocess.Popen(_fake_process_argv("import time\nwhile True:\n    time.sleep(1)\n", as_api_server))
 
 
-def _start_fake_listener(port: int, as_api_server: bool = True) -> subprocess.Popen:
+def _start_fake_listener(
+    port: int, as_api_server: bool = True, kanban_root: pathlib.Path | None = None
+) -> subprocess.Popen:
     """Spawn a subprocess that binds *port* on 127.0.0.1 and holds it open.
 
     The subprocess writes "READY:<port>" to stdout once the socket is bound.
@@ -158,6 +176,8 @@ def _start_fake_listener(port: int, as_api_server: bool = True) -> subprocess.Po
         port:          The port to bind.
         as_api_server: Whether the command line should name the API
                        entrypoint (see _fake_process_argv).
+        kanban_root:   The kanban root the command line labels the fake
+                       with (see _fake_process_argv); None labels none.
 
     Returns:
         The running subprocess.Popen instance.
@@ -174,7 +194,7 @@ def _start_fake_listener(port: int, as_api_server: bool = True) -> subprocess.Po
             time.sleep(1)
     """)
     proc = subprocess.Popen(
-        _fake_process_argv(script, as_api_server),
+        _fake_process_argv(script, as_api_server, kanban_root),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -224,7 +244,7 @@ def _invoke_api_server(
         env.update(extra_env)
     return run_bash(
         tmp_path,
-        f"{launcher} {_API_SERVER_SH} {subcommand} --kanban-root {kanban_root!s}",
+        f"{launcher} {_API_SERVER_SH} {subcommand} --kanban-root {shlex.quote(str(kanban_root))}",
         extra_env=env,
         timeout=15,
     )
@@ -366,7 +386,7 @@ def test_pidfile_lives_in_kanban_root_run_directory(
 
     fake_listener: subprocess.Popen | None = None
     try:
-        fake_listener = _start_fake_listener(port)
+        fake_listener = _start_fake_listener(port, kanban_root=kanban_root)
         server_pid = fake_listener.pid
 
         # Write the pidfile as start would.
@@ -429,7 +449,7 @@ def test_status_reports_orphan_pid_when_port_occupied_without_pidfile(
 
     fake_listener: subprocess.Popen | None = None
     try:
-        fake_listener = _start_fake_listener(port)
+        fake_listener = _start_fake_listener(port, kanban_root=kanban_root)
         orphan_pid = fake_listener.pid
 
         # No pidfile exists — simulates the pidfile having been cleaned up.
@@ -464,7 +484,7 @@ def test_stop_kills_orphan_process_holding_port(
 
     fake_listener: subprocess.Popen | None = None
     try:
-        fake_listener = _start_fake_listener(port)
+        fake_listener = _start_fake_listener(port, kanban_root=kanban_root)
         orphan_pid = fake_listener.pid
 
         result = _invoke_api_server(tmp_path, kanban_root, "stop", port)
@@ -513,7 +533,7 @@ def test_start_names_squatter_pid_when_port_busy_without_pidfile(
 
     fake_listener: subprocess.Popen | None = None
     try:
-        fake_listener = _start_fake_listener(port)
+        fake_listener = _start_fake_listener(port, kanban_root=kanban_root)
         squatter_pid = fake_listener.pid
 
         result = _invoke_api_server(tmp_path, kanban_root, "start", port)
@@ -558,14 +578,37 @@ def test_status_returns_not_running_when_port_is_free_and_no_pidfile(
 # Env-absent fail-loud contract
 # ---------------------------------------------------------------------------
 
+# Both names the root bootstrap accepts from the environment. The root
+# conftest fixture sets each to its safe root for every test, so a run that
+# means "no root" removes both.
+_ROOT_ENV_NAMES = ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT")
+
+
+def _start_without_root(tmp_path: pathlib.Path, script: str | pathlib.Path, env: dict[str, str]):
+    """Run ``<script> start`` with neither root variable set and no --kanban-root.
+
+    Should the refusal ever fail to fire, the server would start against the
+    inherited conftest root; any server that root's pidfile names is killed
+    before returning, so a regression fails its test without leaking a process.
+    """
+    unset = " ".join(f"-u {name}" for name in _ROOT_ENV_NAMES)
+    try:
+        return run_bash(tmp_path, f"env {unset} bash {script} start", extra_env=env, timeout=15)
+    finally:
+        for name in _ROOT_ENV_NAMES:
+            inherited = os.environ.get(name)
+            if inherited:
+                _kill_server_group(pathlib.Path(inherited) / "run" / "api" / "api-server.pid", None)
+
 
 def test_start_exits_nonzero_with_message_when_root_env_absent(
     tmp_path: pathlib.Path,
 ) -> None:
     """start exits non-zero and prints the source-instruction message when root env is absent.
 
-    PGAI_AGENT_KANBAN_ROOT_PATH must not be set (neither via env nor --kanban-root).
-    The script must refuse before doing any pidfile or state-path work.
+    Neither PGAI_AGENT_KANBAN_ROOT_PATH nor KANBAN_ROOT may be set, and no
+    --kanban-root is given. The script must refuse before doing any pidfile or
+    state-path work.
 
     The error message comes from the env_bootstrap.sh prelude (sourced as the
     first act in api-server.sh).  When the env var is unset and no shell-env
@@ -580,12 +623,17 @@ def test_start_exits_nonzero_with_message_when_root_env_absent(
 
     # Build a minimal synthetic scripts directory: api-server.sh + lib/env_bootstrap.sh.
     # The parent of this "scripts/" dir (tmp_path itself) has no shell-env, so
-    # env_bootstrap.sh will fail loud when PGAI_AGENT_KANBAN_ROOT_PATH is unset.
+    # env_bootstrap.sh will fail loud when both root variables are unset.
     synthetic_scripts = tmp_path / "scripts"
     synthetic_lib = synthetic_scripts / "lib"
     synthetic_lib.mkdir(parents=True, exist_ok=True)
     shutil.copy2(_REAL_API_SERVER_SH, synthetic_scripts / "api-server.sh")
     shutil.copy2(_REAL_ENV_BOOTSTRAP_SH, synthetic_lib / "env_bootstrap.sh")
+    # The libs env_bootstrap.sh sources from its own directory: the path
+    # helpers, the --kanban-root check, and the error-contract emitter its
+    # refusals print through.
+    for lib in ("path_builtins.sh", "kanban_root_option.sh", "error_contract.sh"):
+        shutil.copy2(_REAL_ENV_BOOTSTRAP_SH.with_name(lib), synthetic_lib / lib)
 
     api_temp = tmp_path / "api"
     api_temp.mkdir(parents=True, exist_ok=True)
@@ -594,16 +642,11 @@ def test_start_exits_nonzero_with_message_when_root_env_absent(
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path),
         "PGAI_API_PORT": str(port),
     }
-    # Use env -u to remove PGAI_AGENT_KANBAN_ROOT_PATH even if the test harness
-    # set it in the inherited environment.  Do NOT pass --kanban-root.
+    # Remove both root variables even though the test harness sets them in the
+    # inherited environment.  Do NOT pass --kanban-root.
     # The synthetic api-server.sh is in tmp_path/scripts/, whose parent (tmp_path)
     # has no shell-env, so env_bootstrap.sh fails loud before any state-path work.
-    result = run_bash(
-        tmp_path,
-        f"env -u PGAI_AGENT_KANBAN_ROOT_PATH bash {synthetic_scripts / 'api-server.sh'} start",
-        extra_env=env,
-        timeout=15,
-    )
+    result = _start_without_root(tmp_path, synthetic_scripts / "api-server.sh", env)
 
     assert result.returncode != 0, (
         "start returned 0 (expected non-zero) when PGAI_AGENT_KANBAN_ROOT_PATH "
@@ -641,12 +684,7 @@ def test_no_pidfile_created_when_root_env_absent(
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(candidate_temp),
         "PGAI_API_PORT": str(port),
     }
-    run_bash(
-        tmp_path,
-        f"env -u PGAI_AGENT_KANBAN_ROOT_PATH bash {_API_SERVER_SH} start",
-        extra_env=env,
-        timeout=15,
-    )
+    _start_without_root(tmp_path, _API_SERVER_SH, env)
 
     # Neither candidate pidfile location should exist.
     durable_pidfile = candidate_kanban_root / "run" / "api" / "api-server.pid"
@@ -668,7 +706,7 @@ def test_port_unbound_after_failed_env_absent_start(
     """The API port remains free after a failed env-absent start.
 
     The script must exit before binding any port when PGAI_AGENT_KANBAN_ROOT_PATH
-    is absent.
+    and KANBAN_ROOT are both absent.
     """
     port = _find_free_port()
 
@@ -676,12 +714,7 @@ def test_port_unbound_after_failed_env_absent_start(
         "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path),
         "PGAI_API_PORT": str(port),
     }
-    run_bash(
-        tmp_path,
-        f"env -u PGAI_AGENT_KANBAN_ROOT_PATH bash {_API_SERVER_SH} start",
-        extra_env=env,
-        timeout=15,
-    )
+    _start_without_root(tmp_path, _API_SERVER_SH, env)
 
     # Port must be free — connection must be refused.
     try:
@@ -692,6 +725,28 @@ def test_port_unbound_after_failed_env_absent_start(
             )
     except (ConnectionRefusedError, OSError):
         pass  # Port is free — expected.
+
+
+def test_help_states_the_bootstrap_root_order() -> None:
+    """--help names the root order env_bootstrap.sh applies, not a required variable.
+
+    The script sources env_bootstrap.sh first, so the root comes from
+    --kanban-root, then the two root variables, then the install's shell-env.
+    """
+    result = subprocess.run(
+        ["bash", str(_REAL_API_SERVER_SH), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    help_text = " ".join(result.stderr.split())
+    assert "Required; no fallback" not in help_text
+    order = ["--kanban-root", "then PGAI_AGENT_KANBAN_ROOT_PATH", "then KANBAN_ROOT", "then the shell-env"]
+    positions = [help_text.find(fragment) for fragment in order]
+    assert -1 not in positions, f"root order missing from --help: {help_text!r}"
+    assert positions == sorted(positions), f"root order out of sequence in --help: {help_text!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +1079,7 @@ def test_orphan_stop_confirms_port_free_before_reporting_success(
 
     fake_listener: subprocess.Popen | None = None
     try:
-        fake_listener = _start_fake_listener(port)
+        fake_listener = _start_fake_listener(port, kanban_root=kanban_root)
 
         result = _invoke_api_server(tmp_path, kanban_root, "stop", port)
 
@@ -1328,6 +1383,8 @@ def test_status_and_stop_find_orphan_on_kanban_cfg_port_when_env_override_unset(
             f"the server started from kanban.cfg [api] port = {port} is not "
             f"listening on {port}; stderr: {start.stderr!r}"
         )
+        argv = pathlib.Path(f"/proc/{server_pid}/cmdline").read_bytes().split(b"\0")
+        assert [b"--kanban-root", str(kanban_root.resolve()).encode()] == argv[-3:-1], argv
 
         # Lose the pidfile, as after a crash or a removed run/ directory.
         pidfile.unlink()
@@ -1486,3 +1543,134 @@ def test_load_api_config_port_precedence(
         ), f"a non-integer override was ignored silently; stderr: {stderr!r}"
     else:
         assert "PGAI_API_PORT" not in stderr, f"unexpected warning: {stderr!r}"
+
+
+@pytest.mark.parametrize(
+    ("api_body", "localhost_only", "origins"),
+    [
+        ("", True, ("localhost",)),
+        ("localhost_only = false\n", False, ("localhost",)),
+        ("localhost_only = TRUE\nallowed_origins = none\n", True, ()),
+        ("allowed_origins = http://192.168.1.20:3000/\n", True, ("http://192.168.1.20:3000",)),
+        (
+            "allowed_origins = localhost, https://ui.example:8443  http://10.0.0.5\n",
+            True,
+            ("localhost", "https://ui.example:8443", "http://10.0.0.5"),
+        ),
+        ("allowed_origins = *, ftp://x, http://ok.example\n", True, ("http://ok.example",)),
+    ],
+)
+def test_load_api_config_reads_exposure_keys(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    api_body: str,
+    localhost_only: bool,
+    origins: tuple[str, ...],
+) -> None:
+    """load_api_config reads [api] localhost_only and allowed_origins, defaulting to loopback and localhost."""
+    from pgai_agent_kanban.api.config import load_api_config
+
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+    (kanban_root / "kanban.cfg").write_text(f"[api]\n{api_body}", encoding="utf-8")
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(kanban_root))
+    monkeypatch.chdir(tmp_path)
+
+    cfg = load_api_config()
+    assert cfg.localhost_only is localhost_only
+    assert cfg.allowed_origins == origins
+
+
+def test_stop_leaves_another_installs_server_running_and_status_names_its_root(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A server labelled with root A is not signalled by root B's stop; B's
+    status names root A and the [api] port setting; A's stop, with A's
+    pidfile lost, still stops it.
+    """
+    port = _find_free_port()
+    root_a = tmp_path / "install a" / "root"
+    root_b = tmp_path / "install-b"
+    root_a.mkdir(parents=True)
+    root_b.mkdir()
+
+    server: subprocess.Popen | None = None
+    try:
+        server = _start_fake_listener(port, kanban_root=root_a)
+
+        status = _invoke_api_server(tmp_path, root_b, "status", port)
+        assert status.returncode == 1, f"stdout: {status.stdout!r}; stderr: {status.stderr!r}"
+        assert f"port {port} held by PID {server.pid}" in status.stdout, status.stdout
+        assert f"kanban root {root_a.resolve()}," in status.stdout, status.stdout
+        assert "[api] port" in status.stdout, status.stdout
+
+        stop = _invoke_api_server(tmp_path, root_b, "stop", port)
+        assert stop.returncode == 1, f"stdout: {stop.stdout!r}; stderr: {stop.stderr!r}"
+        assert "error:   api-server.stop.other_install_server" in stop.stderr, stop.stderr
+        assert str(root_a.resolve()) in stop.stderr, stop.stderr
+        time.sleep(0.5)
+        assert server.poll() is None, "root B's stop signalled root A's server"
+        assert _port_accepts_connections(port)
+
+        own = _invoke_api_server(tmp_path, root_a, "stop", port)
+        assert own.returncode == 0, f"stdout: {own.stdout!r}; stderr: {own.stderr!r}"
+        assert f"unmanaged process {server.pid} stopped" in own.stdout, own.stdout
+        assert server.wait(timeout=8) is not None
+    finally:
+        if server is not None and server.poll() is None:
+            server.terminate()
+            server.wait(timeout=5)
+
+
+def test_stop_refuses_an_untracked_server_whose_root_it_cannot_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An untracked API server with no root label on its command line is
+    refused and left alive: nothing proves it is this install's.
+    """
+    port = _find_free_port()
+    kanban_root = tmp_path / "kanban_root"
+    kanban_root.mkdir()
+
+    server: subprocess.Popen | None = None
+    try:
+        server = _start_fake_listener(port)
+        stop = _invoke_api_server(tmp_path, kanban_root, "stop", port)
+
+        assert stop.returncode == 1, f"stdout: {stop.stdout!r}; stderr: {stop.stderr!r}"
+        assert "error:   api-server.stop.other_install_server" in stop.stderr, stop.stderr
+        assert server.poll() is None, "stop signalled a server it could not prove is its own"
+    finally:
+        if server is not None and server.poll() is None:
+            server.terminate()
+            server.wait(timeout=5)
+
+
+def test_port_unresolved_remedy_runs_as_printed_under_a_root_with_a_space(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The api-server.port.unresolved remedy quotes its paths: pasted as
+    printed under a root holding a space it reaches the resolver (the
+    loader's own error), and prints the port once the config is repaired.
+    """
+    kanban_root = tmp_path / "sp ace" / "my root"
+    kanban_root.mkdir(parents=True)
+    (kanban_root / "kanban.cfg").write_text("[api\nport = 8411\n", encoding="utf-8")
+
+    refused = _invoke_api_server(tmp_path, kanban_root, "status", None)
+
+    assert refused.returncode == 1, refused.stderr
+    assert "api-server.port.unresolved" in refused.stderr, refused.stderr
+    match = re.search(r"Run the resolver to see its error:\s+(.+)$", refused.stderr, re.MULTILINE)
+    assert match, refused.stderr
+    remedy = match.group(1).strip()
+    assert shlex.quote(str(kanban_root.resolve())) in remedy or "sp\\ ace/my\\ root" in remedy, remedy
+
+    rerun = run_bash(tmp_path, f"env -u PGAI_API_PORT bash -c {shlex.quote(remedy)}", timeout=30)
+    assert "No such file or directory" not in rerun.stderr, rerun.stderr
+    assert "MissingSectionHeaderError" in rerun.stderr, rerun.stderr
+
+    (kanban_root / "kanban.cfg").write_text("[api]\nport = 8411\n", encoding="utf-8")
+    repaired = run_bash(tmp_path, f"env -u PGAI_API_PORT bash -c {shlex.quote(remedy)}", timeout=30)
+    assert repaired.returncode == 0, repaired.stderr
+    assert repaired.stdout.strip() == "8411", repaired.stdout

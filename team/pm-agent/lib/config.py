@@ -26,7 +26,15 @@ kanban_root and keep following the precedence above.
 
 import os
 import re
+import sys
 from pathlib import Path
+
+# The pgai_agent_kanban package sits beside pm-agent/ in the same tree
+# (team/pm-agent/lib -> team/); each tree finds its own copy.
+_TEAM_ROOT = str(Path(__file__).resolve().parents[2])
+if _TEAM_ROOT not in sys.path:
+    sys.path.insert(0, _TEAM_ROOT)
+from pgai_agent_kanban.env import resolve_kanban_root_or_default as _resolve_kanban_root  # noqa: E402
 
 _DEFAULTS = {
     "PGAI_REQUIREMENTS_DIR": None,  # resolved relative to kanban_root if None
@@ -69,8 +77,9 @@ def get_config(kanban_root=None):
     Parameters
     ----------
     kanban_root : str or None
-        Override the kanban root path.  Defaults to PGAI_AGENT_KANBAN_ROOT_PATH
-        (canonical) / ~/pgai_agent_kanban.
+        Override the kanban root path.  Defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+        with neither, the shared env.py RuntimeError is raised before any
+        file is read (there is no fallback root).
 
     Returns
     -------
@@ -85,8 +94,7 @@ def get_config(kanban_root=None):
     """
     explicit_root = kanban_root is not None
     if kanban_root is None:
-        # Resolve canonical var first, new-path as default.
-        kanban_root = os.environ.get("PGAI_AGENT_KANBAN_ROOT_PATH") or str(Path.home() / "pgai_agent_kanban")
+        kanban_root = _resolve_kanban_root()
     kanban_root = str(kanban_root)
 
     suffix_map = {

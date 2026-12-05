@@ -452,8 +452,9 @@ class _LaneSandbox:
         self.gate_log.touch()
         (self.kanban_root / "kanban.cfg").write_text(f"[testing]\n{testing_cfg}", encoding="utf-8")
 
-    def run(self, team: pathlib.Path, runner_name: str, *args: str, **extra_env: str) -> subprocess.CompletedProcess:
-        env = build_scrubbed_env(
+    def env(self, **extra_env: str) -> dict[str, str]:
+        """The scrubbed environment a runner starts in, rooted in this sandbox."""
+        return build_scrubbed_env(
             home_dir=self.home,
             extra_path_dirs=[pathlib.Path(sys.executable).parent],
             extra_env={
@@ -464,12 +465,14 @@ class _LaneSandbox:
                 **extra_env,
             },
         )
+
+    def run(self, team: pathlib.Path, runner_name: str, *args: str, **extra_env: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             ["bash", str(team / "scripts" / runner_name), *args],
             capture_output=True,
             text=True,
             timeout=180,
-            env=env,
+            env=self.env(**extra_env),
             cwd=str(team.parent),
         )
 

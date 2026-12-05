@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # team/scripts/release-locks.sh
 # CLI verb: list every advisory-flock lock file under the kanban root's
-# locks/ directory with its provenance and a held/stale/unparseable
-# verdict, or release one named lock.
+# locks/ directory and each project's own projects/<name>/locks/ folder
+# (where the operator inbox lock lives) with its provenance and a
+# held/held-elsewhere/stale/unparseable verdict, or release one named lock.
 #
 # Usage:
 #   release-locks.sh                          List every lock (read-only):
@@ -33,8 +34,13 @@
 #   several matches refuse dual-channel rather than guessing.
 #
 #   Verdict: "held" when the recorded pid answers a signal-0 probe, "stale"
-#   when it does not, "unparseable" when the record carries no pid. Every
-#   *.lock file is listed, whatever its verdict.
+#   when it does not, "unparseable" when the record carries no pid. The
+#   lock's flock is probed too: a "held" record whose flock is free is
+#   "stale", and a "stale" record whose flock is held is "held-elsewhere" --
+#   held by a process this host cannot see (another pid namespace, such as
+#   the kanban container); its note names the recorded holder and task and
+#   the scripts/container-shell.sh command that runs where the kanban runs.
+#   Every *.lock file is listed, whatever its verdict.
 #
 #   Dead holder: the lock's flock is probed first; when it is free the
 #   lock file is atomically replaced with an empty one (the kernel already
@@ -60,7 +66,8 @@
 #   never replaced or removed.
 #
 # Read-only by default: with no --release flag (or an empty one), this
-# script only reads $KANBAN_ROOT/locks/*.lock files.
+# script only reads $KANBAN_ROOT/locks/*.lock and
+# $KANBAN_ROOT/projects/*/locks/*.lock files.
 #
 # Exit codes:
 #   0  listing printed, or release succeeded (including a no-op re-release
@@ -108,7 +115,7 @@ operator_args_parse --extra-value-flags "release" "$@"
 # ---------------------------------------------------------------------------
 _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "$(basename "$0")" \
-    "List every advisory lock under the kanban root's locks/ directory with its provenance, or release one named lock." \
+    "List every advisory lock under the kanban root's locks/ directory and each project's locks/ folder with its provenance, or release one named lock." \
     OPERATOR_VALID_FLAGS \
     "" \
     "         value: a lock's name (its lock-file basename with the" \
@@ -120,14 +127,19 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "   exit path releases the lock, and this script waits up to twice" \
     "   kill_grace_seconds plus 10 seconds for it to; a lock that changed" \
     "   hands since it was read is reported let go and nobody is" \
-    "   signalled. The live holder's file is never replaced or removed." \
+    "   signalled. A holder is signalled only while the lock's flock is" \
+    "   held and its pid is verified: the start time in the record" \
+    "   matches, or the pid holds the lock file open. A record whose" \
+    "   flock is free is a dead holder's leftover, cleared without a" \
+    "   signal. The live holder's file is never replaced or removed." \
     "   Ignored when --release is not given.)" \
     "" \
     "Behavior:" \
     "  No flags:        list every lock file with how long it has been" \
     "                   held (from its recorded acquired_at), its" \
-    "                   provenance, and a held/stale/unparseable verdict" \
-    "                   (read-only)." \
+    "                   provenance, and a held, held-elsewhere, stale or" \
+    "                   unparseable verdict (read-only); held-elsewhere" \
+    "                   means held by a process this host cannot see." \
     "  --release NAME:  release the named lock. A dead holder's file is" \
     "                   swapped for an empty one once its flock is free." \
     "                   Refuses if the recorded holder pid is alive, or" \
@@ -147,7 +159,7 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "  5  --release --force signalled the live holder, but the lock is still" \
     "     held after twice kill_grace_seconds plus 10 seconds (by the holder," \
     "     or by a process that inherited its lock descriptor), or it could" \
-    "     not be signalled")"
+    "     not be signalled, or its pid could not be verified as the holder")"
 
 if argparse_has help; then
     print_usage_and_exit 0 "$_USAGE_TEXT"
@@ -159,7 +171,8 @@ operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 # ---------------------------------------------------------------------------
 # release-locks is not project-scoped -- locks/ is a single kanban-root-wide
 # directory shared by every project's wake, repo, and OVERWATCH
-# acquisitions -- so, unlike most operator verbs, it takes no --project.
+# acquisitions, and every project's own locks/ folder is listed beside it --
+# so, unlike most operator verbs, it takes no --project.
 # ---------------------------------------------------------------------------
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 export KANBAN_ROOT

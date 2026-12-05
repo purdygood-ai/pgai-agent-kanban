@@ -28,3 +28,10 @@ pydantic>=2.0
 # ASGI server that runs the operator REST API; imported directly in
 # team/pgai_agent_kanban/api/main.py. [standard] extra adds websocket support.
 uvicorn[standard]>=0.20
+
+# Bash parsing for the code graph; both imported by the code-graph bash
+# extractor (team/pgai_agent_kanban/codegraph/extractors/bash_treesitter.py).
+# Without them bash extraction falls back to patterns. The upper bounds are
+# deliberate: the bindings' API changed at 0.23 and 0.25.
+tree-sitter>=0.25,<0.27
+tree-sitter-bash>=0.25,<0.26

@@ -56,6 +56,20 @@ LANG -- pinned to *lang* (default `C.UTF-8`) rather than left absent or
         `scrubbed_wake_env`'s docstring for the specific breakage
         (`config_loader.sh`'s glyph-width validation) this default avoids.
 
+PGAI_TEST_TEMP_PARENT -- carried from the invoking pytest process when it
+        is set and not blank (`TEST_RUN_ENV_NAMES`): the unit-test runner
+        names its per-run scratch root there, and the temp resolvers in a
+        child rebase the default temp root under it, so a subprocess built
+        here never writes the live temp root. It is scoped to the test run
+        itself rather than to the host. A caller whose verdict depends on
+        it being unset passes it blank through *extra_env* (blank reads as
+        unset to both resolvers).
+PGAI_PROVIDER_TOOL_PATH -- carried the same way, the other inherited
+        name: tests/conftest.py points it at an empty directory, so the
+        provider report run by a subprocess finds no real provider CLI. A
+        caller whose sandbox root's shell-env puts stub tools on PATH passes
+        it blank through *extra_env*.
+
 Every case-specific value (a budget variable, an override, a project root)
 is layered on top via *extra_env*, applied last, so a caller-supplied value
 always wins over the base for the same name -- the only variables a given
@@ -106,6 +120,16 @@ _STANDARD_TOOLCHAIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 # happened to launch pytest.
 AGENT_SCOPED_ENV_NAMES = ("PGAI_AGENT_WAKE_ACTIVE",)
 
+# Names the test run itself exports for every subprocess it starts --
+# the unit-test runner's scratch root, which the temp resolvers
+# (scripts/lib/temp.sh, pgai_agent_kanban/lib/temp_root.py) rebase the
+# default temp root under, and the provider report's tool-lookup path,
+# which tests/conftest.py's _no_real_provider_tools points at an empty
+# directory so no subprocess reaches a real provider CLI. build_scrubbed_env
+# and shell_harness.run_bash carry each one from the pytest process when it
+# is set and not blank.
+TEST_RUN_ENV_NAMES = ("PGAI_TEST_TEMP_PARENT", "PGAI_PROVIDER_TOOL_PATH")
+
 # Every environment variable team/scripts/lib/config_loader.sh's
 # load_config exports for a [wake] key -- the Python twin of that file's
 # CONFIG_LOADER_WAKE_ENV_NAMES array. A set one outranks the cfg value
@@ -119,10 +143,12 @@ WAKE_TUNABLE_ENV_NAMES = (
     "PAUSE_BETWEEN_TASKS",
     "STOP_ON_BLOCKED",
     "STOP_FILE",
+    "STOP_FILE_SOURCE",
     "PM_MAX_TASKS",
     "MAX_TASK_SECONDS",
     "MAX_PROJECT_SECONDS",
     "KILL_GRACE_SECONDS",
+    "DONE_LINGER_SECONDS",
     "TRANSIENT_RETRY_CAP",
     "ZERO_PROGRESS_CAP",
     "BLOCK_STORM_WINDOW",
@@ -133,6 +159,9 @@ WAKE_TUNABLE_ENV_NAMES = (
     "USAGE_LIMIT_PAUSE_SECONDS",
     "MODEL_PREFLIGHT_TTL_SECONDS",
     "MODEL_PREFLIGHT_TIMEOUT_SECONDS",
+    "IDLE_FULL_PASS_MINUTES",
+    "REMOTE_TIMEOUT_SECONDS",
+    "FETCH_EVERY_PASS",
 )
 
 
@@ -171,8 +200,10 @@ def build_scrubbed_env(
                           over the base for the same name.
 
     Returns a plain dict suitable for `subprocess.run(..., env=...)`. Never
-    merges `os.environ` -- every name present in the result is either
-    constructed here or supplied by the caller through extra_env.
+    merges `os.environ` -- every name present in the result is constructed
+    here, supplied by the caller through extra_env, or one of
+    `TEST_RUN_ENV_NAMES` carried from the pytest process (set and not blank
+    there; a caller's extra_env still wins).
     """
     # The suite's own interpreter directory sits between the caller's stubs and
     # the standard toolchain: a script under test that runs `python3` gets the
@@ -185,9 +216,15 @@ def build_scrubbed_env(
         "HOME": str(home_dir),
         "LANG": lang,
     }
+    env.update(inherited_test_run_env())
     if extra_env:
         env.update(extra_env)
     return env
+
+
+def inherited_test_run_env() -> dict:
+    """The `TEST_RUN_ENV_NAMES` the pytest process carries, set and not blank, as a new dict."""
+    return {name: os.environ[name] for name in TEST_RUN_ENV_NAMES if os.environ.get(name, "").strip()}
 
 
 def scrub_agent_scoped_env(env: dict) -> dict:

@@ -65,9 +65,9 @@ _GUARD_EXAMPLE = _PACKAGE_DIR / "reports" / "agent_timing.py"
 _PACKAGE_ONLY_MODULES = frozenset(
     {
         # Its command-line verbs are served by the package entry point,
-        # ``python3 -m pgai_agent_kanban.ops``. The package imports this module
-        # eagerly to build its public facade, so started as a script it would
-        # run as a second copy beside the one the package loaded.
+        # ``python3 -m pgai_agent_kanban.ops``. Modules it calls import it
+        # (``overwatch.inbox`` imports ``pgai_agent_kanban.ops.write``), so
+        # started as a script it would run as a second copy beside that one.
         "pgai_agent_kanban.ops.write",
     }
 )

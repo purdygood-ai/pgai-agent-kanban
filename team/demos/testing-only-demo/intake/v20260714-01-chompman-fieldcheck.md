@@ -1,5 +1,8 @@
 # v20260714-01-chompman-fieldcheck — Chomp-Man Shipped-Tag Field Check (testing-only)
 
+## Title
+Field check of a shipped Chomp Man tag
+
 ## Status
 ready
 

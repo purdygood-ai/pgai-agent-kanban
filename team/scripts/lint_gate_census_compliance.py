@@ -167,10 +167,16 @@ for correctness under the doctrine.
 
 Which FILES are scanned is a separate, file-level scope decision, and it
 is kept in lockstep with ``docs/blocking-site-census.md``: by default this
-lint scans exactly the bash and Python files the census's "At-a-glance
-rollup" table names as loop-bearing sources (``_CENSUS_BASH_FILES`` /
-``_CENSUS_PYTHON_FILES`` below), resolved relative to this script's own
-directory (``team/scripts/``). The census's own scope decision (see
+lint scans exactly the bash and Python files the census names as
+loop-bearing sources -- the files its "At-a-glance rollup" table names, plus
+the loop-run files whose refusals the census inventories in its Locator
+Index alone (the ``cm/`` scripts the loop runs, ``cm/open-rc.sh`` among
+them) -- listed in ``_CENSUS_BASH_FILES``
+/ ``_CENSUS_PYTHON_FILES`` below and resolved relative to this script's own
+directory (``team/scripts/``), plus every ``*.sh`` file in
+``team/verification/`` and ``team/scripts/cleanup/``, taken by glob
+(``_CENSUS_BASH_GLOBS``) so a script added to either folder is scanned
+without a list edit. The census's own scope decision (see
 "Scope decision (documented)" in the census doc) excludes pure
 operator-CLI argument/usage refusals in interactive utilities (``show.sh``,
 ``delete.sh``, ``close.sh``, ``wontdo.sh``, and the like) because the
@@ -216,6 +222,14 @@ file -- is help or usage prose ("make the run exit 1"), not code, and is
 never a candidate site (``_bash_printed_heredoc_ranges``). A heredoc
 written to a file (``cat > path <<'EOF'``, an embedded script) is still
 scanned.
+
+Likewise, an ``exit N`` that is the action of a signal trap -- ``trap 'exit
+130' INT``, with only signal names or numbers after the quoted action -- is
+never a candidate site (``_is_signal_trap_bash_site``). It turns an
+interrupt from outside the script into the shell's 128+N status so the EXIT
+trap's cleanup sees a failure; it refuses nothing. A trap on a shell event
+rather than a signal (``EXIT``, ``ERR``, ``DEBUG``, ``RETURN``) is still
+scanned, and so is a trap line that carries a second command.
 
 A false negative here (an excluded site that was in fact loop-reachable)
 costs nothing more than a missed advisory finding on a quality-class lint
@@ -438,12 +452,14 @@ _EXCLUDED_PYTHON_BASENAMES = frozenset({"error_contract.py", "conftest.py"})
 # Census-aligned default scan scope (docs/blocking-site-census.md)
 # ---------------------------------------------------------------------------
 # The exact bash and Python files the census's "At-a-glance rollup" table
-# names as sources of loop-bearing gate/lint sites (rows 1-52), as paths
-# relative to this script's own directory (team/scripts/). This is the
-# DEFAULT scan surface -- see "SCOPE DECISION (documented)" above. It is a
-# maintained list: a newly-added loop-bearing gate in a file not listed here
-# needs both a census row (docs/blocking-site-census.md) and an entry below
-# to be picked up by the default scan. Pure operator-CLI utilities the
+# names as sources of loop-bearing gate/lint sites (rows 1-52), plus the
+# loop-run files whose refusals the census inventories through Locator Index
+# entries alone (each marked "no rollup row" below), as paths relative to
+# this script's own directory (team/scripts/). This is the DEFAULT scan
+# surface -- see "SCOPE DECISION (documented)" above. It is a maintained
+# list: a newly-added loop-bearing gate in a file not listed here needs both
+# a census entry (docs/blocking-site-census.md: a rollup row or a Locator
+# Index line) and an entry below to be picked up by the default scan. Pure operator-CLI utilities the
 # census documents as out of scope (show.sh, delete.sh, close.sh, wontdo.sh,
 # and the rest of team/scripts/'s interactive command surface) are absent
 # from this list by construction -- they were never added, not filtered out.
@@ -460,6 +476,8 @@ _CENSUS_BASH_FILES = (
     "lib/discovery.sh",  # rows 3-5
     "lib/wake_common.sh",  # rows 6-7
     "lib/wake_driver_invoke.sh",  # row 56
+    "lib/wake_driver_stack_fallback.sh",  # row 92
+    "lib/wake_driver_prompt_files.sh",  # row 86
     "lib/dev_tree.sh",  # row 27
     "lib/dashboard_palette.sh",  # rows 57-58
     "lib/gated_runner_lint.sh",  # row 60
@@ -468,13 +486,20 @@ _CENSUS_BASH_FILES = (
     "lib/defer_posture.sh",  # defer-posture-{invalid-boolean,invalid-level,campaign-unparseable,campaign-malformed-until}-01 (Locator Index inventory; no rollup row)
     "cm/release.sh",  # rows 8-24
     "cm/finalize-release.sh",  # row 16
+    "cm/open-rc.sh",  # open-rc-*-01 (Locator Index inventory; no rollup row); every CM open-rc task runs it
+    "cm/open-doc.sh",  # open-doc-*-01 (Locator Index inventory; no rollup row); the document workflow's opening bookend
+    "cm/finalize.sh",  # finalize-*-01 (Locator Index inventory; no rollup row); the document workflow's closing bookend
+    "cm/push-watchdog.sh",  # push-watchdog-library-missing-*-01 (Locator Index inventory; no rollup row); runs from cron
+    "cm/cancel-rc.sh",  # cancel-rc-project-required-01 (Locator Index inventory; no rollup row); the release resolver runs it
     "harness/doc-lint.sh",  # rows 47-50
 )
 
 # Bash files the default scan takes by glob, relative to team/scripts/: the
-# verification scripts under team/verification/ carry census anchors of
-# their own, so every one of them is on the default scan surface.
-_CENSUS_BASH_GLOBS = ("../verification/*.sh",)
+# verification scripts under team/verification/ and the cleanup scripts under
+# team/scripts/cleanup/ carry census anchors of their own, so every one of
+# them is on the default scan surface, a script added to either folder
+# included.
+_CENSUS_BASH_GLOBS = ("../verification/*.sh", "cleanup/*.sh")
 
 _CENSUS_PYTHON_FILES = (
     "check_breakage_class.py",  # row 25
@@ -915,6 +940,31 @@ def _bash_printed_heredoc_ranges(lines: list[str]) -> list[tuple[int, int]]:
     return ranges
 
 
+# A trap whose action runs on an asynchronous signal: `trap 'exit 130' INT`,
+# `trap -- 'cleanup; exit 143' SIGTERM`. Only signal names or numbers may
+# follow the quoted action, and nothing else may share the line -- a trap
+# line that carries a second command matches nothing and is scanned whole.
+_BASH_SIGNAL_TRAP_RE = re.compile(
+    r"""^\s*trap\s+(?:--\s+)?(?P<quote>['"])(?P<action>.*?)(?P=quote)(?P<signals>(?:\s+[A-Za-z0-9+-]+)+)\s*$"""
+)
+# Trap conditions that are shell events, not signals: an exit on one of
+# these runs on the script's own path, so it stays a candidate site.
+_BASH_TRAP_SHELL_EVENTS = frozenset({"EXIT", "ERR", "DEBUG", "RETURN", "0"})
+
+
+def _is_signal_trap_bash_site(code: str) -> bool:
+    """True when *code* (one comment-stripped line) is a signal trap whose
+    action holds the fatal exit -- the signal-to-status SITE TYPE (see
+    "SITE-TYPE SCOPE" in the module docstring): it turns an interrupt from
+    outside into the shell's 128+N status and refuses nothing. Signal names
+    match with or without a ``SIG`` prefix, in any case."""
+    match = _BASH_SIGNAL_TRAP_RE.match(code)
+    if not match or not _BASH_FATAL_EXIT_RE.search(match.group("action")):
+        return False
+    signals = {name.upper().removeprefix("SIG") for name in match.group("signals").split()}
+    return signals.isdisjoint(_BASH_TRAP_SHELL_EVENTS)
+
+
 def _bash_operator_cli_ranges(lines: list[str]) -> list[tuple[int, int]]:
     """Ranges whose exits are never candidate sites: positional ``case``
     dispatch blocks and printed heredoc bodies."""
@@ -965,6 +1015,9 @@ def _scan_bash_file(path: Path, census_locators: _CensusLocators | None = None) 
     for i, raw_line in enumerate(lines):
         code = _strip_bash_comment(raw_line)
         if not _BASH_FATAL_EXIT_RE.search(code):
+            continue
+        if _is_signal_trap_bash_site(code):
+            # SITE-TYPE SCOPE: a signal-to-status trap, not a refusal.
             continue
         if (i + 1) in anchored_lines:
             # CENSUS-LOCATOR ANCHOR SCOPE: already tracked and
@@ -1651,9 +1704,9 @@ def _site_fatal_lines_whole_file(path: Path, lines: list[str], census_locators: 
     Locator Index entry resolves to it, or an inline ``BLOCK-WORTHY`` /
     ``AGENT-RESOLVABLE`` comment sits in its window -- and an operator-CLI
     argument refusal, the SITE-TYPE scope (a bash positional ``case``
-    dispatch or usage-guarded exit, a Python usage-guarded exit, or a Python
-    exit whose only status is the usage-error status 2 that no CONVERT
-    Locator Index entry names)."""
+    dispatch or usage-guarded exit, a bash signal-to-status trap, a Python
+    usage-guarded exit, or a Python exit whose only status is the
+    usage-error status 2 that no CONVERT Locator Index entry names)."""
     is_python = path.suffix == ".py"
     resolved = path.resolve()
     claimed: set[int] = set()
@@ -1681,7 +1734,9 @@ def _site_fatal_lines_whole_file(path: Path, lines: list[str], census_locators: 
                 continue
             if _window_has_usage_guard(window, lambda l: l.split("#", 1)[0], _PYTHON_USAGE_DEFINITION_RE):
                 continue
-        elif _is_operator_cli_bash_site(idx, case_ranges, window):
+        elif _is_operator_cli_bash_site(idx, case_ranges, window) or _is_signal_trap_bash_site(
+            _strip_bash_comment(lines[idx])
+        ):
             continue
         own.append(line_no)
     return own
@@ -2085,7 +2140,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Directories to scan (non-recursively) for *.sh candidate "
             "sites, OVERRIDING the census-aligned default file list "
-            "(_CENSUS_BASH_FILES) with a directory sweep instead."
+            "(_CENSUS_BASH_FILES and the _CENSUS_BASH_GLOBS folders) with a "
+            "directory sweep instead."
         ),
     )
     parser.add_argument(
@@ -2127,7 +2183,8 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = script_dir.parent.parent  # repo root
 
     # Default scope (no override flags): the exact census-documented file
-    # list (_CENSUS_BASH_FILES / _CENSUS_PYTHON_FILES). Passing --bash-dirs
+    # list (_CENSUS_BASH_FILES / _CENSUS_PYTHON_FILES) plus the folders
+    # _CENSUS_BASH_GLOBS takes whole. Passing --bash-dirs
     # and/or --python-dir switches that axis to the older directory-sweep
     # behavior for an ad-hoc broader/narrower scan. See "SCOPE DECISION
     # (documented)" in the module docstring.

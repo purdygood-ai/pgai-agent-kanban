@@ -622,6 +622,93 @@ class TestMintGovernorDeclinesForPendingBundleOfSameType:
         )
 
 
+#: Pipeline entry for a pass stopped after the first item it marks running:
+#: the real status writer runs once, then the whole shell is killed.
+_KILLED_AFTER_FIRST_MARK = (
+    'eval "_disc_set_status_field_real() $(declare -f _disc_set_status_field | tail -n +2)"\n'
+    '_disc_set_status_field() { _disc_set_status_field_real "$@"; kill -KILL $$; }\n'
+    'discovery_run_pipeline "project-a"'
+)
+
+
+def _status_word(path: pathlib.Path) -> str:
+    """The first word of *path*'s ``## Status`` section."""
+    match = re.search(r"^##\s+Status\s*\n+\s*(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE)
+    return match.group(1) if match else ""
+
+
+def _load_promote_bundled_items():
+    """team/scripts/cm/promote_bundled_items.py as a module (it is a script, not a package member)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "promote_bundled_items_interrupted_pass", _TEAM_DIR / "scripts" / "cm" / "promote_bundled_items.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestInterruptedBundlingIsCompletedByTheNextPass:
+    """A pass stopped between writing a bundle and marking the items it lists
+    leaves those items open. The next pass finds the pending bundle and marks
+    every item it lists running before the bundle is queued, so the release
+    that ships it closes all of them and no later pass bundles them again.
+    """
+
+    @pytest.mark.parametrize("kind", ["bug", "priority"])
+    def test_the_next_pass_marks_every_listed_item_running_and_the_release_closes_them(
+        self, two_project_root: pathlib.Path, kind: str
+    ) -> None:
+        root = two_project_root
+        project = root / "projects" / "project-a"
+        if kind == "bug":
+            items = [
+                _add_bug_file(root, "project-a", bug_id=f"BUG-070{n}", slug=slug)
+                for n, slug in ((1, "login-crash"), (2, "slow-search"), (3, "stale-cache"))
+            ]
+            pattern = "*-bugfix-bundle-*.md"
+        else:
+            _set_max_priorities_per_run(root, "project-a", 3)
+            items = [
+                _add_priority_file(root, "project-a", priority_id=f"PRIORITY-070{n}", slug=f"item-{n}")
+                for n in (1, 2, 3)
+            ]
+            pattern = "*-priority-bundle-*.md"
+
+        killed = _run_discovery(root, "project-a", entry=_KILLED_AFTER_FIRST_MARK)
+        assert killed.returncode != 0, f"the first pass was meant to be killed.\nstderr: {killed.stderr}"
+        (bundle,) = _requirements_dir(root, "project-a").glob(pattern)
+        assert sorted(_status_word(item) for item in items) == ["open", "open", "running"], killed.stderr
+
+        completed = _run_discovery(root, "project-a")
+
+        assert completed.returncode == 0, f"stdout: {completed.stdout}\nstderr: {completed.stderr}"
+        assert [_status_word(item) for item in items] == ["running"] * 3, completed.stderr
+        assert f"marked 2 item(s) listed by the pending bundle {bundle} running" in completed.stderr
+        assert list(_requirements_dir(root, "project-a").glob(pattern)) == [bundle]
+
+        # The release: a DONE task of the bundle's version claims every
+        # item, the bundle is running (queued for PM), and the release step
+        # promotes the bundle and what it lists.
+        version = bundle.name.split("-", 1)[0]
+        task = project / "tasks" / "CODER-20260601-001-fix-items"
+        task.mkdir(parents=True)
+        ids = ", ".join(item.name.split("-", 2)[0] + "-" + item.name.split("-", 2)[1] for item in items)
+        (task / "README.md").write_text(f"# Task\n\n## Release Version\n{version}\n\n## Goal\nFix {ids}.\n")
+        (task / "status.md").write_text("# Status\n\n## State\nDONE\n")
+        bundle.write_text(re.sub(r"(##\s+Status\s*\n+)\S+", r"\1running", bundle.read_text(encoding="utf-8"), 1))
+        summary = _load_promote_bundled_items().promote_bundle(bundle, version, tasks_dir=project / "tasks")
+        assert summary["promoted"] == 3 and summary["carried"] == 0, summary
+        assert [_status_word(item) for item in items] == ["done"] * 3
+
+        later = _run_discovery(root, "project-a")
+
+        assert later.returncode == 0, f"stdout: {later.stdout}\nstderr: {later.stderr}"
+        assert list(_requirements_dir(root, "project-a").glob(pattern)) == [bundle], later.stderr
+        assert [_status_word(item) for item in items] == ["done"] * 3
+
+
 class TestRequirementsBundleQueuedForPM:
     """Requirements bundle → PM queue entry when the chain is idle."""
 
@@ -1575,7 +1662,7 @@ class TestPMAgentFailureRetryAndStuckStateReconciliation:
         ## Status was written before verification).
 
         The in-flight guard must emit the stuck-state diagnosis line that names
-        the reset recovery ('reset ## Status to ready'), not the generic
+        the reset recovery ('reset ## Status to open'), not the generic
         'PM in flight' deferral that the old code emitted — which silently blocked
         every subsequent scan.
         """
@@ -1617,9 +1704,9 @@ class TestPMAgentFailureRetryAndStuckStateReconciliation:
             "Expected stuck-state diagnosis line in discovery output.\n"
             f"stderr: {result.stderr}\nstdout: {result.stdout}"
         )
-        assert "reset" in combined.lower() and "ready" in combined.lower(), (
+        assert "reset ## status to open" in combined.lower(), (
             "Expected stuck-state diagnosis to name the recovery action "
-            "('reset ## Status to ready').\n"
+            "('reset ## Status to open').\n"
             f"stderr: {result.stderr}\nstdout: {result.stdout}"
         )
 
@@ -1634,6 +1721,34 @@ class TestPMAgentFailureRetryAndStuckStateReconciliation:
             "Expected 'stuck-state detected' in the diagnosis log line.\n"
             f"stderr: {result.stderr}\nstdout: {result.stdout}"
         )
+
+
+class TestRequirementAtOrBelowTheLastReleaseIsNamed:
+    """A requirements file whose version the project has already released is
+    never queued; each pass says so in one line naming the file and why.
+    """
+
+    def test_each_pass_logs_one_line_naming_the_file_and_the_last_release(
+        self, two_project_root: pathlib.Path
+    ) -> None:
+        root = two_project_root
+        state = root / "projects" / "project-a" / "release-state.md"
+        state.write_text(state.read_text(encoding="utf-8") + "\n## Last Released\nv0.1.0\n", encoding="utf-8")
+        stale = root / "projects" / "project-a" / "requirements" / "v0.0.5-old.md"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("# v0.0.5: old\n\n## Status\nopen\n\n## Summary\nAn old request.\n", encoding="utf-8")
+        line = (
+            "discovery: skipping v0.0.5-old.md: its version v0.0.5 is at or below the last release v0.1.0, "
+            "so no pass will queue it; file it again under a higher version"
+        )
+
+        for _pass in range(2):
+            result = _run_discovery(root, "project-a")
+
+            assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+            assert result.stderr.count(line) == 1, result.stderr
+            assert "DISCOVERY_STATUS=idle" in result.stdout, result.stdout
+        assert "## Status\nopen" in stale.read_text(encoding="utf-8")
 
 
 class TestCategoryFirstOrdering:

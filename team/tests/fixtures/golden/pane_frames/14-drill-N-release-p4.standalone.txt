@@ -1,0 +1,3 @@
+[0;36m[1m=== Next Agent Wake (incl. stagger) ===[0m
+
+PM :<MM> (in <TIME>) · CODER :<MM> (in <TIME>) · WRITER :<MM> (in <TIME>) · TESTER :<MM> (in <TIME>) · CM :<MM> (in <TIME>) · CLEANUP Sun 4am

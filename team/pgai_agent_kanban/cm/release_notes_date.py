@@ -1,9 +1,9 @@
 """
 release_notes_date.py — the date a release-notes file carries.
 
-The one date rule for a CHANGELOG entry, imported by both renderers of
-CHANGELOG.md: the release-time changelog writer
-(pgai_agent_kanban.cm.changelog_writer) and the operator's full rebuild
+The one date rule for a CHANGELOG entry, imported by the changelog writer
+(pgai_agent_kanban.cm.changelog_writer), which renders CHANGELOG.md both at
+release time and for the operator's full rebuild
 (pgai_agent_kanban.cm.regenerate_changelog, behind
 scripts/regenerate-changelog.sh).
 

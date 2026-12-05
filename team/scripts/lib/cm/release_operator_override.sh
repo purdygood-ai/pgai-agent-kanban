@@ -38,9 +38,9 @@
 #     self-correct), not a judgement about the release in front of it, so it
 #     is a systemic stop the matrix-only flag may not pass. It is passed
 #     instead by acknowledgment: the guard records the window of three
-#     releases it halted on, the operator's unhalt acknowledges it, and a
-#     re-run over the same window does not halt again
-#     (release_ship_policy_report.sh, cm_record_non_functional_pattern_window);
+#     releases it halted on, clearing a HALT that was in place on it
+#     acknowledges it, and a re-run over the same window does not halt again
+#     (release_ship_policy_report.sh, cm_non_functional_pattern_window_acknowledged);
 #   - Step 4e's release-notes stamp guards (trigger-9) and Step 4f's squash
 #     pollution guard (trigger-10), and every gate outside release_ship_policy.sh
 #     entirely (squash conflicts, the fidelity gate, hook failures, push
@@ -80,7 +80,7 @@ fi
 # runs) and overridable=yes, the HALT is passed instead: it records the
 # Operator Override event for the project's release-state.md
 # (_cm_record_operator_override_event, release_preflight.sh — appended by
-# release_finalize.sh's Step 12 post-write block, same deferred-write
+# release_close.sh's Step 12 post-write steps, same deferred-write
 # pattern as that file's existing _CM_AUTORESOLVE_LOG), sets
 # _RELEASE_NOTES_STATUS so the notes stamp (release_ship_policy.sh's Step 4e,
 # and the auto-generated-notes path in release_notes.sh) records

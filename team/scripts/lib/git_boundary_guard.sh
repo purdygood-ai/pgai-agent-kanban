@@ -8,6 +8,39 @@
 # sources this file, resolves the real git binary, and calls
 # git_boundary_guard_enforce before handing the command off.
 #
+# What it is: a guard against MISTAKES -- an agent reaching for a remote
+# verb out of habit, by alias, or through a command that contacts a
+# remote internally -- not a security boundary. It fails open when its
+# context is missing (see the decision table below), and a process that
+# calls the real git binary by path, or edits PATH, is not seen at all.
+#
+# Remote verbs (the commands refused for a non-CM role):
+#   fetch, pull, push, ls-remote, send-pack, fetch-pack,
+#   remote update, remote prune, submodule update,
+#   remote show (without -n), remote add -f / --fetch,
+#   remote set-head --auto / -a, archive --remote,
+#   submodule foreach carrying a remote verb ("git pull", "git push", ...).
+# "remote" and "submodule" are checked by their action word, so a local
+# "git remote -v", "git remote show" (naming no remote), "git remote show
+# -n <name>", "git remote add <name> <url>" (without -f), "git submodule status" or "git submodule foreach"
+# carrying a local command passes; "archive" only with --remote. The
+# multi-word verbs matter because the git they hand off to contacts the
+# remote internally, and an inner git call -- a fetch, or each command
+# "submodule foreach" runs -- reaches this shim with PGAI_GIT_GUARD_DEPTH
+# already set, so it is never checked on its own. The command
+# "submodule foreach" carries is read like a shell alias's (below): each
+# "git" word in it is checked for a remote verb.
+#
+# Aliases are resolved before the verb is read: "-c alias.<name>=<value>"
+# from the command line (the last one wins, as in git), else -- for a
+# name that is not one of the git commands listed in
+# _git_boundary_guard_is_git_command, which git never lets an alias
+# shadow -- the alias the repository's own configuration defines, read
+# with the real git binary. An alias may expand to another alias (followed
+# up to ten times). A shell alias ("!...") is not run here: each "git"
+# word in its command line is checked for a remote verb instead, since its
+# inner git calls also arrive with PGAI_GIT_GUARD_DEPTH set.
+#
 # Public API
 # ----------
 #   git_boundary_guard_enforce [args...]
@@ -28,19 +61,26 @@
 #       unrecognized leading option is never assumed to swallow a value,
 #       which biases the scan toward finding and checking the real verb
 #       rather than skipping past it unseen. The first non-option-shaped
-#       token found is the subcommand this function enforces on.
+#       token found is the subcommand; after alias expansion (above) it
+#       and, for "remote" and "submodule", its action word name the verb
+#       this function enforces on. "fetch/pull/push" below stands for
+#       every remote verb listed above.
 #
-#       - Any subcommand other than fetch/pull/push (including "no
-#         subcommand found" when the scan runs out of tokens) returns 0
-#         immediately (nothing to enforce) and records nothing.
+#       - Any other verb (including "no subcommand found" when the scan
+#         runs out of tokens) returns 0 immediately (nothing to enforce)
+#         and records nothing.
 #       - fetch/pull/push under role "cm" (case-insensitive, read from
 #         PGAI_AGENT_ROLE) returns 0 and records nothing -- CM is exactly
 #         the role this boundary exists to let through.
 #       - fetch/pull/push whose destination resolves to a filesystem path
-#         under $PGAI_AGENT_KANBAN_TEMP_DIR (defaulted by
-#         team/scripts/lib/temp.sh's pgai_temp_dir -- SOP-core.md's
-#         "Temporary File Convention" -- the single home for that default)
-#         returns 0 and records nothing, for every role including a
+#         under a fixture-local root -- $PGAI_AGENT_KANBAN_TEMP_DIR
+#         (defaulted by team/scripts/lib/temp.sh's pgai_temp_dir --
+#         SOP-core.md's "Temporary File Convention" -- the single home for
+#         that default), the framework's own configured temp root whatever
+#         that override says, or $PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT
+#         (see _git_boundary_guard_path_under_temp_root; "that root" below
+#         means any of the three) -- returns 0 and records nothing, for
+#         every role including a
 #         non-CM one. This is the DESTINATION half of the decision, read
 #         before the role check below: a test that creates its own bare
 #         repository under its own tmp_path and pushes into it is not the
@@ -54,7 +94,7 @@
 #         shapes that prove nothing can be reached at all (the named
 #         remote was never configured, or the -C directory has already
 #         been torn down) WHEN the repository path itself also
-#         canonicalises under $PGAI_AGENT_KANBAN_TEMP_DIR: the real git
+#         canonicalises under that root: the real git
 #         invocation this shim hands off to would fail identically before
 #         touching any network, so those are a non-crossing rather than
 #         an unresolved destination -- see
@@ -93,9 +133,9 @@
 #         inventing a path outside the one this guard was given, so
 #         nothing is written.
 #
-# Configuration (read from the environment; neither has a config-file
-# form because both are set per-invocation by the wake layer, not tuned
-# by an operator):
+# Configuration (read from the environment; none has a config-file
+# form because each is set per-invocation by the wake layer or the test
+# conftest, not tuned by an operator):
 #   PGAI_AGENT_ROLE                        The invoking role (e.g. "cm",
 #                                           "coder"). Compared
 #                                           case-insensitively against
@@ -117,10 +157,21 @@
 #                                           for that value -- this file
 #                                           never restates it). A
 #                                           fetch/pull/push destination
-#                                           that resolves inside this root
-#                                           is exempt from the refusal
-#                                           below -- see
-#                                           _git_boundary_guard_is_fixture_local.
+#                                           that resolves inside this root,
+#                                           or inside the framework's own
+#                                           configured temp root whatever
+#                                           this override says, is exempt
+#                                           from the refusal below -- see
+#                                           _git_boundary_guard_path_under_temp_root.
+#   PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT   One more fixture-local root,
+#                                           compared the same way. The
+#                                           test conftest (team/tests/
+#                                           conftest.py) sets it per test
+#                                           to its session scratch root,
+#                                           which the per-test temp root
+#                                           does not contain. The wake
+#                                           never sets it; unset or blank
+#                                           adds no root.
 #
 # Resolving a bare remote NAME (e.g. "origin") to its configured URL, to
 # decide whether that URL is fixture-local, needs a real git binary this
@@ -209,54 +260,9 @@ _git_boundary_guard_record() {
 }
 
 # ---------------------------------------------------------------------------
-# _git_boundary_guard_find_subcommand <args...>
-# Internal: walks leading option-shaped tokens in <args...> (the full
-# argument vector received after "git") and prints the first
-# non-option-shaped token found -- the git subcommand this invocation
-# will run. Prints nothing if every token is option-shaped (no
-# subcommand present).
-#
-# -C, -c, --git-dir, --work-tree, --namespace, --super-prefix and
-# --exec-path (when given as two separate words, i.e. with no attached
-# "=value") consume the token that follows them as their value, so both
-# are skipped. A long option written attached ("--git-dir=<path>") is
-# already self-contained and consumes only itself. Every other
-# option-shaped token -- a recognized boolean (--no-pager, --paginate,
-# -p, --bare, --literal-pathspecs, --no-replace-objects, -P,
-# --html-path, ...) or one this scan does not recognize at all --
-# consumes only itself. Treating an unrecognized option as if it might
-# swallow a value would risk skipping straight over the real
-# subcommand unseen; treating it as self-contained instead biases the
-# scan toward finding and checking that subcommand, per this guard's
-# widen-inspection-never-widen-refusal design.
-# ---------------------------------------------------------------------------
-_git_boundary_guard_find_subcommand() {
-    local tok
-    while [[ $# -gt 0 ]]; do
-        tok="$1"
-        case "$tok" in
-            --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--exec-path=*)
-                shift
-                ;;
-            --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-C|-c)
-                shift 2 2>/dev/null || shift
-                ;;
-            -*)
-                shift
-                ;;
-            *)
-                printf '%s' "$tok"
-                return 0
-                ;;
-        esac
-    done
-    return 0
-}
-
-# ---------------------------------------------------------------------------
 # _git_boundary_guard_find_repo_path <args...>
 # Internal: walks the SAME leading option-shaped tokens
-# _git_boundary_guard_find_subcommand does, remembering the value of the
+# _git_boundary_guard_subcommand_index does, remembering the value of the
 # LAST "-C <path>" seen before the subcommand (git's own -C is cumulative
 # and repeatable; taking the last one is the closest single value to "the
 # directory git will actually operate in" without re-implementing git's
@@ -299,9 +305,12 @@ _git_boundary_guard_find_repo_path() {
 
 # ---------------------------------------------------------------------------
 # _git_boundary_guard_find_destination <args...>
-# Internal: given the SAME [args...] git_boundary_guard_enforce received,
-# returns the token git will resolve the fetch/pull/push remote from --
-# the first non-option-shaped argument found AFTER the subcommand itself.
+# Internal: given the alias-expanded [args...] git_boundary_guard_enforce
+# reads, returns the token git will resolve the fetch/pull/push remote
+# from -- the first non-option-shaped argument found AFTER the subcommand
+# itself (after "remote"'s action word, for "remote update"/"remote
+# prune"). The caller never asks this for "submodule update", whose
+# remotes are the submodules' own URLs and are never exempted.
 # Prints nothing when no such token is present (a bare "git push" relying
 # on the current branch's configured upstream) -- the caller treats an
 # empty destination as conservatively NOT fixture-local, since resolving
@@ -354,18 +363,29 @@ _git_boundary_guard_find_destination() {
                 --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-C|-c)
                     shift 2 2>/dev/null || shift
                     ;;
-                fetch|pull|push)
-                    seen_subcommand=1
+                -*)
+                    shift
+                    ;;
+                remote)
+                    # The action word ("update", "prune") comes first; the
+                    # remote or group name follows it.
+                    seen_subcommand=2
                     shift
                     ;;
                 *)
+                    seen_subcommand=1
                     shift
                     ;;
             esac
             continue
         fi
+        if [[ $seen_subcommand -eq 2 ]]; then
+            [[ "$tok" != -* ]] && seen_subcommand=1
+            shift
+            continue
+        fi
         case "$tok" in
-            --depth=*|--deepen=*|--server-option=*|--push-option=*|--jobs=*|--upload-pack=*|--receive-pack=*|--shallow-since=*|--shallow-exclude=*|--negotiation-tip=*|--filter=*|--refmap=*|--repo=*|--exec=*|--strategy=*|--strategy-option=*|--message=*)
+            --depth=*|--deepen=*|--server-option=*|--push-option=*|--jobs=*|--upload-pack=*|--receive-pack=*|--shallow-since=*|--shallow-exclude=*|--negotiation-tip=*|--filter=*|--refmap=*|--repo=*|--exec=*|--strategy=*|--strategy-option=*|--message=*|--sort=*)
                 shift
                 ;;
             --depth|--deepen|--server-option|--push-option|-o|--jobs|-j|--upload-pack|--receive-pack|--shallow-since|--shallow-exclude|--negotiation-tip|--filter|--refmap|--repo|--exec|--strategy|-s|--strategy-option|-X|--message|-m)
@@ -454,9 +474,8 @@ _git_boundary_guard_resolve_real_git() {
 #           remote name was never configured, or the -C directory no
 #           longer exists; and
 #        b. <repo_path> itself (never a value derived from the
-#           destination scan) canonicalises under
-#           $PGAI_AGENT_KANBAN_TEMP_DIR (see
-#           _git_boundary_guard_path_under_temp_root).
+#           destination scan) canonicalises under a fixture-local root
+#           (see _git_boundary_guard_path_under_temp_root).
 #      Condition (b) is what keeps this exemption bounded: <destination>
 #      can be an arbitrary token when a value-taking option
 #      _git_boundary_guard_find_destination does not yet recognize sits
@@ -472,10 +491,9 @@ _git_boundary_guard_resolve_real_git() {
 # Whatever path results from (3) or a successful (4) is realpath-resolved
 # (falling back to the raw string when realpath cannot run -- e.g. the
 # path does not exist yet, which is normal for a push destination) and
-# compared against $PGAI_AGENT_KANBAN_TEMP_DIR (see this file's
-# "Configuration" header; its default is owned by team/scripts/lib/
-# temp.sh's pgai_temp_dir, resolved lazily below rather than restated
-# here). A resolved path AT or BELOW that root is fixture-local.
+# compared against each fixture-local root
+# (_git_boundary_guard_path_under_temp_root). A resolved path AT or BELOW
+# any of them is fixture-local.
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # _git_boundary_guard_is_unreachable_destination <probe_output>
@@ -528,10 +546,8 @@ _git_boundary_guard_is_unreachable_destination() {
 # usable <root> -- a prefix comparison built from either degenerates into
 # a glob that matches every absolute path on the host, which is never a
 # legitimate throwaway-root boundary. The single home for that refusal so
-# every prefix comparison in this file -- the configured root, the
-# widened framework root, and the provenance root the widening decision
-# consults -- goes through the same guard rather than each repeating (or
-# missing) it.
+# every fixture-local root this file compares against goes through the
+# same guard rather than each repeating (or missing) it.
 # ---------------------------------------------------------------------------
 _git_boundary_guard_path_at_or_below() {
     local path="$1" root="$2"
@@ -540,150 +556,76 @@ _git_boundary_guard_path_at_or_below() {
 }
 
 # ---------------------------------------------------------------------------
-# _git_boundary_guard_framework_provenance_root
-# Internal: echoes the framework's own temp root exactly as
-# team/scripts/lib/temp.sh's pgai_configured_temp_root resolves it --
-# kanban.cfg's [paths] tmp_root/tmp_subdir, or its self-locate/hard-coded
-# fallback -- DELIBERATELY ignoring this invocation's own
-# PGAI_AGENT_KANBAN_TEMP_DIR. Sourced lazily, mirroring
-# _git_boundary_guard_path_under_temp_root's own lazy-source of temp.sh, so
-# a call whose configured root never takes the "projects/<name>" shape
-# never pays this sourcing cost either.
-#
-# See pgai_configured_temp_root's own header for why this, not a value
-# derived from the configured root's text, is what the widening decision
-# below must consult: a bare two-component SHAPE alone never proves the
-# root came from the framework's own team/scripts/lib/temp.sh's
-# pgai_project_temp_dir -- an operator's own directory can share that
-# shape by coincidence.
+# _git_boundary_guard_canonical <path>
+# Internal: echoes <path> realpath-resolved, or <path> unchanged when
+# realpath cannot run -- a nonexistent path, normal for a push destination
+# that has not been created yet, is compared by its literal string rather
+# than failing the check. The one canonicalisation rule every comparison
+# in this file uses, for the candidate path and each root alike.
 # ---------------------------------------------------------------------------
-_git_boundary_guard_framework_provenance_root() {
-    if ! command -v pgai_configured_temp_root >/dev/null 2>&1; then
-        # shellcheck source=temp.sh
-        source "${_GIT_BOUNDARY_GUARD_LIB_DIR}/temp.sh"
-    fi
-    pgai_configured_temp_root
+_git_boundary_guard_canonical() {
+    local canon
+    canon="$(realpath -m -- "$1" 2>/dev/null)" || canon="$1"
+    printf '%s' "$canon"
 }
 
 # ---------------------------------------------------------------------------
 # _git_boundary_guard_path_under_temp_root <path>
-# Internal: true when <path> -- resolved with the same realpath-or-raw-
-# fallback rule every caller in this file uses (a nonexistent path, normal
-# for a push destination that has not been created yet, is compared by
-# its literal string rather than failing the check) -- canonicalises AT
-# or BELOW $PGAI_AGENT_KANBAN_TEMP_DIR (this file's "Configuration"
-# header; default owned by team/scripts/lib/temp.sh's pgai_temp_dir,
-# resolved lazily below so the common case -- the wake layer exports the
-# env var on every dispatch -- never pays a sourcing cost on this
-# latency-sensitive path). An empty <path> is never under the root, and
-# neither the configured root nor the widened framework root below is
-# ever allowed to serve as an empty or bare "/" prefix -- see
-# _git_boundary_guard_path_at_or_below.
+# Internal: true when <path> canonicalises AT or BELOW any one of the
+# fixture-local roots:
 #
-# The comparison also normalises UP exactly one level, and ONLY when BOTH
-# of the following hold:
+#   1. $PGAI_AGENT_KANBAN_TEMP_DIR as team/scripts/lib/temp.sh's
+#      pgai_temp_dir resolves it (the override, whitespace-trimmed, blank
+#      reading as unset, before the configured root) -- the root this
+#      invocation itself writes scratch under.
+#   2. The framework's own temp root as temp.sh's
+#      pgai_configured_temp_root resolves it -- kanban.cfg's [paths]
+#      tmp_root/tmp_subdir, or its self-locate/hard-coded fallback --
+#      DELIBERATELY ignoring this invocation's PGAI_AGENT_KANBAN_TEMP_DIR.
+#      The whole framework temp root is throwaway space by construction
+#      (SOP-core.md's "Temporary File Convention"), so a fixture anywhere
+#      under it -- another project's subtree, a test's tmp_path, a
+#      sandbox built beside a repointed $S/tmp -- is fixture-local
+#      whatever narrower root the caller's override names. The override
+#      can narrow what this invocation writes under; it never turns the
+#      framework's own scratch into a real remote.
+#   3. $PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT, when set and non-blank --
+#      the test conftest's session scratch root (see this file's
+#      "Configuration" header), which a per-test repointed
+#      PGAI_AGENT_KANBAN_TEMP_DIR no longer contains.
 #
-#   1. The resolved root's last two path components are literally
-#      "projects/<name>" with nothing else after <name> -- the exact
-#      shape team/scripts/lib/temp.sh's pgai_project_temp_dir produces
-#      (<framework_root>/projects/<project_name>, never anything deeper).
-#      A root that merely CONTAINS a "projects" path component -- anywhere
-#      ABOVE the last two components, or with one or more components AFTER
-#      <name> (".../projects/<name>/<more>") -- does not match, and the
-#      comparison falls back to the root exactly as configured, un-widened.
-#
-#   2. The candidate parent -- the root with "/projects/<name>" stripped
-#      -- itself resolves AT OR BELOW the framework's OWN temp root, as
-#      _git_boundary_guard_framework_provenance_root resolves it (kanban.cfg,
-#      or its fallback -- never inferred from the configured root's own
-#      text). This is the bound that matters: the bare
-#      two-component SHAPE in (1) is necessary but not sufficient,
-#      because a configured root an operator chose for reasons entirely
-#      unrelated to the framework -- "$HOME/projects/pgai", say --
-#      can share that shape by coincidence, and stripping it would
-#      otherwise hand the exemption to that root's ENTIRE parent
-#      directory. Condition (2) additionally rules out the degenerate
-#      case where stripping "/projects/<name>" from the configured root
-#      yields the EMPTY STRING (a root of exactly "/projects/<name>", one
-#      component below the filesystem root) or a bare "/": neither the
-#      empty string nor "/" is ever at-or-below a real provenance root
-#      (pgai_configured_temp_root never returns either), so the widening
-#      is refused and the comparison falls back to the un-widened
-#      configured root, exactly as condition (1) failing would.
-#
-# When both hold, a destination under a DIFFERENT project's subtree, or
-# directly under the bare framework root's own shared scratch (pytest/,
-# tests/, ...), compares equal rather than failing the prefix check just
-# because the ROOT this particular dispatch happened to be given names one
-# project's corner of the framework temp tree rather than the tree itself
-# -- a fixture under $PGAI_AGENT_KANBAN_TEMP_DIR/pytest/... would
-# otherwise be refused whenever the dispatch's own root compared against
-# was .../projects/<name>, a sibling path, not an ancestor of the
-# fixture. The whole framework temp root is throwaway space by
-# construction (SOP-core.md's "Temporary File Convention"), so a
-# destination anywhere under it is fixture-local the same way regardless
-# of which project subtree the caller's own root variable names for this
-# dispatch.
+# An empty <path> is never under any root, and no root is ever allowed to
+# serve as an empty or bare "/" prefix (_git_boundary_guard_path_at_or_below).
+# temp.sh is sourced lazily so a call that never reaches this check never
+# pays that cost.
 #
 # The single home for "is this location fixture-local" so every caller
 # that needs the answer -- the resolved destination in
 # _git_boundary_guard_is_fixture_local's normal path, and repo_path
-# itself in its failed-probe path below -- asks the same question the
-# same way rather than each re-deriving the temp root and re-implementing
-# the comparison.
+# itself in its failed-probe path -- asks the same question the same way.
 # ---------------------------------------------------------------------------
 _git_boundary_guard_path_under_temp_root() {
     local path="$1"
     [[ -z "$path" ]] && return 1
 
     local canon
-    canon="$(realpath -m -- "$path" 2>/dev/null)" || canon="$path"
+    canon="$(_git_boundary_guard_canonical "$path")"
 
-    # The temp root is pgai_temp_dir's answer alone: it honours the
-    # override (whitespace-trimmed, blank reading as unset) before the
-    # configured root, so this guard compares against the same root every
-    # other framework caller writes under.
-    local temp_root
-    if ! command -v pgai_temp_dir >/dev/null 2>&1; then
+    if ! command -v pgai_temp_dir >/dev/null 2>&1 || ! command -v pgai_configured_temp_root >/dev/null 2>&1; then
         # shellcheck source=temp.sh
         source "${_GIT_BOUNDARY_GUARD_LIB_DIR}/temp.sh"
     fi
-    temp_root="$(pgai_temp_dir)"
-    local canon_temp_root
-    canon_temp_root="$(realpath -m -- "$temp_root" 2>/dev/null)" || canon_temp_root="$temp_root"
 
-    # Normalise up to the framework's own temp root ONLY when the shape
-    # test (1) matches AND the provenance test (2) confirms the candidate
-    # parent is framework-owned territory. See this function's header for
-    # why both are required and what each rules out on its own.
-    local canon_framework_root="$canon_temp_root"
-    case "$canon_temp_root" in
-        */projects/*)
-            local after_projects="${canon_temp_root##*/projects/}"
-            case "$after_projects" in
-                */*|"")
-                    : # not the bare "<root>/projects/<name>" shape -- leave unwidened
-                    ;;
-                *)
-                    local candidate_parent="${canon_temp_root%/projects/*}"
-                    local provenance_root canon_provenance_root
-                    provenance_root="$(_git_boundary_guard_framework_provenance_root)"
-                    canon_provenance_root="$(realpath -m -- "$provenance_root" 2>/dev/null)" \
-                        || canon_provenance_root="$provenance_root"
-                    if _git_boundary_guard_path_at_or_below "$candidate_parent" "$canon_provenance_root"; then
-                        canon_framework_root="$candidate_parent"
-                    fi
-                    # else: candidate_parent is not framework-owned (or is
-                    # itself empty/"/", the degenerate case a root of exactly
-                    # "/projects/<name>" strips down to) -- canon_framework_root
-                    # stays un-widened.
-                    ;;
-            esac
-            ;;
-    esac
-
-    _git_boundary_guard_path_at_or_below "$canon" "$canon_temp_root" \
-        || _git_boundary_guard_path_at_or_below "$canon" "$canon_framework_root"
+    local root
+    for root in "$(pgai_temp_dir)" "$(pgai_configured_temp_root)" "${PGAI_GIT_BOUNDARY_GUARD_FIXTURE_ROOT:-}"; do
+        root="${root#"${root%%[![:space:]]*}"}"
+        root="${root%"${root##*[![:space:]]}"}"
+        [[ -z "$root" ]] && continue
+        if _git_boundary_guard_path_at_or_below "$canon" "$(_git_boundary_guard_canonical "$root")"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 _git_boundary_guard_is_fixture_local() {
@@ -743,22 +685,366 @@ _git_boundary_guard_is_fixture_local() {
 }
 
 # ---------------------------------------------------------------------------
+# _git_boundary_guard_subcommand_index <args...>
+# Internal: walks leading option-shaped tokens in <args...> (the argument
+# vector after "git") and sets _GBG_SUBCOMMAND_INDEX to the zero-based
+# index of the first non-option-shaped token -- the git subcommand this
+# invocation will run -- or to the empty string when every token is
+# option-shaped (no subcommand present). A global rather than printed
+# output, so the call costs no subshell.
+#
+# -C, -c, --git-dir, --work-tree, --namespace, --super-prefix and
+# --exec-path (when given as two separate words, i.e. with no attached
+# "=value") consume the token that follows them as their value, so both
+# are skipped. A long option written attached ("--git-dir=<path>") is
+# already self-contained and consumes only itself. Every other
+# option-shaped token -- a recognized boolean (--no-pager, --paginate,
+# -p, --bare, --literal-pathspecs, --no-replace-objects, -P,
+# --html-path, ...) or one this scan does not recognize at all --
+# consumes only itself. Treating an unrecognized option as if it might
+# swallow a value would risk skipping straight over the real
+# subcommand unseen; treating it as self-contained instead biases the
+# scan toward finding and checking that subcommand, per this guard's
+# widen-inspection-never-widen-refusal design.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_subcommand_index() {
+    local idx=0
+    _GBG_SUBCOMMAND_INDEX=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--exec-path=*)
+                shift; idx=$((idx + 1))
+                ;;
+            --git-dir|--work-tree|--namespace|--super-prefix|--exec-path|-C|-c)
+                if [[ $# -ge 2 ]]; then shift 2; idx=$((idx + 2)); else shift; idx=$((idx + 1)); fi
+                ;;
+            -*)
+                shift; idx=$((idx + 1))
+                ;;
+            *)
+                _GBG_SUBCOMMAND_INDEX="$idx"
+                return 0
+                ;;
+        esac
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_is_git_command <name>
+# Internal: true when <name> is one of the git commands an alias can never
+# shadow (git runs the command, not the alias). Not every git command --
+# the ones agents and the framework run -- so the alias lookup below is
+# skipped, with no extra process, for every ordinary call.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_is_git_command() {
+    case "$1" in
+        add|am|annotate|apply|archive|bisect|blame|branch|bundle|cat-file|check-attr|check-ignore|\
+check-ref-format|checkout|cherry|cherry-pick|clean|clone|column|commit|commit-tree|config|\
+count-objects|credential|describe|diff|diff-files|diff-index|diff-tree|fetch|fetch-pack|\
+for-each-ref|format-patch|fsck|gc|grep|hash-object|help|index-pack|init|interpret-trailers|log|\
+ls-files|ls-remote|ls-tree|maintenance|merge|merge-base|merge-file|mktree|mv|name-rev|notes|\
+pack-objects|patch-id|prune|pull|push|range-diff|read-tree|rebase|receive-pack|reflog|remote|\
+repack|replace|reset|restore|rev-list|rev-parse|revert|rm|send-pack|shortlog|show|show-ref|\
+sparse-checkout|stash|status|stripspace|submodule|switch|symbolic-ref|tag|unpack-objects|\
+update-index|update-ref|upload-pack|var|verify-commit|version|whatchanged|worktree|write-tree)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_alias_value <name> <args...>
+# Internal: prints the value alias <name> expands to for this invocation,
+# or nothing when it is not an alias. <args...> are the leading global
+# options (everything before the subcommand). The last
+# "-c alias.<name>=<value>" among them wins, as it does in git, and needs
+# no process; failing that, the repository's configuration is asked with
+# the real git binary (_git_boundary_guard_resolve_real_git), given the
+# same global options so -C/--git-dir point it at the same repository.
+# Alias names compare case-insensitively, as git config keys do.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_alias_value() {
+    local name="$1"
+    shift
+    local name_lc found="" have=0 tok key
+    name_lc="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    local -a globals=("$@")
+    local i
+    for ((i = 0; i < ${#globals[@]}; i++)); do
+        tok="${globals[$i]}"
+        if [[ "$tok" == "-c" && $((i + 1)) -lt ${#globals[@]} ]]; then
+            i=$((i + 1))
+            tok="${globals[$i]}"
+            key="${tok%%=*}"
+            key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$key" == "alias.${name_lc}" ]]; then
+                if [[ "$tok" == *=* ]]; then found="${tok#*=}"; else found=""; fi
+                have=1
+            fi
+        fi
+    done
+    if [[ $have -eq 1 ]]; then
+        printf '%s' "$found"
+        return 0
+    fi
+    local real_git
+    real_git="$(_git_boundary_guard_resolve_real_git)"
+    [[ -z "$real_git" ]] && return 0
+    "$real_git" "${globals[@]}" --no-pager config --get "alias.${name}" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_expand_aliases <args...>
+# Internal: sets the global array _GBG_EXPANDED to <args...> with the
+# subcommand replaced by what its alias expands to (repeatedly, up to ten
+# times, stopping at a name already seen), and _GBG_ALIAS to the first
+# alias name expanded (empty when none was). A shell alias ("!...") is not
+# expanded: its command line is left in _GBG_SHELL_ALIAS for
+# _git_boundary_guard_shell_alias_verb.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_expand_aliases() {
+    _GBG_EXPANDED=("$@")
+    _GBG_ALIAS=""
+    _GBG_SHELL_ALIAS=""
+    local depth idx sub value seen=" "
+    local -a words
+    for ((depth = 0; depth < 10; depth++)); do
+        _git_boundary_guard_subcommand_index "${_GBG_EXPANDED[@]}"
+        idx="$_GBG_SUBCOMMAND_INDEX"
+        [[ -z "$idx" ]] && return 0
+        sub="${_GBG_EXPANDED[$idx]}"
+        _git_boundary_guard_is_git_command "$sub" && return 0
+        [[ "$seen" == *" ${sub} "* ]] && return 0
+        seen+="${sub} "
+        value="$(_git_boundary_guard_alias_value "$sub" "${_GBG_EXPANDED[@]:0:idx}")"
+        [[ -z "$value" ]] && return 0
+        [[ -z "$_GBG_ALIAS" ]] && _GBG_ALIAS="$sub"
+        if [[ "$value" == '!'* ]]; then
+            _GBG_SHELL_ALIAS="${value#!}"
+            return 0
+        fi
+        read -ra words <<< "$value"
+        _GBG_EXPANDED=("${_GBG_EXPANDED[@]:0:idx}" "${words[@]}" "${_GBG_EXPANDED[@]:idx+1}")
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_has_option <option...> -- <args...>
+# Internal: true when any of <args...> before a "--" terminator is exactly
+# one of the <option...> words. git's option parser accepts an option
+# before or after the positional words, so every position is read.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_has_option() {
+    local -a wanted=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        wanted+=("$1")
+        shift
+    done
+    [[ $# -gt 0 ]] && shift
+    local tok want
+    for tok in "$@"; do
+        [[ "$tok" == "--" ]] && return 1
+        for want in "${wanted[@]}"; do
+            [[ "$tok" == "$want" ]] && return 0
+        done
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_archive_remote <args after "archive"...>
+# Internal: prints the repository "git archive --remote=<repo>" (or
+# "--remote <repo>") names, or nothing when the archive is local. A
+# "--remote" with no value following prints nothing: git refuses it.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_archive_remote() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --)
+                return 0
+                ;;
+            --remote=*)
+                printf '%s' "${1#--remote=}"
+                return 0
+                ;;
+            --remote)
+                [[ $# -ge 2 ]] && printf '%s' "$2"
+                return 0
+                ;;
+        esac
+        shift
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_remote_add_url <args after "remote add"...>
+# Internal: prints the URL "git remote add [options] <name> <url>" names
+# -- its second positional word, past the value of -t / -m -- or nothing.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_remote_add_url() {
+    local positional=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -t|--track|-m|--master)
+                shift 2 2>/dev/null || shift
+                continue
+                ;;
+            -*)
+                shift
+                continue
+                ;;
+        esac
+        positional=$((positional + 1))
+        if [[ $positional -eq 2 ]]; then
+            printf '%s' "$1"
+            return 0
+        fi
+        shift
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_remote_verb <args...>
+# Internal: sets _GBG_VERB to the remote verb <args...> (alias-expanded)
+# runs -- "push", "ls-remote", "remote update", "submodule update",
+# "remote show", "archive --remote", "submodule foreach git pull", ...
+# (see this file's header for the list) -- or to the empty string when it
+# runs none. Sets _GBG_DESTINATION to the repository the verb contacts
+# when that is not the word _git_boundary_guard_find_destination reads
+# (the URL of "remote add -f", the repository of "archive --remote"),
+# else to the empty string.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_remote_verb() {
+    local idx sub tok action="" i
+    _GBG_VERB=""
+    _GBG_DESTINATION=""
+    _git_boundary_guard_subcommand_index "$@"
+    idx="$_GBG_SUBCOMMAND_INDEX"
+    [[ -z "$idx" ]] && return 0
+    local -a argv=("$@")
+    sub="${argv[$idx]}"
+    case "$sub" in
+        fetch|pull|push|ls-remote|send-pack|fetch-pack)
+            _GBG_VERB="$sub"
+            return 0
+            ;;
+        archive)
+            local archive_repo
+            archive_repo="$(_git_boundary_guard_archive_remote "${argv[@]:idx+1}")"
+            if [[ -n "$archive_repo" ]]; then
+                _GBG_VERB="archive --remote"
+                _GBG_DESTINATION="$archive_repo"
+            fi
+            return 0
+            ;;
+        remote|submodule) ;;
+        *) return 0 ;;
+    esac
+    local -a rest=("${argv[@]:idx+1}")
+    for ((i = 0; i < ${#rest[@]}; i++)); do
+        tok="${rest[$i]}"
+        [[ "$tok" == -* ]] && continue
+        action="$tok"
+        break
+    done
+    [[ -z "$action" ]] && return 0
+    local -a after=("${rest[@]:i+1}")
+    case "${sub} ${action}" in
+        "remote update"|"remote prune"|"submodule update")
+            _GBG_VERB="${sub} ${action}"
+            ;;
+        "remote show")
+            # With no remote named it only lists the remotes; -n reads the
+            # cached configuration instead of asking the remote.
+            for tok in "${after[@]}"; do
+                [[ "$tok" == -* ]] && continue
+                _git_boundary_guard_has_option -n -- "${after[@]}" || _GBG_VERB="remote show"
+                break
+            done
+            ;;
+        "remote add")
+            if _git_boundary_guard_has_option -f --fetch -- "${after[@]}"; then
+                _GBG_VERB="remote add -f"
+                _GBG_DESTINATION="$(_git_boundary_guard_remote_add_url "${after[@]}")"
+            fi
+            ;;
+        "remote set-head")
+            if _git_boundary_guard_has_option -a --auto -- "${after[@]}"; then
+                _GBG_VERB="remote set-head --auto"
+            fi
+            ;;
+        "submodule foreach")
+            # git runs the words after foreach's own options as one shell
+            # command line in each submodule; read its git words the way a
+            # shell alias's are read.
+            local -a inner=("${after[@]}")
+            while [[ ${#inner[@]} -gt 0 && "${inner[0]}" == -* ]]; do
+                inner=("${inner[@]:1}")
+            done
+            [[ ${#inner[@]} -eq 0 ]] && return 0
+            _git_boundary_guard_shell_alias_verb "${inner[*]}"
+            if [[ -n "$_GBG_VERB" ]]; then
+                _GBG_VERB="submodule foreach git ${_GBG_VERB}"
+            fi
+            _GBG_DESTINATION=""
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _git_boundary_guard_shell_alias_verb <command-line>
+# Internal: sets _GBG_VERB to the first remote verb any "git" word in a
+# shell alias's <command-line> runs, or to the empty string. The line is
+# split on whitespace and the shell's command separators; this reads the
+# words, it does not parse the shell.
+# ---------------------------------------------------------------------------
+_git_boundary_guard_shell_alias_verb() {
+    local line="$1" i
+    _GBG_VERB=""
+    line="${line//[;&|()]/ }"
+    local -a words
+    read -ra words <<< "$line"
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        case "${words[$i]}" in
+            git|*/git)
+                _git_boundary_guard_remote_verb "${words[@]:i+1}"
+                [[ -n "$_GBG_VERB" ]] && return 0
+                ;;
+        esac
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # git_boundary_guard_enforce [args...]
 # See "Public API" above for the full decision table.
 # ---------------------------------------------------------------------------
 git_boundary_guard_enforce() {
-    local subcommand
-    subcommand="$(_git_boundary_guard_find_subcommand "$@")"
+    _git_boundary_guard_expand_aliases "$@"
 
-    case "$subcommand" in
-        fetch|pull|push) ;;
-        *) return 0 ;;
-    esac
+    if [[ -n "$_GBG_SHELL_ALIAS" ]]; then
+        _git_boundary_guard_shell_alias_verb "$_GBG_SHELL_ALIAS"
+    else
+        _git_boundary_guard_remote_verb "${_GBG_EXPANDED[@]}"
+    fi
+    local verb="$_GBG_VERB"
+    [[ -z "$verb" ]] && return 0
 
-    if _git_boundary_guard_is_fixture_local \
-        "$(_git_boundary_guard_find_repo_path "$@")" \
-        "$(_git_boundary_guard_find_destination "$@")"; then
-        return 0
+    # A shell alias's, "submodule update"'s and "submodule foreach"'s
+    # remotes are never resolved, so none is ever fixture-local.
+    local destination="$_GBG_DESTINATION"
+    if [[ -z "$_GBG_SHELL_ALIAS" && "$verb" != submodule\ * ]]; then
+        [[ -z "$destination" ]] && destination="$(_git_boundary_guard_find_destination "${_GBG_EXPANDED[@]}")"
+        if _git_boundary_guard_is_fixture_local \
+            "$(_git_boundary_guard_find_repo_path "${_GBG_EXPANDED[@]}")" "$destination"; then
+            return 0
+        fi
     fi
 
     local evidence_file="${PGAI_GIT_BOUNDARY_GUARD_EVIDENCE_FILE:-}"
@@ -779,10 +1065,12 @@ git_boundary_guard_enforce() {
         return 0
     fi
 
+    local via=""
+    [[ -n "$_GBG_ALIAS" ]] && via=" (through the alias '${_GBG_ALIAS}')"
     _git_boundary_guard_record "$evidence_file" "$role_lc" "git" "$@"
     # BLOCK-WORTHY: SOP-core.md ("Git Repositories: Roles and Boundaries")
     # reserves every remote verb for CM -- an approval/invariant-by-design boundary.
-    pgai_emit_error_contract "git-boundary-guard.non-cm-remote-verb" "role '${role_lc}' invoked 'git ${subcommand}', a remote operation only CM may run" "ask CM to run 'git ${subcommand}' -- CM is the only role permitted to fetch, pull, or push against origin"
+    pgai_emit_error_contract "git-boundary-guard.non-cm-remote-verb" "role '${role_lc}' invoked 'git ${verb}'${via}, a remote operation only CM may run" "ask CM to run 'git ${verb}' -- CM is the only role permitted to fetch, pull, push or otherwise contact a remote"
     # CENSUS-ANCHOR: git-boundary-guard-01
     exit 1
 }

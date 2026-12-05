@@ -11,10 +11,10 @@
 #
 # This is the auto-runner team/scripts/migrations/README.md promised would
 # be integrated "when the first real migration is written". It is invoked
-# by team/scripts/upgrade.sh on every upgrade, passing the installed and
-# post-deposit VERSION as --from/--to, so an existing install picks up every
-# migration whose destination it has not yet reached without an operator
-# having to know a script exists. It can also be run by hand -- see Usage.
+# by team/scripts/upgrade.sh on every upgrade, passing the installed VERSION
+# and the version it is about to stamp as --from/--to, so an existing install
+# picks up every migration whose destination it has not yet reached without
+# an operator having to know a script exists. It can also be run by hand -- see Usage.
 #
 # Usage:
 #   run-migrations.sh --from vX.Y.Z --to vA.B.C [--project <name>] [--dry-run]
@@ -53,8 +53,6 @@
 #       than continuing to the next script in the ordered list.
 
 set -euo pipefail
-# shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
 _RUN_MIG_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=../lib/argparse.sh
@@ -87,6 +85,11 @@ if argparse_has "help" || argparse_has "h"; then
     printf '%s\n' "$_USAGE_TEXT" >&2
     exit 0
 fi
+
+# The kanban root is resolved after --help, so help answers without one; a
+# real run stops here with the shared bootstrap error when none is found.
+# shellcheck source=../lib/env_bootstrap.sh
+source "${_RUN_MIG_SCRIPT_DIR}/../lib/env_bootstrap.sh"
 
 operator_args_validate_known "$(basename "$0")" OPERATOR_VALID_FLAGS || exit 1
 

@@ -280,7 +280,8 @@ class TestEventBandFiltersIdleCycleKeepsDispatchCycle:
             f"[{today_local_iso(8, 0, 0)}] wake(writer): " "re-checking WAITING tasks for satisfied prerequisites...",
             f"[{today_local_iso(8, 0, 1)}] wake(writer): no WAITING tasks to re-check",
             f"[{today_local_iso(8, 0, 2)}] wake(writer): " "discovery_run_pipeline: no work pending, idle exit",
-            f"[{today_local_iso(8, 0, 3)}] wake(writer): " "sleeping 21s before work (--sleep stagger)",
+            f"[{today_local_iso(8, 0, 3)}] wake-batch(writer): "
+            "slept 21s (--sleep stagger); starting batches",
             f"[{today_local_iso(8, 0, 4)}] wake(writer): "
             "timing: work_begin=1785107882 work_end=1785107882 work_delta=0s",
             f"[{today_local_iso(8, 0, 5)}] wake(writer): project demo: "
@@ -304,7 +305,7 @@ class TestEventBandFiltersIdleCycleKeepsDispatchCycle:
         assert "transitioned to WORKING" in lines[0], _diagnostic(result)
         assert "finished task TESTER-example with state DONE" in lines[1], _diagnostic(result)
 
-        for marker in ("re-checking", "idle exit", "sleeping", "timing:"):
+        for marker in ("re-checking", "idle exit", "stagger", "timing:"):
             assert marker not in result.stdout, (
                 f"idle-cycle boilerplate marker {marker!r} leaked into the "
                 f"signal-only event band\n{_diagnostic(result)}"

@@ -67,10 +67,20 @@
 [[ -n "${_PGAI_CM_COMMON_SH_LOADED:-}" ]] && return 0
 _PGAI_CM_COMMON_SH_LOADED=1
 
+# The path helpers (lib/path_builtins.sh), from this file's own directory
+# (lib/cm) -- BASH_SOURCE[0] by parameter expansion, since the helpers are
+# not defined yet -- then that directory as `dirname` prints it. The files
+# below are named relative to lib/cm, one level up.
+_CM_COMMON_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_CM_COMMON_DIR}" == "${BASH_SOURCE[0]}" ]] && _CM_COMMON_DIR="."
+# shellcheck source=../path_builtins.sh
+source "${_CM_COMMON_DIR}/../path_builtins.sh"
+path_dirname_into _CM_COMMON_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=../pp_run_ops.sh
-source "$(dirname "${BASH_SOURCE[0]}")/../pp_run_ops.sh"
+source "${_CM_COMMON_DIR}/../pp_run_ops.sh"
 # shellcheck source=../md_field.sh
-source "$(dirname "${BASH_SOURCE[0]}")/../md_field.sh"
+source "${_CM_COMMON_DIR}/../md_field.sh"
+unset _CM_COMMON_DIR
 
 # The release-state reading: the first value line of a section whose heading
 # reads exactly "## <heading>", where a "##" inside an HTML comment is inert.

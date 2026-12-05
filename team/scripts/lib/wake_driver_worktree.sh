@@ -15,7 +15,9 @@
 #       No-op for any SUBAGENT other than coder/writer/tester. For
 #       coder/writer: computes the prefixed feature branch, loads the task's
 #       workflow plugin, and (when the plugin's git_mode != none) parks the
-#       canonical dev tree and creates an isolated worktree on the feature
+#       canonical dev tree when it is on the task's source or feature branch
+#       and clean (wd_devtree_park, wake_driver_devtree.sh; any other tree is
+#       left alone) and creates an isolated worktree on the feature
 #       branch, appending worktree guidance to role_reminder. The task's
 #       Block Record 'resume:' field picks how the feature branch is set up:
 #       'branch' attaches the worktree to an existing feature branch and its
@@ -30,7 +32,8 @@
 #       keeps such a branch (reset_item, ops/write.py) -- and starts fresh
 #       when it has no such section either. For tester:
 #       loads the workflow plugin and (when git_mode != none) parks the
-#       canonical dev tree and creates a detached worktree at the RC branch
+#       canonical dev tree when it is on the RC branch and clean, and creates
+#       a detached worktree at the RC branch
 #       tip, exporting PGAI_DEV_TREE_PATH to it. Always returns 0 — matching
 #       the pre-decomposition monolith's own bare `return 0` at each
 #       early-exit point verbatim (a test extracts and runs some of these
@@ -111,8 +114,19 @@
 
 # The ## Resume Mode read goes through read_md_field (md_field.sh, loaded
 # from beside this file unless the caller already defines it).
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as `dirname` prints it.
+_WD_WORKTREE_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_WD_WORKTREE_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _WD_WORKTREE_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_WD_WORKTREE_LIB_DIR}/path_builtins.sh"
+path_dirname_into _WD_WORKTREE_LIB_DIR "${BASH_SOURCE[0]}"
 # shellcheck source=md_field.sh
-declare -F read_md_field >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/md_field.sh"
+declare -F read_md_field >/dev/null || source "${_WD_WORKTREE_LIB_DIR}/md_field.sh"
+# shellcheck source=wake_driver_devtree.sh
+declare -F wd_devtree_park >/dev/null || source "${_WD_WORKTREE_LIB_DIR}/wake_driver_devtree.sh"
+unset _WD_WORKTREE_LIB_DIR
 
 wd_setup_task_worktree() {
   if [[ "$SUBAGENT" == "coder" || "$SUBAGENT" == "writer" ]]; then
@@ -209,12 +223,11 @@ wd_setup_task_worktree() {
       fi
       log "task ${task_id}: source branch: ${_task_source_branch}"
 
-      # Park the canonical dev tree off the RC branch so git will not refuse
-      # to create a worktree that checks out the same branch.
-      # Use the project's resting branch (prefix+main) via pp_prefix_branch,
-      # falling back to --detach when the branch does not exist locally.  The
-      # resting branch is recorded in _park_resting_branch and restored after
-      # the worktree is torn down.
+      # Park the canonical dev tree off the task's source or feature branch so
+      # git will not refuse the worktree (or the task's merge) that branch --
+      # only when the tree is on one of them and clean; any other tree is left
+      # alone (wd_devtree_park, wake_driver_devtree.sh, which records the
+      # branch it found for wd_devtree_restore).
       #
       # Sandbox guard: skip parking when the kanban root (TEAM_ROOT) is under a
       # temp directory. Integration tests build a synthetic kanban root under /tmp
@@ -225,47 +238,12 @@ wd_setup_task_worktree() {
       # Resolve per-project dev tree first; fall back to global for
       # single-project / legacy installs where PP_dev_tree_path is unset.
       local _dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
-      local _sys_tmp="${TMPDIR:-/tmp}"
-      local _kanban_root_is_sandbox=0
-      # Resolve the actual temp dir (strip trailing slash for a clean prefix match)
-      _sys_tmp="${_sys_tmp%/}"
-      if [[ -n "$TEAM_ROOT" && ( "$TEAM_ROOT" == /tmp/* || "$TEAM_ROOT" == /tmp || "$TEAM_ROOT" == "${_sys_tmp}/"* || "$TEAM_ROOT" == "$_sys_tmp" ) ]]; then
-        _kanban_root_is_sandbox=1
-      fi
-      if [[ -n "$_dev_tree" && -d "$_dev_tree/.git" ]]; then
-        if [[ $_kanban_root_is_sandbox -eq 1 ]]; then
+      if [[ -n "$_dev_tree" && -e "$_dev_tree/.git" ]]; then
+        if wd_devtree_root_is_sandbox; then
           log "task ${task_id}: skipping dev-tree parking: kanban root (${TEAM_ROOT}) is a temp/sandbox tree — will not mutate ${_dev_tree}"
         else
-          # Compute prefix-aware resting branch via pp_prefix_branch.
-          local _pb_exit=0
-          local _resting_main=""
-          set +e
-          _resting_main="$(pp_prefix_branch "${_CURRENT_PROJECT:-}" "main" 2>/dev/null)"
-          _pb_exit=$?
-          set -e
-          if [[ $_pb_exit -ne 0 || -z "$_resting_main" ]]; then
-            _resting_main="main"   # safe fallback when helper fails
-          fi
-
-          local _park_exit=0
-          set +e
-          git -C "$_dev_tree" checkout "$_resting_main" 2>/dev/null
-          _park_exit=$?
-          set -e
-          if [[ $_park_exit -eq 0 ]]; then
-            _park_resting_branch="$_resting_main"
-          else
-            # Resting branch does not exist locally; detach HEAD so the branch is free.
-            set +e
-            git -C "$_dev_tree" checkout --detach 2>/dev/null
-            _park_exit=$?
-            set -e
-          fi
-          if [[ $_park_exit -ne 0 ]]; then
-            log "task ${task_id}: WARNING: could not park canonical dev tree at ${_dev_tree}; worktree creation may fail if RC branch is currently checked out there"
-          else
-            log "task ${task_id}: canonical dev tree parked on ${_park_resting_branch:-<detached>} (was: ${_task_source_branch})"
-          fi
+          wd_devtree_park "$task_id" "$_dev_tree" "$(_wd_devtree_resting "${_CURRENT_PROJECT:-}")" \
+            "$_task_source_branch" "$_task_feature_branch"
         fi
       fi
 
@@ -338,13 +316,8 @@ wd_setup_task_worktree() {
         LAST_TASK_FINAL_STATE="BLOCKED"
         _chain_blocked_a_task=true
         _task_worktree_path=""   # ensure teardown guard is clear
-        # Restore canonical dev tree HEAD to resting branch (early-exit path).
-        if [[ -n "${_park_resting_branch:-}" && -n "${_dev_tree:-}" && -d "${_dev_tree}/.git" && $_kanban_root_is_sandbox -eq 0 ]]; then
-          set +e
-          git -C "$_dev_tree" checkout "$_park_resting_branch" 2>/dev/null
-          set -e
-          log "task ${task_id}: canonical dev tree HEAD restored to ${_park_resting_branch} (worktree-create-fail early-exit)"
-        fi
+        # Put a parked dev tree back on the branch it was found on (early-exit path).
+        wd_devtree_restore "worktree-create-fail early-exit"
         return 0
       fi
       log "task ${task_id}: worktree created at ${_task_worktree_path} (branch: ${_task_feature_branch})"
@@ -368,9 +341,9 @@ Use this exact name when running: git checkout -b"
     # No feature branch is created.  Tasks whose plugin declares git_mode=none
     # (e.g. document workflow) are out of scope for this path.
     #
-    # TESTER parks the canonical dev tree onto the project's resting branch
-    # (${prefix}main → --detach) and restores it after the task, so the dev
-    # tree is never left parked or detached.
+    # TESTER parks the canonical dev tree only when it is on the RC branch and
+    # clean, and the branch it was found on is restored after the task
+    # (wd_devtree_restore), so the dev tree is never left parked or detached.
     local _wt_exit=0
     set +e
     _task_workflow_type="$(get_workflow_type_from_readme "$task_readme")"
@@ -425,49 +398,14 @@ Use this exact name when running: git checkout -b"
       fi
       log "task ${task_id}: tester source branch (RC): ${_task_source_branch}"
 
-      # Park the canonical dev tree onto the project's resting branch before
-      # creating the detached worktree, and record the branch for restore.
-      # Sandbox guard: skip parking when TEAM_ROOT is under /tmp.
-      # Resolve per-project dev tree first; fall back to global.
+      # Park the canonical dev tree only when it is on the RC branch and clean
+      # (wd_devtree_park); any other tree is left alone. Sandbox guard as above.
       local _dev_tree="${PP_dev_tree_path:-${PGAI_DEV_TREE_PATH:-}}"
-      local _sys_tmp="${TMPDIR:-/tmp}"
-      local _kanban_root_is_sandbox=0
-      _sys_tmp="${_sys_tmp%/}"
-      if [[ -n "$TEAM_ROOT" && ( "$TEAM_ROOT" == /tmp/* || "$TEAM_ROOT" == /tmp || "$TEAM_ROOT" == "${_sys_tmp}/"* || "$TEAM_ROOT" == "$_sys_tmp" ) ]]; then
-        _kanban_root_is_sandbox=1
-      fi
-      if [[ -n "$_dev_tree" && -d "$_dev_tree/.git" ]]; then
-        if [[ $_kanban_root_is_sandbox -eq 1 ]]; then
+      if [[ -n "$_dev_tree" && -e "$_dev_tree/.git" ]]; then
+        if wd_devtree_root_is_sandbox; then
           log "task ${task_id}: skipping dev-tree parking: kanban root (${TEAM_ROOT}) is a temp/sandbox tree — will not mutate ${_dev_tree}"
         else
-          local _pb_exit=0
-          local _resting_main=""
-          set +e
-          _resting_main="$(pp_prefix_branch "${_CURRENT_PROJECT:-}" "main" 2>/dev/null)"
-          _pb_exit=$?
-          set -e
-          if [[ $_pb_exit -ne 0 || -z "$_resting_main" ]]; then
-            _resting_main="main"
-          fi
-
-          local _park_exit=0
-          set +e
-          git -C "$_dev_tree" checkout "$_resting_main" 2>/dev/null
-          _park_exit=$?
-          set -e
-          if [[ $_park_exit -eq 0 ]]; then
-            _park_resting_branch="$_resting_main"
-          else
-            set +e
-            git -C "$_dev_tree" checkout --detach 2>/dev/null
-            _park_exit=$?
-            set -e
-          fi
-          if [[ $_park_exit -ne 0 ]]; then
-            log "task ${task_id}: WARNING: could not park canonical dev tree at ${_dev_tree}"
-          else
-            log "task ${task_id}: tester: canonical dev tree parked on ${_park_resting_branch:-<detached>} (was: ${_task_source_branch})"
-          fi
+          wd_devtree_park "$task_id" "$_dev_tree" "$(_wd_devtree_resting "${_CURRENT_PROJECT:-}")" "$_task_source_branch"
         fi
       fi
 
@@ -494,13 +432,8 @@ Use this exact name when running: git checkout -b"
         LAST_TASK_FINAL_STATE="BLOCKED"
         _chain_blocked_a_task=true
         _task_worktree_path=""   # ensure teardown guard is clear
-        # Restore canonical dev tree HEAD to resting branch (early-exit path).
-        if [[ -n "${_park_resting_branch:-}" && -n "${_dev_tree:-}" && -d "${_dev_tree}/.git" && $_kanban_root_is_sandbox -eq 0 ]]; then
-          set +e
-          git -C "$_dev_tree" checkout "$_park_resting_branch" 2>/dev/null
-          set -e
-          log "task ${task_id}: canonical dev tree HEAD restored to ${_park_resting_branch} (detached-worktree-create-fail early-exit)"
-        fi
+        # Put a parked dev tree back on the branch it was found on (early-exit path).
+        wd_devtree_restore "detached-worktree-create-fail early-exit"
         return 0
       fi
       log "task ${task_id}: tester detached worktree created at ${_task_worktree_path} (rc: ${_task_source_branch})"

@@ -12,24 +12,32 @@
 #                    a registered name; PGAI_PROJECT_NAME is the fallback when
 #                    the flag is absent)
 # --key vX.Y.Z       release version (required; format: vX.Y.Z, e.g. v0.5.0)
-# --dry-run          print the plan (project, version, branch names) and exit 0;
-#                    no git operations are performed
+# --dry-run          print the plan (project, version, branch names, the
+#                    approval gate's state) and exit 0; no git operations are
+#                    performed
 # --help             print this message and exit 0
 #
 # This script parses flags, prints --help and the usage errors, and resolves
 # the typed project name (--project, else PGAI_PROJECT_NAME). Everything else
-# -- the pre-flight checks, the plan, the git steps, the release hooks and the
-# release-state.md reset -- is pgai_agent_kanban.cm.ship.ship_rc, reached
+# -- the pre-flight checks, the plan, the git steps, the release hooks, the
+# release-state.md reset and the bundle close -- is
+# pgai_agent_kanban.cm.ship.ship_rc, reached
 # through pp_run_ops. POST /operations/ship-rc calls the same function in
 # process.
 #
 # Behavior (the step labels ship_rc prints):
 #   Pre-flight: version format; project name and branch_prefix from
-#       project.cfg; the repository is a git repository with a clean
-#       working tree; the tag PREFIXED_v<version> does not exist yet
-#   1.  Verify PREFIXED_rc/<version> exists locally and on origin
-#   2.  git fetch origin --tags
-#   3.  git checkout PREFIXED_main && git merge --ff-only origin/PREFIXED_main
+#       project.cfg; release-state.md's Active RC is none or this version
+#       (another open version is refused with ship_rc.active_rc_mismatch
+#       before anything changes, --dry-run included); the repository is a
+#       git repository with a clean
+#       working tree; the tag PREFIXED_v<version> does not exist yet; the
+#       approval gate (as cm/release.sh applies it: an RC whose
+#       HUMAN-APPROVE task is not DONE is refused with
+#       cm-release.approval-gate-not-done before any branch or tag changes)
+#   1.  Verify PREFIXED_rc/<version> exists locally and on <remote>
+#   2.  git fetch <remote> --tags
+#   3.  git checkout PREFIXED_main && git merge --ff-only <remote>/PREFIXED_main
 #   3b. Pre-squash hook: resolve and run (if present); HALT on failure
 #   4.  git merge --squash PREFIXED_rc/<version>  (modify/delete-only
 #       conflicts are resolved by taking the RC's side)
@@ -37,16 +45,28 @@
 #   5a. Fidelity gate: git diff --quiet PREFIXED_rc/<version> PREFIXED_main
 #       Exit 1 before tag if trees diverge.
 #   5b. Pre-tag hook: resolve and run (if present); HALT on failure
+#       Any stop in Steps 4-6 (a refusal, a failed step or hook, SIGINT,
+#       SIGTERM or SIGHUP) resets local PREFIXED_main to its pre-squash
+#       commit, aborting any merge, and says so on stderr.
 #   6.  git tag PREFIXED_v<version>
 #   6b. Post-tag hook: resolve and run (if present); failure is logged, not blocking
-#   7.  git push origin PREFIXED_main refs/tags/PREFIXED_v<version>
+#   7.  git push <remote> PREFIXED_main refs/tags/PREFIXED_v<version>
 #       (the release tag's own ref only, never every local tag)
-#   8.  git push origin --delete PREFIXED_rc/<version>
+#   8.  git push <remote> --delete PREFIXED_rc/<version>
 #   9.  git branch -D PREFIXED_rc/<version>
 #   Post-ship: release-state.md Active RC / RC Opened At / RC Opened By Task
-#       reset to none (Last Released is left untouched; the tag is canonical)
+#       reset to none, and Last Released raised to <version> when lower (a
+#       higher value is kept; the tag is canonical); a satisfied HALT-AFTER
+#       is spent; then the release's bundle is closed as cm/release.sh closes
+#       it (Steps 13c and 16b): requirements/<version>-*.md and each bundled
+#       item a DONE task of <version> claims go from running to done, and
+#       the bugs closed get ## Fixed In: <version>
 #
-# Push decision: origin is touched only for a project the shared push-decision
+# <remote> is the project's git remote: project.cfg [project] git_remote_name,
+# origin when absent or blank; a name that is not a valid remote name is
+# refused (git_remote_name.invalid).
+#
+# Push decision: <remote> is touched only for a project the shared push-decision
 # resolver (team/pgai_agent_kanban/lib/push_decision.py) answers "push" for --
 # registered in projects.cfg, with its own project.cfg naming dev_tree_path
 # and not setting push_to_remote = false. A registered project with no
@@ -55,9 +75,9 @@
 #
 # Local-only projects: when project.cfg sets [project] push_to_remote = false,
 # or the project is unresolved (not registered, no project.cfg, or no
-# dev_tree_path in it), every origin step (the origin branch check, the
-# fetch, the fast-forward from origin, both pushes) is skipped and narrated as
-# "[push_to_remote=false] skipping origin <kind> for <project>: <command>";
+# dev_tree_path in it), every remote step (the remote branch check, the
+# fetch, the fast-forward from <remote>, both pushes) is skipped and narrated as
+# "[push_to_remote=false] skipping <remote> <kind> for <project>: <command>";
 # the squash, tag and local branch delete still happen. An unresolved project
 # first logs one line naming the missing piece:
 #   [ship-rc] skipped-unresolved-project: project '<name>': missing <piece>: ...
@@ -66,7 +86,8 @@
 #   (a) project.cfg [hooks] cm_release_<phase>_hook        (cfg)
 #   (b) projects/<name>/hooks/cm-release-<phase>.sh        (kanban-side)
 #   (c) <dev_tree_path>/.pgai/hooks/cm-release-<phase>.sh  (in-repo)
-# Each phase prints exactly one resolution line before running (or "none configured").
+# Each phase prints its resolution line before running (or "none configured"),
+# then one "also found, not used" line per lower-tier copy the hook hides.
 # Set cm_release_<phase>_hook_required=true in project.cfg to HALT when absent.
 # Resolution is team/scripts/lib/cm_release_hooks.sh, shared with cm/release.sh.
 #
@@ -81,6 +102,8 @@
 # Exit codes:
 #   0   shipped (or --dry-run / --help)
 #   1   usage error, refused pre-flight check, HALT, or a failed git step
+#   130, 143, 129  SIGINT, SIGTERM or SIGHUP between the squash and the tag
+#                  (local main was rolled back first)
 #
 # Configuration:
 #   REPO_ROOT — path to the repository root (default: per-project dev_tree_path from
@@ -118,9 +141,30 @@ Both --project and --key are REQUIRED. Positional invocation is not supported.
 Arguments:
   --project <name>  Required. Project name; drives project resolution via the pp layer.
   --key vX.Y.Z      Required. Release version in format vX.Y.Z (e.g. v0.5.0).
-  --dry-run         Print the plan (project, version, branch names) and exit 0.
-                    No git operations are performed. Safe to use from the API.
+  --dry-run         Print the plan (project, version, branch names, the approval
+                    gate's state) and exit 0, or report the Active RC refusal
+                    below and exit 1. No git operations are performed.
+                    Safe to use from the API.
+EOF
+  env_bootstrap_kanban_root_help || true
+  cat <<'EOF'
   --help            Print this help and exit 0.
+
+Active RC guard
+---------------
+A version that is not the open release candidate is refused with
+ship_rc.active_rc_mismatch while release-state.md names another version as
+its Active RC: the message names both versions, and nothing changes (no
+branch, tag or state file). --dry-run reports the same refusal. Shipping the
+Active RC, or shipping while Active RC is none, goes ahead.
+
+Approval gate
+-------------
+The approval gate is applied as cm/release.sh applies it: an RC whose
+HUMAN-APPROVE task is not DONE (pending, or WONT-DO: rejected) is refused
+with cm-release.approval-gate-not-done before any branch or tag changes.
+The remedy approves the gate with close.sh, then re-runs this command, or
+cancels the RC with cm/cancel-rc.sh. An RC with no gate is not held.
 
 Branch and tag prefixing
 ------------------------
@@ -135,14 +179,24 @@ When branch_prefix is empty or absent (the common case for pure-AI shops),
 this script behaves identically to the earlier un-prefixed version.
 
 The script will error pre-flight if it cannot resolve the project context
-or if the prefixed RC branch does not exist locally and on origin.
+or if the prefixed RC branch does not exist locally and on the project's git
+remote.
+
+Git remote
+----------
+Every remote step (the RC branch check, the fetch, the fast-forward of main,
+the push of main and the release tag, the RC branch delete) uses the
+project's git remote: project.cfg [project] git_remote_name, origin when
+absent or blank. A name that is not a valid remote name is refused with
+git_remote_name.invalid. A project with push_to_remote = false contacts no
+remote; each skipped step is narrated.
 
 Environment variables
 ---------------------
   REPO_ROOT                    Override the repository root directory (default:
                                per-project dev_tree_path from project.cfg, then
                                global PGAI_DEV_TREE_PATH, then script's parent-parent)
-  PGAI_AGENT_KANBAN_ROOT_PATH  Path to kanban root (default: ~/pgai_agent_kanban)
+  PGAI_AGENT_KANBAN_ROOT_PATH  Path to kanban root (when unset, read from this install's shell-env)
 EOF
 }
 
@@ -250,4 +304,6 @@ SHIP_ARGS=(--kanban-root "$KANBAN_ROOT" --project "${PGAI_PROJECT_NAME}" --key "
 if [[ -n "${REPO_ROOT:-}" ]]; then
     SHIP_ARGS+=(--repo-root "$REPO_ROOT")
 fi
-pp_run_ops pgai_agent_kanban.cm ship_rc "${SHIP_ARGS[@]}"
+# exec, so a SIGINT, SIGTERM or SIGHUP sent to this script reaches ship_rc
+# itself, which rolls local main back when it stops before the tag.
+KANBAN_ROOT="$KANBAN_ROOT" exec "${SCRIPT_DIR}/lib/pp_run_ops.sh" pgai_agent_kanban.cm ship_rc "${SHIP_ARGS[@]}"

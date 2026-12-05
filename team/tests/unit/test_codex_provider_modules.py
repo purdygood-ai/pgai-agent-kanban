@@ -8,19 +8,27 @@ Covered behaviour:
 
   * capture-stdin copies stdin byte for byte into a new temp file and
     prints its path;
-  * the preflight scan reports a codex error event, passes a stream whose
-    first event is not an error, and reads an empty, blank-only, missing or
+  * the preflight scan reads the whole stream: an error or turn.failed
+    event before a completed turn rejects with that event's message, a
+    completed turn accepts, and the scan reads an empty, blank-only, missing or
     unreadable stream as "no output" (a failure only when the CLI exited
     non-zero) -- on provider_codex.sh's in-memory fallback path too, where
     a CLI that exits non-zero printing nothing fails the preflight;
   * the config model read returns double- and single-quoted values, and
     ``unknown`` for a missing key or a missing file;
   * the JSONL usage parse writes the agent text and returns the usage
-    record, empties the result file when the stream is unreadable, and
-    refuses a malformed usage block;
+    record, its session_id the first thread.started thread id (absent when
+    the stream names none), reports a stream with no turn.completed event
+    as captured:false keeping that session_id, empties the result file when
+    the stream is unreadable, and refuses a malformed usage block, whose
+    captured:false record on the command line still names the session;
   * canonical_model_id stamping;
+  * record-session puts a finished call's thread id on its session ids
+    file line, or ``unknown`` when the stream names none, and exits 1
+    naming the file when no line matches or the file is missing;
   * provider_codex.sh, sourced, reaches the same functions through
-    pp_run_ops.
+    pp_run_ops, and hands on the parser's own captured:false record, its
+    session_id included, when the parse fails.
 
 Each function is exercised in-process; the command line and the bash
 wiring run as subprocesses with an environment built from an explicit set
@@ -47,6 +55,8 @@ _MODULE = "pgai_agent_kanban.lib.codex_provider"
 
 _AGENT_MESSAGE = '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}'
 _TURN_COMPLETED = '{"type":"turn.completed","usage":' '{"input_tokens":120,"cached_input_tokens":40,"output_tokens":7}}'
+_THREAD_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+_THREAD_STARTED = '{"type":"thread.started","thread_id":"%s"}' % _THREAD_ID
 
 
 def _write_lines(path: pathlib.Path, *lines: str) -> pathlib.Path:
@@ -128,13 +138,57 @@ def test_preflight_scan_error_event_without_a_message(tmp_path: pathlib.Path) ->
     assert codex_provider.preflight_error_message("m", 0, jsonl) == "model 'm' rejected by codex: unknown error"
 
 
-def test_preflight_scan_passes_when_the_first_event_is_not_an_error(tmp_path: pathlib.Path) -> None:
-    # A later error event does not count: the first JSON event decides.
-    jsonl = _write_lines(tmp_path / "out.jsonl", '{"type":"thread.started"}', '{"type":"error","message":"late"}')
+def test_preflight_scan_rejects_an_error_event_after_the_opening_events(tmp_path: pathlib.Path) -> None:
+    # Every stream opens with thread.started: the whole stream decides, not the first event.
+    jsonl = _write_lines(
+        tmp_path / "out.jsonl",
+        _THREAD_STARTED,
+        '{"type":"turn.started"}',
+        '{"type":"error","message":"model is not supported"}',
+        '{"type":"turn.failed","error":{"message":"turn failed"}}',
+    )
+
+    expected = "model 'gpt-nope' rejected by codex: model is not supported"
+    assert codex_provider.preflight_error_message("gpt-nope", 1, jsonl) == expected
+    assert codex_provider.preflight_error_message("gpt-nope", 0, jsonl) == expected
+
+
+def test_preflight_scan_rejects_a_turn_failed_event_with_its_error_message(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(
+        tmp_path / "out.jsonl", _THREAD_STARTED, '{"type":"turn.failed","error":{"message":"model gone"}}'
+    )
+
+    assert codex_provider.preflight_error_message("m", 1, jsonl) == "model 'm' rejected by codex: model gone"
+
+
+def test_preflight_scan_accepts_a_completed_turn(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(
+        tmp_path / "out.jsonl",
+        _THREAD_STARTED,
+        '{"type":"turn.started"}',
+        _AGENT_MESSAGE % "ok",
+        _TURN_COMPLETED,
+        '{"type":"error","message":"after the turn"}',
+    )
 
     assert codex_provider.preflight_error_message("gpt-ok", 0, jsonl) is None
-    # A non-zero exit with output is still a pass for the scan.
-    assert codex_provider.preflight_error_message("gpt-ok", 3, jsonl) is None
+
+
+def test_preflight_scan_with_progress_events_only_fails_a_non_zero_exit_as_the_cli(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(tmp_path / "out.jsonl", _THREAD_STARTED, '{"type":"turn.started"}')
+
+    assert codex_provider.preflight_error_message("gpt-ok", 0, jsonl) is None
+    assert codex_provider.preflight_error_message("gpt-ok", 3, jsonl) == (
+        "codex exited 3 with no output reporting an error; check CLI installation"
+    )
+
+
+def test_preflight_scan_reads_a_json_line_that_is_not_an_object_as_plain_text(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(tmp_path / "out.jsonl", "429", '["x"]')
+
+    assert codex_provider.preflight_error_message("m", 1, jsonl) == (
+        'codex exited 1 with no JSON output: "429 ["x"]"; check CLI installation or log in'
+    )
 
 
 @pytest.mark.parametrize("source", ["empty", "missing", "directory", "no path"])
@@ -162,6 +216,51 @@ def test_preflight_scan_reads_a_newline_only_stream_as_no_output(tmp_path: pathl
     assert codex_provider.preflight_error_message("m1", 3, jsonl) == (
         "codex exited 3 with no output; check CLI installation"
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "lines", "expected"),
+    [
+        (
+            "gpt-x",
+            ("Error: Not logged in.", "Run codex login."),
+            'codex exited 1 with no JSON output: "Error: Not logged in. Run codex login."; '
+            "check CLI installation or log in",
+        ),
+        (
+            "gpt-x",
+            ("Error: model GPT-X does not exist.",),
+            "model 'gpt-x' rejected by codex: Error: model GPT-X does not exist.",
+        ),
+        (
+            "gpt-5",
+            ("Error: gpt-5.3 is busy",),
+            'codex exited 1 with no JSON output: "Error: gpt-5.3 is busy"; check CLI installation or log in',
+        ),
+        (
+            "unknown",
+            ("unknown failure",),
+            'codex exited 1 with no JSON output: "unknown failure"; check CLI installation or log in',
+        ),
+    ],
+    ids=["login-text", "names-the-model", "names-a-longer-model", "unknown-model"],
+)
+def test_preflight_scan_fails_plain_text_on_a_non_zero_exit(
+    tmp_path: pathlib.Path, model: str, lines: tuple[str, ...], expected: str
+) -> None:
+    jsonl = _write_lines(tmp_path / "out.jsonl", *lines)
+
+    assert codex_provider.preflight_error_message(model, 1, jsonl) == expected
+    # A zero exit with no JSON event is still a pass for the scan.
+    assert codex_provider.preflight_error_message(model, 0, jsonl) is None
+
+
+def test_preflight_scan_cuts_long_plain_text(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(tmp_path / "out.jsonl", "E" * 500)
+
+    message = codex_provider.preflight_error_message("m", 2, jsonl)
+
+    assert message == f'codex exited 2 with no JSON output: "{"E" * 200}"; check CLI installation or log in'
 
 
 _SILENT_FAILING_CODEX = "#!/usr/bin/env bash\nexit 3\n"
@@ -286,22 +385,56 @@ def test_usage_parse_writes_agent_text_and_returns_usage(tmp_path: pathlib.Path)
         "output_tokens": 7,
         "cache_read_input_tokens": 40,
         "cache_creation_input_tokens": 0,
+        "session_id": "t",
     }
     assert result_text.read_text(encoding="utf-8") == "first\nsecond"
     assert warnings == []
     assert provider_usage.compact_json(record) == (
-        '{"input_tokens":120,"output_tokens":7,"cache_read_input_tokens":40,"cache_creation_input_tokens":0}'
+        '{"input_tokens":120,"output_tokens":7,"cache_read_input_tokens":40,"cache_creation_input_tokens":0,'
+        '"session_id":"t"}'
     )
 
 
-def test_usage_parse_without_turn_completed_warns_and_returns_zeros(tmp_path: pathlib.Path) -> None:
-    jsonl = _write_lines(tmp_path / "raw.jsonl", _AGENT_MESSAGE % "only text")
+@pytest.mark.parametrize(
+    ("thread_lines", "expected"),
+    [
+        ((), None),
+        (('{"type":"thread.started","thread_id":"  "}', _THREAD_STARTED), _THREAD_ID),
+        ((_THREAD_STARTED, '{"type":"thread.started","thread_id":"later"}'), _THREAD_ID),
+        (('{"type":"thread.started","thread_id":7}',), None),
+    ],
+    ids=["no-thread", "blank-id-skipped", "first-thread-wins", "non-string-id"],
+)
+def test_usage_parse_session_id_is_the_first_thread_started_id(
+    tmp_path: pathlib.Path, thread_lines: tuple[str, ...], expected: str | None
+) -> None:
+    jsonl = _write_lines(tmp_path / "raw.jsonl", *thread_lines, _TURN_COMPLETED)
+
+    record = provider_usage.parse_codex_jsonl(jsonl, tmp_path / "result.txt")
+
+    assert record.get("session_id") == expected
+    assert provider_usage.codex_thread_id(jsonl) == expected
+    assert record["output_tokens"] == 7
+
+
+def test_usage_parse_without_turn_completed_reports_no_usage_and_keeps_the_session(tmp_path: pathlib.Path) -> None:
+    jsonl = _write_lines(tmp_path / "raw.jsonl", _THREAD_STARTED, _AGENT_MESSAGE % "only text")
+    result_text = tmp_path / "result.txt"
     warnings: list[str] = []
 
-    record = provider_usage.parse_codex_jsonl(jsonl, tmp_path / "result.txt", warn=warnings.append)
+    record = provider_usage.parse_codex_jsonl(jsonl, result_text, warn=warnings.append)
 
-    assert set(record.values()) == {0}
-    assert warnings == ["provider_codex: WARNING: no turn.completed event found in JSONL — usage will be 0"]
+    assert record == {"captured": False, "reason": provider_usage.CODEX_NO_USAGE_REASON, "session_id": _THREAD_ID}
+    assert result_text.read_text(encoding="utf-8") == "only text"
+    assert warnings == ["provider_codex: WARNING: no turn.completed event found in JSONL — no usage captured"]
+
+
+def test_codex_thread_id_reads_past_what_the_parse_refuses(tmp_path: pathlib.Path) -> None:
+    jsonl = tmp_path / "raw.jsonl"
+    jsonl.write_bytes(b"[1]\n\xff\xfe not utf-8\n" + _THREAD_STARTED.encode() + b"\n")
+
+    assert provider_usage.codex_thread_id(jsonl) == _THREAD_ID
+    assert provider_usage.codex_thread_id(tmp_path / "missing.jsonl") is None
 
 
 def test_usage_parse_unreadable_stream_empties_the_result_file(tmp_path: pathlib.Path) -> None:
@@ -325,23 +458,41 @@ def test_usage_parse_malformed_usage_is_refused_before_writing(tmp_path: pathlib
 
 
 def test_parse_jsonl_cli_success_and_failures(tmp_path: pathlib.Path) -> None:
-    good = _write_lines(tmp_path / "good.jsonl", _AGENT_MESSAGE % "hi", _TURN_COMPLETED)
-    bad = _write_lines(tmp_path / "bad.jsonl", '{"type":"turn.completed","usage":{"output_tokens":null}}')
+    good = _write_lines(tmp_path / "good.jsonl", _THREAD_STARTED, _AGENT_MESSAGE % "hi", _TURN_COMPLETED)
+    bad = _write_lines(
+        tmp_path / "bad.jsonl", _THREAD_STARTED, '{"type":"turn.completed","usage":{"output_tokens":null}}'
+    )
+    cut_short = _write_lines(tmp_path / "cut.jsonl", _THREAD_STARTED)
+    bad_no_thread = _write_lines(tmp_path / "bad2.jsonl", '{"type":"turn.completed","usage":{"input_tokens":"x"}}')
 
     ok = _run_cli(tmp_path, "parse-jsonl", str(good), str(tmp_path / "good.txt"))
     unreadable = _run_cli(tmp_path, "parse-jsonl", str(tmp_path / "gone.jsonl"), str(tmp_path / "gone.txt"))
     malformed = _run_cli(tmp_path, "parse-jsonl", str(bad), str(tmp_path / "bad.txt"))
+    no_usage = _run_cli(tmp_path, "parse-jsonl", str(cut_short), str(tmp_path / "cut.txt"))
+    malformed_no_thread = _run_cli(tmp_path, "parse-jsonl", str(bad_no_thread), str(tmp_path / "bad2.txt"))
 
     assert ok.returncode == 0, ok.stderr
     assert json.loads(ok.stdout)["cache_read_input_tokens"] == 40
+    assert json.loads(ok.stdout)["session_id"] == _THREAD_ID
     assert (tmp_path / "good.txt").read_text(encoding="utf-8") == "hi"
 
     assert unreadable.returncode == 1
     assert json.loads(unreadable.stdout)["captured"] is False
     assert b"cannot read jsonl_file" in unreadable.stderr
 
-    assert (malformed.returncode, malformed.stdout) == (1, b"")
+    assert malformed.returncode == 1
+    refused = json.loads(malformed.stdout)
+    assert (refused["captured"], refused["session_id"]) == (False, _THREAD_ID)
+    assert refused["reason"].startswith("cannot parse the codex usage block: ")
     assert b"Traceback" not in malformed.stderr and b"cannot parse usage" in malformed.stderr
+    assert "session_id" not in json.loads(malformed_no_thread.stdout)
+
+    assert no_usage.returncode == 1
+    assert json.loads(no_usage.stdout) == {
+        "captured": False,
+        "reason": provider_usage.CODEX_NO_USAGE_REASON,
+        "session_id": _THREAD_ID,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -367,15 +518,58 @@ def test_stamp_model_cli_prints_compact_json(tmp_path: pathlib.Path) -> None:
     assert (refused.returncode, refused.stdout) == (1, b"")
 
 
+_STARTED = "2026-01-02T03:01:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("stream_lines", "expected"),
+    [((_THREAD_STARTED, _TURN_COMPLETED), _THREAD_ID), ((_TURN_COMPLETED,), "unknown"), (None, "unknown")],
+    ids=["thread-started", "no-thread-started", "no-stream"],
+)
+def test_record_session_cli_puts_the_stream_session_on_the_call_line(
+    tmp_path: pathlib.Path, stream_lines: tuple[str, ...] | None, expected: str
+) -> None:
+    sessions = tmp_path / "dispatch-sessions.txt"
+    sessions.write_text(f"claude-id\t2026-01-02T03:00:00+00:00\n\t{_STARTED}\n", encoding="utf-8")
+    stream = [] if stream_lines is None else [str(_write_lines(tmp_path / "stream.jsonl", *stream_lines))]
+
+    result = _run_cli(tmp_path, "record-session", str(sessions), _STARTED, *stream)
+
+    assert (result.returncode, result.stdout, result.stderr) == (0, f"{expected}\n".encode(), b"")
+    assert sessions.read_text(encoding="utf-8") == f"claude-id\t2026-01-02T03:00:00+00:00\n{expected}\t{_STARTED}\n"
+
+
+def test_record_session_cli_refuses_a_file_without_the_call_line(tmp_path: pathlib.Path) -> None:
+    sessions = tmp_path / "dispatch-sessions.txt"
+    sessions.write_text(f"named\t{_STARTED}\n", encoding="utf-8")
+
+    unmatched = _run_cli(tmp_path, "record-session", str(sessions), _STARTED)
+    missing = _run_cli(tmp_path, "record-session", str(tmp_path / "absent.txt"), _STARTED)
+
+    assert (unmatched.returncode, unmatched.stdout) == (1, b"")
+    assert str(sessions).encode() in unmatched.stderr and b"no line with an empty id" in unmatched.stderr
+    assert sessions.read_text(encoding="utf-8") == f"named\t{_STARTED}\n"
+    assert (missing.returncode, missing.stdout) == (1, b"")
+    assert b"absent.txt" in missing.stderr
+
+
 # ---------------------------------------------------------------------------
 # provider_codex.sh reaches the module through pp_run_ops
 # ---------------------------------------------------------------------------
 
 
-def test_provider_parse_output_stamps_the_configured_model(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("codex_home", [False, True], ids=["home-default", "codex-home-set"])
+def test_provider_parse_output_stamps_the_configured_model(tmp_path: pathlib.Path, codex_home: bool) -> None:
+    """The model is read from $CODEX_HOME/config.toml when CODEX_HOME is set, else $HOME/.codex/config.toml."""
     home = tmp_path / "home"
-    (home / ".codex").mkdir(parents=True)
-    (home / ".codex" / "config.toml").write_text('model = "gpt-from-config"\n', encoding="utf-8")
+    home.mkdir()
+    config_dir = tmp_path / "codex-config" if codex_home else home / ".codex"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text('model = "gpt-from-config"\n', encoding="utf-8")
+    if codex_home:
+        # A config under $HOME/.codex is ignored once CODEX_HOME moves the directory.
+        (home / ".codex").mkdir()
+        (home / ".codex" / "config.toml").write_text('model = "gpt-from-home"\n', encoding="utf-8")
     jsonl = _write_lines(tmp_path / "raw.jsonl", _AGENT_MESSAGE % "done", _TURN_COMPLETED)
     script = tmp_path / "parse.sh"
     script.write_text(
@@ -387,10 +581,10 @@ def test_provider_parse_output_stamps_the_configured_model(tmp_path: pathlib.Pat
         f'provider_parse_output "{jsonl}" "{tmp_path / "pinned.txt"}" "gpt-pinned"\n',
         encoding="utf-8",
     )
-    env = build_scrubbed_env(
-        home_dir=home,
-        extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")},
-    )
+    extra_env = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")}
+    if codex_home:
+        extra_env["CODEX_HOME"] = str(config_dir)
+    env = build_scrubbed_env(home_dir=home, extra_env=extra_env)
 
     result = subprocess.run(
         ["bash", str(script)],
@@ -408,3 +602,30 @@ def test_provider_parse_output_stamps_the_configured_model(tmp_path: pathlib.Pat
     assert json.loads(unpinned)["canonical_model_id"] == "gpt-from-config"
     assert "canonical_model_id" not in json.loads(pinned)
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "done"
+
+
+def test_provider_parse_output_hands_on_the_parsers_failure_record(tmp_path: pathlib.Path) -> None:
+    malformed = _write_lines(
+        tmp_path / "bad.jsonl", _THREAD_STARTED, '{"type":"turn.completed","usage":{"input_tokens":"lots"}}'
+    )
+    cut_short = _write_lines(tmp_path / "cut.jsonl", _THREAD_STARTED)
+    script = tmp_path / "parse.sh"
+    script.write_text(
+        "set -uo pipefail\n"
+        f'export SCRIPT_DIR="{_TEAM_DIR / "scripts" / "wake"}"\n'
+        f'source "{_PROVIDER}"\n'
+        f'provider_parse_output "{malformed}" "{tmp_path / "bad.txt"}" "gpt-pinned"; echo "exit=$?"\n'
+        f'provider_parse_output "{cut_short}" "{tmp_path / "cut.txt"}" "gpt-pinned"; echo "exit=$?"\n',
+        encoding="utf-8",
+    )
+    env = build_scrubbed_env(home_dir=tmp_path / "home", extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path)})
+
+    result = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60, check=False
+    )
+
+    refused, refused_exit, no_usage, no_usage_exit = result.stdout.splitlines()
+    assert (refused_exit, no_usage_exit) == ("exit=1", "exit=1"), result.stderr
+    assert json.loads(refused)["session_id"] == json.loads(no_usage)["session_id"] == _THREAD_ID
+    assert json.loads(refused)["reason"].startswith("cannot parse the codex usage block")
+    assert json.loads(no_usage)["reason"] == provider_usage.CODEX_NO_USAGE_REASON

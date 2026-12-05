@@ -22,7 +22,9 @@ given an ``artifacts/tokens.json``), archived through the real
     merged in ID order, the live ``queues/`` left out.
   * Both aggregators' ``--all`` roll-ups, rebuilt from scratch after the
     archive run, carry the same content as before it (the RC roll-up's
-    wall-clock ``shipped_at`` stamp aside).
+    wall-clock ``shipped_at`` stamp aside), with every tokens.json in the
+    old shape and in the dispatch shape whose latest call failed; in the
+    dispatch shape the token roll-ups count no task as uncaptured.
   * ``cost-report.sh`` (real script, subprocess, roll-ups built on demand):
     the ``--rc`` CSV, the ``--month`` report and the ``--day`` CSV are
     identical before and after archiving.
@@ -50,6 +52,7 @@ from pgai_agent_kanban.archive.layout import archive_layout
 from pgai_agent_kanban.archive.lookup import archived_task_dirs, task_dirs_with_archived
 from tests.fixtures.archive_sandbox import ArchiveSandbox, build_acceptance_scenario
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
+from tests.fixtures.tokens_json_shapes import FAILED_CALL, write_dispatch_shape, write_record
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 _COST_REPORT_SH = _TEAM_DIR / "scripts" / "cost-report.sh"
@@ -89,12 +92,21 @@ def _tokens(sequence: int) -> dict:
     }
 
 
-def _scenario_with_tokens(tmp_path: pathlib.Path):
-    """The archive acceptance scenario, every task carrying an artifacts/tokens.json."""
+def _scenario_with_tokens(tmp_path: pathlib.Path, shape: str = "old"):
+    """The archive acceptance scenario, every task carrying an artifacts/tokens.json.
+
+    In the "dispatch" *shape* each file is _tokens' record carried into the
+    dispatch shape by one failed call through the real writer: the same
+    cost and model usage, a dispatches list, and captured: false.
+    """
     scenario = build_acceptance_scenario(tmp_path)
     for sequence, task_id in enumerate(scenario.task_ids, start=1):
         tokens = scenario.sandbox.project_root / "tasks" / task_id / "artifacts" / "tokens.json"
-        tokens.write_text(json.dumps(_tokens(sequence), indent=2) + "\n", encoding="utf-8")
+        if shape == "old":
+            tokens.write_text(json.dumps(_tokens(sequence), indent=2) + "\n", encoding="utf-8")
+        else:
+            write_record(tokens, _tokens(sequence))
+            write_dispatch_shape(tokens, [FAILED_CALL], elapsed_seconds=0, now=_tokens(sequence)["timestamp"])
     return scenario
 
 
@@ -244,16 +256,21 @@ def test_task_dirs_with_archived_merges_live_and_archived_in_id_order(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("shape", ["old", "dispatch"])
 @pytest.mark.parametrize(
     "aggregator, rollup_dir",
     [(_TOKEN_AGGREGATOR, "usage"), (_METRICS_AGGREGATOR, "metrics")],
     ids=["token-rollups", "metrics-rollups"],
 )
-def test_rollups_rebuilt_after_archiving_match_rollups_built_before(tmp_path, aggregator, rollup_dir):
-    box = _scenario_with_tokens(tmp_path).sandbox
+def test_rollups_rebuilt_after_archiving_match_rollups_built_before(tmp_path, aggregator, rollup_dir, shape):
+    box = _scenario_with_tokens(tmp_path, shape).sandbox
     _aggregate_all(aggregator, box, tmp_path)
     before = _rollups(box.project_root / rollup_dir)
     assert before, f"{aggregator.name} --all wrote no roll-up under {rollup_dir}/"
+    if aggregator == _TOKEN_AGGREGATOR:
+        rc_rollups = [rollup for path, rollup in before.items() if path.startswith("rc/")]
+        assert rc_rollups and all(rollup["totals"]["uncaptured_tasks"] == 0 for rollup in rc_rollups)
+        assert all(task.get("captured", True) for rollup in rc_rollups for task in rollup["tasks"])
 
     _assert_tasks_archived_with_tokens(box, _archive_now(box))
     _drop_rollups(box)

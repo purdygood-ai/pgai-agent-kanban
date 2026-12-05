@@ -1,0 +1,6 @@
+class shapes.geometry.Rectangle shapes/geometry.py:14 class Rectangle
+method shapes.geometry.Rectangle.area shapes/geometry.py:21 def area(self)
+method shapes.geometry.Rectangle.__init__ shapes/geometry.py:17 def __init__(self, width, height)
+method shapes.geometry.Rectangle.perimeter shapes/geometry.py:24 def perimeter(self)
+test tests.test_geometry.test_rectangle_perimeter tests/test_geometry.py:8 def test_rectangle_perimeter()
+coverage: python 100% bash 100%

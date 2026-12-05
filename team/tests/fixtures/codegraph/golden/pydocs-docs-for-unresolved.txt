@@ -1,0 +1,3 @@
+unresolved docs/paths.md:3 scripts/gone.sh
+docs: 5 files, 8 mentions, 1 unresolved
+coverage: python 100% bash 100%

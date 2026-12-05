@@ -21,6 +21,44 @@
 #   2. Resetting "Active RC" to "none" (clearing RC Opened At / RC Opened By Task)
 #   3. Logging the action
 #
+# A closing RC is left alone. When the stale condition holds and a close
+# marker for the version exists -- <project root>/release-state/<version>.closing,
+# which cm/release.sh keeps from just before the tag until its closing summary
+# -- the release's close is unfinished, and the check looks up the CM release
+# task for the version:
+#   - The task is CM-*-release-<version without the "v", dots as dashes>
+#     (v3.18.0 -> CM-*-release-3-18-0), looked for in the project's tasks/
+#     folder and in its archive, <kanban root>/archive/<project>/tasks/ (the
+#     tree archive/layout.py describes).
+#   - A live match whose status.md ## State is not DONE or WONT-DO (BACKLOG,
+#     WAITING, WORKING, BLOCKED, or a state that cannot be read) is open: the
+#     close is still someone's work, so the check changes no file, writes no
+#     inbox entry and logs no action; it narrates the decision on stderr and
+#     returns 0.
+#   - Otherwise -- every live match DONE or WONT-DO, the task archived, or no
+#     such task at all -- nobody will finish the close. The check writes one
+#     operator-inbox entry naming the marker (operator_inbox_notice, written
+#     --once with a question that names only the version and the marker, so
+#     every later pass that meets the same marker reuses that open entry),
+#     then resets exactly as above; the action row's reason also names the
+#     marker. The marker itself is left in place. An inbox write that fails
+#     is one stderr WARNING and the reset still runs.
+# A close marker whose version's tag exists but is not at the head of the
+# prefixed main branch (<prefix>main) can never be resumed: the release's
+# resume needs the tag at main's head (cm/release_resume.sh). Such a marker
+# gets one operator-inbox entry naming the version, the finished steps and
+# the steps not done (cm_release_close_marker_report_stranded,
+# cm/release_close_marker.sh, which reads the marker and records the entry in
+# it, so the entry is written once per marker, never once per pass):
+#   - for the stale Active RC's own marker, in place of the entry above (the
+#     reset runs as described there; an open release task still leaves it
+#     alone);
+#   - for every other marker, whatever Active RC reads -- none included --
+#     with nothing else changed: no reset, no action row.
+# Otherwise only the marker's existence is read, never its contents. With no
+# marker, detection, reset, backup, log lines and exit status are as
+# described above.
+#
 # This script is both:
 #   - Sourceable (for the OVERWATCH driver): source this file and call
 #     overwatch_check_stale_active_rc [--dry-run]
@@ -35,8 +73,8 @@
 #   $KANBAN_ROOT/projects/$OVERWATCH_PROJECT/PROJECT.cfg (legacy fallback)
 # or falls back to $PGAI_DEV_TREE_PATH if set.
 #
-# When invoked directly, KANBAN_ROOT defaults to:
-#   ${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}
+# When invoked directly, KANBAN_ROOT defaults to PGAI_AGENT_KANBAN_ROOT_PATH;
+# with neither set the script exits non-zero with an error naming both.
 # OVERWATCH_PROJECT defaults to "pgai-agent-kanban".
 #
 # Usage:
@@ -47,6 +85,9 @@
 #   1 — internal error (missing dependencies, unreadable state dir, etc.)
 #
 # --dry-run: scans and logs findings but does NOT modify release-state.md.
+# With a close marker present it writes nothing at all -- no release-state.md
+# change, no inbox entry, no marker update, no action row -- and narrates on
+# stderr the decision a live pass would take.
 
 # This file's directory, as an absolute path
 # resolved once at load: no function depends on the caller's current
@@ -103,6 +144,16 @@ _csarc_resolve_env() {
 # shellcheck source=../cm/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../cm/common.sh"
 
+# operator_inbox_notice: the one operator-inbox entry a closing RC whose
+# release task is closed gets (inbox module, write_entry --once).
+# shellcheck source=../operator_inbox_notice.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../operator_inbox_notice.sh"
+
+# cm_release_close_marker_stranded_heads / _report_stranded: the one inbox
+# entry a close marker whose tag is not at main's head gets.
+# shellcheck source=../cm/release_close_marker.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../cm/release_close_marker.sh"
+
 # ---------------------------------------------------------------------------
 # _csarc_read_active_rc <release_state_file>
 # Echo the current Active RC value from release-state.md as written, or
@@ -145,6 +196,152 @@ _csarc_rc_branch_exists() {
 }
 
 # ---------------------------------------------------------------------------
+# _csarc_release_task_name <version>
+# Echo the find(1) -name pattern of the CM release task for <version>:
+# CM-*-release-3-18-0 for v3.18.0 (leading "v" dropped, dots as dashes).
+# ---------------------------------------------------------------------------
+_csarc_release_task_name() {
+    local bare="${1#[vV]}"
+    printf 'CM-*-release-%s' "${bare//./-}"
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_task_state <status_file>
+# Echo the task's ## State value upper-cased with whitespace removed; empty
+# when the file or the section is missing. Read by read_md_field, the one
+# bash section reader (md_field.sh, loaded by cm/common.sh).
+# ---------------------------------------------------------------------------
+_csarc_task_state() {
+    [[ -f "$1" ]] || return 0
+    local state=""
+    state="$(read_md_field --value "$1" State 2>/dev/null)" || state=""
+    printf '%s' "${state}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]'
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_release_task_open <tasks_dir> <archive_tasks_dir> <version>
+# Returns 0 when a live CM release task for <version> is open (its State is
+# neither DONE nor WONT-DO, an unreadable State included), 1 otherwise.
+# Either way echoes one line describing what was found, for the narration
+# and the inbox entry.
+# ---------------------------------------------------------------------------
+_csarc_release_task_open() {
+    local tasks_dir="$1" archive_tasks_dir="$2" version="$3"
+    local name dir id state
+    local -a closed=() archived=()
+    name="$(_csarc_release_task_name "${version}")"
+
+    while IFS= read -r dir; do
+        [[ -n "${dir}" ]] || continue
+        id="${dir##*/}"
+        state="$(_csarc_task_state "${dir}/status.md")"
+        case "${state}" in
+            DONE|WONT-DO) closed+=("${id} is ${state}") ;;
+            "") printf 'release task %s has no readable ## State in %s' "${id}" "${dir}/status.md"; return 0 ;;
+            *) printf 'release task %s is %s' "${id}" "${state}"; return 0 ;;
+        esac
+    done < <(find "${tasks_dir}" -mindepth 1 -maxdepth 1 -type d -name "${name}" 2>/dev/null | sort)
+
+    while IFS= read -r dir; do
+        [[ -n "${dir}" ]] && archived+=("${dir##*/} is archived")
+    done < <(find "${archive_tasks_dir}" -mindepth 1 -maxdepth 1 -type d -name "${name}" 2>/dev/null | sort)
+
+    local -a found=("${closed[@]}" "${archived[@]}")
+    if (( ${#found[@]} == 0 )); then
+        printf 'no release task named %s in %s or %s' "${name}" "${tasks_dir}" "${archive_tasks_dir}"
+    else
+        local joined
+        joined="$(printf '%s; ' "${found[@]}")"
+        printf 'release task %s' "${joined%; }"
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_report_stranded <marker> <version> <heads> <dry_run>
+# The one operator-inbox entry for a close marker whose tag is not at main's
+# head; <heads> is cm_release_close_marker_stranded_heads's "<tag> <main>"
+# output. Narrates on stderr; under <dry_run> 1 writes nothing. Echoes the
+# entry id on stdout when one is recorded; status 1 when the write failed.
+# ---------------------------------------------------------------------------
+_csarc_report_stranded() {
+    local marker="$1" version="$2" heads="$3" dry_run="$4"
+    local main_branch="${_CSARC_BRANCH_PREFIX:-}main" out="" entry=""
+    if (( dry_run == 1 )); then
+        echo "check-stale-active-rc: [dry-run] close marker ${marker}: ${main_branch}'s head is no longer the ${version} tag, so the close cannot be resumed; would write its one operator-inbox entry naming the steps not done" >&2
+        return 0
+    fi
+    if ! out="$(cm_release_close_marker_report_stranded "${KANBAN_ROOT}" "${OVERWATCH_PROJECT}" "${marker}" \
+        "${main_branch}" "${heads#* }" "${heads%% *}")"; then
+        echo "check-stale-active-rc: WARNING: close marker ${marker}: ${main_branch}'s head is no longer the ${version} tag, and its operator-inbox entry was not written: ${out}" >&2
+        return 1
+    fi
+    entry="$(sed -n 's/^entry_id=//p' <<< "${out}")"
+    echo "check-stale-active-rc: close marker ${marker}: ${main_branch}'s head is no longer the ${version} tag, so the close cannot be resumed; operator inbox ${entry} names the steps not done ($(sed -n 's/^not_done=//p' <<< "${out}"))" >&2
+    printf '%s\n' "${entry}"
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_report_stranded_markers <project_root> <active_rc> <dry_run>
+# Runs _csarc_report_stranded for every close marker but <active_rc>'s (the
+# closing-RC path below handles that one) whose tag is not at main's head.
+# ---------------------------------------------------------------------------
+_csarc_report_stranded_markers() {
+    local dir="$1/release-state" active_rc="$2" dry_run="$3"
+    [[ -d "${dir}" ]] || return 0
+    local prefix="${_CSARC_BRANCH_PREFIX:-}" marker version heads
+    while IFS= read -r marker; do
+        [[ -n "${marker}" ]] || continue
+        version="$(basename "${marker}" .closing)"
+        [[ "${version}" == "${active_rc}" ]] && continue
+        heads="$(cm_release_close_marker_stranded_heads "${_CSARC_DEV_TREE}" "${prefix}main" "${prefix}${version}")" \
+            || continue
+        _csarc_report_stranded "${marker}" "${version}" "${heads}" "${dry_run}" >/dev/null || true
+    done < <(find "${dir}" -maxdepth 1 -type f -name '*.closing' 2>/dev/null | sort)
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _csarc_do_closing_reset
+# Inner function invoked via overwatch_halt_first_fix when a close marker
+# exists and its release task is closed. Reads _CSARC_RS_FILE,
+# _CSARC_ACTIVE_RC, _CSARC_CLOSE_MARKER and _CSARC_TASK_FINDING.
+#
+# Writes the one operator-inbox entry naming the marker, then runs
+# _csarc_do_reset. The question names only the version and the marker, so
+# write --once matches it on every later pass that meets the same marker.
+# When _CSARC_STRANDED_HEADS is set (the tag is not at main's head, so the
+# release cannot resume the close) the entry is _csarc_report_stranded's
+# instead, naming the steps not done.
+# ---------------------------------------------------------------------------
+_csarc_do_closing_reset() {
+    local version="${_CSARC_ACTIVE_RC}" marker="${_CSARC_CLOSE_MARKER}"
+    local project="${OVERWATCH_PROJECT}" root="${KANBAN_ROOT}"
+    local question meanwhile how_to_answer entry=""
+    if [[ -n "${_CSARC_STRANDED_HEADS:-}" ]]; then
+        entry="$(_csarc_report_stranded "${marker}" "${version}" "${_CSARC_STRANDED_HEADS}" 0)" || entry=""
+        _CSARC_INBOX_ENTRY="${entry:-not written}"
+        echo "check-stale-active-rc: the reset runs (close marker ${marker}, operator inbox ${_CSARC_INBOX_ENTRY})" >&2
+        _csarc_do_reset
+        return
+    fi
+    question="${version} is tagged but its close never finished: the close marker ${marker} is still in place and no open release task will finish it. Finish the close, or drop the marker?"
+    meanwhile="OVERWATCH's stale-Active-RC check found ${_CSARC_TASK_FINDING}, so it is resetting Active RC ${version} (with RC Opened At and RC Opened By Task) to none in ${_CSARC_RS_FILE}, after a backup under overwatch/backups/, and leaving the marker in place."
+    how_to_answer="To finish the close, run the release again: it resumes from the marker while Active RC reads none: $(printf '%q' "${root}/scripts/cm/release.sh") --project $(printf '%q' "${project}"). If the close should not be finished, remove the marker: rm $(printf '%q' "${marker}"). List this entry with \`$(printf '%q' "${root}/scripts/inbox.sh") --project $(printf '%q' "${project}") list\` and close it with the same script's close command."
+
+    if entry="$(operator_inbox_notice "${root}" "${project}" "rc:${version}" \
+        "${question}" "${meanwhile}" "${how_to_answer}")"; then
+        echo "check-stale-active-rc: operator inbox ${entry} names close marker ${marker}" >&2
+        _CSARC_INBOX_ENTRY="${entry}"
+    else
+        echo "check-stale-active-rc: WARNING: ${entry}; the reset runs anyway (close marker ${marker})" >&2
+        _CSARC_INBOX_ENTRY="not written"
+    fi
+
+    _csarc_do_reset
+}
+
+# ---------------------------------------------------------------------------
 # _csarc_do_reset
 # Inner function invoked via overwatch_halt_first_fix.
 # Reads _CSARC_RS_FILE and _CSARC_ACTIVE_RC from the environment.
@@ -178,13 +375,17 @@ _csarc_do_reset() {
         return 1
     fi
 
-    # Log
+    # Log; a reset run for a closing RC also names its marker and inbox entry.
+    local reason="Stale Active RC ${stale_rc}: prefixed tag and rc/ branch confirmed absent; reset to none"
+    if [[ -n "${_CSARC_CLOSE_MARKER:-}" ]]; then
+        reason+="; close marker ${_CSARC_CLOSE_MARKER} left in place (${_CSARC_TASK_FINDING:-release task closed}; operator inbox ${_CSARC_INBOX_ENTRY:-not written})"
+    fi
     overwatch_log_action \
         "check-stale-active-rc" \
         "${rs_file}" \
         "active-rc-reset-to-none" \
         "${backup_path}" \
-        "Stale Active RC ${stale_rc}: prefixed tag and rc/ branch confirmed absent; reset to none" \
+        "${reason}" \
     || true
 
     return 0
@@ -203,6 +404,8 @@ overwatch_check_stale_active_rc() {
             dry_run=1
         fi
     done
+    # Set below only when a close marker is found; never inherited.
+    unset _CSARC_CLOSE_MARKER _CSARC_TASK_FINDING _CSARC_INBOX_ENTRY _CSARC_STRANDED_HEADS
 
     _csarc_resolve_env || return 1
 
@@ -248,6 +451,9 @@ overwatch_check_stale_active_rc() {
     local active_rc
     active_rc="$(_csarc_read_active_rc "${rs_file}")"
 
+    # Close markers of other versions whose close can never be resumed.
+    _csarc_report_stranded_markers "${project_root}" "${active_rc:-none}" "${dry_run}"
+
     if [[ -z "${active_rc}" || "${active_rc}" == "none" ]]; then
         echo "check-stale-active-rc: Active RC is none; nothing to check" >&2
         return 0
@@ -272,6 +478,30 @@ overwatch_check_stale_active_rc() {
     fi
     echo "check-stale-active-rc: branch ${prefixed_rc_branch} absent — stale Active RC confirmed" >&2
 
+    # Condition 3: a close marker for the version means the release's close
+    # is unfinished; it is left alone while its release task is open.
+    local close_marker="${project_root}/release-state/${active_rc}.closing"
+    if [[ -e "${close_marker}" ]]; then
+        local task_finding=""
+        if task_finding="$(_csarc_release_task_open "${project_root}/tasks" \
+            "${KANBAN_ROOT}/archive/${project_name}/tasks" "${active_rc}")"; then
+            echo "check-stale-active-rc: close marker ${close_marker} exists and ${task_finding}; the close is in progress, Active RC ${active_rc} left as is" >&2
+            return 0
+        fi
+        echo "check-stale-active-rc: close marker ${close_marker} exists and ${task_finding}; no open release task will finish the close" >&2
+        if (( dry_run == 1 )); then
+            echo "check-stale-active-rc: [dry-run] would write one operator-inbox entry naming ${close_marker}, then reset Active RC from ${active_rc} to none in ${rs_file}" >&2
+            return 0
+        fi
+        export _CSARC_CLOSE_MARKER="${close_marker}"
+        export _CSARC_TASK_FINDING="${task_finding}"
+        local stranded_heads=""
+        if stranded_heads="$(cm_release_close_marker_stranded_heads "${_CSARC_DEV_TREE}" \
+            "${branch_prefix}main" "${prefixed_tag}")"; then
+            export _CSARC_STRANDED_HEADS="${stranded_heads}"
+        fi
+    fi
+
     if (( dry_run == 1 )); then
         echo "check-stale-active-rc: [dry-run] would reset Active RC from ${active_rc} to none in ${rs_file}" >&2
         overwatch_log_action \
@@ -288,10 +518,14 @@ overwatch_check_stale_active_rc() {
     export _CSARC_RS_FILE="${rs_file}"
     export _CSARC_ACTIVE_RC="${active_rc}"
 
-    local fix_exit=0
-    overwatch_halt_first_fix _csarc_do_reset || fix_exit=$?
+    local fix_fn="_csarc_do_reset"
+    [[ -n "${_CSARC_CLOSE_MARKER:-}" ]] && fix_fn="_csarc_do_closing_reset"
 
-    unset _CSARC_RS_FILE _CSARC_ACTIVE_RC
+    local fix_exit=0
+    overwatch_halt_first_fix "${fix_fn}" || fix_exit=$?
+
+    unset _CSARC_RS_FILE _CSARC_ACTIVE_RC _CSARC_CLOSE_MARKER _CSARC_TASK_FINDING _CSARC_INBOX_ENTRY \
+        _CSARC_STRANDED_HEADS
 
     if (( fix_exit == 3 )); then
         echo "check-stale-active-rc: HALT_OVERWATCH guard tripped; aborting reset" >&2

@@ -71,11 +71,20 @@ def test_integration_runner_criterion_is_rewritten_to_targeted_run() -> None:
     assert [r.original for r in result.rewrites] == [BARE_INTEGRATION]
 
 
-def test_runner_constraint_is_rewritten_like_a_criterion() -> None:
+def test_runner_constraint_is_rewritten_to_the_targeted_run_constraint() -> None:
     constraint = "Before merging, run bash team/scripts/run-unit-tests.sh --coverage"
     result = _apply("WRITER", [], [constraint])
-    assert result.constraints[0] == TARGETED_RUN_CRITERION
-    assert result.rewrites[0].field == ap.FIELD_CONSTRAINT
+    # A constraint stays a constraint: never the acceptance criterion text.
+    assert result.constraints == [TARGETED_RUN_CONSTRAINT]
+    assert TARGETED_RUN_CRITERION not in result.constraints
+    assert result.constraint_added is False
+    assert [(r.field, r.original) for r in result.rewrites] == [(ap.FIELD_CONSTRAINT, constraint)]
+
+
+def test_two_runner_constraints_collapse_into_the_one_targeted_run_constraint() -> None:
+    result = _apply("CODER", [], ["Be careful.", BARE_UNIT, BARE_INTEGRATION])
+    assert result.constraints == ["Be careful.", TARGETED_RUN_CONSTRAINT]
+    assert [r.merged for r in result.rewrites] == [False, True]
 
 
 def test_criterion_already_passing_files_is_unchanged() -> None:
@@ -338,6 +347,7 @@ def test_none_lists_are_treated_as_empty() -> None:
         ("run-unit-tests.sh --files-from list.txt", True),
         (NON_RUNNER, False),
         ("run-unit-tests is mentioned without the script suffix", False),
+        ("`bash team/scripts/run-unit-tests.sh --files {tests_for_changes}` exits 0", False),
     ],
 )
 def test_invokes_full_runner_detection(text: str, expected: bool) -> None:
@@ -361,6 +371,103 @@ def test_policy_notes_are_empty_when_nothing_was_rewritten() -> None:
     result = _apply("CODER", [NON_RUNNER], [])
     assert result.constraint_added is True
     assert ap.format_policy_notes(result) == ""
+
+
+# ---------------------------------------------------------------------------
+# Prohibitions and file references are not requests
+# ---------------------------------------------------------------------------
+
+# Constraints a plan writes to keep a ticket away from its runners.
+PROHIBITIONS = [
+    "Do not run `run-unit-tests.sh` (the full suite) on this ticket; the TESTER task runs it.",
+    "Do not modify `team/scripts/run-integration-tests.sh`.",
+    "Never run run-integration-tests.sh on this ticket: it needs Docker.",
+]
+
+
+# The same three as a plan worded them with nothing after the full-suite
+# prohibition.
+TERSE_PROHIBITIONS = [
+    "Do not run `run-unit-tests.sh` (the full suite) on this ticket.",
+    "Do not modify `team/scripts/run-integration-tests.sh`.",
+    "Never run run-integration-tests.sh on this ticket: it needs Docker.",
+]
+
+
+@pytest.mark.parametrize("prohibitions", [PROHIBITIONS, TERSE_PROHIBITIONS], ids=["explained", "terse"])
+@pytest.mark.parametrize("acceptance", [[NON_RUNNER], []], ids=["criterion", "no-criteria"])
+@pytest.mark.parametrize("role", ["CODER", "WRITER"])
+def test_constraints_forbidding_a_run_or_a_change_come_back_unchanged(
+    role: str, acceptance: list[str], prohibitions: list[str]
+) -> None:
+    result = _apply(role, acceptance, prohibitions)
+    # All three survive as written, in order; nothing is rewritten, merged
+    # or dropped, and no rewritten line is added. The one line after them is
+    # the targeted-run constraint every policy ticket carries: it is
+    # appended even when the only runner-related constraints are
+    # prohibitions, and appending it is not a rewrite.
+    assert result.constraints == prohibitions + [TARGETED_RUN_CONSTRAINT]
+    assert result.constraint_added is True
+    assert result.rewrites == []
+    assert ap.format_policy_notes(result) == ""
+    assert TARGETED_RUN_CRITERION not in result.constraints
+    assert result.acceptance_criteria == acceptance + [PRE_MERGE_CRITERION]
+
+
+def test_prohibitions_in_acceptance_criteria_are_left_as_written() -> None:
+    result = _apply("CODER", PROHIBITIONS, [])
+    assert result.acceptance_criteria == PROHIBITIONS + [PRE_MERGE_CRITERION]
+    assert result.rewrites == []
+
+
+def test_a_request_beside_prohibitions_is_still_rewritten() -> None:
+    result = _apply("CODER", [BARE_UNIT], PROHIBITIONS + [BARE_INTEGRATION])
+    assert result.acceptance_criteria == [TARGETED_RUN_CRITERION, PRE_MERGE_CRITERION]
+    assert result.constraints == PROHIBITIONS + [TARGETED_RUN_CONSTRAINT]
+    assert [(r.field, r.original) for r in result.rewrites] == [
+        (ap.FIELD_ACCEPTANCE, BARE_UNIT),
+        (ap.FIELD_CONSTRAINT, BARE_INTEGRATION),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Prohibitions.
+        (PROHIBITIONS[0], False),
+        (PROHIBITIONS[2], False),
+        ("Don't run bash team/scripts/run-unit-tests.sh.", False),
+        ("Don\u2019t run run-unit-tests.sh.", False),
+        ("Do not, under any circumstances, run run-unit-tests.sh.", False),
+        ("Avoid running run-integration-tests.sh here.", False),
+        ("Skip run-integration-tests.sh on this ticket.", False),
+        ("Use the targeted run rather than run-unit-tests.sh.", False),
+        ("run-integration-tests.sh must not be run on this ticket.", False),
+        # The runner's file.
+        (PROHIBITIONS[1], False),
+        ("Edit team/scripts/run-unit-tests.sh to accept a new option.", False),
+        ("`team/scripts/run-unit-tests.sh` stays untouched.", False),
+        # Requests, however they are worded around a negation.
+        (BARE_UNIT, True),
+        ("Do not merge until `run-unit-tests.sh` exits 0.", True),
+        ("Don't forget to run run-unit-tests.sh.", True),
+        ("Confirm nothing is broken by running run-unit-tests.sh.", True),
+        ("`run-unit-tests.sh` exits 0 and does not hang.", True),
+        ("Do not edit the docs; run run-unit-tests.sh.", True),
+        ("Never skip a step. Run run-unit-tests.sh.", True),
+        ("Run run-unit-tests.sh instead of run-integration-tests.sh.", True),
+    ],
+)
+def test_only_a_mention_that_asks_for_a_run_is_a_full_run(text: str, expected: bool) -> None:
+    assert ap.invokes_full_runner(text, KANBAN) is expected
+
+
+def test_positional_runner_prohibition_is_left_as_written() -> None:
+    prohibition = "Never run scripts/run-unit-tests.sh on this ticket."
+    result = _apply("CODER", [prohibition], [prohibition], POSITIONAL)
+    assert result.acceptance_criteria == [prohibition]
+    assert result.constraints == [prohibition, POSITIONAL_CONSTRAINT]
+    assert result.rewrites == []
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +600,7 @@ def test_positional_files_runner_policy_applied_to_its_own_output_changes_nothin
         ("`scripts/run-unit-tests.sh 'tests/unit/test_*.py'` exits 0", False),
         (POSITIONAL_CRITERION, False),
         (NON_RUNNER, False),
+        ("`scripts/run-unit-tests.sh {tests_for_changes}` exits 0", False),
     ],
     ids=[
         "code-span",
@@ -504,6 +612,7 @@ def test_positional_files_runner_policy_applied_to_its_own_output_changes_nothin
         "glob",
         "own-criterion",
         "non-runner",
+        "tests-for-changes",
     ],
 )
 def test_positional_files_runner_detection(text: str, expected: bool) -> None:
@@ -518,13 +627,30 @@ def test_positional_files_runner_detection(text: str, expected: bool) -> None:
         ("scripts/run-unit-tests.sh {files}", "run-unit-tests.sh", ""),
         ("scripts/run-unit-tests.sh --files", "run-unit-tests.sh", "--files"),
         ("python3 -m pytest {files}", "pytest", ""),
+        ("bash team/scripts/run-unit-tests.sh --files {files} {tests_for_changes}", "run-unit-tests.sh", "--files"),
+        ("bash team/scripts/run-unit-tests.sh --files {tests_for_changes} {files}", "run-unit-tests.sh", "--files"),
+        ("bash team/scripts/run-unit-tests.sh --files={tests_for_changes} {files}", "run-unit-tests.sh", "--files"),
+        ("bash team/scripts/run-unit-tests.sh --files {tests_for_changes}", "run-unit-tests.sh", "--files"),
+        ("scripts/run-unit-tests.sh {tests_for_changes} {files}", "run-unit-tests.sh", ""),
     ],
-    ids=["flag", "flag-equals", "positional", "no-placeholder", "module"],
+    ids=[
+        "flag",
+        "flag-equals",
+        "positional",
+        "no-placeholder",
+        "module",
+        "tests-after-files",
+        "tests-before-files",
+        "flag-equals-tests",
+        "tests-without-files",
+        "positional-tests",
+    ],
 )
 def test_targeted_template_parses_into_runner_and_flag(template, script, flag) -> None:
     (runner,) = ap.RunnerConfig(targeted_command=template).runners()
     assert (runner.script, runner.flag) == (script, flag)
     assert ap.FILES_PLACEHOLDER in runner.template
+    assert (ap.TESTS_FOR_CHANGES_PLACEHOLDER in runner.template) is (ap.TESTS_FOR_CHANGES_PLACEHOLDER in template)
 
 
 def test_and_joined_value_is_one_command_unless_every_part_takes_files() -> None:
@@ -542,6 +668,105 @@ def test_each_further_runner_is_named_after_the_first() -> None:
         "`tools/unit.sh -f <the test files this ticket adds or changes>` "
         "(and the e2e runner the same way, if e2e tests were touched) exits 0."
     )
+
+
+# ---------------------------------------------------------------------------
+# {tests_for_changes} in a targeted template
+# ---------------------------------------------------------------------------
+
+TESTS = ap.TESTS_FOR_CHANGES_PLACEHOLDER
+UNIT_TEMPLATE = "bash team/scripts/run-unit-tests.sh --files {files}"
+
+
+def _with_tests(template: str, where: str) -> str:
+    """*template* with the covering-tests placeholder beside each ``{files}``."""
+    beside = f"{{files}} {TESTS}" if where == "after" else f"{TESTS} {{files}}"
+    return template.replace("{files}", beside)
+
+
+@pytest.mark.parametrize(
+    "where, criterion",
+    [
+        (
+            "after",
+            "`bash team/scripts/run-unit-tests.sh --files <the test files this ticket adds or changes> "
+            "{tests_for_changes}` exits 0.",
+        ),
+        (
+            "before",
+            "`bash team/scripts/run-unit-tests.sh --files {tests_for_changes} <the test files this ticket "
+            "adds or changes>` exits 0.",
+        ),
+    ],
+)
+def test_placeholder_is_kept_in_the_criterion_and_the_flag_still_found(where: str, criterion: str) -> None:
+    plain = ap.RunnerConfig(targeted_command=UNIT_TEMPLATE)
+    with_tests = ap.RunnerConfig(targeted_command=_with_tests(UNIT_TEMPLATE, where))
+    (runner,) = with_tests.runners()
+    (plain_runner,) = plain.runners()
+    assert (runner.script, runner.flag, runner.label()) == (plain_runner.script, "--files", plain_runner.label())
+    assert with_tests.targeted_criterion() == criterion
+    assert with_tests.targeted_constraint() == plain.targeted_constraint()
+
+
+@pytest.mark.parametrize("where", ["after", "before"])
+def test_multi_runner_template_with_placeholder_names_the_same_runners(where: str) -> None:
+    with_tests = ap.RunnerConfig(targeted_command=_with_tests(KANBAN.targeted_command, where))
+    expected = [(r.script, r.flag, r.label()) for r in KANBAN.runners()]
+    assert [(r.script, r.flag, r.label()) for r in with_tests.runners()] == expected
+    criterion = with_tests.targeted_criterion()
+    assert criterion.count(TESTS) == 1
+    assert criterion.endswith("(and the integration runner the same way, if integration tests were touched) exits 0.")
+    assert with_tests.targeted_constraint() == TARGETED_RUN_CONSTRAINT
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        KANBAN,
+        ap.RunnerConfig(targeted_command=_with_tests(KANBAN.targeted_command, "after")),
+        ap.RunnerConfig(targeted_command=_with_tests(KANBAN.targeted_command, "before")),
+        ap.RunnerConfig(targeted_command="bash team/scripts/run-unit-tests.sh --files {tests_for_changes}"),
+    ],
+    ids=["no-placeholder", "after", "before", "tests-without-files"],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`bash team/scripts/run-unit-tests.sh --files {tests_for_changes}` exits 0",
+        "Run bash team/scripts/run-unit-tests.sh --files {tests_for_changes} {files} before merging.",
+    ],
+    ids=["code-span", "prose"],
+)
+def test_runner_named_with_files_placeholder_is_not_a_full_run(config, text: str) -> None:
+    assert ap.invokes_full_runner(text, config) is False
+    assert ap.invokes_full_runner(BARE_UNIT, config) is True
+    result = _apply("CODER", [text], [], config)
+    assert result.acceptance_criteria[0] == text
+    assert result.rewrites == []
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        KANBAN.targeted_command,
+        _with_tests(KANBAN.targeted_command, "after"),
+        _with_tests(KANBAN.targeted_command, "before"),
+        "scripts/run-unit-tests.sh {tests_for_changes} {files}",
+        "scripts/run-unit-tests.sh {files} {tests_for_changes}",
+    ],
+    ids=["no-placeholder", "after", "before", "positional-before", "positional-after"],
+)
+def test_policy_with_placeholder_applied_to_its_own_output_changes_nothing(template: str) -> None:
+    config = ap.RunnerConfig(targeted_command=template, pre_merge_command=KANBAN.pre_merge_command)
+    plan = [BARE_UNIT, "`scripts/run-unit-tests.sh` exits 0", NON_RUNNER]
+    first = _apply("CODER", plan, [BARE_INTEGRATION], config)
+    second = _apply("CODER", first.acceptance_criteria, first.constraints, config)
+    assert first.rewrites
+    assert second.acceptance_criteria == first.acceptance_criteria
+    assert second.constraints == first.constraints
+    assert second.rewrites == []
+    assert second.constraint_added is False
 
 
 def test_policy_module_holds_no_kanban_runner_path() -> None:

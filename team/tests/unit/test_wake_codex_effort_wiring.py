@@ -16,6 +16,11 @@ lane): _wd_run_provider_and_capture_tokens. This suite now exercises:
     ``-c model_reasoning_effort=<value>`` to the assembled codex command
     only when a non-empty effort is resolved, and narrates the value and
     its winning source (mirroring the existing model-narration line).
+  - provider_dispatch maps [providers] llm_thinking_enabled = false to
+    ``-c model_reasoning_summary=none -c hide_agent_reasoning=true`` (after
+    the effort override, before --json) with one log line naming the key
+    and the mapping, and assembles the same command as before with the key
+    true or absent (against tests/fixtures/codex_provider_stub.py).
   - wake_driver_invoke.sh's _wd_run_provider_and_capture_tokens threads the
     resolved effort into the token-capture call so the cost artifact
     records it.
@@ -44,6 +49,11 @@ import os
 import pathlib
 import stat
 import subprocess
+
+import pytest
+
+from tests.fixtures.claude_provider_stub import call_argv
+from tests.fixtures.codex_provider_stub import install_codex_provider_stub
 
 
 # ---------------------------------------------------------------------------
@@ -135,8 +145,10 @@ echo "PROVIDER_AGENT_EXIT_CODE=${{PROVIDER_AGENT_EXIT_CODE}}"
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["ARGV_CAPTURE_FILE"] = str(argv_capture_file)
     # Isolate from any real ~/.codex/config.toml on the host — codex_read_
-    # model_from_config reads $HOME/.codex/config.toml, and this suite must
-    # not depend on (or be perturbed by) the operator's real Codex config.
+    # model_from_config reads $CODEX_HOME/config.toml (default
+    # $HOME/.codex/config.toml), and this suite must not depend on (or be
+    # perturbed by) the operator's real Codex config.
+    env.pop("CODEX_HOME", None)
     env["HOME"] = str(fake_home)
 
     result = subprocess.run(
@@ -208,6 +220,7 @@ selected_effort={selected_effort!r}
 effort_source={effort_source!r}
 task_id="TASK-EFFORT-TEST"
 task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
 SUBAGENT="coder"
 LOG_FILE={str(log_file)!r}
 
@@ -401,6 +414,78 @@ def test_tokens_json_omits_effort_when_absent(tmp_path: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# [providers] llm_thinking_enabled on the dispatch command.
+# ---------------------------------------------------------------------------
+
+
+def _dispatch_with_thinking(tmp_path: pathlib.Path, thinking: str | None) -> tuple[list[str], str]:
+    """load_config a cfg carrying *thinking* (None: no key), then run the real
+    provider_dispatch against the codex stub; returns the stub's argv and the log."""
+    control = tmp_path / "codex-control"
+    stub_env = install_codex_provider_stub(tmp_path / "bin", control)
+    cfg = tmp_path / "kanban.cfg"
+    key = "" if thinking is None else f"llm_thinking_enabled = {thinking}\n"
+    cfg.write_text(f"[providers]\nactive = codex\n{key}", encoding="utf-8")
+    log_file = tmp_path / "wake.log"
+    harness = f"""
+set -uo pipefail
+export SCRIPT_DIR={str(_SCRIPT_DIR)!r} AGENT=coder
+source {str(_INI_PARSER)!r}
+source {str(_CONFIG_LOADER)!r}
+load_config {str(cfg)!r}
+source {str(_PROVIDER)!r}
+provider_dispatch "test prompt" "" "test model source" high "test effort source" \\
+  TASK-THINKING-TEST {str(log_file)!r} coder {str(tmp_path / "raw_output.jsonl")!r}
+"""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {**os.environ, **stub_env, "HOME": str(home), "PGAI_AGENT_KANBAN_TEMP_DIR": str(tmp_path / "temp")}
+    result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, env=env, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return call_argv(control, 1), log_file.read_text(encoding="utf-8")
+
+
+def test_thinking_disabled_maps_to_the_reasoning_hiding_options_on_the_dispatch(tmp_path: pathlib.Path) -> None:
+    argv, log = _dispatch_with_thinking(tmp_path, "false")
+
+    assert argv == [
+        "exec",
+        "-c",
+        "model_reasoning_effort=high",
+        "-c",
+        "model_reasoning_summary=none",
+        "-c",
+        "hide_agent_reasoning=true",
+        "--json",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "test prompt",
+    ], log
+    mapped = [line for line in log.splitlines() if "llm_thinking_enabled" in line]
+    assert len(mapped) == 1, log
+    assert (
+        "[providers] llm_thinking_enabled = false maps on the codex provider to "
+        "-c model_reasoning_summary=none -c hide_agent_reasoning=true" in mapped[0]
+    ), mapped
+
+
+@pytest.mark.parametrize("thinking", ["true", None], ids=["true", "absent"])
+def test_thinking_true_or_absent_leaves_the_dispatch_command_unchanged(
+    tmp_path: pathlib.Path, thinking: str | None
+) -> None:
+    argv, log = _dispatch_with_thinking(tmp_path, thinking)
+
+    assert argv == [
+        "exec",
+        "-c",
+        "model_reasoning_effort=high",
+        "--json",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "test prompt",
+    ], log
+    assert "llm_thinking_enabled" not in log, log
+
+
+# ---------------------------------------------------------------------------
 # Structural: codex.sh (via the shared wake driver it now sources) resolves
 # effort and threads it through to the provider call, mirroring the
 # model-resolution block.
@@ -422,13 +507,17 @@ def test_codex_sh_passes_effort_to_provider_invoke_agent() -> None:
     """Structural: _wd_run_provider_and_capture_tokens (wake_driver_invoke.sh,
     shared by both wake providers now) passes the
     resolved effort value and source through as positional arguments at
-    every downstream call site."""
+    every downstream call site: both provider_dispatch calls and the one
+    tokens.json merge."""
     content = _DRIVER_INVOKE.read_text(encoding="utf-8")
     call_count = content.count('"${selected_effort:-}" \\')
-    assert call_count == 4, (
-        "Expected all four selected_effort-threading call sites in "
+    assert call_count == 2, (
+        "Expected both provider_dispatch selected_effort-threading call sites in "
         f"wake_driver_invoke.sh; found {call_count} occurrence(s)."
     )
+    assert (
+        content.count('"${selected_effort:-}" "$_tc_session_id"') == 1
+    ), "Expected the tokens.json merge in wake_driver_invoke.sh to pass selected_effort."
     assert content.count('"${effort_source:-}" \\') == 2, (
         "Expected both provider_dispatch call sites in wake_driver_invoke.sh " "to pass effort_source."
     )

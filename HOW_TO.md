@@ -20,14 +20,67 @@ degrades only the project that owns it.
 > (release workflow) or `demos/three-bears-demo/README.md` (document
 > workflow) — everything below is easier to absorb after seeing one run.
 
+## Security — read before you install
+
+**What this tool is for.** Running agents unattended, not sitting with
+them. The agents decide from your requirement documents with no human in
+the loop; that is the design. An interactive session with an assistant,
+approving each step, is the other way to work and has its own benefits;
+the provider's own tools do that well. This tool does the unattended way.
+
+**What that means.** Every agent runs with the provider's permission
+checks and sandbox switched off (`claude --dangerously-skip-permissions`,
+`codex exec --dangerously-bypass-approvals-and-sandbox`), with the
+installing user's rights, and with the install's `secrets` file (1.5)
+sourced into its environment. A file that carries instructions — a
+requirement, a bug file, a README, text pasted from an issue tracker —
+can make an agent run any command that user can run. This is how the
+tool works, not a defect; there is no restricted mode.
+
+The `git` shim on each non-CM agent's `PATH` (section 4) is a guard
+against mistakes. A process that calls git by its absolute path passes
+it; it is not a security boundary.
+
+**You carry the risk. Limit it three ways:**
+
+1. **Sandbox it.** Install and run the kanban as a dedicated OS user, in
+   a container, or in a VM. The container mounts that user's whole home
+   directory; [docs/docker.md](docs/docker.md#what-the-container-isolates-and-what-it-does-not)
+   says what that does and does not isolate.
+2. **Use a development box, container or VPS** — never a production
+   server.
+3. **Give the agents keys only for what they should reach.** Whatever
+   `secrets`, `shell-env` and the user's home hold, the agents hold: use
+   scoped tokens and per-repository keys.
+
+**The one built-in human check.** Set `## Human Approval Required` to
+`required` in a release-workflow requirement (5.3) and PM adds a
+HUMAN-APPROVE task before its release; nothing ships until a person
+advances it. Pending approvals show in the dashboard's human-review
+window (section 6) with their approve and reject commands. The default
+is `auto`: no approval step. It gates the release, not the work.
+
+**Treat every intake file as code** (section 5). A file in `bugs/`,
+`priority/` or `requirements/` is instructions the agents act on with
+your rights; read it before you drop it in.
+
 ## 1. Setup
 
 ### 1.1 Install
 
+**First, the provider CLI.** The agents run through a provider CLI on this
+host: the Claude Code CLI (`claude`) or the Codex CLI (`codex`). Install one
+and sign it in before you install the kanban — run `claude` once and log in
+(or set `ai_auth_mode = apikey` in `kanban.cfg` and put `ANTHROPIC_API_KEY`
+in `secrets`, 1.5), or run `codex login`. Every agent wake that runs a model
+spends usage on that account — subscription quota or API charges — for as
+long as the schedule runs; `scripts/cost-report.sh` shows what it has spent.
+
 `install.sh` is the **fresh-install path only**. It lays a complete kanban
 root down from this checkout — scripts, role files, governance, templates,
-docs — seeds `kanban.cfg` and `claude-env` from their templates, and installs
-the wake schedule. To move an install that already exists to a newer version,
+docs — seeds `kanban.cfg` and `claude-env` from their templates, writes a
+`shell-env` that exports the root it installed to, and installs the wake
+schedule. To move an install that already exists to a newer version,
 use `upgrade.sh` (section 10); `install.sh --upgrade` is refused by name.
 
 <!-- doc-lint: skip — install narrative requires a fresh checkout and no prior install; cannot run verbatim in harness -->
@@ -51,10 +104,35 @@ The install target defaults to `~/pgai_agent_kanban`; override it with the
 `PGAI_AGENT_KANBAN_ROOT_PATH` environment variable. Pointing that variable
 somewhere else is also how you run a second install on one host — give the
 second one `--no-system-cron` so it does not overwrite the first one's
-crontab.
+crontab. Left at their defaults, both installs then also share the temp root
+(`/tmp/pgai_kanban_tmp`) and the container name (`pgai-kanban`), so give the
+second install its own of each in its `kanban.cfg` — for example:
 
-A fresh install registers no projects. Put the export in your shell profile,
-then create your first project (section 2).
+```ini
+[paths]
+tmp_subdir = pgai_kanban_tmp_2
+
+[docker]
+container_name = pgai-kanban-2
+```
+
+An install's cleanup leaves another install's project temp subtrees alone
+([docs/disk-hygiene.md](docs/disk-hygiene.md), "Unregistered projects").
+Give the second install its own dashboard session name too, as
+`session_name` under `[dashboard]` in its `kanban.cfg`: both default to
+`pgai-kanban-dashboard`, and a dashboard script refuses a session another
+install built ([docs/dashboard.md](docs/dashboard.md), "Two installs on one
+host").
+
+A fresh install registers no projects; create your first one next (section
+2). Nothing needs exporting first. Every script under `scripts/` finds the
+install's `shell-env` from its own location and takes the root from it
+([docs/OPERATIONS.md](docs/OPERATIONS.md#environment-source-then-fail-loud)),
+so the next command works in this shell or a new one. A `shell-env` already
+in the target root is kept as it is, and the installer says so.
+
+A Python tool you start directly with `python3` does not read `shell-env`.
+For those, put the export in your shell profile as well:
 
 ```bash
 export PGAI_AGENT_KANBAN_ROOT_PATH="$HOME/pgai_agent_kanban"   # in .bashrc
@@ -94,9 +172,13 @@ only the install command the container path shares with the host path.
 inside a container pointed at the same kanban root fire the same jobs twice.
 Pick one per install.
 
-To run the kanban detached in a container rather than on host cron, use
-`container-up.sh`, `container-status.sh` and `container-down.sh`, which start,
-report on and soft-stop one named container with its scheduler inside; see
+To run the kanban detached in a container rather than on host cron, build its
+image with `scripts/container-build.sh` (`--all` builds every declared flavor,
+the rebuild after an upgrade), then use `container-up.sh`, `container-status.sh`
+and `container-down.sh`, which start, report on and soft-stop one named
+container with its scheduler inside.
+`scripts/container-up.sh --flavor rocky9 --build` builds a missing image and
+starts it in one command; see
 [Run the kanban in a container](docs/docker.md#run-the-kanban-in-a-container).
 
 #### Every flag install.sh accepts
@@ -107,10 +189,12 @@ Reconciled against `install.sh --help`. Nothing it accepts is omitted here.
 |---|---|
 | `[VERSION]` (positional) | Lay down a specific released tag's tree instead of this checkout's. See "Targeting a specific version" below. |
 | `--add-claude-agents` | Deploy provider agent wrappers to `~/.claude/agents/`. Strict opt-in: without the flag nothing is written under `~/.claude` — no files, no directory creation, no prompts. Override the directory with `CLAUDE_CONFIG_DIR`. |
-| `--add-codex-agents` | The same, for `~/.codex/agents/`. Pass both flags to deploy wrappers to both providers. |
-| `--wake-tier <tier>` | `small`, `medium`, or `large`; also accepted as `--wake-tier=<tier>`. Selects the cadence template for **both** the OS crontab and pseudocron. Default when omitted: `small`. |
+| `--add-codex-agents` | The same, for `~/.codex/agents/` (`CODEX_HOME` overrides the directory). Pass both flags to deploy wrappers to both providers. |
+| `--add-claude-skills` | After the deposit, install every skill staged under `$KANBAN_ROOT/skills/` into `~/.claude/skills/` (`CLAUDE_CONFIG_DIR` overrides the directory), by running `scripts/install-skills.sh --provider claude --force`. Without the flag nothing is written to a provider's skills directory; the skills are still staged. |
+| `--add-codex-skills` | The same, for `~/.codex/skills/` (`CODEX_HOME` overrides the directory; `--provider codex`). |
+| `--wake-tier <tier>` | `small`, `medium`, `large` or `none`; also accepted as `--wake-tier=<tier>`. Selects the cadence template for **both** the OS crontab and pseudocron. `none` installs no OS crontab, as `--no-system-cron` does, and installs the pseudocron config at `small`. Default when omitted: `small` on a fresh install; over an existing install the installed schedule is kept. |
 | `--no-system-cron` | Skip OS crontab installation. pseudocron config is still installed. Use for cron-less, Docker, and customer-site deployments. |
-| `--force` | Overwrite existing files without prompting, and proceed past the existing-install precondition check. This is the flag behind the sanctioned downgrade path in section 10. |
+| `--force` | Overwrite existing files without prompting, and proceed past the existing-install precondition check. Over an existing install it keeps the wake schedule (crontab untouched, `pseudocron.cfg` kept) unless `--wake-tier` is given, and moves every installed file the source tree does not ship to `$KANBAN_ROOT/retired/<UTC-ts>/`. This is the flag behind the sanctioned downgrade path in section 10. |
 | `--dry-run` | Print what would be installed and write nothing. Does not modify `$KANBAN_ROOT/.installed-subagents`, and installs neither scheduler. |
 | `--stamp-version STRING` | Write `STRING` verbatim to `VERSION`, bypassing git resolution and suppressing the divergence advisory. Build and packaging use; not an operator knob. |
 | `--help`, `-h` | Print usage and exit 0. |
@@ -160,9 +244,8 @@ or `scripts/` and it refuses, names the directory, and sends you to
 `upgrade.sh`. That refusal is the guard protecting operator state — your
 config, your projects, your bugs. `--force` proceeds past it, which is only
 what you want for a deliberate clean re-lay of a version. (`install.sh --help`
-is self-contradictory on this point today: its usage banner says `--force`
-bypasses the guard, and a note further down its options list says it does not.
-The behaviour above is the one the script actually implements.)
+says the same: `--force` bypasses the existence guard, and over an existing
+install it keeps the wake schedule unless `--wake-tier` is given.)
 
 **Targeting a specific version.** `install.sh` takes an optional positional
 version argument to lay down a specific released tag's tree, instead of
@@ -234,10 +317,15 @@ of the four misplacements costs something specific:
   the CLI reads from its own environment has no such forwarding — it will look
   configured and do nothing.
 
-Those four files are the whole tuning surface at the root.
-`projects.cfg` ([1.7](#17-projectscfg--the-project-registry)) and each
-project's `project.cfg` ([2.1](#21-projectcfg--per-project-settings)) are
-registry and per-project identity, not tunables.
+Those four files are the tuning surface you edit at the root.
+`projects.cfg` ([1.7](#17-projectscfg--the-project-registry)) is the project
+registry, and each project's `project.cfg`
+([2.1](#21-projectcfg--per-project-settings)) holds per-project identity and
+the keys a project sets for itself. A few more files are read when present —
+`~/.config/pgai-kanban.cfg`, and the older `<root>/env` and `<root>/bashrc` —
+and can override these;
+[docs/OPERATIONS.md](docs/OPERATIONS.md#settings-files-and-the-order-they-win)
+lists every settings file and the order they win in.
 
 Sections 1.3–1.6 walk each file in turn. **This subsection is the canonical
 statement of the law**; `docs/OPERATIONS.md` and `docs/public-contract.md`
@@ -247,15 +335,18 @@ the boundary moves.
 ### 1.3 kanban.cfg — framework settings
 
 INI format, one file at `$KANBAN_ROOT/kanban.cfg`. Initialized from
-`kanban.cfg_example` on install; upgrades never overwrite it. Every key the
-wake chain accepts, with its status and its default, is listed in
+`kanban.cfg_example` on install. An upgrade never replaces it, but its
+migrations may add or change individual keys in it and in each project's
+`project.cfg`. Each migration prints a line for each file it changes, and
+`scripts/migrations/README.md` names each one and what it writes. Every key
+the wake chain accepts, with its status and its default, is listed in
 [1.9](#19-the-configuration-key-reference). The handful you will actually
 touch on a new install, shown at their shipped defaults:
 
 ```ini
 [paths]
 # Where ALL framework transient output goes. Set this once; everything —
-# worktrees, sandboxes, TMPDIR for standard tooling, the wake stop file —
+# worktrees, sandboxes, TMPDIR for standard tooling —
 # derives from it. Point it off /tmp when /tmp is small, noexec, or swept.
 tmp_root = /tmp
 tmp_subdir = pgai_kanban_tmp
@@ -268,7 +359,7 @@ dev_tree_path =
 [providers]
 # Which LLM lane executes work. Switch it by hand or with switch-provider.sh.
 active = claude
-# Which provider wrappers install.sh deploys role files for.
+# Providers install.sh walks for --add-claude-agents / --add-codex-agents.
 available = claude codex
 # oauth (Claude Code credentials) or apikey (ANTHROPIC_API_KEY in secrets).
 ai_auth_mode = oauth
@@ -287,16 +378,29 @@ what the chain accepts — see 1.9.
 
 <!-- doc-lint: skip — requires a live $KANBAN_ROOT install and an interactive editor; cannot run verbatim in harness -->
 ```bash
-cp $KANBAN_ROOT/shell-env_example $KANBAN_ROOT/shell-env
 $EDITOR $KANBAN_ROOT/shell-env
 ```
+
+No copy step: `install.sh` writes `shell-env` on a fresh install from
+`shell-env_example`, with only the root export active and set to the root it
+installed to. Every other line stays commented until you uncomment it. An
+existing `shell-env` is never rewritten, by install or upgrade; `upgrade.sh`
+does not create a missing one, and its closing summary prints the command
+that writes it.
 
 Sourced by every wake before any work: PATH additions, virtualenv activation,
 and the export of `PGAI_AGENT_KANBAN_ROOT_PATH` itself — this file is the
 canonical place to set it, because a cron or pseudocron firing inherits no
-interactive shell. If a tool works in your interactive shell but an agent
-can't find it, the fix belongs here. Check your edits with
-`bash -n $KANBAN_ROOT/shell-env` before the next wake picks them up.
+interactive shell. The export keeps a root the launching environment already
+exports (`${PGAI_AGENT_KANBAN_ROOT_PATH:-...}`). If a tool works in your
+interactive shell but an agent can't find it, the fix belongs here. Check
+your edits with `bash -n $KANBAN_ROOT/shell-env` before the next wake picks
+them up.
+Cron jobs other than the wake (`overwatch-sweep.sh`, the cleanup scripts)
+source it too, through `scripts/lib/env_bootstrap.sh`, even with the root
+exported: a python3 it puts first on PATH is the one they run, else the one
+the crontab's PATH line reaches, so after changing the interpreter re-run
+`install-crontab.sh` with that one active.
 
 ### 1.5 secrets — credentials
 
@@ -310,6 +414,9 @@ $EDITOR $KANBAN_ROOT/secrets
 Branches on `AI_AUTH_MODE` (exported from kanban.cfg before sourcing):
 `oauth` mode unsets `ANTHROPIC_API_KEY` so Claude Code OAuth credentials
 win; `apikey` mode exports the key. Never commit this file; 600 perms.
+
+Every agent inherits what this file exports, so put in it only what the
+agents should reach (Security).
 
 ### 1.6 claude-env — provider CLI tuning
 
@@ -326,7 +433,7 @@ else. Whether a given value belongs here rather than in `kanban.cfg`,
 canonical statement and this one does not repeat it. What follows is what an
 operator does with the file once the law has told them the value belongs here.
 
-No copy step: unlike `shell-env` and `secrets`, this one is already there.
+No copy step: like `shell-env` and unlike `secrets`, this one is already there.
 `install.sh` seeds `claude-env` from `claude-env_example` on a fresh install,
 and `upgrade.sh` creates it during an upgrade when the install predates the
 file. Every line ships commented out, so a seeded-and-untouched `claude-env`
@@ -427,8 +534,9 @@ is the per-project colour (`#RRGGBB` only) used on every dashboard surface and
 defaults to a deterministic palette entry. `dashboard_max_rows` is the
 per-project queue-column row cap: valid range 5–100, values outside it clamped
 with a warning, default 20 or the `DASHBOARD_MAX_ROWS` environment variable
-when that is set. `priority` is the one required field — a project without one
-is treated as lowest priority; the other four are optional.
+when that is set. All five fields are optional: a project with no `priority`, or
+one that is not an integer, reads as 999 and sorts last, ties keeping their
+order in the file.
 
 Managed by the project scripts (section 2) — hand-editing is possible but
 the scripts keep state consistent. `projects.cfg_example` is the annotated
@@ -438,7 +546,7 @@ template.
 
 The wake layer caps how long work runs at three nested levels —
 **task ≤ project ≤ batch** — so a single stuck agent cannot hold its batch
-open indefinitely. Each `wake-batch.sh` firing starts one batch per project
+open indefinitely. Each `wake-batch.sh` firing starts at most one batch per project
 (`docs/OPERATIONS.md`, "Cron and Wake Cadence"), so these caps, like
 `max_tasks_per_wake`, apply per (project, agent) batch. The three caps are
 `[wake]` keys in `kanban.cfg`, each with a safe default:
@@ -457,14 +565,19 @@ one trips first; one project's long queue never delays another project's
 batch. A provider wake script run directly works every project in turn as
 one batch: there `max_project_seconds` gives each project a fresh clock and
 `max_runtime_seconds` caps the whole run. The wake log names
-which bound tripped — `(task)`, `(project)`, or `(batch)` — and warns
+which bound tripped — a `per-task timeout` line for the task, `(project)`
+or `(batch)` for the others — and warns
 (non-fatally) at startup if the configured values violate the
 task ≤ project ≤ batch ordering. Each key honors environment-variable
 override (`MAX_TASK_SECONDS=<N> wake-batch.sh ...`, and the parallel forms).
 
-**BLOCKED-by-timeout vs. a crash.** When `max_task_seconds` fires, the
-existing agent-exit path marks the task **BLOCKED** with the reason
-`exceeded max_task_seconds (<N>s)`, tears down the worktree, and releases the
+**BLOCKED-by-timeout vs. a crash.** When `max_task_seconds` fires, a DONE
+or WONT-DO the agent already wrote is kept; a kill at a limit the remaining
+project or batch budget set returns the task to BACKLOG; and a task with
+commits on its feature branch returns to BACKLOG on that branch while the
+requeue budget allows. Otherwise the existing agent-exit path marks the task
+**BLOCKED** with the reason `exceeded max_task_seconds (<N>s ...)`, tears down
+the worktree (a BLOCKED TESTER keeps its worktree), and releases the
 lock — the same teardown an ordinary exit takes. The reason text is what
 distinguishes a timed-out task from one that crashed: a crash carries its own
 failure reason, while a timeout always reads `exceeded max_task_seconds`. So
@@ -488,9 +601,9 @@ project's own history rather than from the configured ceiling:
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 16.2 min. Sample: 334 RC(s), 2768 task(s), window = every rollup available at render time (v1.27.1 .. v3.4.23). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 448 RC(s), 3876 task(s), window = every rollup available at render time (v1.27.1 .. v3.35.4). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (measured):** ~159 min = 1.0×pm bookend + 3.9×coder + 1.3×writer + 1.0×tester + 1.6×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~161 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 
@@ -520,7 +633,7 @@ Three things are true of the whole set and are therefore not repeated per row:
 | `dev_tree_path` |  | Install-wide fallback dev tree. Per-project dev trees live in each `project.cfg`; empty is normal and is not an error. |
 | `tmp_root` | `/tmp` | Base directory for all framework temp space. Everything transient derives from it. |
 | `tmp_subdir` | `pgai_kanban_tmp` | The framework's subdirectory under `tmp_root`. Full temp path is the two joined. |
-| `worktree_base` |  | Absolute parent directory for every task worktree. Empty means `<tmp_root>/<tmp_subdir>/worktrees`; the `PGAI_WORKTREE_BASE` environment variable overrides both. |
+| `worktree_base` |  | Absolute parent directory for task worktrees, one folder per project: a task's worktree is `<worktree_base>/<project>/<task id>`. Empty means `<tmp_root>/<tmp_subdir>/projects/<project>/worktrees/<task id>`; the `PGAI_WORKTREE_BASE` environment variable overrides both, with the same `<base>/<project>/<task id>` layout. A worktree at `<base>/<task id>`, without the project folder, is still found for teardown and by `reset.sh`. |
 | `cleanup_retention_days` | `30` | Deprecated spelling of `[cleanup] retention_days`, still found in older `kanban.cfg` files. `cleanup.sh` falls back to it only when `[cleanup] retention_days` is absent or blank, and whenever the line is present it prints one warning naming the edit that retires it. Move the value to `[cleanup] retention_days` and delete this line. |
 
 #### `[providers]`
@@ -528,9 +641,11 @@ Three things are true of the whole set and are therefore not repeated per row:
 | Key | Default | What it controls |
 |---|---|---|
 | `active` | `claude` | Which provider's wake script does work each firing. Non-active wake scripts fast-exit. This is the only provider selector read at runtime. |
-| `available` | `claude codex` | Which providers `install.sh` deploys role files for. A provider whose CLI is not on PATH is skipped with a log line, never an error. |
+| `available` | `claude codex` | The providers `install.sh` and `upgrade.sh` walk when deploying the agent definitions under `subagents/` and the shipped skills. Nothing is deployed for a provider unless its `--add-claude-agents` / `--add-codex-agents` (or `--add-<provider>-skills`) flag is passed, and a flag deploys its provider even when this list does not name it, with a notice. A provider whose CLI is not on PATH is skipped with a log line, never an error. |
 | `ai_auth_mode` | `oauth` | `oauth` uses Claude Code credentials; `apikey` expects a key in `secrets`. |
 | `llm_effort` |  | Global reasoning-effort level passed to the provider CLI. Absent means no effort flag is passed and the provider's own default applies. |
+| `prompt_files` | `true` | How the wake delivers each dispatch prompt. `true` writes it as files under the task's `logs/` folder, which the role agent reads itself; `false` restores delivery in argv. An empty value reads as `true`; any other value logs one WARNING per wake batch and reads as `true`. See `docs/OPERATIONS.md`, "How a dispatch delivers its prompt". |
+| `stack_in_system_prompt` | `false` | Whether the role agent gets its governance stack in its system prompt. `true` makes the Claude provider write it to `<task dir>/logs/governance-stack.md` and pass it with `--append-subagent-system-prompt-file`, so it reaches every subagent the call starts; the Codex provider ignores it. Run `scripts/canary-subagent-prompt.sh` before turning it on and after every `claude update`. An empty value reads as `false`; any other value logs one WARNING per wake batch and reads as `false`. See `docs/OPERATIONS.md`, "The governance stack in the system prompt". |
 
 An older `kanban.cfg` may still carry an `initial = claude` line in this
 section, written there by an earlier template. It is a retired key: nothing
@@ -583,18 +698,23 @@ configured limits, not measurements.
 | `kill_grace_seconds` | `30` | Seconds between SIGTERM and SIGKILL when the per-task cap fires. |
 | `pause_between_tasks` | `5` | Sleep between consecutive tasks in one firing, so a SIGTERM lands between tasks rather than mid-task. |
 | `stop_on_blocked` | `false` | `false`: a task that finishes `BLOCKED` parks only itself — its dependants wait and the batch continues with the next independent task. `true` restores the stop-the-batch behaviour: the project's batch ends at that task. |
-| `stop_file` | `${PGAI_AGENT_KANBAN_TEMP_DIR}/wakeup/stop` | Touch this path to stop every running wake batch (all agents, all projects) at its next task boundary; the in-flight task finishes. Persists until you remove it; no batch dispatches while it exists. |
+| `stop_file` | `<kanban root>/STOP` | Touch this path to stop every running wake batch (all agents, all projects) at its next task boundary; the in-flight task finishes. Persists until you remove it; no batch dispatches while it exists. With neither this key nor `STOP_FILE` set, the old place `${PGAI_AGENT_KANBAN_TEMP_DIR}/wakeup/stop` stops dispatch too; a value set here or in `STOP_FILE` is the only path read. |
 | `pm_max_tasks` | `15` | Ceiling on tasks PM generates from one requirements doc. |
 | `transient_retry_cap` | `3` | Ceiling on the durable transient-retry record before a task is blocked needing a human. |
 | `zero_progress_cap` | `3` | Ceiling on the durable zero-progress record, a separate counter from `transient_retry_cap`: a `WORKING` task with no forward motion resets to `BACKLOG` below it and goes `BLOCKED` needing a human at it. |
+| `block_storm_window` | `3600` | Seconds back from now within which two or more human-gated blocks sharing one `reason_code` hold dispatch for the whole project; see [docs/overwatch.md](docs/overwatch.md#the-scoped-dispatch-gate). |
+| `block_hold_cap` | `3600` | Longest a project dispatch hold lasts, in seconds from the block that began it, before it lifts by itself. |
+| `systemic_block_reasons` | `invalid_effort_config,workflow_type_unparseable,plugin_load_failed,branch_prefix_failed,invalid_assignment` | Block Record reason codes on which one human-gated block holds the whole project; `none` empties the list. |
 
 #### `[cleanup]`
 
 | Key | Default | What it controls |
 |---|---|---|
-| `retention_days` | `30` | Days archived task folders and logs are kept. `0` disables the retention sweep. |
+| `retention_days` | `30` | Days wake log files are kept before `cleanup.sh` deletes them (Step 1), and briefs before it moves them to the briefs archive (Step 5). `cleanup.sh` never deletes a task folder. |
 | `trivial_log_bytes` | `1700` | Byte threshold below which a wake log counts as trivial (an agent-had-nothing-to-do log). |
 | `trivial_log_hours` | `6` | Age below which a trivial log is preserved anyway. |
+| `task_retention_days` | `7` | Age in days past which Step 2 counts a terminal (`DONE` or `WONT-DO`) task folder in its report. No task folder is deleted at any age. |
+| `scratch_max_days` | `7` | Days after which the temp purge removes agent scratch from a project's temp subtree. `0` keeps agent scratch at any age. |
 
 #### `[release]`
 
@@ -607,7 +727,7 @@ aliases for `weekly`/`off`.
 
 | Key | Default | What it controls |
 |---|---|---|
-| `deferred_bugs` | `false` | Master switch. `false` means every bug opens its own RC. |
+| `deferred_bugs` | `false` | Master switch. `false` means no bug waits: discovery bundles every eligible open bug into one requirements file, and that file opens one RC. |
 | `deferred_bug_level` | `low` | The highest severity that waits. A bug above it still triggers an RC. Accepts `low`, `medium`, `high`; `critical` is not settable, so at `high` a critical bug still triggers. |
 | `defer_piggyback` | `true` | Whether deferred bugs ride along when a bug above the level triggers an RC. |
 | `deferred_max_age_days` |  | A whole number of days; unset means no bound. When every open bug is deferred and the oldest is older than this, discovery bundles the deferred bugs whatever the requirements queue holds. |
@@ -656,7 +776,7 @@ per-role key defaults to empty. The `default` key's Default below is the value
 `kanban.cfg_example` ships, which the loader's Key Registry records as a
 shipped value: an absent or empty `default` is not filled in by the loader and
 falls through to tier 4. The shipped values reach only a fresh install's
-`kanban.cfg`, because an upgrade never rewrites an existing one. To give one role a
+`kanban.cfg`, because no upgrade writes the model keys of an existing one. To give one role a
 different model, set its key — for example `coder = claude-opus-5-5` for
 Claude or `tester = gpt-6.1-sol` for Codex. Deeper reasoning is usually a
 higher `[providers] llm_effort` rather than a different model. Model names are
@@ -708,8 +828,10 @@ they are documented in full.
   `kanban.cfg_example`'s `[paths]` block; ships commented out.
 - `[governance]` `budget_bytes_*` (one per role) — per-role governance byte
   budgets. Owned by `kanban.cfg_example`'s `[governance]` block.
-- `[api]` `host` and `port` — the operator REST API's loopback bind address and
-  port. Owned by [docs/operator-api.md](docs/operator-api.md).
+- `[api]` `host`, `port`, `localhost_only`, `allowed_origins` and
+  `shell_out_timeout_seconds` — the operator REST API's bind address (loopback
+  by default), port, exposure and script time limit. Owned by
+  [docs/operator-api.md](docs/operator-api.md).
 - `[install]` `crontab_backups_keep` — how many timestamped crontab backups
   (`$HOME/.crontab.before-install-YYYYMMDD-HHMMSS.bak`) the crontab step of
   `install.sh` and `upgrade.sh` keeps; older ones are deleted, and copies you
@@ -718,6 +840,15 @@ they are documented in full.
   (error key `safe_overwrite.invalid_crontab_backups_keep`) before any backup
   is written or deleted, and the crontab is left unchanged. Kanban-wide only.
   Owned by `kanban.cfg_example`'s `[install]` block.
+- `[codegraph]` `enabled`, `min_coverage_pct`, `dispatch_build_seconds`,
+  `map_budget_lines`, `pack_budget_lines`, `doc_list_budget_lines`,
+  `doc_links`, `doc_paths` and `doc_exclude` — the code graph, the index of
+  each checkout's definitions and calls that `scripts/code-graph.sh` queries
+  and every CODER, WRITER, TESTER and PM dispatch builds or refreshes. Each
+  is read from the project's `project.cfg` first, then `kanban.cfg`, except
+  `dispatch_build_seconds`, which is kanban-wide only. Owned by
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#code-graph), "Code graph", whose
+  "Configuration" table gives each default.
 
 The per-project keys in each project's own `project.cfg` — the `[project]`,
 `[versioning]`, `[hooks]` and `[debug]` sections — are not in this registry,
@@ -749,12 +880,13 @@ Identity and git lane, the project section:
 | Key | Default | What it sets |
 |---|---|---|
 | project_name | *(the project's name)* | The project's own name; matches its directory under `projects/`. |
-| workflow_type | release | Any registered ready workflow plugin type — `release` and `document` ship. |
+| workflow_type | release | Any registered ready workflow plugin type — `release`, `document` and `testing-only` ship (section 3). |
 | dev_tree_path | *(empty)* | Local git dev tree. May be empty for a document-workflow project with no repo. |
 | git_repo_url | *(empty)* | The remote the project's releases go to. |
 | git_remote_name | origin | The git remote this project's releases talk to: CM's open, ship, cancel and unwind steps, `init-project-git-repo.sh` and the push-lag checks all use it. Blank or absent means `origin`. Letters, digits, `.`, `_` and `-` only, starting with a letter or digit; anything else is refused, naming the key. The manual `cm/finalize-release.sh` reads it too, but lets the `GIT_REMOTE_NAME` environment variable override it for one run. |
 | branch_prefix | ai_ | The git lane. See below. |
 | push_to_remote | true | `false` keeps releases local in `dev_tree_path` and leaves pushing to you. |
+| verify_project | true | While `true`, OVERWATCH checks the project README for unfilled placeholders on each sweep. OVERWATCH sets it `false` once the README passes; set it back to `true` to check again (`docs/OPERATIONS.md`, "The project README"). |
 | temp_dir | `projects/<project_name>` | This project's subdirectory under the framework temp root. Absent or empty, it is `projects/<project_name>`, so one project's cleanup cannot reach another's. Ships commented out. |
 
 Version ceilings, the versioning section:
@@ -775,17 +907,25 @@ project, set the ceilings above where the project already lives.
 
 `branch_prefix` decides the git lane: empty uses `main`/`rc/vX.Y.Z`
 directly; a prefix like `ai_` gives the kanban an isolated lane
-(`ai_main`, `ai_rc/ai_vX.Y.Z`, prefixed tags) so a repo's
+(`ai_main`, `ai_rc/vX.Y.Z`, tags `ai_vX.Y.Z`) so a repo's
 human branches stay untouched. `ai_` is the shipped default — the
 hybrid-shop assumption that a human lane already exists in the repo. Clear it
 for a pure-AI install. The kanban ships single-lane: each RC branches from the
 (prefixed) main branch and returns to it in one squash — there is no develop
 hop.
 
+Test level, the testing section:
+
+| Key | Default | What it sets |
+|---|---|---|
+| integration_tests | standard | How much of the integration suite the project's gated test run includes: `off` (unit tests only), `standard` (without the slow tier, the every-RC run) or `full` (everything — the level for the verification before a public release). Any other value reads `standard` with one warning. Set it with `set-integration-tests.sh`; the level is reported, never enforced. |
+
 Two more sections live in the same file and are documented in
 `project.cfg_example` rather than restated here: a hooks section carrying the
-three release-lifecycle hook paths and their `_required` flags (see 3.1), and
-a debug section carrying the per-project verbose-logging switches.
+three release-lifecycle hook paths and their `_required` flags (see 3.1),
+`allow_in_repo_hooks`, `deep_verify_hook`, `deep_verify_hook_timeout_seconds`
+and `deep_verify_scheduled_args`, and a debug section carrying the
+per-project verbose-logging switches.
 
 ### 2.2 create-project — new project from scratch
 
@@ -812,28 +952,12 @@ flag — edit `project.cfg` afterwards to clear or change the lane.
 **Next, fill in the project README.** `create-project.sh` also writes
 `projects/<name>/README.md`, copied from `templates/project/README-TEMPLATE.md`
 with its fields still showing `<...>` placeholders. Every agent working on
-this project reads that file on every wake, after its role file and before
-the task — it is the project layer of the instruction stack
-(`docs/OPERATIONS.md`, "Instruction layers"). Replace each placeholder with
-this project's facts:
-
-- **Test runners** — the targeted-test command a CODER or WRITER runs on
-  only the files it touched, and the gated runner whose exit code is
-  TESTER's verdict.
-- **Lints and checks** — what runs before a merge, and whether each one
-  blocks or only reports.
-- **Coding standard** — the file agents follow, or "match the existing code".
-- **Contracts** — API or interface versions, generated files, schema rules,
-  and who updates what.
-- **Git and push settings** — dev tree, branch prefix, remote and
-  `push_to_remote`, workflow type. Scripts read these from `project.cfg`;
-  the README states them for the agents, so keep the two in step.
-
-Keep it to this project's facts. Generic rules — anything true of every
-project — never go there: they belong to `SOP-core.md` and the role files,
-which the project README narrows but never overrides. Edit it by hand
-whenever the project changes; the next wake reads the new version, and
-upgrades never touch it.
+this project reads it on every task, after its role file and before the
+task, so replace each placeholder with this project's facts: test runners,
+checks, coding standard, contracts, and git and push settings. Generic rules
+never go there, and upgrades never touch it.
+`docs/OPERATIONS.md`, "The project README", says what each field controls,
+what to write, and what each choice costs.
 
 For a release project the git repo needs the base `main` branch (or its
 prefixed equivalent) on origin — `scripts/init-project-git-repo.sh`
@@ -873,6 +997,8 @@ notice"). Either way, check the README before the first wake: fill in or
 update the test runners and targeted-test command, lints and checks, coding
 standard, contracts, and git and push settings, exactly as in the
 create-project step in 2.2, and keep generic rules out of it.
+`docs/OPERATIONS.md`, "The project README", says what each field controls
+and what to write.
 
 ### 2.4 remove-project
 
@@ -902,7 +1028,12 @@ The export writes `<name>-export-<UTCstamp>.tar.gz` in the current
 directory by default (override with `--out <path>`) and carries
 everything: project.cfg (ceilings included), queues, intake files,
 release-state, logs. Import is the sanctioned restore path — an imported
-project resumes exactly where it left off; `--register` adds it to
+project resumes where it left off. `dev_tree_path` and `git_repo_url` are kept
+when the recorded dev tree is a git checkout on the importing host; otherwise
+both are blanked, and a `NOTICE:` says why. A project whose workflow needs a
+repository does not run while its `dev_tree_path` is blank: no wake runs its
+tasks, and `why.sh` reports it `HALTED` for the missing dev tree, until you set the
+key to its checkout. `--register` adds it to
 `projects.cfg` in the same step. Without the flag, import extracts the
 project and prints a `NOTICE:` naming `projects.cfg` and the entry to add
 by hand, built exactly as `--register` would append it: a
@@ -952,8 +1083,14 @@ discovers and runs. Three resolution tiers, highest precedence first:
 Tier (c) — the in-repo `.pgai/hooks/` location — is the **portable** tier:
 it travels with the managed repo, survives `remove-project` +
 `create-project` cycles, and is versioned and reviewed alongside application
-code. Prefer it for hooks that should always be present regardless of the
-kanban installation state (e.g., a version-bump wrapper).
+code. It is searched only when `project.cfg [hooks] allow_in_repo_hooks =
+true`; the key defaults to `false`, and without it a hook there is not run —
+the phase's resolution line says it was found and not allowed. Tiers (a) and
+(b) need no key. Use tier (c), with the key set, for hooks that should always
+be present regardless of the kanban installation state (e.g., a version-bump
+wrapper). Which of a project's files belong in its repository's `.pgai/` folder
+and which in its project folder is stated once in
+[docs/OPERATIONS.md, "What lives where: the repository's `.pgai/` folder and the project folder"](docs/OPERATIONS.md#what-lives-where-the-repositorys-pgai-folder-and-the-project-folder).
 
 ```
 <dev_tree_path>/.pgai/hooks/
@@ -963,7 +1100,10 @@ kanban installation state (e.g., a version-bump wrapper).
 ```
 
 Every release prints one resolution line per phase (`<phase> hook: <path>
-(source: cfg|kanban-side|in-repo)` or `<phase> hook: none configured`).
+(source: cfg|kanban-side|in-repo)` or `<phase> hook: none configured`), and
+after it one `<phase> hook: also found, not used: <path> (source:
+kanban-side|in-repo)` line for each lower-tier copy of the same hook that the
+resolved hook hides.
 Setting `cm_release_<phase>_hook_required = true` in `project.cfg [hooks]`
 makes a missing hook at any tier a HALT before the phase — fail-loud on
 wiring loss. Full precedence, printing, required-flag semantics, and the
@@ -981,6 +1121,17 @@ CM finalize publishes the deliverable to
 where every version is kept. Versioning drives off the requirement doc's
 `## Target Version`.
 
+### 3.3 testing-only — read-only verification of shipped code
+
+PM decomposes the requirement into TESTER tasks, which run the project's
+test suites in a detached, read-only worktree at the ref the requirement
+names. No CODER, WRITER or CM task is created, and nothing changes the
+repository, its tags, `release-state.md` or the version ceiling. The
+requirement's version is a label for the run, not a release number. Output:
+a report under `projects/<name>/artifacts/`; TESTER files any findings as
+bugs on the target project's own lane. The worked example is
+`demos/testing-only-demo/README.md`.
+
 ---
 
 ## 4. The Agents
@@ -994,7 +1145,7 @@ type on a stagger, at whatever cadence the installed wake tier sets — every
 | Agent | Trigger | Does | Git contract |
 |---|---|---|---|
 | **PM** | wake | Decomposes requirements docs into tasks across the agent queues; runs the discovery pipeline when idle | read-only |
-| **CODER** | wake | Implements features in a per-task git worktree off the RC branch; merges back `--no-ff` | local-only (never push/fetch) |
+| **CODER** | wake | Implements features in a per-task git worktree off the RC branch; merges back `--no-ff` | local-only by rule; a `git` shim on its `PATH` catches mistakes but is not a security boundary (Security) |
 | **WRITER** | wake | Prose: release notes, document-workflow deliverables | local-only |
 | **TESTER** | wake | Verifies the RC against requirements in a detached-HEAD worktree; files categorized findings to `bugs/` and a structured report; halts only when verification cannot run | read-only |
 | **CM** | wake | Branch/merge/tag mechanics; applies ship/no-ship policy (default: ship); the only agent that touches origin | sole origin-toucher |
@@ -1047,7 +1198,7 @@ refusals and exit codes are in the
 
 ```
 Location:  projects/<name>/bugs/
-Filename:  BUG-NNNN-short-slug.md        (regex: ^BUG-[0-9]{4,}-.+\.md$)
+Filename:  BUG-NNNN-short-slug.md        (regex: ^BUG-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$)
 ```
 
 Body: `## Status: open`, a summary, severity, the required fix, and —
@@ -1063,14 +1214,15 @@ ls projects/<name>/bugs/ archive/<name>/bugs/ 2>/dev/null | grep -oE 'BUG-[0-9]+
 ```
 
 Discovery bundles ALL open bugs into one requirements doc at the next
-patch version. TESTER also files bugs autonomously from its findings.
+patch version, except that with `deferred_bugs = true` the bugs at or below
+`deferred_bug_level` are held back (`[release]`, section 1.9). TESTER also files bugs autonomously from its findings.
 
 ### 5.2 Priorities
 
 ```
 Location:  projects/<name>/priority/
 Filename:  PRIORITY-NNNN-short-slug.md  (date segment optional: PRIORITY-NNNN-YYYYMMDD-slug.md also accepted)
-           (regex: ^PRIORITY-[0-9]{4,}-.+\.md$ — date is optional, not required)
+           (regex: ^PRIORITY-[0-9]{4}(-[0-9]{8})?-[a-z0-9][a-z0-9-]*\.md$ — date is optional, not required)
 ```
 
 Operator-initiated improvements that aren't defects. Same body shape as
@@ -1090,15 +1242,16 @@ hand-authored requirements doc contains:
 ```markdown
 # vX.Y.0 — Title
 
-## Status: ready
+## Status
+open
 ## Target Version
 vX.Y.0
 ## Workflow Type
 release
 ## Source Branch
-develop
+ai_main
 ## Test Required
-yes
+true
 ## Human Approval Required
 auto
 
@@ -1109,6 +1262,10 @@ auto
 ## Notes for TESTER
 ## Context Paths
 ```
+
+`ai_main` is the project's main branch under the default `branch_prefix =
+ai_`. Every field, with its accepted values and default, is in
+`templates/agent/REQUIREMENTS-TEMPLATE.md`.
 
 Lower version = higher priority by natural sort; discovery picks the
 lowest eligible version first, so dropping v0.61.0 and v0.62.0 together
@@ -1134,7 +1291,9 @@ scripts/dashboard/attach.sh     # re-attach from anywhere
 scripts/dashboard/kill.sh       # tear the session down (e.g. before upgrades)
 ```
 
-(Standard tmux detach — `Ctrl-b d` — also works.)
+(Standard tmux detach — `Ctrl-b d` — also works.) `Ctrl-b p` steps from
+window 0 through each project's drill window and back to window 0; from any
+other window it returns to window 0.
 
 Fourteen fixed windows plus one drill window per registered project, in the
 order the session builds them. The window list and
@@ -1147,18 +1306,18 @@ orientation — read those two for detail.
 
 | # | Window | Use |
 |---|---|---|
-| 0 | main | The operator surface: header (framework version, clock, global HALT), live agent logs, per-project progress — and a right-hand column with per-project status (active provider, per-agent task counts, currently-working task, RC / Last Released, HALT scope). The right column is a fixed 25% of the window width (not operator-tunable). |
+| 0 | main | The operator surface: header on top (framework version, clock, global HALT, then each project's RC, Last Released and local HALT, and the next cron firings), live agent logs in the middle, per-project progress at the bottom — and a right-hand column with per-project queues (active provider, per-agent task counts, currently-working task). The right column is a fixed 25% of the window width (not operator-tunable). |
 | 1 | operator | The kanban board across every project — by default BUGS / PRIORITIES / REQUIREMENTS, then one AGENTS column listing every PM, CODER, WRITER, TESTER and CM task; `[dashboard] operator_board_agents = split` restores the five role columns. Under the board, at board width, an interactive command-line shell; on the far right a workbench pane, a second tall shell `operator_workbench_pct` of the window width (default 40), absent when that key is `0`, when the window is narrower than `operator_workbench_min_cols` (default 160), or when a board column would get fewer than 15 columns beside it. The legend bar runs full width at the bottom. Run `scripts/dashboard/suggested-commands.sh` from the shell for a reminder of the common commands. |
-| 2 | visibility | The eight-column board — BUGS / PRIORITIES / REQUIREMENTS, then PM / CODER / WRITER / TESTER / CM — read-only, with a legend row. Colored per projects.cfg. Item colors: white = pending, amber = active, green = done. |
-| 3 | attention | Items needing the operator: BLOCKED tasks with reasons. |
-| 4 | schedule | Next agent wake across the top, and a live tail of each agent's cron log (PM / CODER / WRITER / TESTER / CM) below it. |
+| 2 | visibility | The eight-column board — BUGS / PRIORITIES / REQUIREMENTS, then PM / CODER / WRITER / TESTER / CM — read-only, with a legend row. Colored per projects.cfg. Item colors: white = pending, amber = active, red = blocked, magenta = waiting on an operator answer, green = done, WONT-DO or duplicate. |
+| 3 | attention | Items needing the operator, across every project: BLOCKED tasks with reasons, transient-error retries, stale WORKING tasks, quarantined and near-quarantine intake files, active halts, stale requirements, needs-operator items, open operator-inbox questions, pending approvals and OVERWATCH's latest actions. |
+| 4 | schedule | One row per scheduled job across the top — when it last fired, what that firing did, when it fires next — and below it today's wake events from every agent's log, merged in time order with idle lines filtered out. |
 | 5 | git | Per-project repo status and recent tags — for every registered project's repo. |
 | 6 | metadata | Project/config introspection. |
 | 7 | rc-metrics | Cost rollups: current-day and current-RC token spend beside the running history. |
 | 8 | agent-metrics | Per-agent metrics. |
 | 9 | logs | Wake logs, all agents interleaved. |
 | 10 | debug-logs | Per-project debug-gate output. |
-| 11 | training-logs | Reasoning-trace corpus activity. |
+| 11 | training-logs | Task-notes activity. |
 | 12 | terminal | Live logs beside an interactive shell at the kanban root. |
 | 13 | human-review | Approvals beside auto-resolutions. |
 | 14+ | drill-N | One drill-down window per project, from index 14 upward. Release and feature projects get a 5-pane layout scoped to that project (header / logs / queues / progress / cron). Document-workflow projects get a 2-pane layout: artifact version library and document-pipeline progress on top, shared logs below. |
@@ -1200,10 +1359,9 @@ you prefer, the underlying file mechanism still works
 `--project` and act only on `projects/<name>/HALT`. There is no `--global` mode
 on `halt.sh`; the global pair above is its own command for that reason.
 
-> **There is deliberately no global halt-after.** `halt-after.sh` (Section 8)
-> is bound to a specific project's release candidate — drain *this* project's
-> RC, then halt — so it has no global meaning. No global variant of it ships,
-> and the absence is what enforces that constraint.
+> **`halt-after.sh` has no global mode.** It arms one project's HALT-AFTER
+> (Section 8). A HALT-AFTER file written by hand at the kanban root is still
+> honoured; Section 8, "Scope", says how.
 
 ### 7.1 When OVERWATCH clears a halt for you
 
@@ -1211,8 +1369,9 @@ Not every halt needs you. A halt caused by a fix this RC itself shipped has a
 known recovery playbook, and a halt caused by a state you deliberately created
 is a decision you already made. OVERWATCH can take those two on — cancelling
 and recycling the RC in the first case, shipping past the stop in the second —
-and escalates everything else to Needs Human exactly as it always did, with a
-one-paragraph read of the block attached so you start oriented.
+and leaves everything else to you as one operator-inbox entry holding a
+one-paragraph read of the block, so you start oriented. It does not set
+Needs Human.
 
 **It is off until you turn it on.** One key, `[release] overwatch_resolve`
 (Section 1.9), ships commented out in every `kanban.cfg` and `project.cfg` and
@@ -1234,7 +1393,20 @@ you."
 
 ## 8. Stopping Things Later: HALT-AFTER
 
-"Stop, but only after X finishes" — without watching for the moment:
+"Stop, but only after X finishes" — without watching for the moment.
+`halt-after.sh` arms it for one project:
+
+<!-- doc-lint: skip — scripts/ is a relative path requiring $KANBAN_ROOT as cwd; arming a sentinel needs a registered project -->
+```bash
+scripts/halt-after.sh --project <name> --key rc          # after current RC ships
+scripts/halt-after.sh --project <name> --until v0.62.0   # after that version ships
+scripts/halt-after.sh --project <name> --key coder       # after CODER work drains
+```
+
+`--key` defaults to `rc`. The script refuses a token it does not accept and
+writes nothing; its flags and refusals are in `docs/operator-commands.md`,
+"halt, unhalt, halt-global, unhalt-global, halt-after". The same sentinel can
+be written by hand:
 
 <!-- doc-lint: skip — illustrative examples using .../HALT-AFTER shorthand for a live project path; requires an existing $KANBAN_ROOT and project directory -->
 ```bash
@@ -1245,9 +1417,15 @@ touch            .../HALT-AFTER                             # empty = rc
 ```
 
 Valid tokens: `rc`, `rc:vX.Y.Z`, `pm`, `coder`, `writer`, `tester`, `cm`.
-Scope: the file works at `projects/<name>/HALT-AFTER` (one project) or
-`$KANBAN_ROOT/HALT-AFTER` (all projects). Invalid tokens are warned about
-and ignored — the system never silently halts on a typo.
+Scope: `projects/<name>/HALT-AFTER` drains on that project alone and
+promotes to that project's `HALT`. `$KANBAN_ROOT/HALT-AFTER`, which
+`halt-after.sh` never writes, is judged on every project `projects.cfg` leaves
+enabled, each on its own tasks and `release-state.md`: a role token drains
+when its condition holds in every project, and `rc` or `rc:vX.Y.Z` when no
+project has an RC open (no version is compared, and a bare `rc` is never
+rewritten). It then promotes to `$KANBAN_ROOT/HALT`, stopping every
+project. Invalid tokens are warned about and ignored — the system never
+silently halts on a typo.
 
 Semantics:
 
@@ -1296,7 +1474,7 @@ fallback:
 
 <!-- doc-lint: skip — bare reset.sh requires $KANBAN_ROOT/scripts/ on PATH; shown without full path for readability; use $KANBAN_ROOT/scripts/reset.sh in practice -->
 ```bash
-reset.sh --project <project-name> --key <ROLE-YYYYMMDD-NNN> [--keep-artifacts] [--force] [--help]
+reset.sh --project <project-name> --key <ROLE-YYYYMMDD-NNN> [--keep-artifacts] [--force] [--discard-branch] [--help]
 reset.sh --project <project-name> --key <BUG-NNNN|PRIORITY-NNNN|version> [--help]
 ```
 
@@ -1304,7 +1482,9 @@ reset.sh --project <project-name> --key <BUG-NNNN|PRIORITY-NNNN|version> [--help
 `artifacts/`); intake resets do not take it. `--force` applies to agent
 resets only: it clears a stale worktree (left by a prior run) before
 resetting — use it as the standard corpse-clearing step when bare reset
-refuses with a stale-worktree warning. `--help` / `-h` prints usage and
+refuses with a stale-worktree warning. `--discard-branch` applies to agent
+resets only: it deletes a feature branch that holds unmerged commits, which
+a reset otherwise keeps. `--help` / `-h` prints usage and
 exits 0. A missing required flag, an unknown flag (including the removed
 `--bug`/`--priority`/`--requirement` selectors), or a missing key prints
 usage and exits 1.
@@ -1323,6 +1503,7 @@ reads the role from the task key prefix. All calls share the same flags:
 | `--key <key>` | yes | Full task key, e.g. `CODER-20260611-001` for `CODER-20260611-001-some-slug`; the role is in the prefix. |
 | `--keep-artifacts` | no | Preserve `artifacts/` contents (default: clear). |
 | `--force` | no | Clear a stale worktree (registration and/or on-disk path left by a prior run) before resetting. Without `--force`, a stale worktree causes a warning with the manual removal recipe and a non-zero exit. Use `--force` as the standard corpse-clearing step — it runs git worktree remove, prune, and rm -rf automatically before completing the reset. |
+| `--discard-branch` | no | Delete the task's feature branch even when it holds unmerged commits, warning `discarding N commits at <hash>` (default: keep it and resume from it). `--force` alone never discards the branch. |
 | `--help`, `-h` | no | Print usage and exit 0. |
 
 <!-- doc-lint: skip — scripts/ is a relative path requiring $KANBAN_ROOT as cwd; task keys used here are illustrative examples, not real tasks -->
@@ -1334,18 +1515,22 @@ scripts/reset.sh --project my-app --key WRITER-20260611-005   # example key
 scripts/reset.sh --project my-app --key TESTER-20260611-006   # example key
 ```
 
-Returns the task to freshly-materialized state — **total amnesia**: the
-next wake picks it up as if it had never run. Side effects: status.md
-regenerated from the materializer template (BACKLOG, no blockers, no
-needs-human, no prior summary), `artifacts/` and task `logs/` cleared
-(`--keep-artifacts` opts out), queue marker flipped to `[ ]`, the prior
-attempt's `feature/<task-id>` branch deleted from the project repo and
-stale worktree registrations pruned. The task's README.md (the work
-definition) and its queue position are untouched; the training-corpus
+Returns the task to freshly-materialized state: status.md regenerated from
+the materializer template (BACKLOG, no blockers, no needs-human, no prior
+summary), `artifacts/` and task `logs/` cleared (`--keep-artifacts` opts
+out), queue marker flipped to `[ ]`, and stale worktree registrations
+pruned. The task's feature branch (`<branch_prefix>feature/<task-id>`) is
+deleted when it holds no unmerged work. The task's README.md (the work
+definition) and its queue position are untouched; the task-notes
 copy is never touched (operator record, not agent-visible).
 
-A TESTER task key additionally tears down a BLOCKED-retained TESTER
-worktree via the standard teardown path.
+**Committed work is kept by default.** When the feature branch holds commits
+no other branch, tag, remote-tracking ref or the dev tree's `HEAD` reaches,
+the reset keeps the branch and the task's `logs/progress.log`, prints the
+branch's tip and commit count, and the next dispatch resumes from the branch.
+`--discard-branch` deletes it instead, warning `discarding N commits at
+<hash>`, and clears `logs/` in full, so the next wake starts the task from
+scratch.
 
 Refusal mode: a WORKING task refuses with exit code 2 (an agent holds it —
 wait or investigate). A stale worktree (registration or on-disk path left
@@ -1359,8 +1544,15 @@ commit) and proceeds. If `--force` cannot remove the stale path because
 it is an active mount target, it aborts with exit code 4 (the mount is
 named in stderr; no partial cleanup occurs).
 
-Resetting a BLOCKED task is also how you un-gate a project: while any task
-is BLOCKED with Needs Human, the project dispatches no new tasks.
+Resetting a BLOCKED task is also how you un-gate a project. A single task
+BLOCKED with Needs Human holds only the tasks that depend on it. The whole
+project dispatches no new tasks (for any role but OVERWATCH) only while its
+human-gated blocks are systemic: two or more sharing one Block Record
+`reason_code` within `[wake] block_storm_window` seconds, or one whose
+`reason_code` is on `[wake] systemic_block_reasons`. The hold lifts by itself
+`[wake] block_hold_cap` seconds after the block that began it; resetting the
+blocked tasks lifts it at the next wake. The reset section of
+`docs/operator-commands.md` has the full rule.
 
 ### 9.2 Intake resets
 
@@ -1416,10 +1608,16 @@ scripts/reset.sh                         --project my-app --key <cm-task-key>   
 ```
 
 `cm/cancel-rc.sh` cleanly unwinds an active release candidate (deletes the
-local and origin RC branch, resets `release-state.md`); a `--yes` flag skips
+local RC branch, resets `release-state.md`, and deletes the RC branch on the
+project's git remote only for a resolved project whose `push_to_remote` is not
+`false`, under `PGAI_AGENT_ROLE` `cm` or unset, with the branch present there —
+see the FOOTPRINT block in its `--help`); a `--yes` flag skips
 the confirmation prompt for non-interactive use.
-`ship-rc.sh` squash-merges a verified RC into develop and then main as a
-manual ship escape hatch.
+`ship-rc.sh` squash-merges a verified RC directly into main as a manual
+ship escape hatch. After the tag it closes the release's bundle as the
+autonomous release does: the bundle requirements file and each bundled item a
+`DONE` task claims go from `running` to `done`, and the bugs it closed get
+`## Fixed In`.
 
 The third member of the trio is `reset.sh` on a CM task key: to re-run just
 the CM release step on an already-verified RC, reset the CM release task with
@@ -1442,15 +1640,22 @@ is breakage (syntax/compile) or a test failure — never a lint.
 
 **Upgrade the live install** (drains nothing by itself — HALT first):
 
-<!-- doc-lint: skip — upgrade narrative requires a live $KANBAN_ROOT install, a tracked git clone, and scripts/ on the relative path from cwd; cannot run verbatim in harness -->
+<!-- doc-lint: skip — upgrade narrative requires a live install at the default root and a tracked git clone of the framework; it halts and upgrades that install, so it cannot run verbatim in harness -->
 ```bash
-scripts/halt-global.sh           # or HALT-AFTER and wait
-scripts/dashboard/kill.sh
-cd ~/develop/pgai-agent-kanban && git pull
-$KANBAN_ROOT/scripts/upgrade.sh  # refuses an older checkout, backs up, installs the checkout
-scripts/unhalt-global.sh
-scripts/dashboard/create.sh
+KANBAN_ROOT="$HOME/pgai_agent_kanban"         # the default install root
+DEV_TREE="$HOME/develop/pgai-agent-kanban"    # the checkout from 1.1
+"$KANBAN_ROOT/scripts/halt-global.sh"         # or HALT-AFTER and wait
+"$KANBAN_ROOT/scripts/dashboard/kill.sh"
+git -C "$DEV_TREE" pull
+"$KANBAN_ROOT/scripts/upgrade.sh" --dev-tree "$DEV_TREE"  # refuses an older checkout, backs up, installs it
+"$KANBAN_ROOT/scripts/unhalt-global.sh"
+"$KANBAN_ROOT/scripts/dashboard/create.sh"
 ```
+
+Every command uses the installed copy, so the recipe runs from any directory.
+`--dev-tree` names the checkout because a default install leaves
+`[paths] dev_tree_path` empty; set that key, or `PGAI_DEV_TREE_PATH`, and
+the flag can be dropped.
 
 **The pre-upgrade backup.** Before it deposits anything, `upgrade.sh` writes
 a tarball of the whole kanban root to
@@ -1498,6 +1703,13 @@ section 1.1):
 ```bash
 ./install.sh v2.1.0 --force    # fresh install of an older tag: the sanctioned downgrade
 ```
+
+Over the existing root, `--force` keeps your wake schedule: the crontab is
+left untouched and `pseudocron.cfg` kept as it is, unless you pass
+`--wake-tier`. Every file under the installed directories that the older
+tag does not ship is moved, never deleted, to
+`$KANBAN_ROOT/retired/<UTC-ts>/`, so no file of the newer release is left
+behind. Restore one by moving it back.
 
 On success the summary narrates the move, for example
 `upgraded v2.1.0 -> v2.2.0 (from tag v2.2.0)`.
@@ -1605,7 +1817,9 @@ change from the old snapshot, kept as `.readme-template.<UTC timestamp>.md`,
 to the installed template. The project `README.md` is never edited; applying
 any of the change to it is your choice. The installed template then becomes
 the snapshot, so the notice appears once per template change. A project with
-no snapshot yet gets one silently, with no notice.
+no snapshot yet gets one silently, with no notice. After editing the
+README, set `verify_project = true` in its `project.cfg` to have OVERWATCH
+check it again (`docs/OPERATIONS.md`, "The project README").
 
 **Phase 1 fail-loud: "Manual bootstrap: cp … scripts/ then retry".**
 The phase-1 bootstrap refuses to hand off when the dev-tree
@@ -1651,7 +1865,7 @@ then upgrade as normal.
 
 **Stop the wake batches between tasks** (lighter than HALT — the
 in-flight task finishes): `touch` the stop file (default
-`<temp_root>/wakeup/stop`; key: `kanban.cfg [wake] stop_file`). Every
+`<kanban root>/STOP`; key: `kanban.cfg [wake] stop_file`). Every
 running batch, for every agent and every project, stops at its next task
 boundary, and no new batch dispatches while the file exists. No wake
 removes it — `rm` the file to resume.
@@ -1659,8 +1873,9 @@ removes it — `rm` the file to resume.
 **Unblock a BLOCKED task** after resolving its cause:
 `scripts/reset.sh --project <name> --key <key>` (section 9.1) —
 the task returns to BACKLOG with a clean slate and the next wake picks it
-up. While any task is BLOCKED with Needs Human, the project dispatches no
-new tasks (by design — fix the blocker first).
+up. A BLOCKED task holds the tasks that depend on it; the whole project
+stops dispatching only while its human-gated blocks are systemic (section
+9.1).
 
 **Check costs**: `scripts/cost-report.sh --project <name>` (day / RC / month scopes), or
 dashboard window 7 (rc-metrics). Every task writes a `tokens.json`; rollups are

@@ -22,14 +22,69 @@
 #      cannot be resolved, no record is deleted. The directory is
 #      kanban-wide, so in a run over every project the first run does the
 #      work.
+#   2c. Remove the bookkeeping of projects projects.cfg does not register
+#      (pgai_agent_kanban.cleanup.unregistered): wake-batch records and
+#      locks (project read from their op), lock-starvation counts,
+#      overwatch, overwatch-runaway and operator-inbox locks (the last in
+#      locks/ and in projects/<p>/locks/), task-liveness records of tasks
+#      only an unregistered project holds, wake-idle and wake-halt stamps,
+#      repo-wake locks no registered project resolves to, and the
+#      project's temp subtree once nothing in it changed for a day. A temp
+#      subtree goes only when its owner marker (.kanban-root) names this
+#      kanban root: one whose marker names another root -- another install
+#      sharing the temp root -- or that has no marker is kept, one line
+#      saying so (for an unmarked one, with the command that removes it by
+#      hand). A lock goes only when a non-blocking flock on it is granted;
+#      a held one is kept and logged with its holder. One line per item
+#      removed or kept; the items removed count toward the result line.
+#      Nothing of a registered project, no install-wide record and nothing
+#      else in a project folder is touched, and with projects.cfg
+#      unreadable or empty nothing is removed. Kanban-wide: a run without
+#      --project sweeps once, in its first per-project run.
 #   3. (none: requirements are archived by scripts/archive.sh, which also
 #      folds any projects/<p>/tasks/archive/requirements/ left by older
 #      installs into $KANBAN_ROOT/archive/<project>/)
-#   4. Rotate per-project debug logs whose mtime is from a previous UTC date
+#   4. Rotate per-project debug logs whose mtime is from a previous UTC date,
+#      then delete archived debug logs (logs/*/archive/, kanban-wide and per
+#      project) older than PGAI_CLEANUP_RETENTION_DAYS, with the kanban-wide
+#      logs/cleanup-*.log and logs/purge-*.log past the same age
+#      (purge_log_archives, lib/purge-helpers.sh)
 #   5. Archive briefs older than N days from PGAI_BRIEFS_DIR
-#   6. Purge contents of PGAI_AGENT_KANBAN_TEMP_DIR (framework temp space),
-#      stopping the processes running in a directory before removing it
+#   6. Temp purge of PGAI_AGENT_KANBAN_TEMP_DIR (framework temp space), per
+#      project and by age (lib/temp_purge.sh, temp_purge_sweep): each
+#      registered project's subtree (PP_TEMP_DIR, default
+#      <temp root>/projects/<name>) is swept unless that project's chain
+#      lock (locks/repo-wake-<id>.lock) is held, which skips that subtree
+#      alone; the install-wide entries are swept only when no lock under
+#      locks/ is held. What goes is planned by
+#      pgai_agent_kanban.cleanup.temp_plan from the temp name list
+#      (pgai_agent_kanban/lib/temp_names.py): a listed name once older than
+#      its age rule (default 1 day), a container's entries (worktrees/,
+#      wakeup/, token_capture/, detached/) by that container's rule, agent
+#      scratch (an unlisted name in a project subtree) once older than
+#      [cleanup] scratch_max_days. Unlisted install-wide names, provider
+#      session folders, keep names (api, doc, projects), a WORKING, BLOCKED or
+#      TESTING task's worktree, a live detached job and the operator stop
+#      file are kept. A directory is removed only after the processes
+#      running in it are stopped. One summary line names what was removed,
+#      each skipped subtree with the op its lock holder recorded, and
+#      whether the install-wide entries were swept. Seven skipped
+#      install-wide sweeps in a row, counted across cleanup.sh and
+#      cleanup_logs.sh runs (cleanup_logs.sh runs --temp-only daily), write
+#      one operator inbox entry to the project whose lock was held last
+#      (pgai_agent_kanban.cleanup.skip_streak); a completed sweep resets
+#      the count. Nothing waits on the entry, and it never changes the
+#      run's exit status
+#   6b. Remove the project's code-graph root caches
+#      (projects/<p>/codegraph/roots/<hash>/ and their index.tsv lines)
+#      whose recorded root path no longer exists; a cache whose root
+#      exists, the dev tree's own included, is kept
 #   7. Write a summary log to PGAI_LOGS_DIR/cleanup-YYYYMMDD-HHMMSS.log
+#
+# Cadence: Safe to run from cron or pseudocron at any interval (hourly,
+# weekly). Every step acts by age or after a lock probe, so a run with
+# nothing due removes nothing; each full run writes one summary log, and
+# Step 1 deletes those past PGAI_CLEANUP_RETENTION_DAYS.
 #
 # With --trivial-only:
 #   Runs ONLY Step 0 (trivial-log purge) and exits. Intended for daily cron
@@ -37,15 +92,16 @@
 #   near-empty wake-script logs.
 #
 # With --temp-only:
-#   Runs ONLY the temp-dir purge (Step 6) and exits. Safe to run at any time;
-#   does NOT touch logs, task folders, archives, or any non-temp path.
-#   Purges the kanban-owned (allowlisted) contents of PGAI_AGENT_KANBAN_TEMP_DIR
-#   and of every project's temp dir without deleting the directories
-#   themselves, so the temp roots stay around for the next run. Entries
-#   outside the allowlist (lib/temp_purge.sh) are kept, and a task worktree
-#   under a project's worktrees/ is kept while that project's own task is
-#   WORKING, BLOCKED or TESTING. The wake locks are probed before the purge
-#   and again before each project's sweep; a held lock skips the purge.
+#   Runs ONLY the temp purge (Step 6) and exits: the same sweep, with the
+#   same decisions, as a full run's Step 6. Safe to run at any time; does
+#   NOT touch logs, task folders, archives, or any non-temp path. The temp
+#   root and the project subtrees themselves are never removed, only
+#   entries inside them. Each project's chain lock is probed (non-blocking,
+#   released at once) right before its subtree is swept; the purge never
+#   holds a chain lock while it sweeps and never releases or takes over a
+#   lock another process holds. The operator stop file -- the one the wake
+#   checks, wherever it sits, and <temp root>/wakeup/stop -- is kept while
+#   the rest of its entry is purged.
 #   A directory is removed only after every process whose working directory
 #   is inside it has been stopped (SIGTERM, then SIGKILL after
 #   KILL_GRACE_SECONDS, default 30); each is logged with its pid and command.
@@ -62,13 +118,24 @@
 #   per-project run succeeded (or no project is registered) and otherwise the
 #   exit status of the first per-project run that failed. This is the mode
 #   the bare weekly cron line uses.
-#   --trivial-only and --temp-only iterate the same way. Their purges are
-#   framework-wide (batch logs under $KANBAN_ROOT/logs/agents/, and the
-#   install-wide plus every project's temp dir), so the first project's run
-#   does the work and later runs find nothing left to remove.
+#   --trivial-only and --temp-only iterate the same way. The trivial-log
+#   purge is framework-wide (batch logs under $KANBAN_ROOT/logs/agents/), so
+#   the first project's run does the work and later runs find nothing left
+#   to remove. The temp purge covers every registered project's subtree and
+#   the install-wide entries in one sweep, run once per project-less
+#   invocation: the first per-project run that reaches it sweeps, and the
+#   later ones log that this run's sweep already ran.
+#
+# Result line:
+#   A completed run ends with one "[<time>] cleanup: result: <text>" line
+#   (lib/cleanup_result.sh): "nothing to do", "cleaned <N>" items deleted,
+#   rotated, archived or purged, "would clean <N>" under --dry-run, or, without
+#   a project, "<F> of <P> failed" when a per-project run failed. Without a
+#   project the per-project runs' counts are summed into the last line. The
+#   schedule window's cleanup row (scripts/dashboard/status-band.sh) shows it.
 #
 # Usage:
-#   cleanup.sh [--project <name>] [--dry-run] [--trivial-only] [--temp-only]
+#   cleanup.sh [--project <name>] [--dry-run] [--trivial-only] [--temp-only] [--kanban-root DIR]
 #   cleanup.sh --help
 #
 # Options:
@@ -78,9 +145,14 @@
 #   --dry-run         Preview actions without making any changes
 #   --trivial-only    Run only the trivial-log purge (Step 0) and exit
 #   --temp-only       Run only the framework temp-dir purge (Step 6) and exit
+#   --kanban-root DIR Kanban root to act on (--kanban-root=DIR too), anywhere
+#                     on the command line; it wins over the root variables.
+#                     lib/env_bootstrap.sh resolves it; the parser below only
+#                     steps over it.
 #   --help            Print this usage message and exit 0. Short-circuits
-#                     before any filesystem action — no logs, archives, or
-#                     temp purge run.
+#                     before the kanban root is resolved and before any
+#                     filesystem action — no logs, archives, or temp purge
+#                     run — so it answers with no root resolvable.
 #
 # Configuration (kanban.cfg [cleanup], or the environment, which wins):
 #   PGAI_CLEANUP_RETENTION_DAYS        Days to retain logs (default: 30).
@@ -102,17 +174,26 @@
 #                                      Only logs OLDER than this many hours are purged.
 #                                      Two-tier model: trivial (small+old) purged daily;
 #                                      substantive logs kept for PGAI_CLEANUP_RETENTION_DAYS.
+#   PGAI_CLEANUP_SCRATCH_MAX_DAYS      Days after which the temp purge removes agent
+#                                      scratch -- an entry of a project subtree the temp
+#                                      name list does not hold (default: 7; 0 keeps it).
+#                                      kanban.cfg [cleanup] scratch_max_days.
 #   PGAI_LOGS_DIR                      Directory for log files
 #   PGAI_TASKS_DIR                Directory for task folders
 #   PGAI_BRIEFS_DIR               Directory for PM briefs
 #   PGAI_ARCHIVE_DIR              Destination root for archived briefs (Step 5)
-#   PGAI_AGENT_KANBAN_ROOT_PATH  Kanban root (default: $HOME/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  Kanban root. When neither it nor KANBAN_ROOT is set,
+#                                 lib/env_bootstrap.sh finds the root this script is
+#                                 installed in and sources its shell-env; with no
+#                                 root resolvable the run stops with that file's
+#                                 error before any step, deleting nothing (--help
+#                                 still prints its usage and exits 0).
 #   KANBAN_ROOT                  Kanban root read directly by lib/project_paths.sh.
-#                                 Reconciled against PGAI_AGENT_KANBAN_ROOT_PATH before
-#                                 any destructive step runs: whichever of the two is
-#                                 unset is derived from the other, and the script
-#                                 refuses (exit 1) if both are set and disagree, so a
-#                                 single override always sandboxes the whole run.
+#                                 Used when PGAI_AGENT_KANBAN_ROOT_PATH is unset; when
+#                                 both are set and differ, PGAI_AGENT_KANBAN_ROOT_PATH
+#                                 wins (one stderr line names both) and KANBAN_ROOT is
+#                                 set to it before any step, so a single override
+#                                 always sandboxes the whole run.
 #   PGAI_AGENT_KANBAN_TEMP_DIR          Framework temp directory to purge (canonical override)
 #                                       (resolved via temp.sh resolver; see temp.sh for fallback)
 #
@@ -123,63 +204,31 @@
 #
 # Exit codes:
 #   0 = success
-#   1 = error (archive dir not writable, release-state.md unreadable,
-#       KANBAN_ROOT and PGAI_AGENT_KANBAN_ROOT_PATH disagree, etc.)
+#   1 = error (archive dir not writable, no kanban root resolvable,
+#       python3 on PATH older than 3.12, etc.)
 #   Without a project, the exit status of the first failing per-project run.
 
 # ---------------------------------------------------------------------------
-# Bootstrap: resolve kanban root and source config files BEFORE strict mode.
-# User config files may contain unset variable refs or interactive checks that
-# would trip set -euo pipefail.
+# Argument parsing: before the root bootstrap, so --help and a bad argument
+# answer without a kanban root. Parsing needs nothing but bash, basename and
+# lib/kanban_root_option.sh.
 # ---------------------------------------------------------------------------
-
-TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-$HOME/pgai_agent_kanban}"
-
-# Source project_paths lib for pp_* helpers and temp lib for pgai_temp_* helpers
-_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# shellcheck source=lib/project_paths.sh
-source "${_SCRIPT_DIR}/../lib/project_paths.sh"
-# shellcheck source=lib/temp.sh
-source "${_SCRIPT_DIR}/../lib/temp.sh"
-# shellcheck source=lib/projects.sh
-source "${_SCRIPT_DIR}/../lib/projects.sh"
-# shellcheck source=lib/dev_tree.sh
-source "${_SCRIPT_DIR}/../lib/dev_tree.sh"
-# shellcheck source=lib/temp_purge.sh
-source "${_SCRIPT_DIR}/../lib/temp_purge.sh"
-# shellcheck source=lib/md_field.sh
-source "${_SCRIPT_DIR}/../lib/md_field.sh"
-# shellcheck source=lib/config_loader.sh
-source "${_SCRIPT_DIR}/../lib/config_loader.sh"
-# Step 2b reads task-liveness records through the wake's own primitives
-# (task_liveness_record_path, task_liveness_is_alive).
-# shellcheck source=lib/lock_provenance.sh
-source "${_SCRIPT_DIR}/../lib/lock_provenance.sh"
-# shellcheck source=lib/wake_task_state.sh
-source "${_SCRIPT_DIR}/../lib/wake_task_state.sh"
-unset _SCRIPT_DIR
-
-# Source user-wide config first (lowest precedence among files)
-[[ -f "$HOME/.pgairc" ]] && source "$HOME/.pgairc"
-
-# Operator user config, then kanban.cfg [chain] pm_mode (config_loader.sh,
-# sourced above).
-config_startup_prelude "$TEAM_ROOT"
-# The [cleanup] tunables are resolved after root reconciliation below, so
-# they are read from the same root every other step uses.
-export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
-# Classification (a): cleanup purges logs, task folders, archives, briefs, and
-# temp dirs under $KANBAN_ROOT; it does not access any project dev tree.
-# Global require_dev_tree removed (D5).
-
-# ---------------------------------------------------------------------------
-# Strict mode — enable AFTER sourcing config files
-# ---------------------------------------------------------------------------
-set -euo pipefail
-
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
+# shellcheck source=../lib/kanban_root_option.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/kanban_root_option.sh"
+# A --kanban-root with no directory after it (nothing, an empty word, or a
+# word starting with `-`, in either form) is refused before any other
+# argument is read, so `--kanban-root --dry-run` never takes --dry-run as the
+# root and never loses the operator's dry-run intent.
+# BLOCK-WORTHY (docs/blocking-site-census.md): the operator meant to name a
+# root and named none; running on another root, or without --dry-run, could
+# delete from an install the operator did not mean.
+if kanban_root_option_problem "$@"; then
+  echo "ERROR: --kanban-root requires a directory" >&2
+  echo "Usage: $(basename "$0") [--project <name>] [--dry-run] [--trivial-only] [--temp-only] [--kanban-root DIR]" >&2
+  kanban_root_option_refuse "$0" "$@"
+  # CENSUS-ANCHOR: cleanup-kanban-root-value-01
+  exit 1
+fi
 DRY_RUN=false
 TRIVIAL_ONLY=false
 TEMP_ONLY=false
@@ -202,6 +251,15 @@ while [[ $_ai -lt ${#_args[@]} ]]; do
     --temp-only)
       TEMP_ONLY=true
       ;;
+    --kanban-root)
+      # The root option: lib/env_bootstrap.sh, sourced below at the top
+      # level where "$@" is still the operator's own list, resolves the root
+      # from it. The check above has already refused one with no directory
+      # after it, so the parser only steps over it and its value.
+      _ai=$(( _ai + 1 ))
+      ;;
+    --kanban-root=?*)
+      ;;
     --project)
       _next=$(( _ai + 1 ))
       if [[ $_next -ge ${#_args[@]} ]] || [[ -z "${_args[$_next]:-}" ]]; then
@@ -220,18 +278,24 @@ while [[ $_ai -lt ${#_args[@]} ]]; do
   esac
   _ai=$(( _ai + 1 ))
 done
-unset _args _ai _next
+unset _args _ai _next arg
+# The config files sourced below (~/.pgairc, the operator user config) run in
+# this shell; read-only flags keep a file that happens to assign one of these
+# names from overriding what the command line asked for.
+readonly DRY_RUN TRIVIAL_ONLY TEMP_ONLY HELP _CLEANUP_PROJECT_ARG
 
 # ---------------------------------------------------------------------------
 # --help short-circuit: print usage and exit BEFORE any filesystem action.
-# Deliberately placed ahead of project resolution, path/tunable defaults,
-# and log-directory creation so --help never deletes, archives, purges, or
-# writes a summary log — it only needs to know which flags this script
-# accepts, not which project it would otherwise run against.
+# Deliberately placed ahead of the root bootstrap, config sourcing, project
+# resolution, path/tunable defaults and log-directory creation, so --help
+# prints in full and exits 0 whether or not a kanban root resolves, and never
+# deletes, archives, purges, or writes a summary log — it only needs to know
+# which flags this script accepts, not which root or project it would
+# otherwise run against.
 # ---------------------------------------------------------------------------
 if [[ "$HELP" == "true" ]]; then
   cat <<EOF
-Usage: $(basename "$0") [--project <name>] [--dry-run] [--trivial-only] [--temp-only]
+Usage: $(basename "$0") [--project <name>] [--dry-run] [--trivial-only] [--temp-only] [--kanban-root DIR]
        $(basename "$0") --help
 
 Options:
@@ -241,6 +305,9 @@ Options:
   --dry-run         Preview actions without making any changes
   --trivial-only    Run only the trivial-log purge (Step 0) and exit
   --temp-only       Run only the framework temp-dir purge (Step 6) and exit
+  --kanban-root DIR Kanban root to act on, anywhere on the command line
+                    (default: \$PGAI_AGENT_KANBAN_ROOT_PATH, else this
+                    install's shell-env)
   --help            Print this usage message and exit 0 (no filesystem action)
 
 What a full run does (per project):
@@ -252,11 +319,40 @@ What a full run does (per project):
           folder exists in no registered project (archived or deleted);
           a record whose task exists or whose agent is alive is kept, and
           none is deleted when a project's tasks directory cannot be read
-  Step 4  rotate debug logs from a previous UTC day into logs/debug/archive/
+  Step 2c remove bookkeeping naming a project projects.cfg does not
+          register: wake-batch records and locks (project read from their
+          op), lock-starvation counts, overwatch, overwatch-runaway and
+          operator-inbox locks, task-liveness records, wake-idle and
+          wake-halt stamps, repo-wake locks no registered project resolves
+          to, and its temp subtree once unchanged for a day when the
+          subtree's owner marker (.kanban-root) names this kanban root --
+          one another install's marker names, or with no marker, is kept;
+          a lock goes only when a non-blocking flock on it is granted, a
+          held one is kept; one line per item removed or kept, and the
+          items removed count toward the result line
+  Step 4  rotate debug logs from a previous UTC day into logs/debug/archive/,
+          then delete archived debug logs (kanban-wide and per project) and
+          the kanban-wide logs/cleanup-*.log and logs/purge-*.log older than
+          the log retention (default 30 days)
   Step 5  move briefs older than the log retention into the briefs archive
-  Step 6  purge the framework temp directory; a directory is removed only
-          after every process running in it is stopped (each one logged
-          with its pid and command); one held by a terminal is kept
+  Step 6  temp purge, per project and by age: each registered project's
+          temp subtree is swept unless that project's chain lock is held
+          (that subtree alone is skipped); the install-wide entries are
+          swept only when no lock under locks/ is held. A listed temp name
+          goes once older than its age rule (default 1 day), agent scratch
+          in a project subtree once older than [cleanup] scratch_max_days
+          (default 7; 0 keeps it); unlisted install-wide names, provider
+          session folders, a WORKING, BLOCKED or TESTING task's worktree,
+          a live detached job and the operator stop file are kept. A
+          directory is removed only after every process running in it is
+          stopped (each one logged with its pid and command); one held by
+          a terminal is kept. One summary line names what was removed and
+          what was skipped, with the op of each held lock. Seven skipped
+          install-wide sweeps in a row (cleanup_logs.sh retries the sweep
+          daily) write one operator inbox entry to the project whose lock
+          was held last; a completed sweep resets the count
+  Step 6b remove code-graph root caches (codegraph/roots/) whose recorded
+          root path no longer exists; a cache whose root exists is kept
   Finished tasks, bugs, priorities and shipped requirements leave the live
   project only through scripts/archive.sh (also run after each release),
   which moves them to archive/<project>/ and can restore them; cleanup never
@@ -270,73 +366,116 @@ Without a project:
   line is printed per project, and a failing project does not stop the rest.
   Exit status is 0 when every project succeeded (or none is registered),
   otherwise the exit status of the first project run that failed.
-  --trivial-only and --temp-only repeat per project too; their purges are
-  framework-wide, so the first project's run does the work and later runs
-  find nothing left to remove. Step 2b is framework-wide in the same way.
+  --trivial-only and --temp-only repeat per project too. The trivial-log
+  purge and Step 2b are framework-wide, so the first project's run does the
+  work and later runs find nothing left to remove. Step 2c and the temp purge
+  sweep once per run: the first project's run sweeps (the temp purge every
+  project's subtree and the install-wide entries), and the later ones say
+  it already ran.
 EOF
   exit 0
 fi
 
 # ---------------------------------------------------------------------------
-# Root reconciliation: TEAM_ROOT (above) governs the Step 0 existence guard
-# and the optional kanban.cfg lookup; KANBAN_ROOT (required by
-# lib/project_paths.sh's pp_* helpers, sourced above) governs every
-# destructive step below (1-6) and the summary log's own write path. The
-# two normally carry the same value -- the wake bootstrap sets KANBAN_ROOT
-# directly from PGAI_AGENT_KANBAN_ROOT_PATH -- but an invocation that
-# repoints only one of them (the Live-Install Safety sandboxing procedure
-# in the role files names PGAI_AGENT_KANBAN_ROOT_PATH) leaves the two
-# disagreeing, and every destructive step would then act on whichever root
-# KANBAN_ROOT still holds rather than the one the caller meant to sandbox.
-# Reconcile once, here, before either variable is read again: refuse when
-# both are explicitly set and disagree (never guess which root the caller
-# meant), and derive whichever is unset from the other so a single
-# override sandboxes every step, not just the Step 0 guard.
+# Bootstrap: resolve kanban root and source config files BEFORE strict mode.
+# User config files may contain unset variable refs or interactive checks that
+# would trip set -euo pipefail.
 # ---------------------------------------------------------------------------
-if [[ -n "${KANBAN_ROOT:-}" && -n "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" \
-      && "$KANBAN_ROOT" != "$PGAI_AGENT_KANBAN_ROOT_PATH" ]]; then
-  # No project has been resolved yet at this point in the script (the
-  # --project/PGAI_PROJECT_NAME resolution below hasn't run), so this
-  # refusal is deliberately recorded with no project scope -- run in a
-  # subshell with PGAI_PROJECT_NAME cleared so pgai_emit_error_contract's
-  # ambient fallback can't record into whichever project an inherited
-  # PGAI_PROJECT_NAME happens to name under the disagreeing (and
-  # therefore untrusted) KANBAN_ROOT this refusal exists to leave alone.
-  (
-    unset PGAI_PROJECT_NAME
-    pgai_emit_error_contract \
-        "cleanup.root_mismatch" \
-        "KANBAN_ROOT ('${KANBAN_ROOT}') and PGAI_AGENT_KANBAN_ROOT_PATH ('${PGAI_AGENT_KANBAN_ROOT_PATH}') disagree; cleanup.sh will not guess which root to operate on." \
-        "Export both variables to the same root before invoking cleanup.sh, e.g. the PGAI_AGENT_KANBAN_ROOT_PATH one: env KANBAN_ROOT=$(printf '%q' "${TEAM_ROOT}") PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "${TEAM_ROOT}") $(printf '%q' "${TEAM_ROOT}/scripts/cleanup/cleanup.sh") --project pgai-agent-kanban --dry-run"
-  )
-  # CENSUS-ANCHOR: cleanup-root-mismatch-01
-  # BLOCK-WORTHY (docs/blocking-site-census.md): a disagreement here means
-  # the Step 0 guard and the destructive steps (1-6) would act on two
-  # different roots; continuing risks mutating whichever root neither the
-  # caller's override nor the inherited environment unambiguously named.
+
+# The shared prelude resolves the root in its one stated order
+# (--kanban-root DIR from the operator's arguments, else
+# PGAI_AGENT_KANBAN_ROOT_PATH, else KANBAN_ROOT, else the shell-env of the
+# install this script lives in, <root>/scripts/cleanup/) and re-exports a
+# KANBAN_ROOT that differs, so every step below acts on one root. It prints
+# its own error and the run stops when no root resolves.
+_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=../lib/env_bootstrap.sh
+# BLOCK-WORTHY (docs/blocking-site-census.md): no kanban root resolves, so
+# there is nothing to clean; env_bootstrap.sh printed its own refusal.
+# CENSUS-ANCHOR: cleanup-root-unresolved-01
+source "${_SCRIPT_DIR}/../lib/env_bootstrap.sh" || exit 1
+TEAM_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+
+# Source project_paths lib for pp_* helpers and temp lib for pgai_temp_* helpers
+# shellcheck source=lib/project_paths.sh
+source "${_SCRIPT_DIR}/../lib/project_paths.sh"
+# shellcheck source=lib/temp.sh
+source "${_SCRIPT_DIR}/../lib/temp.sh"
+# shellcheck source=lib/projects.sh
+source "${_SCRIPT_DIR}/../lib/projects.sh"
+# shellcheck source=lib/dev_tree.sh
+source "${_SCRIPT_DIR}/../lib/dev_tree.sh"
+# shellcheck source=lib/temp_purge.sh
+source "${_SCRIPT_DIR}/../lib/temp_purge.sh"
+# The run's closing "cleanup: result: ..." line and its item tally.
+# shellcheck source=lib/cleanup_result.sh
+source "${_SCRIPT_DIR}/../lib/cleanup_result.sh"
+# shellcheck source=lib/md_field.sh
+source "${_SCRIPT_DIR}/../lib/md_field.sh"
+# shellcheck source=lib/config_loader.sh
+source "${_SCRIPT_DIR}/../lib/config_loader.sh"
+# Step 6b runs the code-graph cache sweep through pp_run_ops.
+# shellcheck source=lib/pp_run_ops.sh
+source "${_SCRIPT_DIR}/../lib/pp_run_ops.sh"
+# Step 2b reads task-liveness records through the wake's own primitives
+# (task_liveness_record_path, task_liveness_is_alive).
+# shellcheck source=lib/lock_provenance.sh
+source "${_SCRIPT_DIR}/../lib/lock_provenance.sh"
+# shellcheck source=lib/wake_task_state.sh
+source "${_SCRIPT_DIR}/../lib/wake_task_state.sh"
+# shellcheck source=lib/python_version_guard.sh
+source "${_SCRIPT_DIR}/../lib/python_version_guard.sh"
+# Step 4 deletes aged debug-log archives through purge_log_archives.
+# shellcheck source=lib/purge-helpers.sh
+source "${_SCRIPT_DIR}/../lib/purge-helpers.sh"
+unset _SCRIPT_DIR
+
+# Source user-wide config first (lowest precedence among files)
+[[ -f "$HOME/.pgairc" ]] && source "$HOME/.pgairc"
+
+# Operator user config, then kanban.cfg [chain] pm_mode (config_loader.sh,
+# sourced above).
+config_startup_prelude "$TEAM_ROOT"
+
+# Python 3.12+ check, after the operator's config files (they may set PATH)
+# and before the first Python call (the dev-tree lookup just below). The
+# python3 it runs is the first on the PATH those files and the root's
+# shell-env (sourced by env_bootstrap.sh above) leave: one they put first,
+# else, under cron, the one the crontab PATH line reaches first.
+if ! pgai_python_version_check; then
+  # BLOCK-WORTHY (docs/blocking-site-census.md): every step reads state
+  # through package Python; an older interpreter fails each one on 3.12
+  # syntax part-way through a deleting run, so the guard's FATAL line,
+  # dual-channel refusal and operator-inbox entry, and a non-zero exit
+  # before any step instead.
+  # CENSUS-ANCHOR: cleanup-python-version-01
   exit 1
 fi
-
-if [[ -z "${KANBAN_ROOT:-}" && -n "${PGAI_AGENT_KANBAN_ROOT_PATH:-}" ]]; then
-  # Only the role-file-documented override is set; derive KANBAN_ROOT from
-  # it so a single override sandboxes both the Step 0 guard and Steps 1-6
-  # (mirrors the fallback pattern in lib/projects.sh's projects_cfg_path).
-  export KANBAN_ROOT="$PGAI_AGENT_KANBAN_ROOT_PATH"
-elif [[ -n "${KANBAN_ROOT:-}" ]]; then
-  # KANBAN_ROOT is the authoritative value here (PGAI_AGENT_KANBAN_ROOT_PATH
-  # is either unset or already confirmed to agree with it above); point
-  # TEAM_ROOT at the same root so the Step 0 guard and kanban.cfg lookup
-  # never drift from the root the destructive steps will actually use.
-  TEAM_ROOT="$KANBAN_ROOT"
-fi
-# When both are unset, KANBAN_ROOT stays unset and TEAM_ROOT keeps its
-# $HOME/pgai_agent_kanban default from above; project_paths.sh's pp_*
-# helpers already fail closed on a missing KANBAN_ROOT (see
-# _pp_kanban_root) instead of silently operating against that default --
-# that fail-closed behaviour is preserved unchanged.
+# The [cleanup] tunables are resolved after root reconciliation below, so
+# they are read from the same root every other step uses.
+export PGAI_DEV_TREE_PATH="${PGAI_DEV_TREE_PATH:-$(resolve_global_dev_tree)}"
+# Classification (a): cleanup purges logs, task folders, archives, briefs, and
+# temp dirs under $KANBAN_ROOT; it does not access any project dev tree.
+# Global require_dev_tree removed (D5).
 
 # ---------------------------------------------------------------------------
-# [cleanup] tunables: retention_days, trivial_log_bytes, trivial_log_hours
+# Strict mode — enable AFTER sourcing config files
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Root: KANBAN_ROOT (required by lib/project_paths.sh's pp_* helpers, sourced
+# above) governs every destructive step below (1-6) and the summary log's
+# own write path; TEAM_ROOT governs the Step 0 existence guard and the
+# optional kanban.cfg lookup. env_bootstrap.sh (top of this script) settled
+# one root and brought a set KANBAN_ROOT into line with it; an unset one is
+# derived here, so a single override sandboxes every step.
+# ---------------------------------------------------------------------------
+export KANBAN_ROOT="$PGAI_AGENT_KANBAN_ROOT_PATH"
+
+# ---------------------------------------------------------------------------
+# [cleanup] tunables: retention_days, trivial_log_bytes, trivial_log_hours,
+# task_retention_days and scratch_max_days
 # from the reconciled root's kanban.cfg, an environment value winning over
 # the cfg (config_cleanup_tunables in lib/config_loader.sh). Resolved and
 # exported here, ahead of the project-less fan-out below, so each
@@ -367,7 +506,7 @@ if [[ -z "$_CLEANUP_PROJECT" ]]; then
   # Fail closed the same way the --project path does when neither root
   # variable is set: _pp_kanban_root prints the error and returns non-zero,
   # which ends the script under set -e. Without this, projects_cfg_path
-  # would read $HOME/pgai_agent_kanban/projects.cfg -- an unnamed root.
+  # could read the projects.cfg of a root no caller named.
   _pp_kanban_root >/dev/null
 
   _each_flags=()
@@ -388,6 +527,32 @@ if [[ -z "$_CLEANUP_PROJECT" ]]; then
 
   _each_count="$(grep -c . <<< "$_each_list")"
   echo "[$(date -Iseconds)] cleanup: no --project given; running once per registered project (${_each_count}): $(tr '\n' ' ' <<< "$_each_list" | sed 's/ *$//')"
+
+  # One temp purge per project-less run: the record file names the project
+  # whose run swept (run_temp_sweep, below); a child finding it written
+  # leaves the temp tree alone. Without the record (the temp root is
+  # missing, so there is nothing to sweep) each child decides on its own.
+  _PGAI_CLEANUP_TEMP_SWEEP_RECORD=""
+  if [[ "$TRIVIAL_ONLY" == "false" ]]; then
+    _PGAI_CLEANUP_TEMP_SWEEP_RECORD="$(pgai_mktemp cleanup-temp-sweep 2>/dev/null)" || _PGAI_CLEANUP_TEMP_SWEEP_RECORD=""
+  fi
+  export _PGAI_CLEANUP_TEMP_SWEEP_RECORD
+  # The same for Step 2c, the unregistered-project sweep, so each item it
+  # keeps is reported once per run (sweep_unregistered_projects, below).
+  _PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD=""
+  if [[ "$TRIVIAL_ONLY" == "false" && "$TEMP_ONLY" == "false" ]]; then
+    _PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD="$(pgai_mktemp cleanup-unregistered-sweep 2>/dev/null)" \
+      || _PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD=""
+  fi
+  export _PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD
+
+  # The per-project runs add their item counts to this run's own tally
+  # (lib/cleanup_result.sh); the sum is this run's result line, and is
+  # added in turn to the tally of a run this one is inside (cleanup_logs.sh).
+  _each_outer_tally="${_PGAI_CLEANUP_RESULT_TALLY:-}"
+  _PGAI_CLEANUP_RESULT_TALLY="$(pgai_mktemp cleanup-result-tally 2>/dev/null)" || _PGAI_CLEANUP_RESULT_TALLY=""
+  export _PGAI_CLEANUP_RESULT_TALLY
+  trap 'rm -f -- ${_PGAI_CLEANUP_TEMP_SWEEP_RECORD:+"$_PGAI_CLEANUP_TEMP_SWEEP_RECORD"} ${_PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD:+"$_PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD"} ${_PGAI_CLEANUP_RESULT_TALLY:+"$_PGAI_CLEANUP_RESULT_TALLY"}' EXIT
 
   _each_rc_overall=0
   _each_ok=0
@@ -410,6 +575,14 @@ if [[ -z "$_CLEANUP_PROJECT" ]]; then
   done <<< "$_each_list"
 
   echo "[$(date -Iseconds)] cleanup: per-project runs complete: ${_each_ok} ok, ${_each_failed} failed"
+  _each_total="$(cleanup_result_tally_sum "$_PGAI_CLEANUP_RESULT_TALLY")"
+  if (( _each_failed > 0 )); then
+    _each_result="${_each_failed} of $(( _each_ok + _each_failed )) failed"
+  else
+    _each_result="$(cleanup_result_text "$_each_total" "$DRY_RUN")"
+  fi
+  _PGAI_CLEANUP_RESULT_TALLY="$_each_outer_tally" cleanup_result_tally_add "$_each_total"
+  echo "[$(date -Iseconds)] cleanup: result: ${_each_result}"
   exit "$_each_rc_overall"
 fi
 
@@ -475,12 +648,12 @@ if [[ -n "${PGAI_TASKS_DIR:-}" && "${PGAI_TASKS_DIR%/}" != "$_pp_tasks" ]]; then
       "PGAI_TASKS_DIR ('${PGAI_TASKS_DIR}') does not match the reconciled root ('${_pp_tasks}'); cleanup.sh will not guess which one the caller meant." \
       "Unset PGAI_TASKS_DIR, or point it at '${_pp_tasks}' before invoking cleanup.sh." \
       "$_CLEANUP_PROJECT"
-  # CENSUS-ANCHOR: cleanup-tasks-dir-export-mismatch-01
   # BLOCK-WORTHY (docs/blocking-site-census.md): Step 6's temp purge reads
   # task state from this directory to decide which task worktrees are
   # WORKING and must survive the purge (Step 2 only reads it for its
   # report); a disagreement here means a live agent's worktree could be
   # purged on the strength of a tasks directory the caller did not sandbox.
+  # CENSUS-ANCHOR: cleanup-tasks-dir-export-mismatch-01
   exit 1
 fi
 [[ -n "${PGAI_TASKS_DIR:-}" ]] && PGAI_TASKS_DIR="${PGAI_TASKS_DIR%/}"
@@ -490,18 +663,10 @@ PGAI_LOGS_DIR="${PGAI_LOGS_DIR:-${KANBAN_ROOT}/logs/agents}"
 PGAI_TASKS_DIR="${PGAI_TASKS_DIR:-${_pp_tasks}}"
 PGAI_BRIEFS_DIR="${PGAI_BRIEFS_DIR:-$TEAM_ROOT/briefs}"
 PGAI_ARCHIVE_DIR="${PGAI_ARCHIVE_DIR:-${_pp_tasks}/archive}"
+# The project's own release-state.md; the run only logs the last released
+# version it records, so the file may be absent.
+RELEASE_STATE_FILE="${_pp_project_root}/release-state.md"
 unset _pp_project_root _pp_tasks
-
-# release-state.md location.
-# Prefer project-scoped release-state.md; fall back to legacy team/release-state.md
-# only if the project-scoped file does not exist.
-RELEASE_STATE_FILE=""
-if command -v pp_project_root >/dev/null 2>&1; then
-  if [[ -f "$(pp_project_root "$_CLEANUP_PROJECT" 2>/dev/null)/release-state.md" ]]; then
-    RELEASE_STATE_FILE="$(pp_project_root "$_CLEANUP_PROJECT")/release-state.md"
-  fi
-fi
-[[ -z "$RELEASE_STATE_FILE" ]] && RELEASE_STATE_FILE="$TEAM_ROOT/release-state.md"
 
 # Log file for this run
 RUN_TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
@@ -543,9 +708,42 @@ TRIVIAL_LOGS_DELETED=0
 LOGS_DELETED=0
 TASKS_KEPT=0
 LIVENESS_RECORDS_DELETED=0
+UNREGISTERED_SWEEP_SUMMARY=""
+UNREGISTERED_ITEMS_REMOVED=0
 LOGS_ROTATED=0
+DEBUG_ARCHIVES_DELETED=0
 BRIEFS_ARCHIVED=0
 TEMP_ITEMS_PURGED=0
+ROOT_CACHES_REMOVED=0
+TEMP_PURGE_SUMMARY=""
+
+# ---------------------------------------------------------------------------
+# run_temp_sweep: the temp purge Step 6 and --temp-only share
+# (temp_purge_sweep, lib/temp_purge.sh): every registered project's subtree
+# whose chain lock is free, then the install-wide entries when no lock under
+# locks/ is held. Sets TEMP_PURGE_SUMMARY, the one summary line the run ends
+# with, and counts removals in TEMP_ITEMS_PURGED.
+#
+# A project-less run sweeps once: its parent names a record file in
+# _PGAI_CLEANUP_TEMP_SWEEP_RECORD; the first per-project run to get here
+# writes its project there and sweeps, and every later one finds the record
+# written and sweeps nothing.
+# ---------------------------------------------------------------------------
+run_temp_sweep() {
+  local record="${_PGAI_CLEANUP_TEMP_SWEEP_RECORD:-}" swept_by=""
+  log "temp_dir: $(pgai_temp_dir)"
+  if [[ -n "$record" && -s "$record" ]]; then
+    swept_by="$(head -n 1 "$record" 2>/dev/null)" || swept_by=""
+    TEMP_PURGE_SUMMARY="not swept in this project's run: this cleanup run sweeps the temp tree once, in the run for project '${swept_by}'"
+    log "temp purge: ${TEMP_PURGE_SUMMARY}"
+    return 0
+  fi
+  if [[ -n "$record" && -f "$record" ]]; then
+    printf '%s\n' "$_CLEANUP_PROJECT" 2>/dev/null > "$record" || true
+  fi
+  temp_purge_sweep
+  return 0
+}
 
 # ---------------------------------------------------------------------------
 # Semver helpers (sourced from shared lib)
@@ -556,35 +754,34 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/semver.sh"
 # ---------------------------------------------------------------------------
 # Preflight checks
 # ---------------------------------------------------------------------------
-# A full run requires the project's release-state.md and logs the last
-# released version; no step's behaviour depends on that version.
-# --trivial-only and --temp-only skip the preflight so those flags are safe
-# to run even before the first release ships.
+# A full run logs the last released version; no step's behaviour depends on
+# it. A project with no release-state.md (one add-project.sh registered that
+# has not opened a release yet) logs the absence, naming its own path, and
+# records the version as n/a. --trivial-only and --temp-only skip this.
 LAST_RELEASED=""
 if [[ "$TRIVIAL_ONLY" == "false" && "$TEMP_ONLY" == "false" ]]; then
   if [[ ! -f "$RELEASE_STATE_FILE" ]]; then
-    echo "ERROR: release-state.md not found at $RELEASE_STATE_FILE" >&2
-    exit 1
-  fi
+    log "release-state.md not found at $RELEASE_STATE_FILE; last released version not available"
+  else
+    # Resolve last released version via canonical helper (pp_last_released_version).
+    # The helper answers from a matching branch-prefixed release tag in the
+    # project's dev tree first, then release-state.md's ## Last Released when no
+    # tag matches or there is no git dev tree (full order: its header comment in
+    # team/scripts/lib/project_paths.sh). It returns the v0.0.0 sentinel when
+    # neither exists; treat that the same as "none".
+    LAST_RELEASED="$(pp_last_released_version "$_CLEANUP_PROJECT")"
 
-  # Resolve last released version via canonical helper (pp_last_released_version).
-  # The helper answers from a matching branch-prefixed release tag in the
-  # project's dev tree first, then release-state.md's ## Last Released when no
-  # tag matches or there is no git dev tree (full order: its header comment in
-  # team/scripts/lib/project_paths.sh). It returns the v0.0.0 sentinel when
-  # neither exists; treat that the same as "none".
-  LAST_RELEASED="$(pp_last_released_version "$_CLEANUP_PROJECT")"
-
-  if [[ -z "$LAST_RELEASED" ]] || [[ "$LAST_RELEASED" == "none" ]] || [[ "$LAST_RELEASED" == "v0.0.0" ]]; then
-    LAST_RELEASED=""
-    log "release-state.md has no Last Released version"
+    if [[ -z "$LAST_RELEASED" ]] || [[ "$LAST_RELEASED" == "none" ]] || [[ "$LAST_RELEASED" == "v0.0.0" ]]; then
+      LAST_RELEASED=""
+      log "release-state.md has no Last Released version"
+    fi
   fi
 fi
 
 # ---------------------------------------------------------------------------
 # Startup log
 # ---------------------------------------------------------------------------
-log "starting cleanup run (dry_run=$DRY_RUN trivial_only=$TRIVIAL_ONLY temp_only=$TEMP_ONLY retention_days=$PGAI_CLEANUP_RETENTION_DAYS task_retention_days=$PGAI_CLEANUP_TASK_RETENTION_DAYS trivial_bytes=$PGAI_CLEANUP_TRIVIAL_LOG_BYTES trivial_hours=$PGAI_CLEANUP_TRIVIAL_LOG_HOURS)"
+log "starting cleanup run (dry_run=$DRY_RUN trivial_only=$TRIVIAL_ONLY temp_only=$TEMP_ONLY retention_days=$PGAI_CLEANUP_RETENTION_DAYS task_retention_days=$PGAI_CLEANUP_TASK_RETENTION_DAYS trivial_bytes=$PGAI_CLEANUP_TRIVIAL_LOG_BYTES trivial_hours=$PGAI_CLEANUP_TRIVIAL_LOG_HOURS scratch_max_days=$PGAI_CLEANUP_SCRATCH_MAX_DAYS)"
 log "last_released=${LAST_RELEASED:-n/a}"
 
 # ---------------------------------------------------------------------------
@@ -614,6 +811,15 @@ ensure_archive_dirs() {
     for d in "${dirs[@]}"; do
       if [[ -d "$d" ]] && [[ ! -w "$d" ]]; then
         log "ERROR: archive directory not writable: $d"
+        # BLOCK-WORTHY (docs/blocking-site-census.md): Step 5 moves briefs
+        # into this directory; a run that cannot write it would fail part-way
+        # through an archive, so it stops before any step deletes or moves.
+        pgai_emit_error_contract \
+            "cleanup.archive_dir_not_writable" \
+            "archive directory is not writable by $(id -un): ${d}; cleanup.sh stopped before any step ran." \
+            "ls -ld $(printf '%q' "$d") && chmod u+w $(printf '%q' "$d")" \
+            "$_CLEANUP_PROJECT"
+        # CENSUS-ANCHOR: cleanup-archive-dir-not-writable-01
         exit 1
       fi
     done
@@ -682,138 +888,26 @@ purge_trivial_logs() {
 }
 
 # ---------------------------------------------------------------------------
-# --temp-only fast path: purge temp dir and exit without touching anything else.
-# --temp-only skips Steps 0-5 entirely; only the temp purge runs.
-# No logs are touched, no task folders are inspected.
-#
-# Sweeps two categories of temp space:
-#   1. The install-wide framework temp root (PGAI_AGENT_KANBAN_TEMP_DIR).
-#      Only contents are removed; the root directory itself is preserved.
-#   2. Each registered project's per-project temp dir (PP_TEMP_DIR, resolved
-#      via pp_load_config for each project registered in projects.cfg).
-#      Only contents are removed; per-project root dirs are preserved.
-#      Projects without a temp_dir config default to projects/<project_name>
-#      under the install-wide root (pp_load_config applies the default).
+# --temp-only fast path: the temp purge (Step 6's sweep, run_temp_sweep
+# above) and nothing else. Steps 0-5 and 6b do not run: no log is touched
+# and no task folder inspected beyond the task states the planner reads to
+# keep live worktrees.
 # ---------------------------------------------------------------------------
 
 if [[ "$TEMP_ONLY" == "true" ]]; then
-  _temp_root="$(pgai_temp_dir)"
-
-  # --- Wake lock guard: abort temp purge if any wake lock is held ---
-  # Wake scripts acquire flock locks under $TEAM_ROOT/locks/ while agents are
-  # running.  Purging temp space while a wake lock is held risks destroying
-  # active agent worktrees, token-capture buffers, and other live transients.
-  # When a held lock is detected, log a warning and exit 0 (the rest of the
-  # sweep — logs, archives, task folders — is not running in --temp-only mode,
-  # so there is nothing left to do).
-  if ! temp_purge_check_wake_locks "${TEAM_ROOT}/locks"; then
-    log "WARNING: temp purge aborted due to held wake lock — re-run after all agents finish"
-    log "--- Summary (temp-only mode) ---"
-    log "dry_run:              $DRY_RUN"
-    log "temp_dir:             $(pgai_temp_dir)"
-    log "temp_items_purged:    0 (aborted — wake lock held)"
-    log "log written to:       $CLEANUP_LOG"
-    log "cleanup complete (temp-only, aborted)"
-    exit 0
-  fi
-
-  # --- 1. Enumerate per-project temp dirs BEFORE the install-wide sweep ---
-  # This must happen first so we can exclude per-project dirs from the
-  # install-wide loop.  Per-project dirs nest UNDER the install-wide root
-  # (<framework_temp_root>/<temp_dir>); if the install-wide sweep ran first
-  # it would rm -rf those subdirs and the per-project sweep would find nothing.
-  # Enumerate per-project paths first, exclude them from the install-wide sweep,
-  # then sweep each per-project dir's contents via temp_purge_sweep_dir (which
-  # preserves the root), judging its worktrees/ against that project's own
-  # tasks dir.
-  log "--- temp-only: enumerating per-project temp directories ---"
-  declare -A _per_project_dirs  # associative array: path → project label
-  declare -A _per_project_tasks # associative array: path → that project's tasks dir
-  _project_list="$(projects_cfg_list 2>/dev/null)" || _project_list=""
-  if [[ -n "$_project_list" ]]; then
-    while IFS= read -r _proj; do
-      [[ -n "$_proj" ]] || continue
-      if pp_load_config "$_proj" 2>/dev/null; then
-        _proj_temp_dir="${PP_TEMP_DIR:-}"
-        if [[ -n "$_proj_temp_dir" ]]; then
-          _per_project_dirs["$_proj_temp_dir"]="project ${_proj}"
-          _per_project_tasks["$_proj_temp_dir"]="$(pp_tasks_dir "$_proj" 2>/dev/null || true)"
-          log "temp-only: registered per-project temp dir for '$_proj': $_proj_temp_dir"
-        else
-          log "temp-only: PP_TEMP_DIR empty after pp_load_config for '$_proj', skipping"
-        fi
-      else
-        log "temp-only: pp_load_config failed for project '$_proj' (no project.cfg?), skipping"
-      fi
-    done <<< "$_project_list"
-  else
-    log "temp-only: no projects registered in projects.cfg"
-  fi
-  unset _project_list _proj _proj_temp_dir
-
-  # --- 2. Sweep install-wide framework temp root, excluding per-project dirs ---
-  # Iterate top-level entries under the install-wide root.  Any entry whose
-  # absolute path is a registered per-project temp dir is skipped here — it
-  # will be swept individually in step 3, preserving the root.
-  log "--- temp-only: purging install-wide framework temp directory (excluding per-project roots): $_temp_root ---"
-  if [[ -d "$_temp_root" ]]; then
-    _TEMP_PURGE_SCAN="$(temp_purge_scan_root "$_temp_root")"
-    for _item in "${_temp_root}"/*; do
-      [[ -e "$_item" ]] || continue
-      # Per-project dir exclusion: skip entries whose absolute path is a
-      # registered per-project temp root (they are swept individually in step 3).
-      if [[ -n "${_per_project_dirs["$_item"]+_}" ]]; then
-        log "temp-only: skipping per-project root during install-wide sweep: $_item (${_per_project_dirs[$_item]})"
-        continue
-      fi
-      # Allowlist check: skip foreign entries (not kanban-owned transients).
-      _item_basename="$(basename "$_item")"
-      if ! temp_purge_basename_allowed "$_item_basename"; then
-        log "temp purge: skipping foreign entry $_item"
-        continue
-      fi
-      # worktrees/ gets the per-task live-state guard.
-      if [[ "$_item_basename" == "worktrees" && -d "$_item" ]]; then
-        temp_purge_sweep_worktrees "$_item" "install-wide/worktrees" "${PGAI_TASKS_DIR:-}"
-        continue
-      fi
-      log_action "temp-only purge (install-wide): $_item"
-      if temp_purge_remove "$_item"; then
-        TEMP_ITEMS_PURGED=$(( TEMP_ITEMS_PURGED + 1 ))
-      fi
-    done
-  else
-    log "temp-only: install-wide temp root does not exist, skipping: $_temp_root"
-  fi
-  unset _item _item_basename _TEMP_PURGE_SCAN
-
-  # --- 3. Sweep each per-project dir's CONTENTS (preserving the root dirs) ---
-  # Same allowlist and live-task guard as the install-wide sweep: a
-  # non-allowlisted entry is foreign and kept, and worktrees/ goes through
-  # temp_purge_sweep_worktrees against THIS project's tasks dir, so a
-  # WORKING, BLOCKED or TESTING task's worktree survives. The wake locks are
-  # probed again right before each project: a wake that started since the
-  # check above has its project's sweep skipped rather than run under it.
-  log "--- temp-only: purging per-project temp directory contents ---"
-  for _ppath in "${!_per_project_dirs[@]}"; do
-    _plabel="${_per_project_dirs[$_ppath]}"
-    if ! temp_purge_check_wake_locks "${TEAM_ROOT}/locks"; then
-      log "WARNING: temp purge of per-project temp dir skipped (${_plabel}) — a wake lock is held; re-run after all agents finish"
-      continue
-    fi
-    log "temp-only: sweeping per-project temp dir (${_plabel}): $_ppath"
-    temp_purge_sweep_dir "$_ppath" "$_plabel" "${_per_project_tasks[$_ppath]:-}"
-  done
-  unset _ppath _plabel _per_project_dirs _per_project_tasks
-
-  unset _temp_root
+  log "--- temp-only: temp purge (per project, by age) ---"
+  run_temp_sweep
 
   log "--- Summary (temp-only mode) ---"
   log "dry_run:              $DRY_RUN"
   log "temp_dir:             $(pgai_temp_dir)"
+  log "scratch_max_days:     $PGAI_CLEANUP_SCRATCH_MAX_DAYS"
   log "temp_items_purged:    $TEMP_ITEMS_PURGED"
+  log "temp_purge:           $TEMP_PURGE_SUMMARY"
   log "log written to:       $CLEANUP_LOG"
   log "cleanup complete (temp-only)"
+  cleanup_result_tally_add "$TEMP_ITEMS_PURGED"
+  log "result: $(cleanup_result_text "$TEMP_ITEMS_PURGED" "$DRY_RUN")"
   exit 0
 fi
 
@@ -844,6 +938,8 @@ if [[ "$TRIVIAL_ONLY" == "true" ]]; then
   log "trivial_logs_deleted:  $TRIVIAL_LOGS_DELETED"
   log "log written to:        $CLEANUP_LOG"
   log "cleanup complete (trivial-only)"
+  cleanup_result_tally_add "$TRIVIAL_LOGS_DELETED"
+  log "result: $(cleanup_result_text "$TRIVIAL_LOGS_DELETED" "$DRY_RUN")"
   exit 0
 fi
 
@@ -994,6 +1090,55 @@ unset _liveness_probe _liveness_dir _liveness_search record_file record_task rec
 log "task-liveness records deleted: $LIVENESS_RECORDS_DELETED"
 
 # ---------------------------------------------------------------------------
+# Step 2c: Remove the bookkeeping of projects projects.cfg does not register
+# ---------------------------------------------------------------------------
+# A project taken out of projects.cfg without remove-project.sh --force
+# leaves locks, records and stamps under locks/ and a subtree in the temp
+# tree that no other step reads. pgai_agent_kanban.cleanup.unregistered
+# (run through pp_run_ops) decides and removes them, printing one line per
+# item removed (under --dry-run, per item it would remove) or kept, then a
+# summary line; this step logs each line and counts the items removed in
+# UNREGISTERED_ITEMS_REMOVED for the result line. A temp subtree goes only
+# when its owner marker names this kanban root. Kanban-wide: a run without
+# --project names a record file in _PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD,
+# and the first per-project run writes its project there and sweeps; every
+# later one finds it written and logs who swept. A removal that failed is a
+# WARNING; the run goes on and the next run tries again.
+# ---------------------------------------------------------------------------
+log "--- Step 2c: remove bookkeeping of projects not registered in projects.cfg ---"
+
+sweep_unregistered_projects() {
+  local record="${_PGAI_CLEANUP_UNREGISTERED_SWEEP_RECORD:-}" swept_by=""
+  if [[ -n "$record" && -s "$record" ]]; then
+    swept_by="$(head -n 1 "$record" 2>/dev/null)" || swept_by=""
+    UNREGISTERED_SWEEP_SUMMARY="not swept in this project's run: this cleanup run sweeps once, in the run for project '${swept_by}'"
+    log "unregistered: ${UNREGISTERED_SWEEP_SUMMARY}"
+    return 0
+  fi
+  if [[ -n "$record" && -f "$record" ]]; then
+    printf '%s\n' "$_CLEANUP_PROJECT" 2>/dev/null > "$record" || true
+  fi
+  local -a args=(--kanban-root "$KANBAN_ROOT")
+  [[ "$DRY_RUN" == "true" ]] && args+=(--dry-run)
+  local out="" rc=0 line
+  out="$(pp_run_ops pgai_agent_kanban.cleanup.unregistered "${args[@]}" </dev/null)" || rc=$?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    log "$line"
+    case "$line" in
+      "unregistered: removed "*|"unregistered: [DRY-RUN] would remove "*)
+        UNREGISTERED_ITEMS_REMOVED=$(( UNREGISTERED_ITEMS_REMOVED + 1 )) ;;
+    esac
+    UNREGISTERED_SWEEP_SUMMARY="${line#unregistered: }"
+  done <<< "$out"
+  if [[ $rc -ne 0 ]]; then
+    log "WARNING: the unregistered-project sweep exited ${rc}; see its lines above (what it could not remove is kept for the next run)"
+  fi
+}
+
+sweep_unregistered_projects
+
+# ---------------------------------------------------------------------------
 # Step 4: Rotate debug logs
 # ---------------------------------------------------------------------------
 # Rotates debug log files whose mtime date (UTC) differs from today's UTC date.
@@ -1010,10 +1155,13 @@ log "task-liveness records deleted: $LIVENESS_RECORDS_DELETED"
 # Idempotent: a file already rotated today has today's mtime, so the date
 # comparison yields equal and no further rotation occurs.
 #
-# Training corpus ($KANBAN_ROOT/logs/training/) is NOT touched — each task
+# After rotating, archived logs older than PGAI_CLEANUP_RETENTION_DAYS are
+# deleted from both scopes' logs/*/archive/ (prune_debug_archives below).
+#
+# The task-notes folder ($KANBAN_ROOT/logs/training/) is NOT touched — each task
 # produces a unique file and no rotation is needed there.
 # ---------------------------------------------------------------------------
-log "--- Step 4: rotate debug logs (kanban-wide and per-project) ---"
+log "--- Step 4: rotate debug logs and prune their archives (kanban-wide and per-project) ---"
 
 LOGS_ROTATED=0
 
@@ -1102,6 +1250,49 @@ rotate_debug_logs
 
 log "debug logs rotated: $LOGS_ROTATED"
 
+# _prune_debug_archives <root> <label>
+# Delete the archived debug logs under <root>/logs/*/archive/ older than the
+# log retention, through purge_log_archives (lib/purge-helpers.sh), logging
+# one line per file (under --dry-run, per file it would delete, deleting
+# nothing). The kanban-wide call (<root> = $KANBAN_ROOT) also takes the
+# helper's kanban-wide logs/cleanup-*.log and logs/purge-*.log; a project
+# call runs with KANBAN_ROOT empty so those are scanned once, not per
+# project. Adds to DEBUG_ARCHIVES_DELETED.
+_prune_debug_archives() {
+  local root="$1" label="$2" scan_root="${3:-}"
+  local apply="true" out line count=0
+  [[ "$DRY_RUN" == "true" ]] && apply="false"
+  out="$(KANBAN_ROOT="$scan_root" purge_log_archives "$root" "$PGAI_CLEANUP_RETENTION_DAYS" "$apply")" || true
+  while IFS= read -r line; do
+    case "$line" in
+      "[PURGED] "*|"[WOULD PURGE] "*)
+        log_action "delete archived log [${label}] (older than ${PGAI_CLEANUP_RETENTION_DAYS}d): ${line#*] }"
+        count=$(( count + 1 ))
+        ;;
+    esac
+  done <<< "$out"
+  DEBUG_ARCHIVES_DELETED=$(( DEBUG_ARCHIVES_DELETED + count ))
+}
+
+prune_debug_archives() {
+  _prune_debug_archives "$KANBAN_ROOT" "kanban-wide" "$KANBAN_ROOT"
+  local _proj_list _proj _proj_root
+  _proj_list="$(projects_cfg_list 2>/dev/null)" || _proj_list=""
+  while IFS= read -r _proj; do
+    [[ -n "$_proj" ]] || continue
+    _proj_root="$(pp_project_root "$_proj" 2>/dev/null)" || continue
+    _prune_debug_archives "$_proj_root" "project ${_proj}" ""
+  done <<< "$_proj_list"
+}
+
+prune_debug_archives
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  log "[DRY-RUN] archived logs: would delete $DEBUG_ARCHIVES_DELETED (older than ${PGAI_CLEANUP_RETENTION_DAYS}d)"
+else
+  log "archived logs deleted: $DEBUG_ARCHIVES_DELETED (older than ${PGAI_CLEANUP_RETENTION_DAYS}d)"
+fi
+
 # ---------------------------------------------------------------------------
 # Step 5: Archive old briefs
 # ---------------------------------------------------------------------------
@@ -1129,32 +1320,65 @@ fi
 log "briefs archived: $BRIEFS_ARCHIVED"
 
 # ---------------------------------------------------------------------------
-# Step 6: Purge framework temp directory
+# Step 6: temp purge, per project and by age
 # ---------------------------------------------------------------------------
-# Clear kanban-owned contents of the resolved framework temp root
-# (PGAI_AGENT_KANBAN_TEMP_DIR or config-driven path via pgai_temp_dir).
-# The root directory itself is preserved.  Uses the shared allowlist +
-# live-state guard from lib/temp_purge.sh:
-#   - Foreign entries (claude-*, codex-*, unknown) are skipped with a notice.
-#   - If any wake lock under $TEAM_ROOT/locks/ is held, the purge is aborted
-#     (the rest of the full run — logs, archives — has already completed).
-#   - worktrees/<task-id> entries whose task status is WORKING, BLOCKED or
-#     TESTING are preserved.
+# The sweep --temp-only runs (run_temp_sweep above): each registered
+# project's subtree unless its chain lock is held, then the install-wide
+# entries unless a lock under locks/ is held, each planned by
+# pgai_agent_kanban.cleanup.temp_plan and carried out by temp_purge_remove.
 # ---------------------------------------------------------------------------
-log "--- Step 6: purge framework temp directory ---"
+log "--- Step 6: temp purge (per project, by age) ---"
 
-_temp_root_default="$(pgai_temp_dir)"
-log "temp_dir: $_temp_root_default"
-
-# Wake lock guard: skip temp purge if agents are active.
-if ! temp_purge_check_wake_locks "${TEAM_ROOT}/locks"; then
-  log "WARNING: Step 6 temp purge skipped due to held wake lock — no temp content removed"
-else
-  temp_purge_sweep_dir "$_temp_root_default" "step6" "${PGAI_TASKS_DIR:-}"
-fi
-unset _temp_root_default
+run_temp_sweep
 
 log "temp items purged: $TEMP_ITEMS_PURGED"
+
+# ---------------------------------------------------------------------------
+# Step 6b: Remove code-graph root caches whose root no longer exists
+# ---------------------------------------------------------------------------
+# A task worktree's teardown removes its own cache; this sweeps what a
+# teardown that never ran (or a root deleted by hand, or by Step 6) left.
+# The builder module's `sweep` (pgai_agent_kanban.codegraph.builder, run
+# through pp_run_ops) removes each cache of this project whose root, as
+# codegraph/roots/index.tsv records it, is an absolute path that no longer
+# exists, prints one line per cache (under --dry-run: per cache it would
+# remove, deleting nothing), and keeps every cache whose root exists. A failed removal is a WARNING; the run goes on.
+# ---------------------------------------------------------------------------
+log "--- Step 6b: remove code-graph root caches whose root no longer exists ---"
+
+# Narrates each cache the sweep removed (or, under dry-run, would remove) and
+# reports how many through the ROOT_CACHES_REMOVED global, the same
+# narration-apart-from-count shape purge_trivial_logs uses.
+sweep_root_caches() {
+  local dry_run="$1"
+  local -a sweep_args=(sweep --project "$_CLEANUP_PROJECT" --kanban-root "$KANBAN_ROOT")
+  [[ "$dry_run" == "true" ]] && sweep_args+=(--dry-run)
+  local out="" rc=0 line count=0
+
+  ROOT_CACHES_REMOVED=0
+  if [[ ! -d "$(pp_project_root "$_CLEANUP_PROJECT")/codegraph/roots" ]]; then
+    log "no code-graph root caches for project '${_CLEANUP_PROJECT}', skipping"
+    return 0
+  fi
+  out="$(pp_run_ops pgai_agent_kanban.codegraph.builder "${sweep_args[@]}" </dev/null)" || rc=$?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    count=$(( count + 1 ))
+    log_action "remove code-graph root cache (root no longer exists): $line"
+  done <<< "$out"
+  if [[ $rc -ne 0 ]]; then
+    log "WARNING: code-graph root cache sweep exited ${rc}; see its message above (a cache it could not remove is kept for the next run)"
+  fi
+  ROOT_CACHES_REMOVED="$count"
+}
+
+sweep_root_caches "$DRY_RUN"
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  log "[DRY-RUN] code-graph root caches: would remove $ROOT_CACHES_REMOVED (root no longer exists)"
+else
+  log "code-graph root caches removed: $ROOT_CACHES_REMOVED (root no longer exists)"
+fi
 
 # ---------------------------------------------------------------------------
 # Summary
@@ -1169,10 +1393,22 @@ log "trivial_logs_deleted:  $TRIVIAL_LOGS_DELETED"
 log "logs_deleted:          $LOGS_DELETED"
 log "task_folders_kept:     $TASKS_KEPT (terminal, older than ${PGAI_CLEANUP_TASK_RETENTION_DAYS}d; never deleted)"
 log "liveness_records_deleted: $LIVENESS_RECORDS_DELETED (task folder in no project)"
+log "unregistered_projects: ${UNREGISTERED_SWEEP_SUMMARY:-not run}"
 log "debug_logs_rotated:    $LOGS_ROTATED"
+log "archived_logs_deleted: $DEBUG_ARCHIVES_DELETED (older than ${PGAI_CLEANUP_RETENTION_DAYS}d)"
 log "briefs_archived:       $BRIEFS_ARCHIVED"
 log "temp_items_purged:     $TEMP_ITEMS_PURGED"
+log "root_caches_removed:   $ROOT_CACHES_REMOVED (code-graph root no longer exists)"
+log "scratch_max_days:      $PGAI_CLEANUP_SCRATCH_MAX_DAYS"
+log "temp_purge:            $TEMP_PURGE_SUMMARY"
 log "log written to:        $CLEANUP_LOG"
 log "cleanup complete"
+
+# The items this run changed, for its closing result line
+# (lib/cleanup_result.sh); task folders kept are not counted.
+CLEANUP_ITEMS_CHANGED=$(( TRIVIAL_LOGS_DELETED + LOGS_DELETED + LIVENESS_RECORDS_DELETED + UNREGISTERED_ITEMS_REMOVED \
+  + LOGS_ROTATED + DEBUG_ARCHIVES_DELETED + BRIEFS_ARCHIVED + TEMP_ITEMS_PURGED + ROOT_CACHES_REMOVED ))
+cleanup_result_tally_add "$CLEANUP_ITEMS_CHANGED"
+log "result: $(cleanup_result_text "$CLEANUP_ITEMS_CHANGED" "$DRY_RUN")"
 
 exit 0

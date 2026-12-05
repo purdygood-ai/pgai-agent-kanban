@@ -222,7 +222,7 @@ def _remediate(tmp_path: pathlib.Path, text: str) -> str:
 def _pm_status(empty: str, with_reason: bool = False) -> str:
     bodies = [
         ("Task", "CLAUDE-PM-20260101-001-example"),
-        ("State", "WORKING"),
+        ("State", "BACKLOG"),
         ("Summary", "old summary"),
         ("Artifacts", "keep me"),
         ("Blockers", "none"),

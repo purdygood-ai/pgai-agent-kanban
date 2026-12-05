@@ -2,9 +2,9 @@
 """
 module_probe.py — report whether Python modules import, for a bash caller.
 
-install.sh asks whether an optional dependency (``yaml``) is importable
-through this module instead of an inline ``python3 -c 'import ...'``
-program.
+install.sh asks whether an optional dependency (``yaml``, ``tree_sitter``,
+``tree_sitter_bash``, ``tree_sitter_language_pack``) is importable through
+this module instead of an inline ``python3 -c 'import ...'`` program.
 
 Usage:
     python3 -m pgai_agent_kanban.lib.module_probe MODULE [MODULE ...]

@@ -7,8 +7,7 @@ install-shaped kanban root rather than from this dev tree:
 
   team/scripts/lib/token_capture.sh
       token_capture_parse_result (the claude JSON usage parse),
-      token_capture_merge_into_task_artifacts on its no-jq path (the
-      tokens.json write)
+      token_capture_merge_into_task_artifacts (the tokens.json write)
   team/scripts/lib/wake_driver_finalize.sh
       resolve_dominant_output_token_model (the dominant-model read)
 
@@ -107,11 +106,10 @@ def test_usage_parse_write_and_dominant_read_run_from_an_install_root(
         f"""\
         source "{install_root}/scripts/lib/token_capture.sh"
         source "{install_root}/scripts/lib/wake_driver_finalize.sh"
-        command() {{ if [[ "$1" == "-v" && "$2" == "jq" ]]; then return 1; fi; builtin command "$@"; }}
         usage="$(token_capture_parse_result "{response}" "{result_text}" model-requested)"
         echo "USAGE=$usage"
         token_capture_merge_into_task_artifacts "$usage" "{artifacts}" model-requested claude coder 40 v9.9.9 high
-        token_capture_merge_into_task_artifacts "$usage" "{artifacts}" model-requested claude coder abc ""
+        token_capture_merge_into_task_artifacts "$usage" "{artifacts}" model-requested claude coder abc "" "" sess-2 0
         echo "DOMINANT=$(resolve_dominant_output_token_model "{artifacts}/tokens.json")"
         """,
     )
@@ -128,4 +126,7 @@ def test_usage_parse_write_and_dominant_read_run_from_an_install_root(
     assert tokens["rc_version"] == "v9.9.9", "an empty RC version keeps the recorded one"
     assert tokens["effort"] == "high"
     assert tokens["model_usage"]["model-worker"]["output_tokens"] == 1200
+    assert [entry["session_id"] for entry in tokens["dispatches"]] == [None, "sess-2"]
+    assert [entry["cost_source"] for entry in tokens["dispatches"]] == ["cli", "cli"]
+    assert sorted(path.name for path in artifacts.iterdir()) == ["tokens.json"], "no scratch file is left"
     assert lines["DOMINANT"] == "model-worker"

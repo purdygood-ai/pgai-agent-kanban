@@ -16,9 +16,11 @@ import pathlib
 import pytest
 
 from pgai_agent_kanban.lib import ini
+from pgai_agent_kanban.lib.active_provider import read_active_provider
 from tests.unit.shell_harness import run_bash
 
 _PROJECTS_SH = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib" / "projects.sh"
+_INI_PARSER_SH = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lib" / "ini_parser.sh"
 
 # Priority order differs from both alphabetical and file order; two entries
 # share a priority so file order must break the tie; one entry has no
@@ -117,6 +119,51 @@ def test_get_value_empty_value_reads_empty(tmp_path: pathlib.Path) -> None:
     assert ini.get_value(cfg, "project", "branch_prefix", default="ai_") == ""
 
 
+# One value line per shape the bash reader and the Python readers must read
+# alike: (key, the line as written after "key =", read_ini's answer).
+_COMMENT_SHAPES = [
+    ("hash_comment", "codex   # the lane", "codex"),
+    ("semicolon_comment", "45 ; five min", "45"),
+    ("leading_hash", "#378ADD", "#378ADD"),
+    ("leading_semicolon", ";kept", ";kept"),
+    ("hash_without_blank", "a#b", "a#b"),
+    ("empty", "", ""),
+    ("crlf", "crlf # gone\r", "crlf"),
+    ("value_then_note", "v1 # note", "v1"),
+    ("hash_note_only", "# note", ""),
+    ("semicolon_note_only", "; note", ""),
+    ("hash_note_only_crlf", "# note\r", ""),
+    ("lone_hash", "#", "#"),
+    ("lone_hash_crlf", "#\r", "#"),
+    ("lone_hash_then_comment", "# # marker", "#"),
+]
+
+
+def _comment_shapes_cfg(tmp_path: pathlib.Path) -> pathlib.Path:
+    lines = "".join(f"{key} = {value}\n" for key, value, _ in _COMMENT_SHAPES)
+    path = tmp_path / "shapes.cfg"
+    path.write_bytes(f"[shapes]\n{lines}".encode())
+    return path
+
+
+@pytest.mark.parametrize(("key", "_written", "expected"), _COMMENT_SHAPES, ids=[c[0] for c in _COMMENT_SHAPES])
+def test_get_value_and_load_read_each_line_as_read_ini_does(
+    tmp_path: pathlib.Path, key: str, _written: str, expected: str
+) -> None:
+    cfg = _comment_shapes_cfg(tmp_path)
+    result = run_bash(tmp_path, f"source '{_INI_PARSER_SH}'\nread_ini '{cfg}' shapes {key} MISSING\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+    assert ini.get_value(cfg, "shapes", key) == expected
+    assert ini.load(cfg).get("shapes", key) == expected
+    assert ini.read_line_value(cfg, "shapes", key) == expected
+
+
+def test_a_commented_active_provider_line_names_that_provider_without_a_warning(tmp_path: pathlib.Path) -> None:
+    _write(tmp_path / "kanban.cfg", "[providers]\nactive = codex   # the lane\n")
+    assert read_active_provider(tmp_path) == ("codex", "")
+
+
 # --- projects_registry --------------------------------------------------------
 
 
@@ -141,6 +188,58 @@ def test_registry_entry_fields(tmp_path: pathlib.Path) -> None:
 def test_registry_non_integer_priority_counts_as_999(tmp_path: pathlib.Path) -> None:
     _write(tmp_path / "projects.cfg", "[project:a]\npriority=high\n[project:b]\npriority=1000\n")
     assert [(e.name, e.priority) for e in ini.projects_registry(tmp_path)] == [("a", 999), ("b", 1000)]
+
+
+_COMMENTED_REGISTRY = """\
+[project:alpha]
+priority = 2   # second
+enabled = false   # parked until the audit
+dashboard_color = #378ADD ; blue
+description = a#b # kept up to the comment
+
+[project:beta]
+priority=1
+description = # note
+dashboard_max_rows = 12\t; rows
+"""
+
+
+def test_registry_strips_inline_comments_from_every_value(tmp_path: pathlib.Path) -> None:
+    _write(tmp_path / "projects.cfg", _COMMENTED_REGISTRY)
+    by_name = {entry.name: dict(entry.options) for entry in ini.projects_registry(tmp_path)}
+    assert by_name == {
+        "alpha": {"priority": "2", "enabled": "false", "dashboard_color": "#378ADD", "description": "a#b"},
+        "beta": {"priority": "1", "description": "", "dashboard_max_rows": "12"},
+    }
+    assert [entry.name for entry in ini.projects_registry(tmp_path)] == ["beta", "alpha"]
+
+
+def test_registry_values_match_every_bash_reader(tmp_path: pathlib.Path) -> None:
+    root = tmp_path / "root"
+    _write(root / "projects.cfg", _COMMENTED_REGISTRY)
+    entries = ini.projects_registry(root)
+    expected = [f"{entry.name}\t{key}\t{value}" for entry in entries for key, value in entry.options.items()]
+    questions = [line.split("\t")[:2] for line in expected]
+    # Three bash readers answer each question: the registry copy (projects_cfg_field),
+    # the per-question file reader and the whole-file parse behind _projects_cfg_load.
+    readers = (
+        "$(projects_cfg_field {n} {k})",
+        '$(_projects_cfg_ini_value "$(projects_cfg_path)" {n} {k})',
+        '$(_projects_cfg_load; v=projects_{k}; v=${{v/dashboard_max_rows/max_rows}}; '
+        'v=${{v/dashboard_color/color}}; declare -n a=$v; printf %s "${{a[{n}]}}")',
+    )
+    body = "".join(
+        f"printf '%s\\t%s\\t%s\\n' {n} {k} \"{reader.format(n=n, k=k)}\"\n"
+        for reader in readers
+        for n, k in questions
+    )
+    result = run_bash(
+        tmp_path,
+        f"set -uo pipefail\nsource '{_PROJECTS_SH}'\n{body}projects_cfg_list\n",
+        extra_env={"KANBAN_ROOT": str(root), "PGAI_AGENT_KANBAN_ROOT_PATH": str(root)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected * len(readers) + [entry.name for entry in entries]
 
 
 def test_registry_missing_file_is_empty(tmp_path: pathlib.Path) -> None:
@@ -240,3 +339,52 @@ def test_an_edited_value_reads_back_through_read_line_value(tmp_path: pathlib.Pa
     cfg = _write(tmp_path / "project.cfg", ini.set_line_value(_EDIT_FIXTURE, "versioning", "max_minor", "8"))
     assert ini.read_line_value(cfg, "versioning", "max_minor") == "8"
     assert ini.read_line_value(cfg, "release", "max_minor") == "99"
+
+
+# --- command line -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reader", [[], ["--parsed"]], ids=["line", "parsed"])
+def test_get_prints_each_pair_as_set_or_absent(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], reader: list[str]
+) -> None:
+    cfg = tmp_path / "kanban.cfg"
+    cfg.write_bytes(
+        b"[a]\r\nx = 1 # note\r\nglyph = #378ADD\r\nempty =\r\npm = # note\r\nqa = ; note\r\ng = #\r\n"
+    )
+
+    rc = ini.main(
+        ["get", *reader, str(cfg), "a", "x", "a", "glyph", "a", "empty", "a", "pm", "a", "qa", "a", "g"]
+        + ["a", "missing", "b", "x"]
+    )
+
+    assert rc == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "a\tx\tset\t1",
+        "a\tglyph\tset\t#378ADD",
+        "a\tempty\tset\t",
+        "a\tpm\tset\t",
+        "a\tqa\tset\t",
+        "a\tg\tset\t#",
+        "a\tmissing\tabsent\t",
+        "b\tx\tabsent\t",
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["read"], ["get"], ["get", "f.cfg"], ["get", "f.cfg", "a"]],
+    ids=["none", "verb", "no-file", "no-pair", "half-pair"],
+)
+def test_get_refuses_a_malformed_command_line(capsys: pytest.CaptureFixture[str], argv: list[str]) -> None:
+    assert ini.main(argv) == 2
+    assert capsys.readouterr().err.startswith("usage: python3 -m pgai_agent_kanban.lib.ini get ")
+
+
+def test_get_parsed_refuses_a_file_load_refuses(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = _write(tmp_path / "dup.cfg", "[a]\nx = 1\nx = 2\n")
+
+    assert ini.main(["get", "--parsed", str(cfg), "a", "x"]) == 2
+    assert f"ini: {cfg} does not parse: " in capsys.readouterr().err
+    assert ini.main(["get", str(cfg), "a", "x"]) == 0
+    assert capsys.readouterr().out == "a\tx\tset\t1\n"

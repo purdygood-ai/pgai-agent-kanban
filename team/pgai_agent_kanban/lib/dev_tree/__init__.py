@@ -21,7 +21,9 @@ script's, is ``resolve_global_dev_tree`` in ``team/scripts/lib/dev_tree.sh``,
 which runs this module's command line through ``pp_run_ops``.
 
 Values are returned as written (surrounding blanks and one pair of quotes
-removed); nothing is validated or resolved on disk.
+removed); nothing is validated or resolved on disk. A project that names no
+tree of its own and falls back to the global one is reported once per
+process on stderr, as ``pp_resolve_dev_tree`` reports it once per shell.
 
 The command line, for shell callers, is this package's ``__main__``
 (``python3 -m pgai_agent_kanban.lib.dev_tree global [--kanban-cfg FILE]``);
@@ -38,6 +40,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import sys
 from collections.abc import Mapping
 
 from pgai_agent_kanban.lib import ini
@@ -77,13 +80,41 @@ def global_dev_tree(
     return _clean(ini.read_line_value(cfg, "paths", "dev_tree_path") or "")
 
 
+#: ``(project root, global tree)`` pairs whose fallback this process has already reported.
+_FALLBACKS_REPORTED: set[tuple[str, str]] = set()
+
+
+def _report_fallback(project_root: str | os.PathLike[str], tree: str) -> None:
+    """Say once per process, on stderr, that *project_root* borrows the global *tree*."""
+    key = (os.fspath(project_root), tree)
+    if key in _FALLBACKS_REPORTED:
+        return
+    _FALLBACKS_REPORTED.add(key)
+    name = pathlib.Path(project_root).name
+    print(
+        f"dev_tree: project {name} sets no dev_tree_path; using the global dev tree {tree} "
+        "(PGAI_DEV_TREE_PATH, else kanban.cfg [paths] dev_tree_path), which may be another project's repository",
+        file=sys.stderr,
+    )
+
+
 def resolve_dev_tree(
     kanban_root: str | os.PathLike[str],
     project_root: str | os.PathLike[str],
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """The documented chain: the project's own tree, else the global one, else ``""``."""
-    return project_dev_tree(project_root) or global_dev_tree(kanban_root, env)
+    """The documented chain: the project's own tree, else the global one, else ``""``.
+
+    A fallback to the global tree is reported once per process on stderr
+    (:func:`_report_fallback`), so it is never silent.
+    """
+    own = project_dev_tree(project_root)
+    if own:
+        return own
+    fallback = global_dev_tree(kanban_root, env)
+    if fallback:
+        _report_fallback(project_root, fallback)
+    return fallback
 
 
 def kanban_root_of(project_root: str | os.PathLike[str]) -> pathlib.Path:

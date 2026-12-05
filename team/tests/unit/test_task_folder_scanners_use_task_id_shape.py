@@ -80,7 +80,7 @@ def test_readme_bundled_check_detects_current_and_legacy_pm_tasks(tmp_path: path
     (project / "bugs").mkdir()
     bad = "- /some/where/requirements/README.md"
     _task(tasks, "PM-20261012-001-decompose", "BACKLOG", bad)
-    _task(tasks, "CLAUDE-PM-20260101-001-legacy", "WORKING", bad)
+    _task(tasks, "CLAUDE-PM-20260101-001-legacy", "BACKLOG", bad)
     _task(tasks, "CODER-20261012-002-not-pm", "BACKLOG", bad)
     _task(tasks, "PM-20261012-003-finished", "DONE", bad)
     (tasks / "queues").mkdir()

@@ -12,6 +12,10 @@ project's agent waiting:
      coder task whose only prerequisite is DONE. The first firing promotes
      project 2's task and dispatches it while project 1's first dispatch is
      still running.
+  2a. With --sleep=5 the firing sleeps the stagger once, itself: a queue
+     line added during that sleep is dispatched by the same firing, no
+     batch logs a "before work (--sleep stagger)" line of its own, and the
+     one firing line, written before the batches, holds no done:.
 
   3. A projects.cfg that exists but cannot be read (mode 000; skipped as
      root) is refused: exit 1, the dual-channel block names the registry,
@@ -21,7 +25,8 @@ project's agent waiting:
      and one open operator-inbox entry naming it, while the other
      registered projects are still woken.
   5. A readable registry with no enabled project still exits 0 with the
-     "nothing to wake" line and writes no inbox entry.
+     "nothing to wake" firing line (done: completed=0) and writes no inbox
+     entry.
   6. A [project:...] section whose name the registry does not accept at
      all ([project:bad.name], [project:bad name]) is not lost: over two
      firings each such name is logged, refused dual-channel and left as
@@ -52,6 +57,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +93,9 @@ for _a in "$@"; do
 done
 prompt=""; _prev=""
 for _a in "$@"; do [[ "$_prev" == "-p" ]] && prompt="$_a"; _prev="$_a"; done
+# A hand-over names the prompt files: the prompt is their joined text.
+_handover_re='"Read (.+) in full, in order, and follow it[.]"'
+[[ "$prompt" =~ $_handover_re ]] && prompt="$(cat ${BASH_REMATCH[1]//, then / })"
 status_path="$(printf '%s\n' "$prompt" | grep -oE 'Read the status at [^[:space:]]+' | head -n1 | awk '{print $NF}')"
 project="$(printf '%s\n' "$status_path" | sed -nE 's#.*/projects/([^/]+)/tasks/.*#\1#p')"
 task="$(basename "$(dirname "$status_path")")"
@@ -181,7 +190,7 @@ class _Sandbox:
         text = (self.root / "projects" / project / "tasks" / task_id / "status.md").read_text(encoding="utf-8")
         return text.split("## State", 1)[1].strip().splitlines()[0].strip()
 
-    def fire(self, agent: str = "coder") -> subprocess.CompletedProcess:
+    def fire(self, agent: str = "coder", *args: str) -> subprocess.CompletedProcess:
         (self.tmp_path / "home").mkdir(exist_ok=True)
         env = build_scrubbed_env(
             home_dir=self.tmp_path / "home",
@@ -196,7 +205,7 @@ class _Sandbox:
         cwd = self.tmp_path / "foreign_cwd"
         cwd.mkdir(exist_ok=True)
         return subprocess.run(
-            ["bash", str(self.root / "scripts" / "wake-batch.sh"), f"--agent={agent}"],
+            ["bash", str(self.root / "scripts" / "wake-batch.sh"), f"--agent={agent}", *args],
             cwd=cwd,
             env=env,
             capture_output=True,
@@ -260,6 +269,45 @@ def test_a_waiting_task_in_project_2_runs_while_project_1_has_a_long_queue(tmp_p
         f"await alpha {alpha_tasks[0]} saw-beta=yes"
     ], f"beta's promoted task was not dispatched while alpha's first task ran: {events}"
     assert all(box.state("alpha", task) == "DONE" for task in alpha_tasks), out
+
+
+def test_a_queue_line_added_during_the_stagger_is_dispatched_and_no_batch_sleeps_again(tmp_path) -> None:
+    box = _Sandbox(tmp_path)
+    late = "CODER-20260101-020-alpha-queued-during-stagger"
+    box.add_task("alpha", late, state="BACKLOG")
+    queue = box.root / "projects" / "alpha" / "tasks" / "queues" / "coder_backlog.md"
+    queued = queue.read_text(encoding="utf-8")
+    queue.write_text(queued.replace(f"- [ ] {late} — fixture task\n", ""), encoding="utf-8")
+    # A `sleep` shim ahead of the real one: the stagger's own sleep (its
+    # argument is the --sleep value) records itself and adds the queue line
+    # as a writer would mid-stagger; every other sleep runs as usual.
+    stagger_log = tmp_path / "stagger.log"
+    real_sleep = shutil.which("sleep")
+    shim = box.bin_dir / "sleep"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [[ $# -eq 1 && "$1" == "5" ]]; then\n'
+        f"  echo \"stagger $1\" >> {stagger_log}\n"
+        f"  printf '%s\\n' '- [ ] {late} — fixture task' >> {queue}\n"
+        "  exit 0\n"
+        "fi\n"
+        f'exec {real_sleep} "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+    result = box.fire("coder", "--sleep=5")
+    out = _output(result)
+
+    assert result.returncode == 0, out
+    assert stagger_log.read_text(encoding="utf-8").splitlines() == ["stagger 5"], out
+    assert box.state("alpha", late) == "DONE", out
+    assert f"dispatch alpha {late}" in box.event_lines(), out
+    assert "before work (--sleep stagger)" not in out, out
+    firing = [line for line in result.stdout.splitlines() if "wake-batch(coder): " in line]
+    assert len(firing) == 1, result.stdout
+    assert "slept 5s (--sleep stagger); starting batches" in firing[0], firing
+    assert "done:" not in firing[0], firing
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +430,12 @@ def test_a_readable_registry_with_no_enabled_project_still_has_nothing_to_wake(t
     result = box.fire()
 
     assert result.returncode == 0, _output(result)
-    assert "wake-batch(coder): no registered, enabled project in " in result.stdout
+    assert re.search(
+        r'^\[[^]]+\] wake-batch\(coder\): done: completed=0 reason="no registered, enabled project in [^"]*; '
+        r'nothing to wake"$',
+        result.stdout,
+        re.MULTILINE,
+    ), result.stdout
     assert box.ran() == []
     assert not (box.root / "projects" / "alpha" / "operator-inbox.md").exists()
 

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # team/scripts/lib/cm/release_stop_inbox.sh
 #
-# CM release stage: the operator inbox entry an integrity-invariant stop
-# leaves. Triggers 4, 10 and 11, the pre-tag hook and the pre-tag VERSION
-# gate stay real stops (BLOCK-WORTHY); each also writes one entry carrying
-# the stop's error key, reason and remedy, so a returning operator reads the
-# cause in the inbox. Sourced by release_preflight.sh, so every caller of
-# cm_halt (whose --inbox flag calls the first helper) resolves both.
+# CM release stage: the operator inbox entry a release stop leaves. Every
+# cm_halt HALT, the pre-tag hook failure and the pre-tag VERSION gate write
+# one entry carrying the stop's error key, reason and remedy, so a returning
+# operator reads the cause in the inbox. Sourced by release_preflight.sh, so
+# every caller of cm_halt (which calls the first helper) resolves both.
 #
 #   cm_release_stop_inbox_entry <error_key> <message> <remedy> <halted>
 #   cm_release_version_gate_report <on_disk> <expected>

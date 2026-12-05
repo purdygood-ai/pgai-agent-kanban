@@ -8,7 +8,8 @@ Unit tests for the deferral bounds' two building blocks:
     calendar date and an age in whole days.
   - _disc_deferral_bound_exceeded in team/scripts/lib/discovery_defer.sh --
     whether deferred bugs have waited past deferred_max_count or
-    deferred_max_age_days, narrating the bound that fired.
+    deferred_max_age_days, narrating the bound that fired, and the moment
+    the age bound ends as it reports it to DISCOVERY_HOLD_ENDS_FILE.
 
 The bash function runs as production code via subprocess
 (bash -c "source ... && ..."), with a log() shim writing to stderr as
@@ -51,18 +52,25 @@ def _bug(directory: pathlib.Path, name: str, date_line: str | None) -> pathlib.P
     return path
 
 
-def _env(tmp_path: pathlib.Path) -> dict[str, str]:
+def _env(tmp_path: pathlib.Path, report: pathlib.Path | None = None) -> dict[str, str]:
     scratch = tmp_path / "scratch"
     scratch.mkdir(exist_ok=True)
+    extra = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(scratch)}
+    if report is not None:
+        extra["DISCOVERY_HOLD_ENDS_FILE"] = str(report)
     return build_scrubbed_env(
         home_dir=tmp_path / "home",
         extra_path_dirs=[pathlib.Path(sys.executable).parent],
-        extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(scratch)},
+        extra_env=extra,
     )
 
 
 def _bound_exceeded(
-    tmp_path: pathlib.Path, files: list[pathlib.Path], max_count: str, max_age_days: str
+    tmp_path: pathlib.Path,
+    files: list[pathlib.Path],
+    max_count: str,
+    max_age_days: str,
+    report: pathlib.Path | None = None,
 ) -> subprocess.CompletedProcess:
     deferred = "\n".join(str(f) for f in files)
     script = (
@@ -74,10 +82,14 @@ def _bound_exceeded(
         ["bash", "-c", script, "bounds", deferred, str(len(files)), max_count, max_age_days],
         capture_output=True,
         text=True,
-        env=_env(tmp_path),
+        env=_env(tmp_path, report),
         cwd=str(tmp_path),
         timeout=60,
     )
+
+
+def _utc_midnight(day: datetime.date) -> int:
+    return int(datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.UTC).timestamp())
 
 
 def _today() -> datetime.date:
@@ -223,3 +235,55 @@ class TestDeferralBoundExceeded:
         assert result.returncode == 0, result.stderr
         assert "deferred_max_count=2 exceeded" in result.stderr
         assert "deferred_max_age_days=30 exceeded" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# The age bound's end, as reported to DISCOVERY_HOLD_ENDS_FILE
+# ---------------------------------------------------------------------------
+
+
+class TestAgeBoundEndReport:
+    def _report(self, tmp_path: pathlib.Path) -> pathlib.Path:
+        report = tmp_path / "holds"
+        report.write_text("", encoding="utf-8")
+        return report
+
+    def test_a_held_bound_reports_when_the_oldest_dated_bug_crosses_it(self, tmp_path: pathlib.Path) -> None:
+        oldest_day = _today() - datetime.timedelta(days=2)
+        bugs = [
+            _bug(tmp_path, "BUG-9001-recent.md", _today().isoformat()),
+            _bug(tmp_path, "BUG-9002-oldest.md", oldest_day.isoformat()),
+        ]
+        report = self._report(tmp_path)
+        plain = _bound_exceeded(tmp_path, bugs, "", "5")
+
+        result = _bound_exceeded(tmp_path, bugs, "", "5", report)
+
+        assert result.returncode == 1, result.stderr
+        assert (result.stdout, result.stderr) == (plain.stdout, plain.stderr), "the report changed the narration"
+        end = _utc_midnight(oldest_day + datetime.timedelta(days=6))
+        assert report.read_text(encoding="utf-8") == f"{end}\tdeferred_max_age_days=5 for BUG-9002-oldest.md\n"
+
+    def test_an_undated_deferred_bug_reports_an_unknown_end(self, tmp_path: pathlib.Path) -> None:
+        bugs = [
+            _bug(tmp_path, "BUG-9001-dated.md", _today().isoformat()),
+            _bug(tmp_path, "BUG-9002-undated.md", None),
+        ]
+        report = self._report(tmp_path)
+
+        result = _bound_exceeded(tmp_path, bugs, "", "5", report)
+
+        assert result.returncode == 1, result.stderr
+        assert "Date field in BUG-9002-undated.md is missing or unparseable ('')" in result.stderr
+        assert report.read_text(encoding="utf-8") == (
+            "unknown\tdeferred_max_age_days=5: the age of BUG-9002-undated.md is unknown\n"
+        )
+
+    def test_only_the_age_bound_is_reported(self, tmp_path: pathlib.Path) -> None:
+        bugs = [_bug(tmp_path, f"BUG-900{i}-b.md", _today().isoformat()) for i in range(1, 3)]
+        report = self._report(tmp_path)
+
+        result = _bound_exceeded(tmp_path, bugs, "5", "", report)
+
+        assert result.returncode == 1, result.stderr
+        assert report.read_text(encoding="utf-8") == "", "the count bound has no end in time"

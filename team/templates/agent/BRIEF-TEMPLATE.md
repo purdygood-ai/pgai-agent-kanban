@@ -64,27 +64,28 @@ auto
 ## Model Overrides
 
 <!-- Optional. Use this section to request that specific tasks use a particular
-     model instead of the provider CLI's built-in default.
+     model instead of the one kanban.cfg configures for their role.
 
      Format: one hint per line, in plain English. The PO agent will copy these
      hints verbatim into the requirements doc. The PM agent will translate them
      into model_override fields on individual tasks in the plan JSON.
 
      Recognized model values:
-       opus              (alias for claude-opus-4-7)
-       sonnet            (alias for claude-sonnet-4-6)
-       haiku             (alias for claude-haiku-4-5)
-       claude-opus-4-7   (full model ID)
-       claude-sonnet-4-6 (full model ID)
-       claude-haiku-4-5  (full model ID)
+       opus, sonnet, haiku   (Claude model aliases)
+       claude-opus-5-5       (full model ID; any claude-opus-*, claude-sonnet-*
+       claude-sonnet-5-5      or claude-haiku-* ID is recognized)
+     Any other value, such as the Codex model gpt-6.1-sol, is still written to
+     the task, with a warning from the PM materializer.
 
      Examples:
        - The scaffolding task should use haiku
        - Task writing the migration script should use opus
        - All documentation tasks should use sonnet
-       - The integration test task should use claude-opus-4-7
+       - The integration test task should use claude-opus-5-5
 
-     If this section is omitted or blank, all tasks use the provider CLI's built-in default.
+     If this section is omitted or blank, each task runs on the active provider's
+     [models.<provider>] key for its role, or that section's default when the
+     role key is empty.
 -->
 
 ## Context

@@ -1,0 +1,26 @@
+[0;36m[1m=== Kanban Metadata ===[0m
+Kanban version:    [0;32m[1munknown[0m
+PM mode:           automatic
+HALT:              off
+
+[0;36m[1m=== Registered projects ===[0m
+
+[1mproject-a[0m
+  workflow:        release
+  active RC:       none
+  last released:   v0.1.0
+  max minor:       9
+  max major:       0
+  max patch:       99
+  size:            not built
+
+[1mproject-b[0m
+  workflow:        release
+  active RC:       none
+  last released:   v0.1.0
+  max minor:       9
+  max major:       0
+  max patch:       99
+  size:            not built
+
+[2mupdated <DATETIME>[0m

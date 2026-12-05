@@ -19,15 +19,17 @@
 # them:
 #   * a line that opens with "API Error:" (after optional leading
 #     whitespace) -- how the Claude CLI reports a failed API call;
-#   * a JSON event line reporting an error -- "type": "error" or
-#     "type": "turn.failed" (the codex event stream), or "is_error": true
-#     (a Claude CLI result object written to the log unparsed).
+#   * a JSON event line reporting an error -- an object on one line with
+#     "type": "error" or "type": "turn.failed" (the codex event stream), or
+#     "is_error": true (a Claude CLI result object written to the log
+#     unparsed).
 # The block becomes a transient retry only when the whole tail classes
 # transient (so a billing or refusal signature anywhere in it still
 # outranks a 5xx) AND those provider lines alone class transient. Prose,
 # however many signature words it carries, reclassifies nothing: the
 # agent's record, ## Blockers and Needs Human stay as the agent wrote them.
-# The WORKING-task check is unchanged; it still classes every tail line.
+# The WORKING-task check (handle_working_after_exit) classes the same
+# provider lines by the same rule.
 #
 # Public entry points
 # -------------------
@@ -52,8 +54,7 @@
 #   agent_block_provider_lines <text>
 #       Print the lines of <text> that are the provider's own error lines
 #       (the list above), in order; print nothing when there are none.
-#       Always exits 0. Called by handle_working_after_exit in agent-block
-#       mode.
+#       Always exits 0. Called by handle_working_after_exit in both modes.
 #
 # Called by wd_finalize_task (wake_driver_finalize.sh) for a task its agent
 # left BLOCKED, never for one the per-task timeout blocked.
@@ -88,10 +89,11 @@ reclassify_agent_unclassified_block() {
 }
 
 # The provider's own error lines, as the header lists them; matched
-# case-insensitively with grep -E, one line at a time.
-_AGENT_BLOCK_PROVIDER_LINE_RE='^[[:space:]]*(API Error:|\{.*"(type"[[:space:]]*:[[:space:]]*"(error|turn\.failed)"|is_error"[[:space:]]*:[[:space:]]*true))'
-
+# case-insensitively with grep -E, one line at a time. The pattern is local
+# and its braces balance (a JSON event line opens with { and closes with }),
+# so test harnesses that lift a function body by brace counting get it whole.
 agent_block_provider_lines() {
+  local _re='^[[:space:]]*(API Error:|\{.*"(type"[[:space:]]*:[[:space:]]*"(error|turn\.failed)"|is_error"[[:space:]]*:[[:space:]]*true).*\})'
   # Here-string, not echo piped into grep (see provider_signatures.sh).
-  grep -iE -- "$_AGENT_BLOCK_PROVIDER_LINE_RE" <<< "${1:-}" || true
+  grep -iE -- "$_re" <<< "${1:-}" || true
 }

@@ -1,0 +1,5 @@
+class shapes.geometry.Rectangle shapes/geometry.py:14 class Rectangle
+method shapes.geometry.Rectangle.area shapes/geometry.py:21 def area(self)
+method shapes.geometry.Rectangle.__init__ shapes/geometry.py:17 def __init__(self, width, height)
+more: 2 not shown
+coverage: python 100% bash 100%

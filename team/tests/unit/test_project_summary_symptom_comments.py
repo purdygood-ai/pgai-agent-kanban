@@ -13,6 +13,8 @@ nothing from a later section spliced in), that comment-free bugs read
 exactly as they always have, and -- through the shipped
 ``project-summary.sh`` entry point against a throwaway kanban root -- that a
 bug made from the real template renders its prose on the Open items line.
+The same entry point answers ``-h``/``--help`` with or without a resolvable
+kanban root, and a real run without one still fails loud naming the variable.
 
 All filesystem access is under tmp_path. Nothing reads or writes the live
 install.
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 
@@ -375,3 +378,81 @@ def test_summary_script_open_items_show_template_bug_prose(tmp_path: pathlib.Pat
     assert f"* BUG-0998-new-template: [critical] {_PROSE}" in open_lines, _diagnostic(result)
     assert f"* BUG-0997-old-template: [critical] {_PROSE}" in open_lines, _diagnostic(result)
     assert "<!--" not in result.stdout, _diagnostic(result)
+
+
+# ---------------------------------------------------------------------------
+# --help needs no kanban root; a real run without one fails loud
+# ---------------------------------------------------------------------------
+
+# The wrapper and every file it sources before the root is resolved -- the
+# bootstrap's no-root refusal included -- relative to team/scripts/. Copied (not linked: the wrapper self-locates through
+# readlink -f) so the copy sits in an install layout with no shell-env beside it.
+_WRAPPER_FILES = (
+    "project-summary.sh",
+    "lib/header_help.sh",
+    "lib/env_bootstrap.sh",
+    "lib/path_builtins.sh",
+    "lib/kanban_root_option.sh",
+    "lib/error_contract.sh",
+    "dashboard/lib/helper_resolver.sh",
+)
+_USAGE_LINE = "project-summary.sh [options]"
+
+
+def _rootless_install(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Copy the wrapper into ``<tmp>/install/scripts/`` with no shell-env; return the script path."""
+    scripts = tmp_path / "install" / "scripts"
+    for rel in _WRAPPER_FILES:
+        target = scripts / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_TEAM_DIR / "scripts" / rel, target)
+    assert not (scripts.parent / "shell-env").exists()
+    return scripts / "project-summary.sh"
+
+
+def _rootless_env(tmp_path: pathlib.Path) -> dict:
+    """A scrubbed environment carrying no kanban root of any kind."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = build_scrubbed_env(home_dir=home, extra_env={"PYTHONDONTWRITEBYTECODE": "1"})
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH" not in env and "KANBAN_ROOT" not in env
+    return env
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_summary_script_help_without_a_kanban_root_prints_usage(tmp_path: pathlib.Path, flag: str) -> None:
+    """--help and -h print the usage and exit 0 with no root set and no shell-env beside the script."""
+    script = _rootless_install(tmp_path)
+
+    argv = ["bash", str(script), "--project", "demo", flag]
+    result = _run_owned(argv, env=_rootless_env(tmp_path), cwd=tmp_path, timeout=30)
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert _USAGE_LINE in result.stdout, _diagnostic(result)
+    assert "--kanban-root <path>" in result.stdout, _diagnostic(result)
+    assert "not set" not in result.stderr, _diagnostic(result)
+
+
+def test_summary_script_run_without_a_kanban_root_fails_loud(tmp_path: pathlib.Path) -> None:
+    """A real run with no resolvable root exits non-zero and names PGAI_AGENT_KANBAN_ROOT_PATH."""
+    script = _rootless_install(tmp_path)
+
+    argv = ["bash", str(script), "--project", "demo"]
+    result = _run_owned(argv, env=_rootless_env(tmp_path), cwd=tmp_path, timeout=30)
+
+    assert result.returncode != 0, _diagnostic(result)
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH" in result.stderr, _diagnostic(result)
+    assert _USAGE_LINE not in result.stdout, _diagnostic(result)
+
+
+def test_summary_script_help_with_a_kanban_root_prints_usage(tmp_path: pathlib.Path) -> None:
+    """With a throwaway root set, --help still prints the usage and exits 0 without running a report."""
+    root = _sandbox_root(tmp_path)
+    env = _rootless_env(tmp_path)
+    env.update({"PGAI_AGENT_KANBAN_ROOT_PATH": str(root), "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp")})
+
+    result = _run_owned(["bash", str(_SUMMARY_SCRIPT), "--help"], env=env, cwd=tmp_path, timeout=30)
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert _USAGE_LINE in result.stdout, _diagnostic(result)
+    assert "BUG-0998" not in result.stdout, _diagnostic(result)

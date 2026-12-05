@@ -1,7 +1,8 @@
 """
 pgai_agent_kanban.lib.metrics.common — pieces every metrics and cost
 surface shares: the text-result shape, the colour decision, the JSON
-roll-up reader and the project registry walk.
+roll-up reader, a roll-up's code-graph query total and the project
+registry walk.
 
 TextResult is what a text surface returns instead of printing: the exit
 code, stdout and stderr a CLI run would have produced. The CLI entry point
@@ -28,6 +29,8 @@ __all__ = [
     "Colors",
     "color_enabled",
     "colors_for",
+    "codegraph_query_by_agent",
+    "codegraph_query_total",
     "load_json_object",
     "registered_projects",
 ]
@@ -113,6 +116,36 @@ def load_json_object(path: pathlib.Path) -> tuple[dict[str, Any] | None, str | N
     if not isinstance(data, dict):
         return None, "not a JSON object"
     return data, None
+
+
+def codegraph_query_total(rollup: Mapping[str, Any]) -> int:
+    """A token roll-up's ``codegraph_queries.total``: the code-graph verb runs its tasks counted.
+
+    0 when the roll-up carries no ``codegraph_queries`` block (none of its
+    tasks counted a run) or its ``total`` is not a whole count above zero.
+    """
+    block = rollup.get("codegraph_queries")
+    total = block.get("total") if isinstance(block, Mapping) else None
+    if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+        return total
+    return 0
+
+
+def codegraph_query_by_agent(rollup: Mapping[str, Any]) -> dict[str, int]:
+    """A token roll-up's ``codegraph_queries.by_agent``: each agent's share of the verb runs its tasks counted.
+
+    Only whole counts above zero are kept. ``{}`` when the roll-up carries no
+    ``codegraph_queries`` block or its block has no ``by_agent`` object.
+    """
+    block = rollup.get("codegraph_queries")
+    by_agent = block.get("by_agent") if isinstance(block, Mapping) else None
+    if not isinstance(by_agent, Mapping):
+        return {}
+    return {
+        str(agent): count
+        for agent, count in by_agent.items()
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0
+    }
 
 
 def registered_projects(kanban_root: pathlib.Path) -> list[str]:

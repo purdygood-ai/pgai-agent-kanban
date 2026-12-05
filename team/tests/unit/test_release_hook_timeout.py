@@ -27,6 +27,10 @@ Behavioral tests for the time limit on release lifecycle hooks, kanban.cfg
     ``_run_release_hook`` uses: a background child that handles SIGTERM
     with a one-second cleanup, and holds none of the hook's output, writes
     its marker file before the group is killed.
+  - A SIGTERM, SIGHUP or SIGINT to the command-line entry stops the hook's
+    group before the entry exits with 128+N for that signal, so a release
+    hung up mid-hook does not leave the hook running -- whether the entry
+    inherited the signal as default or as ignored.
   - The limit is read from kanban.cfg: absent resolves to the default; a
     value that is not a positive whole number resolves to the default with
     one warning.
@@ -39,8 +43,11 @@ one that cleans up for a second first.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -384,6 +391,66 @@ def test_release_sh_lets_a_member_finish_its_sigterm_cleanup(tmp_path: pathlib.P
     assert result.returncode == 1, _diagnostic(result)
     assert "did not finish within 1s ([release] hook_timeout_seconds)" in result.stderr, _diagnostic(result)
     assert "hook exited non-zero (rc=124)" in result.stderr, _diagnostic(result)
+    _assert_group_gone(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# A signal to the command-line entry stops the hook's group first
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_pid_file(path: pathlib.Path, runner: subprocess.Popen[str]) -> None:
+    deadline = time.monotonic() + 10.0
+    while not (path.is_file() and path.read_text().strip()) and time.monotonic() < deadline:
+        assert runner.poll() is None, f"bounded_run exited {runner.returncode} before the hook started"
+        time.sleep(0.05)
+    assert path.is_file(), f"the hook never wrote {path}"
+
+
+@pytest.mark.parametrize("inherited", [signal.SIG_DFL, signal.SIG_IGN], ids=["inherited-default", "inherited-ignored"])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT], ids=lambda s: s.name)
+def test_signal_to_the_command_line_stops_the_group_first(
+    tmp_path: pathlib.Path, sig: signal.Signals, inherited: signal.Handlers
+) -> None:
+    """The entry stops the group on the signal whatever disposition it inherited for it.
+
+    The runner is started with the signal's disposition set explicitly, so the
+    case does not depend on the test runner's own: a background job or cron
+    starts a process with SIGINT ignored, an interactive shell with it default.
+    """
+    (tmp_path / "pids").mkdir()
+    hook = _sleeping_hook(tmp_path)
+    env = {**os.environ, "PYTHONPATH": str(_TEAM_DIR)}
+    argv = [sys.executable, "-m", "pgai_agent_kanban.lib.bounded_run", "--timeout-seconds", "60"]
+    argv += ["--kill-grace-seconds", "1", "--", str(hook)]
+    # Output goes to files, not pipes: a surviving hook process must fail the
+    # group assertion below, not hold the test on an open pipe.
+    stderr_path = tmp_path / "runner.err"
+    with stderr_path.open("w", encoding="utf-8") as stderr_file:
+        runner = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+            text=True,
+            preexec_fn=lambda: signal.signal(sig, inherited),
+        )
+    try:
+        # The hook writes leader.pid after child.pid, and bounded_run installs
+        # its handlers before starting the hook, so the signal cannot race them.
+        _wait_for_pid_file(tmp_path / "pids" / "leader.pid", runner)
+        runner.send_signal(sig)
+        runner.wait(timeout=10)
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+
+    stderr = stderr_path.read_text(encoding="utf-8")
+    assert runner.returncode == 128 + sig, (
+        f"bounded_run started with {sig.name} {inherited.name} exited {runner.returncode} on {sig.name}:\n{stderr}"
+    )
     _assert_group_gone(tmp_path)
 
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # team/scripts/lib/why_details.sh
 #
-# Rendering helpers for the two sections of team/scripts/why.sh's --details
+# Rendering helpers for the three sections of team/scripts/why.sh's --details
 # pane that are not part of the lane verdict: the project's most recent
-# discovery/gate refusal and the install's last docker use. The verdict
+# discovery/gate refusal, the install's last docker use, and the agent
+# providers as a wake sees them. The verdict
 # line and the locks, queue tails, show-queues --details and posture
 # sections are rendered by resolve_verdicts in
 # team/pgai_agent_kanban/ops/verdict.py, the function GET /verdicts also
@@ -58,11 +59,22 @@
 #       is install-wide, not per project. Echoes an explicit empty-state
 #       line when no docker use has been recorded.
 #
+#   why_details_render_providers
+#       One line per provider in kanban.cfg [providers] available, the
+#       active one marked: its CLI version, login state and method, model,
+#       effort and running agent sessions. Rendered by render_summary in
+#       pgai_agent_kanban.ops.provider_status, from the provider_status
+#       function provider-status.sh and GET /providers report through, so
+#       the tools are asked in the wake's environment and no account or
+#       credential is printed. Install-wide, not per project. Returns 1 (no
+#       output) when the module fails to run.
+#
 # Dependencies (must already be sourced by the caller, or are sourced
 # defensively below when missing)
 # -----------------------------------------------------------------------
 #   team/scripts/lib/refusal_ledger.sh   — refusal_ledger_read_latest
 #   team/scripts/lib/docker_use.sh       — docker_use_last_line, docker_use_log_path
+#   team/scripts/lib/pp_run_ops.sh       — pp_run_ops
 # KANBAN_ROOT must be exported (every dependency above requires it).
 
 # Include guard: safe to source multiple times (only loads once).
@@ -78,6 +90,10 @@ fi
 if ! declare -F docker_use_last_line >/dev/null 2>&1; then
     # shellcheck source=docker_use.sh
     source "${_WHY_DETAILS_SH_DIR}/docker_use.sh"
+fi
+if ! declare -F pp_run_ops >/dev/null 2>&1; then
+    # shellcheck source=pp_run_ops.sh
+    source "${_WHY_DETAILS_SH_DIR}/pp_run_ops.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -183,4 +199,12 @@ why_details_render_docker_use() {
     fi
     printf 'last docker use: %s\n' "${last}"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# why_details_render_providers
+# See "Public API" above.
+# ---------------------------------------------------------------------------
+why_details_render_providers() {
+    pp_run_ops pgai_agent_kanban.ops.provider_status summary --kanban-root "${KANBAN_ROOT}"
 }

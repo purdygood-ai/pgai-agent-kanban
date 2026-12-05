@@ -9,15 +9,18 @@ docker/build.sh builds one docker/<flavor>/Dockerfile image:
     root as context -- the same command from any working directory, and
     without calling the engine;
   * a name with no docker/<flavor>/Dockerfile is refused with the list of
-    valid flavors; claude-abliterated (absent from the container tier's
-    image manifest) is still buildable;
+    valid flavors; claude-abliterated (listed in the container tier's
+    image manifest like the other flavors) is buildable;
   * --tag replaces latest, --no-cache reaches the command, --engine picks
-    the engine, and with no --engine the kanban's kanban.cfg [docker]
-    docker_exe decides;
+    the engine, and with no --engine the exported root's kanban.cfg
+    [docker] docker_exe decides; with PGAI_AGENT_KANBAN_ROOT_PATH unset no
+    kanban.cfg is read (not even one under HOME) and the engine is docker;
   * the real build is operator-only: inside an agent wake it prints the
-    container tier's SKIPPED line and exits 0 with no engine call;
-    authorized, it issues exactly one build through pgai_docker, which
-    records START/FINISH in the docker-use log.
+    container tier's SKIPPED line and exits 0 with no engine call, with or
+    without PGAI_CONTAINER_TIER=1; run by an operator it needs neither that
+    variable nor --operator-approved (both are accepted and change nothing)
+    and issues exactly one build through pgai_docker, which records
+    START/FINISH in the docker-use log.
 
 No test reaches a real engine. Every subprocess runs with an environment
 built from an explicit set (tests.fixtures.scrubbed_subprocess_env), a
@@ -39,6 +42,7 @@ import sys
 import pytest
 
 from pgai_agent_kanban.container import image_build
+from tests.fixtures.container_images import load_container_images
 from tests.fixtures.docker_cli_pins import load_cli_pins
 from tests.fixtures.fake_container_engine import FakeEngine
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
@@ -78,11 +82,16 @@ class _Sandbox:
     def set_docker_exe(self, value: str) -> None:
         (self.root / "kanban.cfg").write_text(f"[docker]\ndocker_exe = {value}\n", encoding="utf-8")
 
-    def env(self, *, wake: bool, **extra: str) -> dict:
-        base = {
-            "PGAI_AGENT_KANBAN_ROOT_PATH": str(self.root),
-            "PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp),
-        }
+    def set_home_decoy_docker_exe(self, value: str) -> None:
+        """A kanban.cfg where a HOME-based root default would look for one."""
+        decoy = self.home / "pgai_agent_kanban"
+        decoy.mkdir(exist_ok=True)
+        (decoy / "kanban.cfg").write_text(f"[docker]\ndocker_exe = {value}\n", encoding="utf-8")
+
+    def env(self, *, wake: bool, export_root: bool = True, **extra: str) -> dict:
+        base = {"PGAI_AGENT_KANBAN_TEMP_DIR": str(self.temp)}
+        if export_root:
+            base["PGAI_AGENT_KANBAN_ROOT_PATH"] = str(self.root)
         if wake:
             base["PGAI_AGENT_WAKE_ACTIVE"] = "1"
         env = build_scrubbed_env(
@@ -92,6 +101,8 @@ class _Sandbox:
         )
         if not wake:
             assert "PGAI_AGENT_WAKE_ACTIVE" not in env
+        if not export_root:
+            assert "PGAI_AGENT_KANBAN_ROOT_PATH" not in env
         return env
 
     def run(
@@ -99,6 +110,7 @@ class _Sandbox:
         args: list[str],
         *,
         wake: bool = True,
+        export_root: bool = True,
         cwd: pathlib.Path | None = None,
         script: pathlib.Path = _BUILD_SH,
         **extra: str,
@@ -107,7 +119,7 @@ class _Sandbox:
             ["bash", str(script), *args],
             capture_output=True,
             text=True,
-            env=self.env(wake=wake, **extra),
+            env=self.env(wake=wake, export_root=export_root, **extra),
             cwd=str(cwd or self.elsewhere),
             timeout=60,
         )
@@ -189,6 +201,8 @@ def test_unknown_flavor_is_refused_with_the_valid_flavor_list(sandbox: _Sandbox)
         assert flavor in listed, detail
     remedy = next(line for line in result.stderr.splitlines() if line.startswith("remedy:"))
     assert "<" not in remedy and "--dry-run" in remedy, detail
+    # The suggestion is the first flavor the manifest declares, not the first by name.
+    assert shlex.split(remedy.split(":", 1)[1])[1] == load_container_images(_REPO_ROOT)[0], detail
     assert sandbox.engine_calls() == []
 
 
@@ -207,6 +221,31 @@ def test_malformed_tag_is_a_usage_refusal(sandbox: _Sandbox) -> None:
     result = sandbox.run(["debian", "--tag", "not a tag", "--dry-run"])
     assert result.returncode == 2, _diagnostic(result)
     assert "error:   docker_build.usage" in result.stderr, _diagnostic(result)
+    assert result.stdout == "", _diagnostic(result)
+
+
+def test_uid_and_gid_build_the_image_user_for_another_id(sandbox: _Sandbox) -> None:
+    with_ids = _one_command(sandbox.run(["debian", "--uid", "1001", "--gid=1002", "--dry-run"]))
+    uid_only = _one_command(sandbox.run(["rocky9", "--uid=1001", "--dry-run"]))
+    without = _one_command(sandbox.run(["debian", "--dry-run"]))
+
+    assert _flag_values(with_ids, "--build-arg") == _expected_build_args() + ["KANBAN_UID=1001", "KANBAN_GID=1002"]
+    assert _flag_values(uid_only, "--build-arg") == _expected_build_args() + ["KANBAN_UID=1001"]
+    # Without the options the command is today's: the Dockerfile default (1000) applies.
+    assert _flag_values(without, "--build-arg") == _expected_build_args()
+    id_args = ["--build-arg", "KANBAN_UID=1001", "--build-arg", "KANBAN_GID=1002"]
+    start = with_ids.index(id_args[0], with_ids.index("KANBAN_UID=1001") - 1)
+    assert with_ids[start : start + 4] == id_args, with_ids
+    assert with_ids[:start] + with_ids[start + 4 :] == without, f"{with_ids}\n{without}"
+    assert sandbox.engine_calls() == []
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5", "1.5"])
+def test_malformed_uid_is_a_usage_refusal(sandbox: _Sandbox, value: str) -> None:
+    result = sandbox.run(["debian", f"--uid={value}", "--dry-run"])
+    assert result.returncode == 2, _diagnostic(result)
+    assert "error:   docker_build.usage" in result.stderr, _diagnostic(result)
+    assert "is not a usable id" in result.stderr, _diagnostic(result)
     assert result.stdout == "", _diagnostic(result)
 
 
@@ -238,6 +277,27 @@ def test_default_engine_follows_kanban_cfg_docker_exe(sandbox: _Sandbox) -> None
     assert _one_command(sandbox.run(["rocky9", "--engine", "docker", "--dry-run"]))[0] == "docker"
 
 
+def test_unset_root_reads_no_kanban_cfg_under_home_and_defaults_to_docker(sandbox: _Sandbox) -> None:
+    sandbox.set_home_decoy_docker_exe("podman")
+
+    result = sandbox.run(["rocky9", "--dry-run"], export_root=False)
+    assert _one_command(result)[0] == "docker", _diagnostic(result)
+    assert sandbox.engine_calls() == []
+
+    # An explicit --engine still wins with no root exported.
+    assert _one_command(sandbox.run(["rocky9", "--engine", "podman", "--dry-run"], export_root=False))[0] == "podman"
+
+
+def test_unset_root_real_build_still_follows_the_container_tier_gate(sandbox: _Sandbox) -> None:
+    sandbox.set_home_decoy_docker_exe("podman")
+    result = sandbox.run(["rocky9"], wake=True, export_root=False, PGAI_CONTAINER_TIER="1")
+    detail = _diagnostic(result)
+
+    assert result.returncode == 0, detail
+    assert [line for line in result.stdout.splitlines() if _SKIP_KEY in line], detail
+    assert sandbox.engine_calls() == []
+
+
 @pytest.mark.parametrize(
     "args",
     [[], ["rocky9", "--bogus"], ["rocky9", "debian"], ["rocky9", "--tag"]],
@@ -255,9 +315,18 @@ def test_usage_errors_refuse_with_exit_2(sandbox: _Sandbox, args: list[str]) -> 
 def test_help_describes_every_option_and_exits_0(sandbox: _Sandbox) -> None:
     result = sandbox.run(["--help"])
     assert result.returncode == 0, _diagnostic(result)
-    for option in ("FLAVOR", "--tag", "--no-cache", "--engine", "--dry-run", "--help", "docker_exe"):
+    for option in ("FLAVOR", "--tag", "--no-cache", "--engine", "--uid", "--gid", "--dry-run", "--help", "docker_exe"):
         assert option in result.stdout, _diagnostic(result)
     assert sandbox.engine_calls() == []
+
+
+def test_help_engine_default_names_the_exported_root_and_no_home_path(sandbox: _Sandbox) -> None:
+    result = sandbox.run(["--help"], export_root=False)
+    assert result.returncode == 0, _diagnostic(result)
+    engine_text = " ".join(result.stdout.split("--engine docker|podman", 1)[1].split("--dry-run", 1)[0].split())
+    assert "PGAI_AGENT_KANBAN_ROOT_PATH is exported" in engine_text, _diagnostic(result)
+    assert "otherwise docker" in engine_text, _diagnostic(result)
+    assert "HOME" not in result.stdout and "pgai_agent_kanban/kanban.cfg" not in result.stdout, _diagnostic(result)
 
 
 # ---------------------------------------------------------------------------
@@ -265,8 +334,9 @@ def test_help_describes_every_option_and_exits_0(sandbox: _Sandbox) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_build_inside_an_agent_wake_prints_skipped_and_calls_no_engine(sandbox: _Sandbox) -> None:
-    result = sandbox.run(["rocky9"], wake=True, PGAI_CONTAINER_TIER="1")
+@pytest.mark.parametrize("tier", [{}, {"PGAI_CONTAINER_TIER": "1"}], ids=["no-variable", "variable-set"])
+def test_build_inside_an_agent_wake_prints_skipped_and_calls_no_engine(sandbox: _Sandbox, tier: dict) -> None:
+    result = sandbox.run(["rocky9"], wake=True, **tier)
     detail = _diagnostic(result)
 
     assert result.returncode == 0, detail
@@ -274,14 +344,17 @@ def test_build_inside_an_agent_wake_prints_skipped_and_calls_no_engine(sandbox: 
     assert len(skipped) == 1, detail
     assert skipped[0].startswith("build.sh: SKIPPED "), detail
     assert _SKIP_KEY in skipped[0], detail
-    assert f'operator_command="PGAI_CONTAINER_TIER=1 bash {_BUILD_SH} rocky9"' in skipped[0], detail
+    assert "inside an agent wake" in skipped[0], detail
+    assert f'operator_command="bash {_BUILD_SH} rocky9"' in skipped[0], detail
     assert sandbox.engine_calls() == [], "a skipped build must not call the engine"
 
 
-def test_authorized_build_issues_exactly_one_build_through_pgai_docker(sandbox: _Sandbox) -> None:
+def test_operator_build_issues_exactly_one_build_through_pgai_docker(sandbox: _Sandbox) -> None:
     expected = _one_command(sandbox.run(["rocky9", "--tag", "dev", "--dry-run"], wake=False))
 
-    result = sandbox.run(["rocky9", "--tag", "dev"], wake=False, PGAI_CONTAINER_TIER="1")
+    env = sandbox.env(wake=False)
+    assert "PGAI_CONTAINER_TIER" not in env
+    result = sandbox.run(["rocky9", "--tag", "dev"], wake=False)
     detail = _diagnostic(result)
 
     assert result.returncode == 0, detail
@@ -296,21 +369,39 @@ def test_authorized_build_issues_exactly_one_build_through_pgai_docker(sandbox: 
     assert "actor=operator" in starts[0], "\n".join(lines)
 
 
-def test_authorized_build_returns_the_engine_exit_status(sandbox: _Sandbox) -> None:
+@pytest.mark.parametrize(
+    "args,tier",
+    [([], {"PGAI_CONTAINER_TIER": "1"}), (["--operator-approved"], {})],
+    ids=["variable-set", "operator-approved"],
+)
+def test_the_old_authorization_is_still_accepted_and_changes_nothing(
+    sandbox: _Sandbox, args: list[str], tier: dict
+) -> None:
+    expected = _one_command(sandbox.run(["rocky9", "--dry-run"], wake=False))
+    result = sandbox.run(["rocky9", *args], wake=False, **tier)
+    detail = _diagnostic(result)
+
+    assert result.returncode == 0, detail
+    assert "SKIPPED" not in result.stdout, detail
+    assert sandbox.docker.calls() == [expected[1:]], detail
+
+
+def test_operator_build_returns_the_engine_exit_status(sandbox: _Sandbox) -> None:
     sandbox.docker.set_scenario({"failures": {"build": {"exit": 17, "stderr": "fake build failure"}}})
-    result = sandbox.run(["debian"], wake=False, PGAI_CONTAINER_TIER="1")
+    result = sandbox.run(["debian"], wake=False)
     assert result.returncode == 17, _diagnostic(result)
     assert "failed with exit 17" in result.stderr, _diagnostic(result)
 
 
-def test_authorized_build_with_an_engine_not_on_path_is_refused(sandbox: _Sandbox) -> None:
+def test_operator_build_with_an_engine_not_on_path_is_refused(sandbox: _Sandbox) -> None:
     sandbox.set_docker_exe("pgai-test-engine-that-does-not-exist")
-    result = sandbox.run(["rocky9"], wake=False, PGAI_CONTAINER_TIER="1")
+    result = sandbox.run(["rocky9"], wake=False)
     detail = _diagnostic(result)
 
     assert result.returncode == 1, detail
     assert "error:   docker_build.engine_not_found" in result.stderr, detail
-    assert "--engine podman" in result.stderr, detail
+    assert f"remedy:  {_BUILD_SH} rocky9 --engine podman" in result.stderr, detail
+    assert "PGAI_CONTAINER_TIER" not in result.stderr, detail
     assert sandbox.engine_calls() == []
 
 
@@ -354,6 +445,9 @@ def test_flavors_are_the_directories_holding_a_dockerfile(sandbox: _Sandbox, tmp
     refused = sandbox.run(["not-a-flavor", "--dry-run"], script=script)
     assert refused.returncode == 2, _diagnostic(refused)
     assert "Valid flavors (docker/<flavor>/Dockerfile): alpha." in refused.stderr, _diagnostic(refused)
+    # No declared flavor is buildable in this checkout, so the suggestion is the first buildable one.
+    remedy = next(line for line in refused.stderr.splitlines() if line.startswith("remedy:"))
+    assert shlex.split(remedy.split(":", 1)[1])[1:] == ["alpha", "--dry-run"], _diagnostic(refused)
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +474,8 @@ def test_module_refuses_unknown_flavor_and_bad_tag() -> None:
     assert set(_EXPECTED_FLAVORS) <= set(info.value.flavors)
     with pytest.raises(image_build.InvalidTagError):
         image_build.build_arguments("debian", repo_root=_REPO_ROOT, tag="-leading-dash")
+    with pytest.raises(image_build.InvalidIdError):
+        image_build.build_arguments("debian", repo_root=_REPO_ROOT, uid="0")
 
 
 # ---------------------------------------------------------------------------

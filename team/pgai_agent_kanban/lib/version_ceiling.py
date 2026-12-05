@@ -23,8 +23,8 @@ A ceiling value reads one of four ways:
   removes the cap.
 - **a non-negative whole number** — that ceiling (``0`` is a real ceiling).
 - **``none``** (any case) — no ceiling on that component. This is the only
-  spelling that removes a cap; ``set-version-ceiling.sh --no-minor`` /
-  ``--no-major`` write it.
+  spelling that removes a cap; ``set-version-ceiling.sh --no-patch`` /
+  ``--no-minor`` / ``--no-major`` write it.
 - **anything else** — malformed. A reader never treats it as "no ceiling":
   it raises :class:`CeilingValueError`, whose text is the one line that
   names the file, the key and the bad value, and the gate treats the project

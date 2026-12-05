@@ -11,6 +11,10 @@
 #                                                            coder:  in 1 min
 #   Progress: ▓▓▓▓▓▓░░░░░░░░ 45%                            writer: in 14 min
 #
+# While the operator's wake stop file exists the headline reads chain=STOPPED
+# (unless a scope is halted or unknown) and a "[STOP file: <path>]" segment
+# follows the HALT segments.
+#
 # Note: per-project RC / Last Released are rendered in the right column (column-render.sh /
 # show-multi.sh), not in this header. The header carries framework-level identity only.
 #
@@ -28,7 +32,9 @@
 #   TERM=dumb  — disables all ANSI codes
 #   NO_COLOR=1 — disables all ANSI codes
 #   PGAI_CRONTAB_CMD — command run as "<cmd> -l" to read the crontab;
-#                      unset or empty means 'crontab'
+#                      unset or empty means 'crontab'. A crontab with no
+#                      kanban entry gives way to the kanban root's
+#                      pseudocron.cfg when one exists (lib/schedule_text.sh).
 
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
@@ -37,8 +43,9 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 # else runs: no kanban root is resolved and no argument is read as data.
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # --- Resolve script dir and source dashboard-data ---
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -54,7 +61,7 @@ source "${SCRIPT_DIR}/../lib/project_paths.sh"
 # pp_last_released_version call.
 export PGAI_GIT_LOCAL_ONLY=1
 
-# Source shared Python-helper resolver (live-install anchor first — D3 fix)
+# Source shared Python-helper resolver (the install's own copy only)
 # shellcheck source=lib/helper_resolver.sh
 source "${SCRIPT_DIR}/lib/helper_resolver.sh"
 # Source shared halt scope helper (single decision point for halt scope —
@@ -81,6 +88,13 @@ source "${SCRIPT_DIR}/lib/next_fire_viewport.sh"
 # disagree with it entry-for-entry.
 # shellcheck source=lib/roster_band.sh
 source "${SCRIPT_DIR}/lib/roster_band.sh"
+# The schedule text every schedule reader parses: the crontab, or on a
+# pseudocron host its pseudocron.cfg written as crontab lines.
+# shellcheck source=lib/schedule_text.sh
+source "${SCRIPT_DIR}/lib/schedule_text.sh"
+# Source the stop-file probe: the same file every wake batch checks.
+# shellcheck source=lib/stop_file.sh
+source "${SCRIPT_DIR}/lib/stop_file.sh"
 # Source shared dashboard layout constants (PGAI_ROSTER_BAND_MAX_ROWS,
 # PGAI_ROSTER_BAND_SEPARATOR) — single source of truth, never hardcoded
 # independently here.
@@ -136,7 +150,10 @@ C_GREEN="$(ansi_code green)"
 C_YELLOW="$(ansi_code yellow)"
 
 # --- Collect data ---
-DATA="$("$SCRIPT_DIR/data.sh" "${DATA_ARGS[@]}")"
+# data.sh resolves halt_state.py, as this header's own halt-scope read below
+# does; quiet its missing-helper notice so the header reports a missing
+# helper once.
+DATA="$(PGAI_DASHBOARD_HELPER_NOTICE=quiet "$SCRIPT_DIR/data.sh" "${DATA_ARGS[@]}")"
 
 # get_val reads one KEY=VALUE pair from DATA (lib/dashboard_common.sh).
 # shellcheck source=../lib/dashboard_common.sh
@@ -229,15 +246,15 @@ NOW_TS="${SHOW_HEADER_NOW:-$(date +%s)}"
 # never a second copy of this parsing.
 CRON_FIRINGS_AVAILABLE=false
 CRON_ERROR=false
-CRONTAB_TEXT="$("${PGAI_CRONTAB_CMD:-crontab}" -l 2>/dev/null || true)"
+CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "${KANBAN_ROOT}/pm-agent/lib/cron_parser.py")"
 if [[ -n "$CRONTAB_TEXT" ]]; then
   # cron_parser.py is resolved from the live-install anchor only.
   # The dev tree is DATA to the live runtime; executing python code under
   # PGAI_DEV_TREE_PATH is prohibited for live-runtime scripts.
   CRON_PARSER="${KANBAN_ROOT}/pm-agent/lib/cron_parser.py"
   if [[ -f "$CRON_PARSER" ]]; then
-    # Resolve roster_entries.py via shared helper resolver (live-install anchor first — D3 fix).
-    ROSTER_ENTRIES_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "${PGAI_DEV_TREE_PATH:-}" "dashboard/roster_entries.py")"
+    # Resolve roster_entries.py from the install through the shared helper resolver.
+    ROSTER_ENTRIES_PY="$(resolve_dashboard_helper "$KANBAN_ROOT" "dashboard/roster_entries.py")"
     if [[ -n "$ROSTER_ENTRIES_PY" ]]; then
       CRON_FIRINGS_AVAILABLE=true
       roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER" "$CRONTAB_TEXT" "$NOW_TS"
@@ -266,20 +283,30 @@ fi
 # A draining segment's event token is rendered through
 # dashboard_halt_describe_event (lib/halt_scope.sh) — the one shared
 # "until vX.Y.Z" describer for a version-pinned token.
+#
+# A scope whose probe failed reads "unknown" and renders as
+# "[HALT <scope>: unknown]" -- never as a missing HALT -- and, unless some
+# scope is halted, makes the headline chain=UNKNOWN rather than RUNNING.
 _SH_HALT_SEGMENTS=()
 _sh_any_halted=false
 _sh_any_active=false
+_sh_any_unknown=false
 
 while IFS=$'\t' read -r _sh_hs_state _sh_hs_scope _sh_hs_event; do
   [[ "$_sh_hs_state" == "normal" ]] && continue
   [[ -z "$_sh_hs_scope" ]] && continue
-  _sh_any_active=true
 
-  if [[ "$_sh_hs_state" == "halted" ]]; then
+  if [[ "$_sh_hs_state" == "unknown" ]]; then
+    _sh_any_unknown=true
+    _sh_hs_text="$(dashboard_halt_row_text unknown "$_sh_hs_scope" "")"
+    _sh_hs_color="$C_HALT"
+  elif [[ "$_sh_hs_state" == "halted" ]]; then
+    _sh_any_active=true
     _sh_any_halted=true
     _sh_hs_text="HALT ${_sh_hs_scope}"
     _sh_hs_color="$C_HALT"
   else
+    _sh_any_active=true
     _sh_hs_described=""
     if [[ -n "$_sh_hs_event" ]]; then
       _sh_hs_described="$(dashboard_halt_describe_event "$KANBAN_ROOT_VAL" "${PGAI_DEV_TREE_PATH:-}" "$_sh_hs_event")"
@@ -295,8 +322,21 @@ while IFS=$'\t' read -r _sh_hs_state _sh_hs_scope _sh_hs_event; do
 done < <(dashboard_halt_scope "$KANBAN_ROOT_VAL" "${PGAI_DEV_TREE_PATH:-}" "${RESOLVED_PROJECT:-}")
 unset _sh_hs_state _sh_hs_scope _sh_hs_event _sh_hs_text _sh_hs_color _sh_hs_described
 
+# The operator's wake stop file: while it exists every wake batch stops at
+# its next task boundary, so the header names it beside any HALT segment
+# and, unless a scope is halted or unknown, the headline reads STOPPED.
+_sh_stop_file=""
+_sh_stop_file="$(dashboard_stop_file_seen "$KANBAN_ROOT_VAL")" || _sh_stop_file=""
+if [[ -n "$_sh_stop_file" ]]; then
+  _SH_HALT_SEGMENTS+=("${C_HALT}[STOP file: ${_sh_stop_file}]${RESET}")
+fi
+
 if [[ "$_sh_any_halted" == "true" ]]; then
   CHAIN_STR="${C_HALT}chain=HALT${RESET}"
+elif [[ "$_sh_any_unknown" == "true" ]]; then
+  CHAIN_STR="${C_HALT}chain=UNKNOWN${RESET}"
+elif [[ -n "$_sh_stop_file" ]]; then
+  CHAIN_STR="${C_HALT}chain=STOPPED${RESET}"
 elif [[ "$_sh_any_active" == "true" ]]; then
   CHAIN_STR="${C_YELLOW}chain=DRAINING${RESET}"
 else
@@ -307,7 +347,7 @@ HALT_STR="$CHAIN_STR"
 for _sh_seg in "${_SH_HALT_SEGMENTS[@]}"; do
   HALT_STR="${HALT_STR}  ${_sh_seg}"
 done
-unset _sh_seg _sh_any_halted _sh_any_active _SH_HALT_SEGMENTS
+unset _sh_seg _sh_any_halted _sh_any_active _sh_any_unknown _sh_stop_file _SH_HALT_SEGMENTS
 
 # --- Render row 1: project name + version ---
 # When invoked with --project <P> (drill window): PROJECT_NAME is the drilled project,
@@ -341,7 +381,9 @@ ROSTER_LINES=()
 if [[ "$CRON_FIRINGS_AVAILABLE" == "true" ]]; then
   RIGHT_LINES+=("${C_CYAN}Next cron firings:${RESET}")
   ROSTER_LINES=("${ROSTER_BAND_DISPLAY[@]}")
-  if [[ ${#ROSTER_LINES[@]} -eq 0 ]]; then
+  if [[ "$ROSTER_BAND_READ_FAILED" == "true" ]]; then
+    ROSTER_LINES=("  (roster could not be read)")
+  elif [[ ${#ROSTER_LINES[@]} -eq 0 ]]; then
     ROSTER_LINES+=("  (no kanban cron entries found)")
   fi
 

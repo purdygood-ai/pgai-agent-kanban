@@ -43,7 +43,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 
 # ---------------------------------------------------------------------------
 # Resolve script directory (before set -euo pipefail so sourcing works safely)
@@ -53,6 +53,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # ---------------------------------------------------------------------------
 # Parse arguments (before set -euo pipefail — arg parsing tolerates unset vars)
 # ---------------------------------------------------------------------------
+# The root env_bootstrap.sh resolved: it consumed any --kanban-root DIR.
 KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 PROJECT_NAME=""
 LAST_N=10
@@ -82,11 +83,6 @@ while [[ $_i -lt ${#_args[@]} ]]; do
       ;;
     --per-agent)
       PER_AGENT=true
-      ;;
-    --kanban-root)
-      _next=$(( _i + 1 ))
-      KANBAN_ROOT="${_args[$_next]:-$KANBAN_ROOT}"
-      _i=$(( _i + 1 ))
       ;;
     --no-color)
       NO_COLOR_ARG=true

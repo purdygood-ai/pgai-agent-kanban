@@ -3,8 +3,8 @@
 #
 # CM release Fixed-In stage: the two helpers behind Step 16b, which stamps
 # "## Fixed In: <version>" on the bugs this release closed. Called from
-# cm_release_finalize (release_finalize.sh), which sources this file itself;
-# split into its own file so release_finalize.sh stays under the shared
+# cm_release_close (release_close.sh), which sources this file itself;
+# split into its own file so the release stages stay under the shared
 # per-file size ceiling (docs/coding-standards.md; enforced by
 # team/scripts/lint_engine_size_dupe.py).
 #

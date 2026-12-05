@@ -478,6 +478,44 @@ class TestChangelogFreshnessBehavioralNegative:
         )
 
 
+    def test_no_root_records_a_finding_and_exits_0_without_reading_home(self, tmp_path: pathlib.Path) -> None:
+        """With PGAI_AGENT_KANBAN_ROOT_PATH and KANBAN_ROOT unset, no --bugs-dir, and a scratch
+        HOME holding a decoy ledger, the gate renders nothing, records one
+        "could not be checked" finding naming the unset variable, and exits 0
+        with no traceback (quality class)."""
+        home = tmp_path / "home"
+        (home / "pgai_agent_kanban" / "projects" / _PROJECT_NAME / "bugs").mkdir(parents=True)
+        no_root = ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT", "PGAI_PROJECT_ROOT")
+        env = {k: v for k, v in os.environ.items() if k not in no_root}
+        env["HOME"] = str(home)
+        findings_file = tmp_path / "findings.json"
+        changelog = tmp_path / "CHANGELOG.md"
+        changelog.write_text("# Changelog\n", encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_LINT_SCRIPT),
+                "--changelog",
+                str(changelog),
+                "--findings-file",
+                str(findings_file),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            cwd=str(_TEAM_DIR),
+        )
+
+        assert proc.returncode == 0, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert "PGAI_AGENT_KANBAN_ROOT_PATH is not set" in proc.stderr
+        findings = json.loads(findings_file.read_text(encoding="utf-8"))
+        assert len(findings) == 1
+        assert "could not be checked" in json.dumps(findings[0])
+        assert "--bugs-dir" in findings[0]["remedy"]
+
+
 # ---------------------------------------------------------------------------
 # Remedy-block tests (the gates-prescribe-remedies motivating case)
 # ---------------------------------------------------------------------------

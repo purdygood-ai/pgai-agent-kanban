@@ -39,6 +39,7 @@ IDs (roles/TESTER.md "Test Authoring Guidelines").
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -87,6 +88,13 @@ case "${FAKE_CLAUDE_MODE:-ok}" in
   too-old)
     printf '%s' "$FAKE_CLAUDE_TOO_OLD_STDERR" >&2
     echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 400 Claude Code 2.1.276 does not support this model; version 2.1.280 or newer is required.","usage":{"input_tokens":0,"output_tokens":0}}'
+    exit 1
+    ;;
+  no-usage)
+    exit 0
+    ;;
+  truncated)
+    printf '%s' '{"type":"result","usage":'
     exit 1
     ;;
   overloaded)
@@ -463,6 +471,7 @@ selected_effort=""
 effort_source=""
 task_id="CODER-20260101-043-fixture-tokens"
 task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
 SUBAGENT="coder"
 LOG_FILE={str(log_file)!r}
 _wd_run_provider_and_capture_tokens
@@ -475,6 +484,96 @@ echo "AGENT_EXIT=${{PROVIDER_AGENT_EXIT_CODE}}"
     assert "token capture status: NOT STARTED" in combined, combined
     assert "token capture status: success" not in combined, combined
     assert (artifact_dir / "tokens.json").is_file(), "tokens.json must still be written"
+
+
+def _capture_tokens_harness(tmp_path: pathlib.Path) -> tuple[str, pathlib.Path, pathlib.Path]:
+    """The real _wd_run_provider_and_capture_tokens for one fixture task."""
+    log_file = tmp_path / "wake.log"
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    harness = _provider_header(tmp_path) + f"""
+source {str(_DRIVER_INVOKE)!r}
+log() {{ echo "[$(date -Iseconds)] wake(${{AGENT}}): $*" | tee -a "$LOG_FILE" >&2; }}
+get_release_state_field() {{ return 1; }}
+prompt="test prompt"
+selected_model="claude-opus-5-5"
+model_source="PGAI_CODER_MODEL env"
+selected_effort=""
+effort_source=""
+task_id="CODER-20260101-044-fixture-capture"
+task_artifact_dir={str(artifact_dir)!r}
+task_log_dir={str(tmp_path / "task" / "logs")!r}
+SUBAGENT="coder"
+LOG_FILE={str(log_file)!r}
+_wd_run_provider_and_capture_tokens
+log "after capture"
+"""
+    return harness, log_file, artifact_dir
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("no-usage", "agent exited without usage output (raw json missing or empty)"),
+        ("truncated", "cannot parse JSON from claude output"),
+    ],
+)
+def test_token_capture_status_is_incomplete_when_no_usage_was_captured(
+    tmp_path: pathlib.Path, mode: str, reason: str
+) -> None:
+    """A dispatch whose output carries no usage, or output the parse cannot
+    read, writes tokens.json with captured false and the parse's reason:
+    the status line says INCOMPLETE, never success."""
+    bin_dir = _install_fake_claude(tmp_path)
+    harness, log_file, artifact_dir = _capture_tokens_harness(tmp_path)
+
+    result = _run(harness, _env_with_fake_claude(bin_dir, mode=mode))
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    tokens = json.loads((artifact_dir / "tokens.json").read_text(encoding="utf-8"))
+    assert (tokens["captured"], tokens["reason"]) == (False, reason), tokens
+    combined = result.stderr + log_file.read_text(encoding="utf-8")
+    assert "token capture status: INCOMPLETE (no usage emitted)" in combined, combined
+    assert "token capture status: success" not in combined, combined
+
+
+def test_provider_result_text_ends_its_own_line_in_the_wake_log(tmp_path: pathlib.Path) -> None:
+    """The agent's result text ("ok", no final newline) is appended to the
+    wake log as a line of its own: the next log line is never glued onto it."""
+    bin_dir = _install_fake_claude(tmp_path)
+    harness, log_file, _ = _capture_tokens_harness(tmp_path)
+
+    result = _run(harness, _env_with_fake_claude(bin_dir, mode="ok"))
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert "ok" in lines, lines
+    assert lines[lines.index("ok") + 1].startswith("token capture status: success"), lines
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_dispatch_warns_when_the_role_agent_definition_is_not_installed(
+    tmp_path: pathlib.Path, installed: bool
+) -> None:
+    """The prompt names the coder subagent: when <claude agents dir>/coder.md
+    is missing the dispatch logs a WARNING naming that file and still runs."""
+    bin_dir = _install_fake_claude(tmp_path)
+    harness, log_file, _ = _capture_tokens_harness(tmp_path)
+    config_dir = tmp_path / "claude-config"
+    agent_file = config_dir / "agents" / "coder.md"
+    if installed:
+        agent_file.parent.mkdir(parents=True)
+        agent_file.write_text("---\nname: coder\n---\n", encoding="utf-8")
+    env = _env_with_fake_claude(bin_dir, mode="ok")
+    env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+
+    result = _run(harness, env)
+
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    log_text = log_file.read_text(encoding="utf-8")
+    warning = f"WARNING: agent definition {agent_file} is not installed"
+    assert (warning in log_text) is not installed, log_text
+    assert "token capture status: success" in log_text, log_text
 
 
 # ---------------------------------------------------------------------------

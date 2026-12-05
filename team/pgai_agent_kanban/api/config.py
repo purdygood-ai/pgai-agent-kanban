@@ -10,8 +10,25 @@ Configuration keys (all in [api] section of kanban.cfg):
 
     host   — address the uvicorn server binds to.
               Default: 127.0.0.1
-              Must be a loopback address; the startup guard in main.py
-              refuses to start if this resolves to anything else.
+              While localhost_only is true this must be a loopback address;
+              the startup guard in main.py refuses to start otherwise.
+
+    localhost_only — true (default): bind a loopback address only and answer
+              only requests whose Host header names a loopback host.
+              false: bind every interface (0.0.0.0), or host when that
+              names a non-loopback address, accept any Host header, and
+              warn at start that the API has no authentication.
+              Accepts true/false (also yes/no, on/off, 1/0); any other value
+              reads as true, with a one-line warning on stderr.
+
+    allowed_origins — browser origins allowed to make cross-origin requests.
+              localhost (default): any http(s)://localhost or
+              http(s)://127.0.0.1 origin, any port. none: cross-origin
+              access off (no access-control-allow-origin header is sent).
+              Otherwise a comma- or space-separated list of exact origins
+              (scheme://host[:port]), which may include the word localhost.
+              An entry that is not an http(s) origin is dropped with a
+              one-line warning on stderr.
 
     port   — TCP port the uvicorn server listens on.
               Default: 8300
@@ -57,6 +74,7 @@ Command line (what team/scripts/api-server.sh runs to learn the port):
 
 import os
 import pathlib
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -82,6 +100,16 @@ _CFG_FILENAME = "kanban.cfg"
 _SECTION = "api"
 _PORT_ENV_VAR = "PGAI_API_PORT"
 _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS = 300
+_DEFAULT_LOCALHOST_ONLY = True
+# The allowed_origins word that stands for "any localhost or 127.0.0.1
+# origin, any port"; "none" switches cross-origin access off.
+LOCALHOST_ORIGINS = "localhost"
+_ORIGINS_OFF = "none"
+_DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = (LOCALHOST_ORIGINS,)
+_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "off", "0"})
+# An exact browser origin: scheme, host and optional port, no path.
+_ORIGIN_RE = re.compile(r"^https?://[^/\s?#]+$", re.IGNORECASE)
 # The resolver's last-resort temp root, bound here for readers of this module.
 _FALLBACK_TEMP_ROOT = temp_root.FALLBACK_TEMP_ROOT
 
@@ -94,6 +122,8 @@ class ApiConfig:
     port: int = field(default=_DEFAULT_PORT)
     kanban_root: pathlib.Path = field(default_factory=lambda: pathlib.Path("."))
     shell_out_timeout_seconds: int = field(default=_DEFAULT_SHELL_OUT_TIMEOUT_SECONDS)
+    localhost_only: bool = field(default=_DEFAULT_LOCALHOST_ONLY)
+    allowed_origins: tuple[str, ...] = field(default=_DEFAULT_ALLOWED_ORIGINS)
 
 
 def kanban_temp_root(kanban_root: "pathlib.Path | str") -> pathlib.Path:
@@ -115,6 +145,58 @@ def _positive_int(raw: str, default: int) -> int:
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def _parse_localhost_only(raw: str) -> bool:
+    """*raw* as the ``localhost_only`` boolean; anything unrecognised reads as true.
+
+    Fails toward the narrower exposure: a mistyped value keeps the API on
+    loopback, and says so on stderr naming the value and the accepted words.
+    """
+    value = raw.strip().lower()
+    if not value or value in _TRUE_WORDS:
+        return True
+    if value in _FALSE_WORDS:
+        return False
+    print(
+        f"kanban.cfg [{_SECTION}] localhost_only = {raw.strip()!r} is not true or false; "
+        "keeping the API on loopback (true). Set it to true or false, e.g. localhost_only = false.",
+        file=sys.stderr,
+    )
+    return True
+
+
+def parse_allowed_origins(raw: str) -> tuple[str, ...]:
+    """*raw* (the ``allowed_origins`` value) as a tuple of allowed origins.
+
+    ``localhost`` (any case) is kept as :data:`LOCALHOST_ORIGINS`; ``none``
+    returns the empty tuple (cross-origin access off); every other entry is
+    an exact origin, compared without a trailing slash. Entries are split on
+    commas and whitespace. An entry that is not an ``http(s)://host[:port]``
+    origin can never match a browser's ``Origin`` header, so it is dropped
+    with a warning on stderr. A blank value reads as the default.
+    """
+    entries = [entry for entry in re.split(r"[\s,]+", raw.strip()) if entry]
+    if not entries:
+        return _DEFAULT_ALLOWED_ORIGINS
+    if len(entries) == 1 and entries[0].lower() == _ORIGINS_OFF:
+        return ()
+    origins: list[str] = []
+    for entry in entries:
+        if entry.lower() == LOCALHOST_ORIGINS:
+            origin = LOCALHOST_ORIGINS
+        elif _ORIGIN_RE.match(entry.rstrip("/")):
+            origin = entry.rstrip("/")
+        else:
+            print(
+                f"kanban.cfg [{_SECTION}] allowed_origins entry {entry!r} is not an origin; ignoring it. "
+                "List origins as scheme://host[:port], e.g. allowed_origins = localhost, http://192.168.1.20:3000",
+                file=sys.stderr,
+            )
+            continue
+        if origin not in origins:
+            origins.append(origin)
+    return tuple(origins)
 
 
 def _find_kanban_cfg(kanban_root: pathlib.Path) -> pathlib.Path | None:
@@ -162,7 +244,7 @@ def _port_env_override() -> int | None:
 
 
 def load_api_config() -> ApiConfig:
-    """Read [api] host and port from kanban.cfg and return an ApiConfig.
+    """Read the [api] section of kanban.cfg and return an ApiConfig.
 
     Resolves the kanban root through the canonical resolver
     (:func:`pgai_agent_kanban.env.resolve_kanban_root`), then reads the
@@ -179,7 +261,8 @@ def load_api_config() -> ApiConfig:
         RuntimeError: When ``PGAI_AGENT_KANBAN_ROOT_PATH`` is unset or empty.
 
     Returns:
-        ApiConfig with host, port, and resolved kanban_root fields populated.
+        ApiConfig with every field populated: host, port, kanban_root,
+        shell_out_timeout_seconds, localhost_only and allowed_origins.
     """
     # The canonical resolver reads PGAI_AGENT_KANBAN_ROOT_PATH, absolutizes,
     # and raises RuntimeError with the fail-loud grammar when unset.
@@ -200,6 +283,8 @@ def load_api_config() -> ApiConfig:
     host = _DEFAULT_HOST
     port = _DEFAULT_PORT
     shell_out_timeout = _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS
+    localhost_only = _DEFAULT_LOCALHOST_ONLY
+    allowed_origins = _DEFAULT_ALLOWED_ORIGINS
 
     if parser.has_section(_SECTION):
         host = parser.get(_SECTION, "host", fallback=_DEFAULT_HOST).strip()
@@ -213,11 +298,20 @@ def load_api_config() -> ApiConfig:
             parser.get(_SECTION, "shell_out_timeout_seconds", fallback=""),
             _DEFAULT_SHELL_OUT_TIMEOUT_SECONDS,
         )
+        localhost_only = _parse_localhost_only(parser.get(_SECTION, "localhost_only", fallback=""))
+        allowed_origins = parse_allowed_origins(parser.get(_SECTION, "allowed_origins", fallback=""))
 
     if port_override is not None:
         port = port_override
 
-    return ApiConfig(host=host, port=port, kanban_root=kanban_root, shell_out_timeout_seconds=shell_out_timeout)
+    return ApiConfig(
+        host=host,
+        port=port,
+        kanban_root=kanban_root,
+        shell_out_timeout_seconds=shell_out_timeout,
+        localhost_only=localhost_only,
+        allowed_origins=allowed_origins,
+    )
 
 
 def main(argv: "list[str] | None" = None) -> int:

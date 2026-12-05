@@ -19,7 +19,12 @@ Two suites:
      Assert that rows whose source has empty/absent fields omit those fields from
      the JSON output — never null or zero-fill.
 
-  4. **Validation tests** (``TestFormatJsonValidation``):
+  4. **Both tokens.json shapes** (``TestJsonRowsOnBothTokensShapes``): on the
+     task boards of tests/fixtures/metrics_cases.py, the roll-ups built the way
+     the finalize metrics steps build them give /costs and /metrics rows that
+     carry the sum of the tasks' top-level totals, in every shape.
+
+  5. **Validation tests** (``TestFormatJsonValidation``):
      Assert that ``format=json`` without a ``project`` parameter returns 422.
 
 Design notes
@@ -38,10 +43,14 @@ import csv
 import io
 import json
 import pathlib
+import subprocess
+import sys
 from collections.abc import Generator
 
 import pytest
 from fastapi.testclient import TestClient
+
+from tests.fixtures import metrics_cases as cases
 
 # ---------------------------------------------------------------------------
 # Resolve dev-tree root for API imports
@@ -742,6 +751,89 @@ class TestCostsJsonEquality:
         assert resp.status_code == 200, f"HTTP {resp.status_code}: {resp.text}"
         rows = resp.json()
         assert rows == [], f"Missing RC file must return []; got {rows!r}"
+
+
+# ---------------------------------------------------------------------------
+# TestJsonRowsOnBothTokensShapes
+# ---------------------------------------------------------------------------
+
+
+def _finalize_board(root: pathlib.Path) -> None:
+    """Build the board's RC roll-ups and history row the way the finalize metrics steps do.
+
+    The token roll-up (usage/rc), then the metrics roll-up (metrics/rc) and
+    the history.csv row appended from it.
+    """
+    for which, argv in (("tokens", ("--rc", cases.BOARD_RC)), ("metrics", ("--rc", cases.BOARD_RC))):
+        built = cases.run_board_aggregator(root, which, *argv)
+        assert built.returncode == 0, built.stderr
+    project = root / "projects" / cases.BOARD_PROJECT
+    appended = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPTS_DIR / "lib" / "metrics_csv_writer.py"),
+            "--csv-path",
+            str(project / "metrics" / "history.csv"),
+            "--rollup-json",
+            str(project / "metrics" / "rc" / f"{cases.BOARD_RC}.json"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert appended.returncode == 0, appended.stderr
+
+
+class TestJsonRowsOnBothTokensShapes:
+    """/costs and /metrics ?format=json on a task board whose tokens.json files are in the
+    old shape, the dispatch shape (one task's latest call failed after costed calls), or
+    both: each row carries the sum of the tasks' top-level totals."""
+
+    @pytest.mark.parametrize("shape", cases.BOARD_SHAPES)
+    def test_costs_json_row_carries_the_tasks_summed_cost(
+        self,
+        metrics_kanban_root: pathlib.Path,
+        metrics_api_client: TestClient,
+        shape: str,
+    ) -> None:
+        """The /costs row's est_cost is the tasks' summed cost; tokens_in and tokens_out are the
+        tasks' summed input and output tokens, read from the RC roll-up."""
+        cases.build_task_board(metrics_kanban_root, shape)
+        _finalize_board(metrics_kanban_root)
+        expected = cases.board_totals(metrics_kanban_root)
+
+        resp = metrics_api_client.get(
+            "/costs", params={"project": cases.BOARD_PROJECT, "rc": cases.BOARD_RC, "format": "json"}
+        )
+
+        assert resp.status_code == 200, resp.text
+        [row] = resp.json()
+        assert row["version"] == cases.BOARD_RC
+        assert row["est_cost"] == pytest.approx(expected["cost_usd"], abs=1e-6)
+        assert (row["tokens_in"], row["tokens_out"]) == (expected["input"], expected["output"])
+
+    @pytest.mark.parametrize("shape", cases.BOARD_SHAPES)
+    def test_metrics_json_row_carries_the_tasks_summed_tokens_and_cost(
+        self,
+        metrics_kanban_root: pathlib.Path,
+        metrics_api_client: TestClient,
+        shape: str,
+    ) -> None:
+        """The /metrics row counts every task and sums every task's top-level tokens; its
+        est_cost is the tasks' summed cost."""
+        cases.build_task_board(metrics_kanban_root, shape)
+        _finalize_board(metrics_kanban_root)
+        expected = cases.board_totals(metrics_kanban_root)
+
+        resp = metrics_api_client.get("/metrics", params={"project": cases.BOARD_PROJECT, "format": "json"})
+
+        assert resp.status_code == 200, resp.text
+        [row] = resp.json()
+        assert row["version"] == cases.BOARD_RC
+        assert row["tasks"] == expected["tasks"] == 4
+        assert (row["tokens_in"], row["tokens_out"]) == (expected["input"], expected["output"])
+        assert row["est_cost"] == pytest.approx(expected["cost_usd"], abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

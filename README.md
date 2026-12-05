@@ -34,9 +34,10 @@ One sentence, one link per row. Depth lives in the linked document.
 | **Read-order manifests** | Each role's governance reading list is a plain-text manifest at `read-order/<role>.txt` — a document not named there is not read by that role, and per-role byte budgets narrate rulebook growth without blocking. | [docs/read-order-manifests.md](docs/read-order-manifests.md) |
 | **Resilient verification** | Runners split breakage (fatal) from quality findings (recorded to a findings file, carried into the TESTER report, healed next loop). | [docs/blocking-site-census.md](docs/blocking-site-census.md) |
 | **Dual-channel errors** | Every refusal and HALT emits a machine key plus a plain-language message and runnable remedy — error/message/remedy. | [team/SOP-core.md](team/SOP-core.md) |
-| **Operator REST API** (experimental — see [status](#operator-rest-api-and-browser-ui-status)) | A loopback-only FastAPI service (`scripts/api-server.sh`) that thin-adapts the operator command surface — every mutating endpoint shells out to the one canonical script and returns a `{exit_code, stdout, stderr}` envelope. | [docs/operator-api.md](docs/operator-api.md) |
+| **Operator REST API** (experimental — see [status](#operator-rest-api-and-browser-ui-status)) | A FastAPI service (`scripts/api-server.sh`), loopback-only by default, that thin-adapts the operator command surface — a route calls the function its operator script runs, in process, and returns a `{exit_code, stdout, stderr}` envelope; a few routes start the script itself. | [docs/operator-api.md](docs/operator-api.md) |
 | **Structured reads** (experimental — see [status](#operator-rest-api-and-browser-ui-status)) | JSON-native reads (`/board`, `/projects/{name}`, `?format=json` on `/metrics` and `/costs`, `/logs/{kind}`, `/traces`) designed for the browser UI, coexisting with the ANSI-pane reads without disturbing them. | [docs/operator-api.md](docs/operator-api.md) |
 | **OVERWATCH self-monitor** | A horizontal watchdog with no model wake: one hourly deterministic sweep, plus an on-BLOCK nudge that runs its block triage on a fresh failure instead of at the next sweep. Both run the decision wake, which decides each stop once. | [team/roles/OVERWATCH.md](team/roles/OVERWATCH.md) |
+| **Code graph** | An index of each checkout's definitions and of the calls, imports and `source` lines that join them, queried with `scripts/code-graph.sh` or its read-only REST routes; every CODER, WRITER, TESTER and PM dispatch builds or refreshes it and tells the agent what it offers. | [docs/OPERATIONS.md](docs/OPERATIONS.md#code-graph) |
 | **Two-phase upgrade** | `upgrade.sh` runs as a small stable Phase-1 bootstrap in the installed tree, then execs into the dev-tree's own `upgrade.sh --phase2` for the real deposit — so upgrades honor the version being installed, not the version already installed. | [team/scripts/upgrade.sh](team/scripts/upgrade.sh) |
 | **Provider abstraction** | Two provider wake lanes ship, `wake/claude.sh` and `wake/codex.sh`. Claude is the supported production provider; the Codex lane is exercised and ships experimental. Switching between them is a `switch-provider.sh` call, not a refactor. | [docs/codex-known-issues.md](docs/codex-known-issues.md) |
 | **Browser UI (sibling repo)** (experimental — see [status](#operator-rest-api-and-browser-ui-status)) | The kanban ships the API; a separate `pgai-agent-kanban-ui` repository ships the browser dashboard that consumes it — deliberate separation, not delayed. | [docs/operator-api.md](docs/operator-api.md) |
@@ -81,14 +82,75 @@ not read by that role — see [docs/read-order-manifests.md](docs/read-order-man
 
 ---
 
+## Security
+
+**What this tool is for.** It is for people who want to run agents, not
+sit with them. The agents decide from your requirement documents with no
+human in the loop; that is the design. An interactive session with an
+assistant, where you watch and approve each step, is the other way to
+work and has its own benefits; the provider's own tools do that well.
+This tool does the unattended way.
+
+**What that means.** Every agent runs with the provider's permission
+checks and sandbox switched off — the Claude CLI with
+`--dangerously-skip-permissions`, the Codex CLI with
+`--dangerously-bypass-approvals-and-sandbox` — because no one is there
+to answer a prompt. Each agent has the installing user's rights, and the
+wake sources the install's `secrets` file into the environment it
+inherits. A file that carries instructions — a requirement, a bug file,
+a README, text pasted from an issue tracker — can make an agent run any
+command that user can run. The open permissions are how the tool works,
+not a defect, and there is no restricted mode.
+
+The `git` shim on every non-CM agent's `PATH` is a guard against
+mistakes, such as a push made out of habit. A process that calls git by
+its absolute path passes it; it is not a security boundary.
+
+**Your risk, and how to limit it.** You, the operator, accept what the
+agents do. Limit it three ways:
+
+1. **Sandbox it.** Run the kanban as a dedicated OS user, in a container,
+   or in a VM. The container mounts your home directory;
+   [docs/docker.md](docs/docker.md#what-the-container-isolates-and-what-it-does-not)
+   says what that does and does not isolate.
+2. **Run it on a development box, container or VPS** — never on a
+   production server.
+3. **Give the agents keys only for what they should reach.** Every
+   credential in `secrets` or the user's environment is the agents'
+   credential: use scoped tokens and per-repository keys, and leave out
+   anything they should not touch.
+
+**The one built-in human check.** A release-workflow requirement whose
+`## Human Approval Required` is `required` gets a HUMAN-APPROVE task
+before its release, and nothing ships until a person advances it. A
+pending approval shows in the dashboard's human-review window, with the
+commands to approve or reject it. The default is `auto`: no approval
+step. The check gates the release, not the work — the agents have already
+run by the time it appears.
+
+**Treat every intake file as code.** Anything put into a project's
+`bugs/`, `priority/` or `requirements/` folder is instructions the agents
+act on with your rights. Read it before you drop it in.
+
+---
+
 ## Prerequisites
 
+- **Read [Security](#security) first.** Agents run with the provider's
+  permission checks and sandbox off, as the installing user; choose that
+  user and host before you install.
+- **A provider CLI, signed in on this host** — the Claude Code CLI
+  (`claude`; run it once and log in, or set `ai_auth_mode = apikey` and
+  put the key in `secrets`) or the Codex CLI (`codex`, after
+  `codex login`). Every agent wake that runs a model spends usage on that
+  account — subscription quota or API charges — for as long as the
+  schedule runs.
 - **tmux ≥ 3.1** — the dashboard's layout uses `split-window -l N%`
   sizing, and the dashboard launcher refuses to start below 3.1, naming
   the version it found.
-- **Python 3.12 or newer** — `install.sh` warns on an older interpreter
-  and the wake scripts refuse to start on one. Also `git`, `bash`, and
-  `curl`.
+- **Python 3.12 or newer** — `install.sh` warns on an older interpreter,
+  and the wake, the OVERWATCH sweep, the cleanup scripts and every
+  operator command refuse to run on one. Also `git`, `bash`, and `curl`.
 - **cron** — the pipeline is driven by cron ticks. Container hosts
   without cron can substitute the bundled scheduler, installed with
   `install-pseudocron.sh`; see [docs/pseudocron.md](docs/pseudocron.md).
@@ -105,8 +167,9 @@ git clone <this-repo> ~/develop/pgai-agent-kanban
 cd ~/develop/pgai-agent-kanban
 
 # 2. Install Python deps before installing the kanban (runtime: PyYAML,
-#    FastAPI, pydantic, uvicorn; requirements-test.txt adds pytest,
-#    pytest-cov and pytest-xdist on top of these).
+#    FastAPI, pydantic, uvicorn, tree-sitter, tree-sitter-bash;
+#    requirements-test.txt adds pytest, pytest-cov and pytest-xdist on top
+#    of these).
 #    Drop --break-system-packages if the target Python is a venv.
 pip install -r requirements.txt --break-system-packages
 
@@ -114,9 +177,14 @@ pip install -r requirements.txt --break-system-packages
 #    Pass --add-claude-agents / --add-codex-agents to also deploy the
 #    role wrappers, and --add-claude-skills / --add-codex-skills to install
 #    the staged skills into the Claude Code and Codex skill homes.
+#    ./install.sh --help lists every option and what each writes.
+#    It writes ~/pgai_agent_kanban/shell-env exporting the root, and every
+#    script under scripts/ reads the root from there, so the commands below
+#    need nothing exported, in this shell or a new one.
 ./install.sh
 
-# 4. Register a project (its repo, dev tree, and workflow type).
+# 4. Register a project (its repo, dev tree, and workflow type). Make the
+#    dev tree a clone no one works in (see below).
 ~/pgai_agent_kanban/scripts/create-project.sh --project my-app \
     --workflow-type release \
     --dev-tree ~/develop/my-app --git-repo <repo-url>
@@ -124,21 +192,34 @@ pip install -r requirements.txt --break-system-packages
 # 5. One-time git setup for release-workflow projects (pushes base branches).
 ~/pgai_agent_kanban/scripts/init-project-git-repo.sh --project my-app
 
-# 6. Drop a requirements document and let discovery find it.
-~/pgai_agent_kanban/scripts/intake.sh --project my-app v1.0.0-my-feature.md
+# 6. Drop a requirements document and let discovery find it. The version in
+#    its name is its target version: a new project's default ceilings
+#    (max_major = 0) allow v0.Y.Z, so start at v0.1.0, and set the file's
+#    ## Target Version line to v0.1.0 too.
+~/pgai_agent_kanban/scripts/intake.sh --project my-app v0.1.0-my-feature.md
 
 # 7. Watch the tmux dashboard while cron drives the pipeline.
 ~/pgai_agent_kanban/scripts/dashboard/create.sh
 ```
 
+**The dev tree is the kanban's, not yours.** Register a clone no one works in.
+The kanban checks out branches there: before a dispatch the wake moves it off
+the task's branch and back after, files that appear in it during a task are
+moved to `<temp root>/pollution/`, and CM's release steps check out branches
+in it. A tree with uncommitted changes or on a branch the kanban did not create
+is left alone by the wake, but the release steps still use it. Do your own
+work in a separate clone.
+
 **What to expect after intake.** Nothing visible happens until the next
-wake tick. The installed crontab wakes each pipeline agent every two
-minutes on a sub-minute stagger, so an idle dashboard immediately after
-intake is the schedule, not a failure. Then PM decomposes the document
-into tasks and the chain runs unattended. The dashboard's cost pane and
-`scripts/cost-report.sh --project <name>` show the real spend as it
-accrues; the figures below are what this project's own release history
-measures.
+wake tick. A default install wakes each pipeline agent every five
+minutes (the `small` tier; `--wake-tier medium` or `large` fires more
+often), so an idle dashboard immediately after intake is the schedule,
+not a failure. Then PM decomposes the document
+into tasks and the chain runs unattended. `scripts/dashboard/costs.sh`
+and `scripts/cost-report.sh --project <name>` show the real spend as it
+accrues. Both are commands, not dashboard panes: run them from the
+dashboard's window 1 shell or from any terminal at the kanban root. The
+figures below come from this project's own release history.
 
 <!-- MEASURED-PACE-GENERATED:BEGIN -->
 <!-- generated by team/scripts/generate_measured_pace_docs.py from
@@ -147,9 +228,9 @@ measures.
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 16.2 min. Sample: 334 RC(s), 2768 task(s), window = every rollup available at render time (v1.27.1 .. v3.4.23). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 448 RC(s), 3876 task(s), window = every rollup available at render time (v1.27.1 .. v3.35.4). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (measured):** ~159 min = 1.0×pm bookend + 3.9×coder + 1.3×writer + 1.0×tester + 1.6×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~161 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 
@@ -195,7 +276,7 @@ install root — `~/pgai_agent_kanban` unless you moved it.
 
 <!-- doc-lint: skip — starts a long-running loopback service and then queries it; the harness must not start a background server on the host, and the two curl calls are meaningless without the server the first line starts. The api-server.sh citation itself is checked from the feature census row above. -->
 ```bash
-# 1. Start the loopback-only API server.
+# 1. Start the API server (it binds a loopback address by default).
 $KANBAN_ROOT/scripts/api-server.sh start
 
 # 2. Read the unified kanban board (one JSON call, every project, every column).
@@ -218,16 +299,20 @@ stdout, and stderr from the underlying script:
 }
 ```
 
-HTTP status derives from `exit_code`: `200` on `0`, `500` when the
-underlying script exits non-zero, `422` when required parameters are
-missing or invalid. The API never re-interprets script output — a
+HTTP status derives from `exit_code`: `200` on `0`; on a refusal or a
+failure, the status the refusal's kind maps to, listed in full under
+"The envelope" in [docs/operator-api.md](docs/operator-api.md#the-envelope).
+The API never re-interprets script output — a
 warning to stderr with exit 0 is a warning in the envelope with HTTP
 200. The interactive Swagger UI is at `http://127.0.0.1:8300/docs`; port
 8300 is the default and is settable with `PGAI_API_PORT`.
 
-Loopback-only is not a configuration option — the startup guard refuses
-to bind to anything that is not a loopback address. Reach it from your
-workstation with an SSH tunnel or a SOCKS proxy; see
+By default the server binds a loopback address and the startup guard
+refuses any other. Reach it from your workstation with an SSH tunnel or
+a SOCKS proxy. With `[api] localhost_only = false` in `kanban.cfg` it
+binds every interface (`0.0.0.0`), or `host` when that names a
+non-loopback address; the API has no authentication, so anyone who can
+reach the port can read the kanban and change its state. See
 [docs/operator-api.md](docs/operator-api.md) for the full model.
 
 ---
@@ -294,10 +379,13 @@ project — there is no special flag, no special mode:
   worktree. The canonical checkout is never an agent's working
   directory.
 - **Local-only git for non-CM agents.** Working agents branch, commit,
-  and merge locally; they never fetch or push. Origin is touched at
-  exactly two moments per release, both by CM.
-- **Loopback-only API.** The API binds to `127.0.0.1` and refuses to
-  bind anywhere else. SSH does the exposure.
+  and merge locally, and their role files forbid fetching or pushing; a
+  `git` shim on their `PATH` stops the common mistakes but is not a
+  security boundary ([Security](#security)). CM touches origin at
+  exactly two moments per release.
+- **Loopback API by default.** By default the API binds `127.0.0.1`, and
+  while `[api] localhost_only` is `true` (the default) it refuses any
+  address that is not loopback. SSH does the exposure.
 
 ---
 
@@ -324,6 +412,10 @@ project — there is no special flag, no special mode:
   ├── cm-release-pre-tag.sh      # before the tag
   └── cm-release-post-tag.sh     # after the tag (best-effort)
   ```
+
+  Which hooks belong in the project folder and which in the repository's
+  own `.pgai/hooks/` is stated once in
+  [docs/OPERATIONS.md, "What lives where: the repository's `.pgai/` folder and the project folder"](docs/OPERATIONS.md#what-lives-where-the-repositorys-pgai-folder-and-the-project-folder).
 - **Provider agents and skills.** `install.sh` and `upgrade.sh` deploy
   the role wrappers with `--add-claude-agents` / `--add-codex-agents`.
   Skills — the kanban's own and any you add — are staged in
@@ -338,8 +430,8 @@ project — there is no special flag, no special mode:
 ## What this doesn't try to be
 
 - **Not a SaaS.** It runs on your VPS, with your data. The API is
-  loopback-only and there is no HTTP-layer authentication in this
-  release — SSH is the authentication.
+  loopback-only by default and there is no HTTP-layer authentication in
+  this release — SSH is the authentication.
 - **Not multi-tenant.** One operator per install. Any auth story is
   future work, not a shipping feature.
 - **Not no-code.** You write requirements documents and YAML pipelines,
@@ -366,12 +458,12 @@ the repository root.
 |---|---|
 | [HOW_TO.md](HOW_TO.md) | Install, configure, register projects, daily operation |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The system model and the architectural contract |
-| [ROADMAP.md](ROADMAP.md) | Where the project is headed, version by version |
+| [ROADMAP.md](ROADMAP.md) | Where the project is headed: field-driven next steps and the bar for a new provider |
 | [docs/operator-api.md](docs/operator-api.md) | The REST API (experimental — see [status](#operator-rest-api-and-browser-ui-status)), envelope, endpoints, and the loopback trust boundary |
 | [docs/operator-commands.md](docs/operator-commands.md) | Every operator command, flags, and examples |
 | [docs/public-contract.md](docs/public-contract.md) | The stable surface — what changes only with a major version |
 | [docs/pseudocron.md](docs/pseudocron.md) | Scheduling without cron (containers) |
-| [docs/docker.md](docs/docker.md) | Container workspace (Debian and Rocky Linux 9 flavors): build → launch a shell → start pseudocron and the dashboard yourself |
+| [docs/docker.md](docs/docker.md) | Container workspace (Debian and Rocky Linux 9 flavors): build with `scripts/container-build.sh` → launch a shell → start pseudocron and the dashboard yourself |
 | [docs/dashboard.md](docs/dashboard.md), [docs/DASHBOARD-PANES.md](docs/DASHBOARD-PANES.md) | The tmux dashboard |
 | [docs/projects-cfg.md](docs/projects-cfg.md) | The project registry format |
 | [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md) | When something looks wrong |

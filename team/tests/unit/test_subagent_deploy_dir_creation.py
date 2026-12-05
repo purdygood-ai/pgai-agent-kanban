@@ -716,6 +716,49 @@ def _assert_every_manifest_wrapper_in(agents_dir: pathlib.Path, output: str) -> 
 
 
 @pytest.mark.parametrize("entry_point", sorted(_ENTRY_POINTS))
+def test_entry_point_stages_the_agent_files_and_install_agents_redeploys_them(
+    tmp_path: pathlib.Path,
+    entry_point: str,
+) -> None:
+    """Both entry points stage subagents/ at ``$KANBAN_ROOT/subagents``,
+    byte-identical and with no agent flag, and the installed
+    scripts/install-agents.sh then deploys the staged files into an empty
+    provider home without the source tree."""
+    script, run = _ENTRY_POINTS[entry_point]
+    if not script.exists():
+        pytest.skip(f"{script} not found")
+    home = tmp_path / "home"
+    home.mkdir()
+    kanban_root = tmp_path / "kanban_root"
+
+    result = run(tmp_path, home=home, kanban_root=kanban_root, provider_flags=())
+    output = _combined_output(result)
+    assert result.returncode == 0, f"{entry_point} failed:\n{output}"
+    staged = kanban_root / "subagents"
+    for path in [_REAL_MANIFEST, *(_REAL_SUBAGENTS_DIR / f"{n}.md" for n in _manifest_names())]:
+        assert (staged / path.name).read_bytes() == path.read_bytes(), f"{path.name} not staged:\n{output}"
+    assert not (home / ".codex").exists(), output
+
+    env = _sandbox_env(
+        home=home,
+        kanban_root=kanban_root,
+        temp_dir=tmp_path / "sandbox_tmp",
+        bin_dir=tmp_path / "stub_bin",
+        claude_config_dir=None,
+    )
+    deployed = subprocess.run(
+        ["bash", str(kanban_root / "scripts" / "install-agents.sh"), "--provider", "codex"],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert deployed.returncode == 0, _combined_output(deployed)
+    _assert_every_manifest_wrapper_in(home / ".codex" / "agents", _combined_output(deployed))
+
+
+@pytest.mark.parametrize("entry_point", sorted(_ENTRY_POINTS))
 def test_claude_wrappers_land_in_claude_config_dir_when_set(
     tmp_path: pathlib.Path,
     entry_point: str,
@@ -782,6 +825,7 @@ def _run_provider_resolver(call: str, *, home: pathlib.Path, claude_config_dir: 
     env = dict(os.environ)
     env["HOME"] = str(home)
     env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("CODEX_HOME", None)
     if claude_config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = claude_config_dir
     result = subprocess.run(

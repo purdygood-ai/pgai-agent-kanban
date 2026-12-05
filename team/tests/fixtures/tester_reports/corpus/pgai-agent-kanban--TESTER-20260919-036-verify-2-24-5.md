@@ -203,7 +203,7 @@ directly through `why_details_render_discovery_skip` against four seeded ledger 
 |---|---|---|
 | `Context: install`, message names a path under the kanban root | render | rendered, all five fields |
 | `Context: test`, same in-root path | skip | `no discovery/gate refusal recorded for this project` |
-| no `Context:` bullet at all, message names `/tmp/pgai_kanban_tmp/tests/pytest-of-rocky/…lock` | skip | `no discovery/gate refusal recorded for this project` |
+| no `Context:` bullet at all, message names `/tmp/pgai_kanban_tmp/tests/pytest-of-op/…lock` | skip | `no discovery/gate refusal recorded for this project` |
 | no `Context:` bullet, in-root path, remedy carrying an ordinary *relative* path (`create projects/demo/bugs/`) | render | rendered |
 
 The third case is the load-bearing one: it proves the path check works independently of the

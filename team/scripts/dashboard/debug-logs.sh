@@ -6,7 +6,16 @@
 # tails all seven agents' per-project debug log files and merges them into a
 # single interleaved stream with tail -F style following.
 # Each line is tagged with the agent name and current time in HH:MM:SS format.
-# When no project has verbose_mode enabled: shows a placeholder and waits.
+# Lines replayed when the stream continues after being stopped (its window
+# was hidden) are preceded by one line naming the hidden span, e.g.
+#   --- pane hidden 03:12:04 to 09:00:01 (5h 48m); lines written meanwhile follow ---
+# (lib/log_stream.sh).
+# When no project has verbose_mode enabled: shows a placeholder, re-checks
+# every 30 seconds and starts the stream once a project enables it.
+# When the project registry (projects.cfg) cannot be read -- missing, or
+# with no [project:...] section -- the error goes to stderr and the
+# placeholder names the registry instead (--stdout exits 1 after the error);
+# the re-check every 30 seconds continues from there.
 #
 # Color scheme (same as logs.sh — reused, not reinvented):
 #   pm       = cyan
@@ -37,7 +46,7 @@
 #                          root resolution, no terminal query, no tail.
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (default: ~/pgai_agent_kanban)
+#   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root (when unset, read from this install's shell-env)
 #   NO_COLOR                     — set to 1 to disable color
 
 # -h/--help prints the header comment above and exits 0 before anything
@@ -48,8 +57,9 @@ header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
 
 # Not using set -euo pipefail — long-running tail pipeline; pipe closes should
 # not abort the process.
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh" || exit 1
 # Source shared ANSI color primitive (single home for the color-name ->
 # escape-code table -- see team/scripts/lib/script_common.sh).
 # shellcheck source=../lib/script_common.sh
@@ -58,6 +68,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/script_common.sh"
 # ---------------------------------------------------------------------------
 # Parse arguments
 # ---------------------------------------------------------------------------
+# The arguments as given, for the re-exec once verbose mode turns on.
+_DEBUG_LOGS_ARGV=("$@")
 KANBAN_ROOT_OVERRIDE=""
 STDOUT_MODE=false
 while [[ $# -gt 0 ]]; do
@@ -92,8 +104,10 @@ _SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "${_SCRIPT_DIR}/../lib/project_paths.sh"
 # shellcheck source=lib/projects.sh
 source "${_SCRIPT_DIR}/../lib/projects.sh"
-# shellcheck source=lib/temp.sh
-source "${_SCRIPT_DIR}/../lib/temp.sh"
+# shellcheck source=lib/state_dir.sh
+source "${_SCRIPT_DIR}/lib/state_dir.sh"
+# shellcheck source=lib/log_stream.sh
+source "${_SCRIPT_DIR}/lib/log_stream.sh"
 unset _SCRIPT_DIR
 
 # Debug logs are per-project at projects/<name>/logs/debug/.
@@ -107,43 +121,71 @@ unset _SCRIPT_DIR
 # overlapping streams. When exactly one project (or none) is verbose, output
 # is unchanged — no prefix is added.
 # A projects_cfg_list failure means the project registry is unreadable — a
-# real error, not an occasion to fall back to a single guessed project.
+# real error, not an occasion to fall back to a single guessed project, and
+# not the same as no project having verbose mode on.
 # ---------------------------------------------------------------------------
-_all_projects=()
-if ! mapfile -t _all_projects < <(projects_cfg_list 2>/dev/null); then
-  echo "ERROR: projects_cfg_list failed — projects.cfg may be missing or unreadable" >&2
-  exit 1
-fi
+# _debug_logs_verbose_projects: fills VERBOSE_PROJECTS from the registry;
+# returns 1 when projects_cfg_list fails. The list is read into a variable
+# first, so its status is the one tested (mapfile from a process
+# substitution would return mapfile's own).
+_debug_logs_verbose_projects() {
+  local _registry _all_projects=() _proj _vm
+  VERBOSE_PROJECTS=()
+  _registry="$(projects_cfg_list 2>/dev/null)" || return 1
+  mapfile -t _all_projects <<< "$_registry"
+  for _proj in "${_all_projects[@]}"; do
+    [[ -z "$_proj" ]] && continue
+    _vm="$(pp_verbose_mode "$_proj" 2>/dev/null || echo "false")"
+    if [[ "$_vm" == "true" ]]; then
+      VERBOSE_PROJECTS+=("$_proj")
+    fi
+  done
+  return 0
+}
 
-VERBOSE_PROJECTS=()
-for _proj in "${_all_projects[@]}"; do
-  [[ -z "$_proj" ]] && continue
-  _vm="$(pp_verbose_mode "$_proj" 2>/dev/null || echo "false")"
-  if [[ "$_vm" == "true" ]]; then
-    VERBOSE_PROJECTS+=("$_proj")
-  fi
-done
-unset _all_projects
+# REGISTRY_READABLE: "true" once projects_cfg_list has read the registry.
+REGISTRY_READABLE="true"
+if ! _debug_logs_verbose_projects; then
+  REGISTRY_READABLE="false"
+  echo "ERROR: projects_cfg_list failed — projects.cfg may be missing or unreadable: ${KANBAN_ROOT}/projects.cfg" >&2
+  [[ "$STDOUT_MODE" == "true" ]] && exit 1
+fi
 
 # MULTI_PROJECT_MODE: non-empty string when more than one project is verbose.
 MULTI_PROJECT_MODE=""
 if [[ "${#VERBOSE_PROJECTS[@]}" -gt 1 ]]; then
   MULTI_PROJECT_MODE="true"
 fi
-unset _proj _vm
 
 # ---------------------------------------------------------------------------
 # Activation gate
 # Activates the tail/display path when VERBOSE_PROJECTS is non-empty (at least
 # one registered project has [debug] verbose_mode = true in its project.cfg).
+# Otherwise the placeholder re-reads the setting every 30 s and re-execs this
+# script, starting the real view, as soon as a project turns verbose mode on.
+# While the registry cannot be read the placeholder says so instead of
+# showing the verbose-mode hint.
 # --stdout bypasses this gate: it always prints available log content.
 # ---------------------------------------------------------------------------
 if [[ "${#VERBOSE_PROJECTS[@]}" -eq 0 ]] && [[ "$STDOUT_MODE" != "true" ]]; then
   while true; do
     clear
-    printf '\n  [debug-logs] (verbose mode disabled — enable [debug] verbose_mode in a project.cfg to activate)\n\n'
-    printf '  Per-project log directories: %s\n' "${KANBAN_ROOT}/projects/*/logs/debug/"
+    if [[ "$REGISTRY_READABLE" == "true" ]]; then
+      printf '\n  [debug-logs] (verbose mode disabled — enable [debug] verbose_mode in a project.cfg to activate)\n\n'
+      printf '  Per-project log directories: %s\n' "${KANBAN_ROOT}/projects/*/logs/debug/"
+    else
+      printf '\n  [debug-logs] (project registry unreadable — projects.cfg is missing, unreadable or has no [project:...] section)\n\n'
+      printf '  Registry: %s\n' "${KANBAN_ROOT}/projects.cfg"
+    fi
     sleep 30
+    if _debug_logs_verbose_projects; then
+      REGISTRY_READABLE="true"
+      if [[ "${#VERBOSE_PROJECTS[@]}" -gt 0 ]]; then
+        exec bash "$(readlink -f "${BASH_SOURCE[0]}")" "${_DEBUG_LOGS_ARGV[@]}"
+      fi
+    else
+      REGISTRY_READABLE="false"
+    fi
   done
 fi
 
@@ -268,14 +310,18 @@ fi
 unset _proj _dir _any_dir_missing
 
 # ---------------------------------------------------------------------------
-# Write per-file map to a temp file for awk.
+# Write per-file map to a file in the dashboard state folder
+# (<kanban root>/logs/dashboard, lib/state_dir.sh) for awk.
 # Format: full_path<TAB>agent_name<TAB>project_name<TAB>color_escape<TAB>reset_escape
 # awk reads this to resolve (agent, project, color) from the tail -F header path.
 # ---------------------------------------------------------------------------
-_DASH_TEMP="$(pgai_temp_subdir dashboard)"
-AGENT_MAP_FILE="$(mktemp "${_DASH_TEMP}/debug-logs-agents.XXXXXX")"
-unset _DASH_TEMP
-trap 'rm -f "$AGENT_MAP_FILE"' EXIT
+_DASH_STATE="$(PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" dashboard_state_dir)"
+AGENT_MAP_FILE="$(mktemp "${_DASH_STATE}/debug-logs-agents.XXXXXX")"
+# The heartbeat file tail -F follows with the logs, so a stopped stream is
+# told apart from a quiet one (lib/log_stream.sh); "" when it cannot be made.
+HEARTBEAT_FILE="$(mktemp "${_DASH_STATE}/debug-logs-heartbeat.XXXXXX" 2>/dev/null)" || HEARTBEAT_FILE=""
+unset _DASH_STATE
+trap 'log_stream_heartbeat_stop; rm -f "$AGENT_MAP_FILE"' EXIT
 
 _n="${#_REG_PATHS[@]}"
 for (( _i=0; _i < _n; _i++ )); do
@@ -288,31 +334,24 @@ done
 unset _n _i _path _agent _proj _color
 
 # ---------------------------------------------------------------------------
-# Build tail -F argument list — all (project x agent) paths, missing tolerated
+# Build tail -F argument list — all (project x agent) paths, missing
+# tolerated, then the heartbeat file when its ticker started.
 # ---------------------------------------------------------------------------
 TAIL_ARGS=("${ALL_LOG_FILES[@]}")
+if log_stream_heartbeat_start "$HEARTBEAT_FILE"; then
+  TAIL_ARGS+=("$HEARTBEAT_FILE")
+else
+  HEARTBEAT_FILE=""
+fi
 
 # ---------------------------------------------------------------------------
-# Line timestamps without a process per line. The awk program below stamps
-# every line with pane_ts(): awk's own strftime() where this awk has it
-# (gawk, mawk, busybox); otherwise `date` runs at most once per second, the
-# current second read with POSIX srand() (which returns the previous seed,
-# itself the time of day). A pane resumed after hours hidden replays its
-# whole backlog through this program, so a per-line fork would cost one
-# process per replayed line.
+# Line timestamps and the hidden-pane mark without a process per line
+# (lib/log_stream.sh): pane_ts() stamps each line, pane_note_input() marks
+# the replay after the stream was stopped. A pane resumed after hours hidden
+# replays its whole backlog through this program, so a per-line fork would
+# cost one process per replayed line.
 # ---------------------------------------------------------------------------
-if awk 'BEGIN { strftime("%H") }' >/dev/null 2>&1; then
-  PANE_TS_AWK='function pane_ts() { return strftime("%H:%M:%S") }'
-else
-  PANE_TS_AWK='function pane_ts(    now, cmd) {
-    srand(); now = srand()
-    if (now != pane_ts_second) {
-      cmd = "date +%H:%M:%S"; cmd | getline pane_ts_value; close(cmd)
-      pane_ts_second = now
-    }
-    return pane_ts_value
-  }'
-fi
+PANE_TS_AWK="$(log_stream_clock_awk)"
 
 # ---------------------------------------------------------------------------
 # Run tail -F and pipe through awk for agent tagging and colorization.
@@ -329,6 +368,8 @@ awk \
   -v c_reset="$C_RESET" \
   -v c_dim="$C_DIM" \
   -v multi_project="$MULTI_PROJECT_MODE" \
+  -v heartbeat_file="$HEARTBEAT_FILE" \
+  -v hidden_after="$LOG_STREAM_HIDDEN_AFTER_SECONDS" \
   "${PANE_TS_AWK}"'
   BEGIN {
     # Load per-file map: full_path -> (agent, project, color, reset)
@@ -355,6 +396,9 @@ awk \
     current_reset   = ""
   }
   {
+    # Every input, the heartbeat included, first: a long gap since the
+    # previous one prints the hidden-pane mark.
+    pane_note_input()
     line = $0
 
     # Detect tail -F file-switch header: ==> /path/to/file <==
@@ -362,6 +406,8 @@ awk \
       path = line
       sub(/^==> /, "", path)
       sub(/ <==$/, "", path)
+      # The heartbeat file carries only blank lines: keep the current agent
+      if (heartbeat_file != "" && path == heartbeat_file) next
       current_path = path
       if (path in path_agent) {
         current_agent   = path_agent[path]
@@ -402,5 +448,6 @@ awk \
     }
   }'
 
+log_stream_heartbeat_stop
 echo "(debug log stream ended — restart pane to reconnect)"
 sleep 10

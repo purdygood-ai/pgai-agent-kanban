@@ -30,6 +30,10 @@ What is proven here, against throwaway kanban roots only:
      preferred number lands above the archive's highest, and
      next_free_number agrees with the claim.  The archive is only read,
      and PRIORITY numbering ignores it.
+  8. A PRIORITY-* or requirements file whose name an archived item holds
+     is refused by intake.sh (exit 3, intake.archived_name_taken) naming
+     the archived path, nothing is placed, and the remedy's name deposits;
+     POST /operations/intake refuses it 409 under the same key.
 """
 
 from __future__ import annotations
@@ -619,3 +623,86 @@ def test_priority_numbering_does_not_read_the_archive(tmp_path: pathlib.Path) ->
     (project / "priority" / "PRIORITY-0002-live.md").write_text("x\n", encoding="utf-8")
 
     assert next_free_number(project / "priority", "PRIORITY") == 3
+
+
+# ---------------------------------------------------------------------------
+# 8. A PRIORITY-* or requirements name an archived item holds is refused
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("category", "name", "live_neighbour", "suggested"),
+    [
+        ("priority", "PRIORITY-0001-item-1.md", "PRIORITY-0002-other.md", "PRIORITY-0003-item-1.md"),
+        ("requirements", "v1.2.3-feature.md", "v1.2.3-feature-2.md", "v1.2.3-feature-3.md"),
+    ],
+)
+def test_intake_sh_refuses_a_name_an_archived_item_holds(
+    category: str, name: str, live_neighbour: str, suggested: str, tmp_path: pathlib.Path
+) -> None:
+    project, ctx = _make_board(tmp_path)
+    archived_dir = ctx.kanban_root / "archive" / _PROJECT / category
+    archived_dir.mkdir(parents=True)
+    archived = archived_dir / name
+    archived.write_text("archived\n", encoding="utf-8")
+    (project / category / live_neighbour).write_text("live\n", encoding="utf-8")
+    live_before = sorted(os.listdir(project / category))
+    source = _stage(tmp_path / "staging" / name, b"filed again\n")
+
+    result = _run_intake(ctx.kanban_root, tmp_path, source)
+
+    assert result.returncode == 3, (result.stdout, result.stderr)
+    assert result.stdout == "", result.stdout
+    triple = parse_error_contract(result.stderr)
+    assert triple is not None, result.stderr
+    assert triple["error"] == "intake.archived_name_taken", triple
+    assert str(archived) in triple["message"], triple["message"]
+    assert sorted(os.listdir(project / category)) == live_before, "a refused file was placed"
+    assert archived.read_text(encoding="utf-8") == "archived\n"
+    assert _temp_files(project / category) == []
+
+    renamed = source.with_name(suggested)
+    assert f"mv {source} {renamed}" in triple["remedy"], triple["remedy"]
+    renamed.write_bytes(source.read_bytes())
+    assert ops_write.deposit_intake(ctx, _PROJECT, renamed) == project / category / suggested
+
+
+def test_a_board_with_no_archive_tree_deposits_a_priority_as_before(tmp_path: pathlib.Path) -> None:
+    project, ctx = _make_board(tmp_path)
+    source = _stage(tmp_path / "staging" / "PRIORITY-0001-item-1.md", b"first\n")
+
+    assert ops_write.deposit_intake(ctx, _PROJECT, source) == project / "priority" / "PRIORITY-0001-item-1.md"
+
+
+def test_post_operations_intake_refuses_a_name_an_archived_item_holds_with_409(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from pgai_agent_kanban.api.app import create_app
+    from pgai_agent_kanban.api.config import ApiConfig
+
+    project, ctx = _make_board(tmp_path)
+    archived_dir = ctx.kanban_root / "archive" / _PROJECT / "priority"
+    archived_dir.mkdir(parents=True)
+    archived = archived_dir / "PRIORITY-0001-item-1.md"
+    archived.write_text("archived\n", encoding="utf-8")
+    for name in ("PGAI_PROJECT_NAME", "PGAI_PROJECT_ROOT", "PGAI_TASKS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(ctx.kanban_root))
+    monkeypatch.setenv("KANBAN_ROOT", str(ctx.kanban_root))
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_TEMP_DIR", str(tmp_path / "server_tmp"))
+
+    cfg = ApiConfig(host="127.0.0.1", port=0, kanban_root=ctx.kanban_root)
+    with TestClient(create_app(cfg=cfg), raise_server_exceptions=True) as client:
+        resp = client.post(
+            "/operations/intake",
+            json={"project": _PROJECT, "filename": "PRIORITY-0001-item-1.md", "content": "again\n"},
+        )
+
+    body = resp.json()
+    assert resp.status_code == 409, body
+    assert body["exit_code"] == 3, body
+    assert body["error"] == "intake.archived_name_taken", body
+    assert str(archived) in body["message"] or str(archived.resolve()) in body["message"], body
+    assert os.listdir(project / "priority") == []

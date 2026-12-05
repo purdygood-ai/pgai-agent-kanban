@@ -13,12 +13,12 @@ root, repository or release is involved.
 
 Coverage:
   - Every ship-policy matrix row, with the ship_posture key set to matrix
-    (and, on an unconfirmed push_to_remote lane, absent or set to always,
-    which the remote-lane guard resolves to matrix), produces the decision,
+    (and with the key absent from both config files, on a local or a
+    push_to_remote lane, which resolves to matrix), produces the decision,
     release-notes status and HALT error key the matrix produces without a
     posture, prints nothing, and records no Auto-Ship Event.
-  - Under always, set explicitly or by the default when the key is absent
-    from both config files of a push_to_remote = false lane, the rows that
+  - Under always, set in either config file and on a push_to_remote lane as
+    on a local one, the rows that
     halt on trigger 2 or trigger 3 ship as
     SHIP-NON-FUNCTIONAL (notes status NON-FUNCTIONAL) and record exactly one
     event naming the trigger and its error key; every other row -- trigger
@@ -26,7 +26,7 @@ Coverage:
   - The no-row-matched catch-all still halts under always.
   - The covered-trigger set is exactly 2, 3 and 8, and only under always.
   - The Step 4c pattern stop: under matrix the caller halts and no bug is
-    filed; under always (explicit or the default) exactly one bug naming
+    filed; under always (in either file, on either lane) exactly one bug naming
     the pattern is filed, the
     event records it, and a second detection cites the open bug instead of
     filing another.
@@ -34,7 +34,9 @@ Coverage:
     substance (never their internal IDs) and carries the non-functional
     warning; trigger 3 resolves the large-fix findings, not the others.
   - The Step 12 append writes one Auto-Ship Event block per recorded stop
-    and a writer failure is a warning, never an exit.
+    and a writer failure is a warning, never an exit. Run a second time for
+    the same version it appends nothing, and an earlier version's event for
+    the same trigger does not stop this version's.
   - A notes stamp or an event append whose target cannot be written leaves
     exactly one operator inbox entry naming the file and the by-hand
     command, and the function still returns success; when both writes
@@ -177,18 +179,19 @@ _ROWS = [
 _LOCAL = "[project]\npush_to_remote = false\n"
 _REMOTE = "[project]\npush_to_remote = true\n"
 
-# Configurations that resolve to the matrix posture.
+# Configurations that resolve to the matrix posture: set, or the key absent
+# from both files (it has no built-in value), on either lane.
 _MATRIX_CONFIGS = {
     "matrix_in_project_cfg": (_LOCAL + "[release]\nship_posture = matrix\n", "[paths]\n"),
     "matrix_in_kanban_cfg": (_LOCAL, "[release]\nship_posture = matrix\n"),
-    "always_on_unconfirmed_remote_lane": (_REMOTE + "[release]\nship_posture = always\n", "[paths]\n"),
-    "key_absent_on_unconfirmed_remote_lane": (_REMOTE, "[paths]\n"),
+    "key_absent": (_LOCAL, "[paths]\n"),
+    "key_absent_on_remote_lane": (_REMOTE, "[paths]\n"),
 }
-# Configurations that resolve to the always posture: set explicitly, and the
-# default when the key is absent from both files of a local-only lane.
+# Configurations that resolve to the always posture: set in either file, on
+# a local lane or one that pushes to origin.
 _ALWAYS_CONFIGS = {
     "always_in_project_cfg": (_LOCAL + "[release]\nship_posture = always\n", "[paths]\n"),
-    "key_absent": (_LOCAL, "[paths]\n"),
+    "always_in_kanban_cfg_on_remote_lane": (_REMOTE, "[release]\nship_posture = always\n"),
 }
 _ALWAYS_CONFIG = _ALWAYS_CONFIGS["always_in_project_cfg"]
 
@@ -586,6 +589,38 @@ def test_recorded_events_are_appended_to_release_state_in_order(tmp_path):
         assert f"Version: {_VERSION}\n" in block
         assert "Ship Posture: always\n" in block
         assert "TESTER Task: TESTER-20260601-001-verify\n" in block
+
+
+def test_recorded_events_appended_twice_are_in_release_state_once(tmp_path):
+    state = tmp_path / "release-state.md"
+    earlier = (
+        _RELEASE_STATE + "\n## Auto-Ship Event\nTimestamp: 2026-01-01T00:00:00Z\nVersion: v1.3.0\nTrigger: 2\n"
+        f"Error Key: {_KEY_T2}\nShip Posture: always\nTESTER Task: TESTER-20260501-001-verify\n"
+    )
+    state.write_text(earlier, encoding="utf-8")
+    script = (
+        f"{_SOURCES} && ACTIVE_RC={_VERSION} RELEASE_STATE={_q(str(state))} "
+        "_SHIP_POSTURE=always _TESTER_TASK_ID=TESTER-20260601-001-verify && "
+        f"_cm_record_auto_ship_event 8 {_KEY_T8} BUG-0044 >/dev/null && "
+        f"_cm_record_auto_ship_event 2 {_KEY_T2} >/dev/null && "
+        f"cm_release_append_auto_ship_events && cp {_q(str(state))} {_q(str(state) + '.first')} && "
+        "echo SECOND && cm_release_append_auto_ship_events"
+    )
+    result = run_bash(tmp_path, script, extra_env={"KANBAN_ROOT": str(_TEAM_DIR)})
+
+    assert result.returncode == 0, _diag(result)
+    first_out, second_out = result.stdout.split("SECOND\n")
+    assert first_out.splitlines() == [
+        "[cm-release] Auto-Ship Event appended to release-state.md (trigger 8).",
+        "[cm-release] Auto-Ship Event appended to release-state.md (trigger 2).",
+    ], _diag(result)
+    first = (tmp_path / "release-state.md.first").read_text(encoding="utf-8")
+    assert first.startswith(earlier)
+    assert first.count("## Auto-Ship Event\n") == 3, first
+    assert first.count(f"Version: {_VERSION}\n") == 2, first
+    assert state.read_text(encoding="utf-8") == first, "the second call appends nothing"
+    assert second_out.count("not appended again") == 2, _diag(result)
+    assert f"Version: {_VERSION}; Trigger: 8" in second_out and f"Version: {_VERSION}; Trigger: 2" in second_out
 
 
 def test_event_writer_failure_is_a_warning_not_an_exit(tmp_path):

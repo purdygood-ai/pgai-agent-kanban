@@ -4,15 +4,18 @@ test_dashboard.py
 Behavioral unit tests for team/pgai_agent_kanban/dashboard/ and the Costs
 pane's renderer:
   - dashboard/cron_firings.py
-  - dashboard/halt_state.py
+  - dashboard/halt_state.py (and data.sh's HALT pair, which mirrors it)
+  - scripts/dashboard/lib/helper_resolver.sh (install-only helper resolution)
   - lib/metrics/costs_pane.py (the Costs pane's cost blocks)
   - dashboard/scan_attention.py
   - dashboard/_rejected.py
 
 All filesystem operations use tmp_path; clocks and external modules are
-mocked where needed.  No live kanban root.  The one subprocess runs the
+mocked where needed.  No live kanban root.  The subprocesses run the
 quarantine alerts' printed Recover: command against recover-rejected.sh in a
-two_project_root sandbox, with every kanban root pointed into it.
+two_project_root sandbox, and data.sh, show-header.sh and the helper
+resolver against dashboard fixture roots under tmp_path, with every kanban
+root pointed into the sandbox.
 """
 
 from __future__ import annotations
@@ -43,13 +46,26 @@ from pgai_agent_kanban.dashboard._rejected import (
 # halt_state imports
 # ---------------------------------------------------------------------------
 
-from pgai_agent_kanban.dashboard.halt_state import compute_halt_state
+from pgai_agent_kanban.dashboard.halt_state import (
+    compute_halt_state,
+    effective_halt_flag_and_text,
+    halt_flag_and_text,
+)
+from pgai_agent_kanban.ops.context import OpsContext
+from pgai_agent_kanban.ops.read import get_status
+from tests.fixtures.dashboard_render_fixture import (
+    build_dashboard_project_root,
+    clean_subprocess_env,
+    run_dashboard_script,
+)
 
 # ---------------------------------------------------------------------------
 # costs_pane imports
 # ---------------------------------------------------------------------------
 
 from pgai_agent_kanban.lib.metrics.costs_pane import (
+    block_total,
+    cost_block,
     load_pricing,
     get_model_rates,
     model_cost_parts,
@@ -57,8 +73,11 @@ from pgai_agent_kanban.lib.metrics.costs_pane import (
     extract_by_model,
     fmt_tokens,
     fmt_usd,
+    render_cost_block,
     render_costs,
 )
+
+from tests.fixtures import metrics_cases
 
 # ---------------------------------------------------------------------------
 # scan_attention imports
@@ -302,6 +321,168 @@ def test_compute_halt_state(
     state, event = compute_halt_state(target)
     assert state == expected_state
     assert event == expected_event
+
+
+@pytest.mark.parametrize(
+    "name, expected_state, expected_event",
+    [("HALT", "halted", "\ufffd\ufffd stop"), ("HALT-AFTER", "normal", None)],
+    ids=["halt-halts-whatever-its-bytes", "halt-after-not-a-token-reads-as-absent"],
+)
+def test_compute_halt_state_reads_a_sentinel_that_is_not_utf8(
+    tmp_path: pathlib.Path, name: str, expected_state: str, expected_event: str | None
+) -> None:
+    """A sentinel holding bytes that are not UTF-8 never raises: undecodable bytes are replaced."""
+    (tmp_path / name).write_bytes(b"\xff\xfe stop")
+    assert compute_halt_state(tmp_path) == (expected_state, expected_event)
+
+
+def test_a_project_halt_that_is_not_utf8_reads_halted(tmp_path: pathlib.Path) -> None:
+    """The HALT flag is yes whenever the file exists, whatever its bytes."""
+    project_root = tmp_path / "projects" / "alpha"
+    project_root.mkdir(parents=True)
+    (project_root / "HALT").write_bytes(b"\xff\xfe stop")
+
+    assert halt_flag_and_text(project_root, tmp_path) == ("yes", "HALT")
+    assert effective_halt_flag_and_text(project_root, tmp_path) == ("yes", "HALT")
+
+
+# ===========================================================================
+# halt_state — halt_flag_and_text under a fleet HALT, and data.sh's twin
+# ===========================================================================
+
+_TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
+_DASHBOARD_SCRIPTS = _TEAM_DIR / "scripts" / "dashboard"
+
+#: (sentinels relative to the kanban root, keyed by "root" or "project";
+#:  the (flag, text) pair the project reads)
+_FLEET_HALT_CASES = [
+    pytest.param(
+        {"root": {"HALT": ""}, "project": {"HALT-AFTER": "rc\n"}},
+        ("yes", "HALT, HALT-AFTER rc"),
+        id="fleet-halt-halts-a-draining-project",
+    ),
+    pytest.param({"root": {"HALT": ""}}, ("yes", "HALT"), id="fleet-halt-alone"),
+    pytest.param({"project": {"HALT-AFTER": "rc\n"}}, ("no", "HALT-AFTER rc"), id="halt-after-without-fleet-halt-drains"),
+    pytest.param(
+        {"root": {"HALT": ""}, "project": {"HALT": "rc\n"}},
+        ("yes", "HALT"),
+        id="project-halt-under-fleet-halt",
+    ),
+]
+
+
+def _write_halt_sentinels(kanban_root: pathlib.Path, project_root: pathlib.Path, sentinels: dict) -> None:
+    for scope, files in sentinels.items():
+        target = kanban_root if scope == "root" else project_root
+        target.mkdir(parents=True, exist_ok=True)
+        for name, body in files.items():
+            (target / name).write_text(body, encoding="utf-8")
+
+
+@pytest.mark.parametrize("sentinels, expected", _FLEET_HALT_CASES)
+def test_a_fleet_halt_halts_every_project_whatever_its_own_state(
+    tmp_path: pathlib.Path, sentinels: dict, expected: tuple[str, str]
+) -> None:
+    """A fleet HALT sets the flag for a project, a draining one included, and
+    the text keeps the pending HALT-AFTER; without one a HALT-AFTER drains."""
+    project_root = tmp_path / "projects" / "alpha"
+    _write_halt_sentinels(tmp_path, project_root, sentinels)
+
+    assert halt_flag_and_text(project_root, tmp_path) == expected
+    assert effective_halt_flag_and_text(project_root, tmp_path) == expected
+
+
+@pytest.mark.parametrize("sentinels, expected", _FLEET_HALT_CASES)
+def test_data_sh_and_the_status_read_report_the_same_halt_pair(
+    tmp_path: pathlib.Path, sentinels: dict, expected: tuple[str, str]
+) -> None:
+    """data.sh's HALT_FLAG / HALT_TEXT and kanban-status.sh's read agree with halt_flag_and_text."""
+    fixture = build_dashboard_project_root(tmp_path)
+    root = fixture.kanban_root
+    project_root = root / "projects" / fixture.project_name
+    _write_halt_sentinels(root, project_root, sentinels)
+    env = clean_subprocess_env(kanban_root=root)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "scratch")
+
+    result = run_dashboard_script(
+        ["bash", str(_DASHBOARD_SCRIPTS / "data.sh"), "--project", fixture.project_name, "--kanban-root", str(root)],
+        env=env,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    assert (fields["HALT_FLAG"], fields["HALT_TEXT"]) == expected, result.stdout
+    assert get_status(OpsContext(kanban_root=root), fixture.project_name).halt_flag == expected[0]
+
+
+# ===========================================================================
+# helper_resolver.sh — the install's own copy of a helper, never a dev tree's
+# ===========================================================================
+
+
+def _checkout_with_helper(tmp_path: pathlib.Path, rel: str, marker: pathlib.Path) -> pathlib.Path:
+    """A dev-tree checkout holding *rel* as a helper that records being run."""
+    checkout = tmp_path / "checkout"
+    helper = checkout / "team" / "pgai_agent_kanban" / rel
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text(f"open({str(marker)!r}, 'w').write('ran')\nprint('halted\\tNone')\n", encoding="utf-8")
+    return checkout
+
+
+@pytest.mark.parametrize("legacy_form", [False, True], ids=["two-argument-form", "legacy-three-argument-form"])
+def test_the_helper_resolver_finds_only_the_installs_copy(tmp_path: pathlib.Path, legacy_form: bool) -> None:
+    """The install's copy resolves; a missing one prints nothing on stdout and
+    one stderr line naming the install path, even with a checkout that has it."""
+    rel = "dashboard/halt_state.py"
+    root = tmp_path / "kanban"
+    checkout = _checkout_with_helper(tmp_path, rel, tmp_path / "unused-marker")
+    dev_arg = f' "{checkout}"' if legacy_form else ""
+    script = (
+        f'source "{_DASHBOARD_SCRIPTS / "lib" / "helper_resolver.sh"}"\n'
+        f'resolve_dashboard_helper "{root}"{dev_arg} "{rel}"\n'
+    )
+    env = {"PATH": "/usr/bin:/bin", "PGAI_DEV_TREE_PATH": str(checkout)}
+
+    missing = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+    installed = root / "pgai_agent_kanban" / rel
+    installed.parent.mkdir(parents=True)
+    installed.write_text("", encoding="utf-8")
+    present = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30)
+
+    assert missing.returncode == 0 and missing.stdout == ""
+    assert missing.stderr.splitlines() == [
+        f"dashboard: helper missing from the install: {installed} (run install.sh to restore it)"
+    ]
+    assert present.returncode == 0 and present.stdout == f"{installed}\n" and present.stderr == ""
+
+
+def test_the_header_runs_no_dev_tree_helper_when_the_install_lacks_it(tmp_path: pathlib.Path) -> None:
+    """With halt_state.py gone from the install and the configured dev tree
+    holding one, the header runs nothing from the dev tree and names the
+    missing install path on one line."""
+    fixture = build_dashboard_project_root(tmp_path)
+    root = fixture.kanban_root
+    rel = "dashboard/halt_state.py"
+    (root / "pgai_agent_kanban" / rel).unlink()
+    marker = tmp_path / "ran-from-the-dev-tree"
+    checkout = _checkout_with_helper(tmp_path, rel, marker)
+    cfg = root / "kanban.cfg"
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("[paths]\n", f"[paths]\ndev_tree_path = {checkout}\n"))
+    env = clean_subprocess_env(kanban_root=root)
+    env["PGAI_DEV_TREE_PATH"] = str(checkout)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(tmp_path / "scratch")
+
+    result = run_dashboard_script(
+        ["bash", str(_DASHBOARD_SCRIPTS / "show-header.sh"), "--project", fixture.project_name], env=env, timeout=120
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists(), "the header ran the dev tree's copy of halt_state.py"
+    notices = [line for line in result.stderr.splitlines() if "helper missing from the install" in line]
+    assert notices == [
+        f"dashboard: helper missing from the install: {root / 'pgai_agent_kanban' / rel} (run install.sh to restore it)"
+    ], result.stderr
 
 
 # ===========================================================================
@@ -627,6 +808,250 @@ def test_render_costs_uses_precomputed_costs_when_nonzero(
     # The precomputed values should dominate — sum = 14.98
     assert "$9.99" in captured.out
     assert "$4.99" in captured.out
+
+
+def _rc_row(cost: float, counts: tuple[int, int, int, int], **category_costs: float) -> dict:
+    """An RC roll-up task row of model-a: its (input, output, cache write, cache read) counts and costs."""
+    i, o, cc, cr = counts
+    row = {
+        "model": "model-a",
+        "input": i,
+        "output": o,
+        "cache_creation_tokens": cc,
+        "cache_read_tokens": cr,
+        "cost_usd": cost,
+        "input_cost_usd": 0.0,
+        "cache_creation_cost_usd": 0.0,
+        "cache_read_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+    }
+    row.update(category_costs)
+    return row
+
+
+@pytest.mark.parametrize(
+    "rows, subtotal",
+    [
+        ([_rc_row(1.5, (10, 20, 30, 40)), _rc_row(0.5, (1, 2, 3, 4))], "$2.00"),
+        (
+            [_rc_row(0.75, (1, 1, 0, 0), input_cost_usd=0.25, output_cost_usd=0.5), _rc_row(0.5, (1, 2, 3, 4))],
+            "$1.25",
+        ),
+        ([_rc_row(0.0, (1_000_000, 0, 0, 0)), _rc_row(0.5, (1, 2, 3, 4))], "$3.50"),
+    ],
+    ids=["per-model-rows", "flat-and-per-model-rows", "unpriced-flat-and-per-model-rows"],
+)
+def test_rc_block_subtotal_adds_the_cost_usd_of_rows_without_category_costs(
+    tmp_path: pathlib.Path, rows: list[dict], subtotal: str
+) -> None:
+    """A row that records its cost only as cost_usd adds that cost to its model's subtotal,
+    beside a flat row's category costs, and its tokens are never priced again; a flat row
+    with no cost at all still has its own tokens priced. block_total sums the subtotals."""
+    rollup = tmp_path / "v9.1.0-tokens.json"
+    rollup.write_text(json.dumps({"version": "v9.1.0", "tasks": rows}), encoding="utf-8")
+    pricing = tmp_path / "token_pricing.json"
+    rates = {"input_per_1m": 3.0, "output_per_1m": 15.0, "cache_creation_per_1m": 3.75, "cache_read_per_1m": 0.3}
+    pricing.write_text(json.dumps({"providers": {"claude": {"models": {"model-a": rates}}}}), encoding="utf-8")
+
+    lines = render_cost_block(str(rollup), str(pricing), "    ")
+
+    assert [line.split()[-1] for line in lines if "subtotal:" in line] == [subtotal]
+    assert block_total(lines) == subtotal.lstrip("$")
+    for label, key in (
+        ("input:", "input"),
+        ("cache write:", "cache_creation_tokens"),
+        ("cache read:", "cache_read_tokens"),
+        ("output:", "output"),
+    ):
+        tokens = fmt_tokens(sum(row[key] for row in rows))
+        assert any(label in line and f" {tokens} tokens" in line for line in lines)
+
+
+def _day_entry(cost: float, counts: tuple[int, int, int, int], **category_costs: float) -> dict:
+    """A day roll-up by_model entry: its (input, output, cache write, cache read) counts and costs."""
+    i, o, cc, cr = counts
+    entry = {
+        "input": i,
+        "output": o,
+        "cache_creation_tokens": cc,
+        "cache_read_tokens": cr,
+        "cost_usd": cost,
+        "input_cost_usd": 0.0,
+        "cache_creation_cost_usd": 0.0,
+        "cache_read_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+        "invocations": 4,
+    }
+    entry.update(category_costs)
+    return entry
+
+
+_RECORDED_DAY_ENTRY = _day_entry(2.0, (1_100_000, 2_200_000, 3_300_000, 4_400_000))
+_CATEGORY_DAY_ENTRY = _day_entry(
+    1.85,
+    (1_000, 2_000, 3_000, 4_000),
+    input_cost_usd=0.5,
+    cache_creation_cost_usd=0.25,
+    cache_read_cost_usd=0.1,
+    output_cost_usd=1.0,
+)
+# A flat record (1,000 input and 1,000 output priced at $0.005 and $0.025) and a
+# per-model record that recorded $2.00, summed into one entry by the aggregator.
+_MIXED_DAY_ENTRY = _day_entry(2.03, (1_010, 1_010, 0, 0), input_cost_usd=0.005, output_cost_usd=0.025)
+
+
+@pytest.mark.parametrize(
+    "by_model, shown, total",
+    [
+        ({"model-a": _RECORDED_DAY_ENTRY}, {"model-a": ["$0.00", "$0.00", "$0.00", "$0.00", "$2.00"]}, "2.00"),
+        (
+            {"model-a": _day_entry(0.37, (10, 20, 0, 0))},
+            {"model-a": ["$0.00", "$0.00", "$0.00", "$0.00", "$0.37"]},
+            "0.37",
+        ),
+        ({"model-a": _CATEGORY_DAY_ENTRY}, {"model-a": ["$0.50", "$0.25", "$0.10", "$1.00", "$1.85"]}, "1.85"),
+        (
+            {"model-a": _RECORDED_DAY_ENTRY, "model-b": _CATEGORY_DAY_ENTRY},
+            {
+                "model-a": ["$0.00", "$0.00", "$0.00", "$0.00", "$2.00"],
+                "model-b": ["$0.50", "$0.25", "$0.10", "$1.00", "$1.85"],
+            },
+            "3.85",
+        ),
+        ({"model-a": _MIXED_DAY_ENTRY}, {"model-a": ["$0.01", "$0.00", "$0.00", "$0.03", "$2.03"]}, "2.03"),
+        (
+            {"model-a": _MIXED_DAY_ENTRY, "model-b": _CATEGORY_DAY_ENTRY},
+            {
+                "model-a": ["$0.01", "$0.00", "$0.00", "$0.03", "$2.03"],
+                "model-b": ["$0.50", "$0.25", "$0.10", "$1.00", "$1.85"],
+            },
+            "3.88",
+        ),
+    ],
+    ids=[
+        "recorded-cost-only",
+        "small-count-recorded-cost",
+        "category-costs",
+        "recorded-and-category-models",
+        "category-costs-and-recorded-cost-in-one-entry",
+        "mixed-and-category-models",
+    ],
+)
+def test_day_block_subtotal_is_the_cost_usd_of_entries_without_category_costs(
+    tmp_path: pathlib.Path, by_model: dict, shown: dict, total: str
+) -> None:
+    """A day roll-up by_model entry that records its cost only as cost_usd shows that cost as its
+    subtotal, whatever its token count, and its tokens are not priced from the table (which would
+    give $83.33 for the first entry); an entry with category costs shows them, and its subtotal is
+    their sum. An entry whose cost_usd exceeds its category costs (flat and per-model records summed
+    together) shows its category costs and its cost_usd as the subtotal. Each line keeps its token
+    count, and block_total sums the subtotals."""
+    rollup = tmp_path / "2099-12-31.json"
+    rollup.write_text(json.dumps({"date": "2099-12-31", "by_model": by_model, "by_agent": {}}), encoding="utf-8")
+    pricing = tmp_path / "token_pricing.json"
+    rates = {"input_per_1m": 5.0, "output_per_1m": 25.0, "cache_creation_per_1m": 6.25, "cache_read_per_1m": 0.5}
+    models = {model: rates for model in by_model}
+    pricing.write_text(json.dumps({"providers": {"claude": {"models": models}}}), encoding="utf-8")
+
+    lines = render_cost_block(str(rollup), str(pricing), "    ")
+
+    for model, entry in by_model.items():
+        at = lines.index(f"    claude / {model}")
+        block = lines[at + 1 : at + 7]
+        assert [line.split()[-1] for line in block if "─" not in line] == shown[model]
+        for line, key in zip(block[:4], ("input", "cache_creation_tokens", "cache_read_tokens", "output"), strict=True):
+            assert f" {fmt_tokens(entry[key])} tokens" in line
+    assert block_total(lines) == total
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_an_unpriced_rollup_prices_each_token_line_at_its_own_count(tmp_path: pathlib.Path, provider: str) -> None:
+    """A roll-up model with no category costs is priced from the table at the counts it shows: the
+    roll-up's input is already the uncached input for either provider, so 600,000 input tokens cost
+    $1.05 and 400,000 cache reads $0.07, whether the table lists the model under codex or claude."""
+    rollup = tmp_path / "2026-11-19.json"
+    counts = {"input": 600_000, "cache_creation_tokens": 0, "cache_read_tokens": 400_000, "output": 0}
+    rollup.write_text(json.dumps({"by_model": {"model-c": counts}}), encoding="utf-8")
+    pricing = tmp_path / "token_pricing.json"
+    rates = {"input_per_1m": 1.75, "output_per_1m": 14.0, "cache_creation_per_1m": 0.0, "cache_read_per_1m": 0.175}
+    pricing.write_text(json.dumps({"providers": {provider: {"models": {"model-c": rates}}}}), encoding="utf-8")
+
+    lines = render_cost_block(str(rollup), str(pricing), "    ")
+
+    assert [line.split()[-1] for line in lines if "subtotal:" in line] == ["$1.12"]
+    [input_line] = [line for line in lines if "input:" in line]
+    assert input_line.split()[-1] == "$1.05" and " 600,000 tokens" in input_line
+    [cache_read_line] = [line for line in lines if "cache read:" in line]
+    assert cache_read_line.split()[-1] == "$0.07" and " 400,000 tokens" in cache_read_line
+
+
+_SCRIPT_ROW = {"input": 0, "cache_creation_tokens": 0, "cache_read_tokens": 0, "output": 0, "cost_usd": 0.0}
+
+
+@pytest.mark.parametrize(
+    "rollup",
+    [
+        {"by_model": {"script": _SCRIPT_ROW | {"invocations": 1}, "model-x": _SCRIPT_ROW | {"cost_usd": 0.25}}},
+        {"tasks": [_SCRIPT_ROW | {"model": "script"}, _SCRIPT_ROW | {"model": "model-x", "cost_usd": 0.25}]},
+    ],
+    ids=["day", "rc"],
+)
+def test_a_scripted_runs_model_shows_as_provider_script_at_no_cost(tmp_path: pathlib.Path, rollup: dict) -> None:
+    """The model script, which a scripted CM run counts under, shows as provider script with every
+    line and its subtotal $0.00 though the pricing table lists no such provider; a model the table
+    does not list still shows as claude."""
+    path = tmp_path / "rollup.json"
+    path.write_text(json.dumps(rollup), encoding="utf-8")
+    pricing = tmp_path / "token_pricing.json"
+    pricing.write_text(json.dumps({"providers": {"claude": {"models": {}}}}), encoding="utf-8")
+
+    lines = render_cost_block(str(path), str(pricing), "    ")
+
+    at = lines.index("    script / script")
+    assert [line.split()[-1] for line in lines[at + 1 : at + 7] if "$" in line] == ["$0.00"] * 5
+    assert "    claude / model-x" in lines
+
+
+# ===========================================================================
+# costs_pane — the roll-ups of tokens.json files in both shapes
+# ===========================================================================
+
+
+def test_cost_readers_read_every_board_shapes_rollups_alike(tmp_path: pathlib.Path) -> None:
+    """On the old, dispatch and mixed task boards (one task's latest call failed after
+    costed calls), the costs pane's readers of the aggregator's roll-ups give one answer:
+    the day roll-up's models carry the tasks' summed tokens and its block total is their
+    summed cost, and the RC roll-up reads the same on every shape."""
+    rc_models = {}
+    for shape in metrics_cases.BOARD_SHAPES:
+        root = metrics_cases.build_task_board(tmp_path / shape, shape)
+        tokens_json = next((root / "projects" / metrics_cases.BOARD_PROJECT / "tasks").glob("*/artifacts/tokens.json"))
+        day = json.loads(tokens_json.read_text(encoding="utf-8"))["timestamp"][:10]
+        for argv in (("--rc", metrics_cases.BOARD_RC), ("--day", day)):
+            built = metrics_cases.run_board_aggregator(root, "tokens", *argv)
+            assert built.returncode == 0, built.stderr
+        usage = root / "projects" / metrics_cases.BOARD_PROJECT / "usage"
+        pricing = str(root / "scripts" / "lib" / "token_pricing.json")
+        expected = metrics_cases.board_totals(root)
+
+        day_rollup = usage / "daily" / f"{day}.json"
+        tokens = {
+            model: (entry["input"], entry["cache_create"], entry["cache_read"], entry["output"])
+            for model, entry in extract_by_model(load_rollup(day_rollup)).items()
+        }
+        assert tokens == {
+            model: (totals["input"], totals["cache_write"], totals["cache_read"], totals["output"])
+            for model, totals in expected["by_model"].items()
+        }
+        lines = cost_block(str(day_rollup), pricing, "    ").splitlines()
+        subtotals = [line.split()[-1] for line in lines if "subtotal:" in line]
+        assert sorted(subtotals) == sorted(fmt_usd(totals["cost_usd"]) for totals in expected["by_model"].values())
+        assert lines[0] == block_total(lines[1:])
+        assert float(lines[0]) == pytest.approx(expected["cost_usd"], abs=0.01)
+        rc_models[shape] = extract_by_model(load_rollup(usage / "rc" / f"{metrics_cases.BOARD_RC}-tokens.json"))
+
+    assert rc_models["dispatch"] == rc_models["mixed"] == rc_models["old"]
+    assert set(rc_models["old"]) == set(expected["by_model"])
 
 
 # ===========================================================================

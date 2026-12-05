@@ -26,7 +26,7 @@
 #        - Top-row panes (0, 1, 2) within +/-2 of (WIDTH-2)/3  (all widths)
 #        - Bottom-row panes (3..7) within +/-2 of (WIDTH-4)/5  (strict at WIDTH=220;
 #          informational at WIDTH=80,107)
-#   6. Writes a per-WIDTH report log to REPORT_DIR
+#   6. Writes a per-WIDTH report log to the report directory
 #   7. Tears down every session it created (trap ensures cleanup even on error)
 #
 # Session naming: pgai-kanban-dashboard-verify-<WIDTH>
@@ -41,13 +41,21 @@
 #   verify-visibility-pane-widths.sh [--report-dir <path>] [--kanban-root <path>]
 #
 # Options:
-#   --report-dir   Directory for per-WIDTH report logs (default: auto-generated under
-#                  $PGAI_AGENT_KANBAN_TEMP_DIR via pgai_mktemp_d)
-#   --kanban-root  Kanban root path (default: $PGAI_AGENT_KANBAN_ROOT_PATH or
-#                  $HOME/pgai_agent_kanban)
+#   --report-dir   Directory for per-WIDTH report logs and summary.log. Created if
+#                  missing and never emptied. Default: the fixed folder
+#                  <temp root>/verify-pane-widths/ ($PGAI_AGENT_KANBAN_TEMP_DIR),
+#                  emptied at the start of each run and kept until the next, so it
+#                  holds only the last run's reports.
+#   --kanban-root  Kanban root path (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else
+#                  read from this install's shell-env)
 #   -h, --help     Show this help and exit
+#
+# Nothing is created under the temp root until the arguments parse and tmux is
+# found: --help, an unknown argument and a run with --report-dir make nothing
+# there.
 
 set -euo pipefail
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -79,8 +87,10 @@ _tmux() { tmux -L "$_PGAI_VERIFY_SOCKET" "$@"; }
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
-REPORT_DIR="$(pgai_mktemp_d verify-pane-widths)"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
+# Empty until --report-dir names one; the default fixed folder is resolved
+# only after the arguments parse (see "Report directory setup").
+REPORT_DIR=""
 TEST_WIDTHS=(80 107 220)
 SESSION_PREFIX="pgai-kanban-dashboard-verify"
 SESSION_HEIGHT=50
@@ -146,6 +156,17 @@ unset _TMUX_VERSION _TMUX_MAJOR _TMUX_MINOR
 # ---------------------------------------------------------------------------
 # Report directory setup
 # ---------------------------------------------------------------------------
+# The default is one fixed folder, <temp root>/verify-pane-widths/, emptied
+# here at the start of each run so it holds only this run's reports until the
+# next run. Removal goes through pgai_temp_cleanup, which refuses any path
+# outside the framework temp root. An explicit --report-dir is the caller's
+# own directory and is never emptied.
+if [[ -z "$REPORT_DIR" ]]; then
+  REPORT_DIR="$(pgai_temp_dir)/verify-pane-widths"
+  if [[ -e "$REPORT_DIR" ]] && ! pgai_temp_cleanup "$REPORT_DIR"; then
+    echo "WARNING: could not empty ${REPORT_DIR}; files from an earlier run may remain beside this run's reports. Remove them with: rm -rf -- '${REPORT_DIR}'" >&2
+  fi
+fi
 mkdir -p "$REPORT_DIR"
 echo "Report directory: ${REPORT_DIR}"
 

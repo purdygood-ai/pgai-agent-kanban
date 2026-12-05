@@ -15,9 +15,10 @@ file:
      values, claude-env's value survives — demonstrating claude-env is
      sourced strictly AFTER shell-env.
   4. A claude-env with a deliberate bash syntax error makes the prelude
-     exit non-zero, with a message naming the file path and the runnable
-     `bash -n <path>` remedy, through the shared dual-channel error
-     contract (error:/message:/remedy: fields).
+     exit non-zero, whether the root was derived or exported, with a
+     message naming the file path and the runnable `bash -n <path>`
+     remedy, through the shared dual-channel error contract
+     (error:/message:/remedy: fields).
   5. No-disclosure: the prelude's own output never contains the VALUE of a
      variable claude-env sets, even when that value looks sensitive.
 
@@ -32,11 +33,15 @@ from __future__ import annotations
 import pathlib
 import stat
 
+import pytest
+
 from tests.unit.shell_harness import run_bash
 
 # Path to the script under test, relative to the team/ directory where pytest runs.
 _PRELUDE = pathlib.Path("scripts/lib/env_bootstrap.sh")
 _ERROR_CONTRACT = pathlib.Path("scripts/lib/error_contract.sh")
+_PATH_BUILTINS = pathlib.Path("scripts/lib/path_builtins.sh")
+_KANBAN_ROOT_OPTION = pathlib.Path("scripts/lib/kanban_root_option.sh")
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +67,8 @@ def _make_root(
                 lib/
                     env_bootstrap.sh   (copy of the real prelude)
                     error_contract.sh  (copy of the real emitter)
+                    path_builtins.sh   (copy of the helpers the prelude sources)
+                    kanban_root_option.sh (copy of its --kanban-root check)
 
     Parameters
     ----------
@@ -79,7 +86,12 @@ def _make_root(
     lib_dir = root / "scripts" / "lib"
     lib_dir.mkdir(parents=True, exist_ok=True)
 
-    for src, name in ((_PRELUDE, "env_bootstrap.sh"), (_ERROR_CONTRACT, "error_contract.sh")):
+    for src, name in (
+        (_PRELUDE, "env_bootstrap.sh"),
+        (_ERROR_CONTRACT, "error_contract.sh"),
+        (_PATH_BUILTINS, "path_builtins.sh"),
+        (_KANBAN_ROOT_OPTION, "kanban_root_option.sh"),
+    ):
         dest = lib_dir / name
         dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
         dest.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
@@ -125,7 +137,7 @@ def test_absent_claude_env_is_clean_noop(tmp_path: pathlib.Path) -> None:
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0, f"unexpected failure:\n{result.stderr}"
@@ -142,7 +154,7 @@ def test_absent_claude_env_still_exports_root(tmp_path: pathlib.Path) -> None:
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0, f"unexpected failure:\n{result.stderr}"
@@ -167,7 +179,7 @@ def test_claude_env_marker_variable_is_exported(tmp_path: pathlib.Path) -> None:
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0, f"unexpected failure:\n{result.stderr}"
@@ -187,7 +199,7 @@ def test_claude_env_present_produces_no_output_of_its_own(tmp_path: pathlib.Path
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0
@@ -218,7 +230,7 @@ def test_claude_env_value_wins_over_shell_env_for_same_variable(
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0, f"unexpected failure:\n{result.stderr}"
@@ -232,11 +244,11 @@ def test_claude_env_value_wins_over_shell_env_for_same_variable(
 # ---------------------------------------------------------------------------
 
 
-def test_claude_env_syntax_error_refuses_with_dual_channel_contract(
-    tmp_path: pathlib.Path,
-) -> None:
+@pytest.mark.parametrize("root_source", ["derived", "exported"])
+def test_claude_env_syntax_error_refuses_with_dual_channel_contract(tmp_path: pathlib.Path, root_source: str) -> None:
     """A claude-env with a deliberate bash syntax error makes the prelude
-    exit non-zero. The refusal names the file path and the runnable
+    exit non-zero, whether the root was derived from the caller's location
+    or exported. The refusal names the file path and the runnable
     `bash -n <path>` remedy, through the shared dual-channel error
     contract (error:/message:/remedy: fields on stderr)."""
     root = _make_root(
@@ -245,11 +257,12 @@ def test_claude_env_syntax_error_refuses_with_dual_channel_contract(
         claude_env_text='export BROKEN_CLAUDE_ENV="unterminated\n',
     )
     caller = _write_caller(root, extra_lines='echo "should not reach here"')
+    exported = str(root) if root_source == "exported" else ""
 
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": exported, "KANBAN_ROOT": ""},
     )
 
     assert result.returncode != 0, (
@@ -289,7 +302,7 @@ def test_claude_env_syntax_error_does_not_half_source(tmp_path: pathlib.Path) ->
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode != 0
@@ -321,7 +334,7 @@ def test_prelude_never_prints_claude_env_variable_values(tmp_path: pathlib.Path)
     result = run_bash(
         tmp_path,
         f"bash {caller!s}",
-        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": ""},
+        extra_env={"PGAI_AGENT_KANBAN_ROOT_PATH": "", "KANBAN_ROOT": ""},
     )
 
     assert result.returncode == 0
@@ -337,7 +350,7 @@ def test_prelude_source_code_never_prints_claude_env_values() -> None:
     named in diagnostics."""
     text = _PRELUDE.read_text(encoding="utf-8")
     start = text.index("# --- Source claude-env when present")
-    end = text.index("# --- Fail loud when the root is still unset")
+    end = text.index("\n}\n", start)  # the end of the function holding the block
     block = text[start:end]
 
     # The only interpolations allowed in any printed/emitted string inside

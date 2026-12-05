@@ -179,12 +179,19 @@ def _build_kanban_root(
     repo_path: pathlib.Path,
     *,
     push_to_remote: str = "false",
+    ship_posture: str | None = "always",
+    allow_in_repo_hooks: bool = False,
 ) -> pathlib.Path:
     """Build a minimal kanban root configured for release lifecycle testing.
 
     Creates kanban.cfg, projects.cfg, project.cfg, release-state.md (idle),
     tasks/queues/, logs/, locks/, and the Python helper modules that the CM
-    scripts import.  The project.cfg dev_tree_path points at *repo_path*.
+    scripts import.  The project.cfg dev_tree_path points at *repo_path*;
+    *allow_in_repo_hooks* adds [hooks] allow_in_repo_hooks = true, which an
+    in-repo (.pgai/hooks/) hook needs to run.
+    kanban.cfg [release] ship_posture is *ship_posture*, as a fresh install's
+    kanban.cfg sets it; None leaves the key out (it then resolves to matrix
+    and leaves one operator inbox entry for the project).
 
     Returns the kanban root path.
     """
@@ -199,7 +206,7 @@ def _build_kanban_root(
         "\n"
         "[wake]\n"
         "max_tasks_per_wake = 1\n"
-        "max_runtime_seconds = 600\n",
+        "max_runtime_seconds = 600\n" + (f"\n[release]\nship_posture = {ship_posture}\n" if ship_posture else ""),
         encoding="utf-8",
     )
 
@@ -224,7 +231,7 @@ def _build_kanban_root(
         f"[versioning]\n"
         f"max_patch = 99\n"
         f"max_minor = 9\n"
-        f"max_major = 0\n",
+        f"max_major = 0\n" + ("\n[hooks]\nallow_in_repo_hooks = true\n" if allow_in_repo_hooks else ""),
         encoding="utf-8",
     )
 
@@ -290,6 +297,9 @@ def _build_cm_script_env(
         base_env["REPO_ROOT"] = str(repo_root)
     base_env.pop("PGAI_DEV_TREE_PATH", None)
     scrub_agent_scoped_env(base_env)
+    # The scripts run as CM or an operator would: an inherited non-CM role
+    # (the wake that launched pytest) would skip their remote checks.
+    base_env.pop("PGAI_AGENT_ROLE", None)
     if extra_env:
         base_env.update(extra_env)
     return base_env
@@ -1402,8 +1412,9 @@ class TestResumeFromPartialRun:
           - post_squash: squash committed; no release-notes, no CHANGELOG, no tag.
             Simulates release.sh dying between Step 7 (squash commit) and Step 8
             (release-notes). The resume run must detect the squash already landed
-            (empty index after merge --squash), skip the squash commit, skip the
-            fidelity gate, generate and commit the release-notes and CHANGELOG,
+            (empty index after merge --squash), skip the squash commit, run the
+            fidelity gate (a bare squash is no resume evidence; the trees match),
+            generate and commit the release-notes and CHANGELOG,
             create the tag, and clear the release-state.
           - post_notes: squash + release-notes committed; no CHANGELOG, no tag.
             Simulates release.sh dying between Step 8 (release-notes commit) and
@@ -1500,7 +1511,19 @@ class TestResumeFromPartialRun:
             f"release-state content:\n{release_state_text}"
         )
 
-        # Assertion 4: feature file from partial state is present on main.
+        # Assertion 4: the summary reports what the fidelity gate did. A prior
+        # run's notes or CHANGELOG commit is resume evidence (gate skipped); a
+        # bare squash commit is not, and the gate runs and passes.
+        expected_gate = (
+            "Post-squash fidelity gate passed"
+            if stop_after == "squash"
+            else "Post-squash fidelity gate skipped (resume)"
+        )
+        assert expected_gate in result_release.stdout, (
+            f"Expected '{expected_gate}' after resume from '{stop_after}'.\n" f"stdout: {result_release.stdout}"
+        )
+
+        # Assertion 5: feature file from partial state is present on main.
         _git_local(repo_path, "checkout", "main")
         feature_file = f"feature_{stop_after}_resume.txt"
         assert (repo_path / feature_file).exists(), (
@@ -1583,7 +1606,9 @@ class TestVerifyBeforeDestroy:
         repo_path = tmp_path / "dev_repo"
         _init_git_repo_with_remote(repo_path, bare_remote)
 
-        kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="true")
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="true", allow_in_repo_hooks=True
+        )
 
         # Step 1: Open the RC (pushed to the origin fixture remote).
         result_open = _run_cm_script(
@@ -1752,6 +1777,71 @@ class TestVerifyBeforeDestroy:
         )
 
 
+class TestRequiredPostTagHookMissing:
+    """A required post-tag hook that cannot resolve stops the release before
+    the tag is cut: no tag, main back on its pre-release commit, and a footer
+    that truthfully says nothing shipped. Adding the hook on the RC branch and
+    re-running then ships the release with no trigger 5b.
+    """
+
+    def test_missing_required_post_tag_hook_leaves_no_tag_then_rerun_ships(self, tmp_path: pathlib.Path) -> None:
+        version = "v0.21.0"
+        project_name = "required-post-tag-test"
+
+        bare_remote = tmp_path / "bare_remote.git"
+        repo_path = tmp_path / "dev_repo"
+        _init_git_repo_with_remote(repo_path, bare_remote)
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=True
+        )
+        project_cfg = kanban_root / "projects" / project_name / "project.cfg"
+        project_cfg.write_text(
+            project_cfg.read_text(encoding="utf-8") + "\n[hooks]\ncm_release_post_tag_hook_required = true\n",
+            encoding="utf-8",
+        )
+
+        result_open = _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path)
+        assert result_open.returncode == 0, f"stdout: {result_open.stdout}\nstderr: {result_open.stderr}"
+        rc_branch = f"rc/{version}"
+        _commit_on_branch(
+            repo_path,
+            rc_branch,
+            "feature_post_tag.txt",
+            "required post-tag hook feature\n",
+            "feat: add feature for required post-tag hook test",
+            return_branch="main",
+        )
+        main_pre_release_sha = _git_local(repo_path, "rev-parse", "main")
+
+        result_1 = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+        out_1 = f"stdout: {result_1.stdout}\nstderr: {result_1.stderr}"
+        assert result_1.returncode != 0, out_1
+        assert "cm-release.hook-required-missing.post-tag" in result_1.stderr, out_1
+        assert not _git_tag_exists(repo_path, version), "no tag is left on a commit no branch holds\n" + out_1
+        assert _git_local(repo_path, "rev-parse", "main") == main_pre_release_sha, out_1
+        assert "The release has NOT been shipped." in result_1.stderr, out_1
+        assert _git_branch_exists_local(repo_path, rc_branch), out_1
+
+        marker = kanban_root / "post-tag-hook-ran"
+        _commit_in_repo_hook(
+            repo_path,
+            rc_branch,
+            "post-tag",
+            f"#!/usr/bin/env bash\ntouch {marker}\n",
+            "chore: add the required post-tag hook",
+            return_branch="main",
+        )
+
+        result_2 = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+        out_2 = f"stdout: {result_2.stdout}\nstderr: {result_2.stderr}"
+        assert result_2.returncode == 0, out_2
+        assert "trigger-5b" not in result_2.stdout + result_2.stderr, out_2
+        assert _git_tag_exists(repo_path, version), out_2
+        assert _git_local(repo_path, "rev-parse", f"{version}^{{}}") == _git_local(repo_path, "rev-parse", "main")
+        assert marker.is_file(), "the post-tag hook ran after the tag\n" + out_2
+        assert not _git_branch_exists_local(repo_path, rc_branch), out_2
+
+
 # ---------------------------------------------------------------------------
 # Case (g) — Hook-resolution fixture: hooks resolve from the RC branch, never
 # from whatever the dev tree currently has checked out
@@ -1794,7 +1884,9 @@ class TestHookResolutionIsRcBranchAware:
         repo_path = tmp_path / "dev_repo"
         _init_git_repo_with_remote(repo_path, bare_remote)
 
-        kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="false")
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=True
+        )
 
         # Step 1: Open the RC.
         result_open = _run_cm_script(
@@ -1862,6 +1954,53 @@ class TestHookResolutionIsRcBranchAware:
         )
 
 
+class TestInRepoHookOptIn:
+    """An in-repo hook runs only when project.cfg [hooks] allow_in_repo_hooks
+    is true; with the key set, the release log names its path and blob id."""
+
+    @pytest.mark.parametrize("allowed", [False, True], ids=["key-absent", "key-true"])
+    def test_in_repo_pre_tag_hook_runs_only_when_allowed(self, tmp_path: pathlib.Path, allowed: bool) -> None:
+        version = "v0.21.5"
+        project_name = "in-repo-hook-opt-in-test"
+        bare_remote = tmp_path / "bare_remote.git"
+        repo_path = tmp_path / "dev_repo"
+        _init_git_repo_with_remote(repo_path, bare_remote)
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=allowed
+        )
+        marker = tmp_path / "in_repo_hook_ran.txt"
+
+        result_open = _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path)
+        assert result_open.returncode == 0, f"stdout: {result_open.stdout}\nstderr: {result_open.stderr}"
+        rc_branch = f"rc/{version}"
+        _commit_on_branch(repo_path, rc_branch, "feature_optin.txt", "opt-in feature\n", "feat: opt-in feature")
+        _commit_in_repo_hook(
+            repo_path,
+            rc_branch,
+            "pre-tag",
+            f"#!/usr/bin/env bash\ntouch {str(marker)!r}\n",
+            "chore: add an in-repo pre-tag hook",
+            return_branch="main",
+        )
+        hook_rel = ".pgai/hooks/cm-release-pre-tag.sh"
+        blob = _git_local(repo_path, "rev-parse", f"{rc_branch}:{hook_rel}").strip()
+
+        result = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+        out = f"stdout: {result.stdout}\nstderr: {result.stderr}"
+
+        assert result.returncode == 0, out
+        assert _git_tag_exists(repo_path, version), out
+        if allowed:
+            assert marker.exists(), "the allowed in-repo hook did not run\n" + out
+            assert f"{hook_rel} on {rc_branch}, blob {blob}; allowed by project.cfg" in result.stdout, out
+            assert f"running hook cm-release-pre-tag (in-repo {hook_rel} on {rc_branch}, blob {blob})" in out
+        else:
+            assert not marker.exists(), "an in-repo hook ran without allow_in_repo_hooks\n" + out
+            assert f"pre-tag hook: none configured (in-repo hook {hook_rel} on {rc_branch} found and not allowed" in (
+                result.stdout
+            ), out
+
+
 # ---------------------------------------------------------------------------
 # Release run by a relative script path from the kanban root
 # ---------------------------------------------------------------------------
@@ -1887,7 +2026,9 @@ class TestReleaseByRelativeScriptPath:
         repo_path = tmp_path / "dev_repo"
         _init_git_repo_with_remote(repo_path, bare_remote)
 
-        kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="false")
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=True
+        )
         shutil.rmtree(kanban_root / "pgai_agent_kanban")
         (kanban_root / "pgai_agent_kanban").symlink_to(_KANBAN_PY_DIR.resolve(), target_is_directory=True)
         (kanban_root / "scripts").symlink_to(_SCRIPTS_DIR.resolve(), target_is_directory=True)
@@ -2006,7 +2147,9 @@ class TestHookOrderRecurrence:
         repo_path = tmp_path / "dev_repo"
         _init_git_repo_with_remote(repo_path, bare_remote)
 
-        kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="false")
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=True
+        )
 
         # Step 1: Open the RC.
         result_open = _run_cm_script(
@@ -2256,7 +2399,7 @@ class TestHaltScopeRecurrence:
         repo_a = tmp_path / "dev_repo_a"
         _init_git_repo_with_remote(repo_a, bare_remote_a)
 
-        kanban_root = _build_kanban_root(tmp_path, project_a, repo_a, push_to_remote="false")
+        kanban_root = _build_kanban_root(tmp_path, project_a, repo_a, push_to_remote="false", allow_in_repo_hooks=True)
 
         bare_remote_b = tmp_path / "bare_remote_b.git"
         repo_b = tmp_path / "dev_repo_b"
@@ -2952,7 +3095,9 @@ class TestDualChannelForcedHookFailure:
         repo_path = tmp_path / "dev_repo"
         _init_git_repo_with_remote(repo_path, bare_remote)
 
-        kanban_root = _build_kanban_root(tmp_path, project_name, repo_path, push_to_remote="false")
+        kanban_root = _build_kanban_root(
+            tmp_path, project_name, repo_path, push_to_remote="false", allow_in_repo_hooks=True
+        )
 
         result_open = _run_cm_script(
             _OPEN_RC_SCRIPT,
@@ -3309,3 +3454,348 @@ class TestReleasePathPushGate:
         assert _gate_skip_lines(_out(opened) + _out(released)) == []
         assert "Push policy: push_to_remote=false" in _out(released)
         assert _git_tag_exists(case.repo, version)
+
+
+# ---------------------------------------------------------------------------
+# The integration level the TESTER verified at: recorded, never judged
+# ---------------------------------------------------------------------------
+
+
+def _release_with_integration_level(
+    parent: pathlib.Path, *, level_record: str | None, report_field: str | None
+) -> tuple[subprocess.CompletedProcess, dict | None, str]:
+    """Open an RC, land work and release it with a DONE TESTER task (PASS, low)
+    that carries *level_record* as artifacts/integration-level.txt and
+    *report_field* as its report's ``## Integration Tests`` value, each only
+    when given. Returns the release result, the per-RC JSON's integration_tests
+    (None when the key is absent) and the release notes' Status on main."""
+    version = "v0.1.0"
+    project_name = "integration-level-lane"
+    repo_path = parent / "dev_repo"
+    _init_git_repo_with_remote(repo_path, parent / "bare_remote.git")
+    kanban_root = _build_kanban_root(parent, project_name, repo_path, push_to_remote="false")
+    # provenance-allowlist: synthetic fixture task ID (test data the release's TESTER lookup reads).
+    task_dir = _build_tester_task(kanban_root, project_name, "TESTER-20260808-902-integration-level", version)
+    if level_record is not None:
+        (task_dir / "artifacts" / "integration-level.txt").write_text(level_record, encoding="utf-8")
+    if report_field is not None:
+        report = task_dir / "artifacts" / "report.md"
+        report.write_text(
+            report.read_text(encoding="utf-8") + f"\n## Integration Tests\n{report_field}\n", encoding="utf-8"
+        )
+
+    opened = _run_cm_script(_OPEN_RC_SCRIPT, [version], kanban_root, project_name, repo_root=repo_path)
+    assert opened.returncode == 0, f"cm-open-rc.sh failed.\nstdout: {opened.stdout}\nstderr: {opened.stderr}"
+    _commit_on_branch(repo_path, f"rc/{version}", "feature.txt", "RC work\n", "feat: RC work", return_branch="main")
+    released = _run_cm_script(_RELEASE_SCRIPT, [], kanban_root, project_name, repo_root=repo_path)
+
+    per_rc = kanban_root / "projects" / project_name / "release-state" / f"{version}.json"
+    recorded = json.loads(per_rc.read_text(encoding="utf-8")).get("integration_tests") if per_rc.is_file() else None
+    notes = _git_local(repo_path, "show", f"main:release-notes/{version}.md")
+    status = notes.split("## Status", 1)[1].strip().splitlines()[0] if "## Status" in notes else ""
+    return released, recorded, status
+
+
+class TestIntegrationLevelRecord:
+    """The release records the integration level its TESTER verified at --
+    from the TESTER task's level record, else the report's field, else
+    ``not reported`` -- in the per-RC JSON and the closing summary, and the
+    level changes no ship decision, notes status or exit code."""
+
+    def test_the_level_is_recorded_and_printed_and_changes_no_release_outcome(self, tmp_path: pathlib.Path) -> None:
+        cases = {
+            "level-record": ("standard 69\n", "full; 0 not run"),
+            "report-field": (None, "full; 0 not run"),
+            "neither": (None, None),
+        }
+        expected = {
+            "level-record": (
+                {"level": "standard", "not_run": 69},
+                "Verification: integration tests at level standard, 69 not run.",
+            ),
+            "report-field": (
+                {"level": "full", "not_run": 0},
+                "Verification: integration tests at level full, 0 not run.",
+            ),
+            "neither": ({"level": "not reported", "not_run": None}, "Verification: integration tests not reported."),
+        }
+        outcomes = {}
+        for name, (level_record, report_field) in cases.items():
+            released, recorded, status = _release_with_integration_level(
+                tmp_path / name, level_record=level_record, report_field=report_field
+            )
+            out = f"stdout: {released.stdout}\nstderr: {released.stderr}"
+            assert recorded == expected[name][0], f"{name}: per-RC integration_tests {recorded!r}\n{out}"
+            assert expected[name][1] in released.stdout, f"{name}: no '{expected[name][1]}' line\n{out}"
+            decision = [
+                line.split(":", 1)[1].strip() for line in released.stdout.splitlines() if "Ship decision:" in line
+            ]
+            outcomes[name] = (released.returncode, decision, status)
+
+        assert outcomes["neither"][0] == 0 and outcomes["neither"][1] and outcomes["neither"][2], outcomes
+        assert outcomes["level-record"] == outcomes["report-field"] == outcomes["neither"], outcomes
+
+
+# ---------------------------------------------------------------------------
+# The approval gate: release.sh refuses an RC whose gate is not DONE
+# ---------------------------------------------------------------------------
+
+# provenance-allowlist: synthetic fixture task IDs (the open task and the gate ids the materializer derives from it).
+_GATE_OPEN_TASK = "CM-20261125-010-open-rc-0-1-0"
+_GATE_ID = "HUMAN-APPROVE-v0.1.0-012"
+
+
+class _ApprovalGateLane:
+    """A project with an RC opened by a task, work on the RC branch and, per
+    test, HUMAN-APPROVE gate folders in its tasks directory."""
+
+    version = "v0.1.0"
+
+    def __init__(self, parent: pathlib.Path, project_name: str) -> None:
+        self.project = project_name
+        self.repo = parent / "dev_repo"
+        _init_git_repo_with_remote(self.repo, parent / "bare_remote.git")
+        self.root = _build_kanban_root(parent, project_name, self.repo, push_to_remote="false")
+        self.tasks = self.root / "projects" / project_name / "tasks"
+        opened = self.run(_OPEN_RC_SCRIPT, [self.version, _GATE_OPEN_TASK])
+        assert opened.returncode == 0, _out(opened)
+        _commit_on_branch(self.repo, self.rc_branch, "feature.txt", "RC work\n", "feat: RC work", return_branch="main")
+
+    @property
+    def rc_branch(self) -> str:
+        return f"rc/{self.version}"
+
+    def run(self, script: pathlib.Path, args: list[str], extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        return _run_cm_script(script, args, self.root, self.project, repo_root=self.repo, extra_env=extra_env)
+
+    def branch(self) -> str:
+        return _git_local(self.repo, "branch", "--show-current")
+
+    def gate(self, task_id: str, state: str, prerequisites: str = "none") -> pathlib.Path:
+        folder = self.tasks / task_id
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "README.md").write_text(
+            f"# Task\n\n## Task ID\n{task_id}\n\n## Role\nHUMAN\n\n## Prerequisites\n{prerequisites}\n",
+            encoding="utf-8",
+        )
+        self.set_state(folder, state)
+        return folder
+
+    @staticmethod
+    def set_state(folder: pathlib.Path, state: str) -> None:
+        (folder / "status.md").write_text(f"# Status\n\n## State\n{state}\n", encoding="utf-8")
+
+    def refs(self) -> tuple[str, str, str]:
+        return (
+            _git_local(self.repo, "rev-parse", "refs/heads/main"),
+            _git_local(self.repo, "rev-parse", f"refs/heads/{self.rc_branch}"),
+            _git_local(self.repo, "tag", "--list"),
+        )
+
+
+def _gate_refusal(lane: _ApprovalGateLane, state: str, after_approval: str) -> tuple[str, str, str]:
+    """The refusal pgai_agent_kanban.cm.approval_gate builds for the lane's one gate."""
+    from pgai_agent_kanban.cm import approval_gate
+
+    return approval_gate.gate_refusal(
+        approval_gate.ApprovalGateCheck(gates=[(_GATE_ID, state)]),
+        lane.version,
+        lane.rc_branch,
+        "main",
+        kanban_root=lane.root,
+        project=lane.project,
+        after_approval=after_approval,
+    )
+
+
+class TestApprovalGateRefusal:
+    """release.sh refuses before the squash while the current open's
+    HUMAN-APPROVE task is not DONE, leaving the working copy on the branch
+    it found it on, and releases as before once it is DONE, when the RC has
+    no gate, or when its only gate belongs to a cancelled earlier open of
+    the same version. The remedy re-runs release.sh for a run by hand and
+    requeues the release task with reset.sh for the wake's own run."""
+
+    @pytest.mark.parametrize("state", ["WONT-DO", "BACKLOG"])
+    def test_a_gate_not_done_refuses_and_changes_nothing_until_it_is_done(
+        self, tmp_path: pathlib.Path, state: str
+    ) -> None:
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+
+        lane = _ApprovalGateLane(tmp_path, "approval-gate-lane")
+        gate = lane.gate(_GATE_ID, state)
+        before = lane.refs()
+        assert lane.branch() == "main"
+
+        refused = lane.run(_RELEASE_SCRIPT, [])
+        assert refused.returncode == 1, _out(refused)
+        assert "error:   cm-release.approval-gate-not-done" in refused.stderr, _out(refused)
+        assert f"{_GATE_ID}:{state}" in refused.stderr, _out(refused)
+        assert f"cancel-rc.sh --project approval-gate-lane --key {lane.version}" in refused.stderr, _out(refused)
+        assert ("close.sh" in refused.stderr) == (state != "WONT-DO"), _out(refused)
+        rerun = f"re-run {lane.root}/scripts/cm/release.sh --project {lane.project}"
+        block = parse_error_contract(refused.stderr)
+        assert (block["error"], block["message"], block["remedy"]) == _gate_refusal(lane, state, rerun)
+        assert lane.refs() == before, _out(refused)
+        assert lane.branch() == "main", _out(refused)
+        assert not (lane.root / "projects" / lane.project / "HALT").exists()
+
+        detailed = lane.run(_RELEASE_SCRIPT, ["--detailed-exit"])
+        assert detailed.returncode == 9, _out(detailed)
+        assert lane.refs() == before, _out(detailed)
+        assert lane.branch() == "main", _out(detailed)
+        assert "Returned the working copy" in detailed.stdout, _out(detailed)
+
+        lane.set_state(gate, "DONE")
+        released = lane.run(_RELEASE_SCRIPT, [])
+        assert released.returncode == 0, _out(released)
+        assert f"Approval gate DONE: {_GATE_ID}" in released.stdout, _out(released)
+        assert _git_tag_exists(lane.repo, lane.version), _out(released)
+
+    def test_the_wakes_own_run_is_told_to_requeue_its_task_not_to_run_release_sh(self, tmp_path: pathlib.Path) -> None:
+        from pgai_agent_kanban.cm import approval_gate
+        from pgai_agent_kanban.lib.error_contract import parse_error_contract
+
+        lane = _ApprovalGateLane(tmp_path, "approval-gate-wake")
+        lane.gate(_GATE_ID, "BACKLOG")
+        # provenance-allowlist: synthetic fixture task ID of the release task the wake runs.
+        task = "CM-20261125-014-release-0-1-0"
+        _git_local(lane.repo, "checkout", "-q", lane.rc_branch)
+
+        refused = lane.run(_RELEASE_SCRIPT, ["--detailed-exit"], {"PGAI_CM_SCRIPTED_RELEASE_TASK": task})
+        assert refused.returncode == 9, _out(refused)
+        block = parse_error_contract(refused.stderr)
+        after = approval_gate.requeue_step(lane.root, lane.project, task)
+        assert (block["error"], block["message"], block["remedy"]) == _gate_refusal(lane, "BACKLOG", after)
+        assert f"scripts/reset.sh --project {lane.project} --key {task}" in block["remedy"], _out(refused)
+        assert "release.sh" not in block["remedy"], _out(refused)
+        assert lane.branch() == lane.rc_branch, _out(refused)
+        assert "Returned the working copy" not in refused.stdout, _out(refused)
+
+    def test_a_recut_rc_whose_only_gate_belongs_to_a_cancelled_open_releases(self, tmp_path: pathlib.Path) -> None:
+        lane = _ApprovalGateLane(tmp_path, "approval-gate-recut")
+        # provenance-allowlist: synthetic fixture task IDs of the cancelled earlier open's plan.
+        lane.gate("HUMAN-APPROVE-v0.1.0-005", "WONT-DO", "- CODER-20261125-001-x, TESTER-20261125-004-verify-0-1-0")
+
+        released = lane.run(_RELEASE_SCRIPT, [])
+        assert released.returncode == 0, _out(released)
+        assert "no approval gate of its own" in released.stderr, _out(released)
+        assert _git_tag_exists(lane.repo, lane.version), _out(released)
+
+    def test_an_rc_with_no_gate_releases(self, tmp_path: pathlib.Path) -> None:
+        lane = _ApprovalGateLane(tmp_path, "approval-gate-none")
+        released = lane.run(_RELEASE_SCRIPT, [])
+        assert released.returncode == 0, _out(released)
+        assert f"No approval gate holds {lane.version}" in released.stdout, _out(released)
+        assert _git_tag_exists(lane.repo, lane.version), _out(released)
+
+
+# ---------------------------------------------------------------------------
+# A retired approval gate keeps holding its release task after a reopen
+# ---------------------------------------------------------------------------
+
+_CANCEL_RC_SCRIPT = _CM_SCRIPTS_DIR / "cancel-rc.sh"
+_WAKE_TASK_ID_GATE = _SCRIPTS_DIR / "lib" / "wake_task_id_gate.sh"
+_WHY_SCRIPT = _SCRIPTS_DIR / "why.sh"
+# provenance-allowlist: synthetic fixture task ID of the cancelled cut's release task.
+_GATED_RELEASE_TASK = "CM-20261125-014-release-0-1-0"
+
+
+def _sandbox_env(lane: _ApprovalGateLane) -> dict:
+    """The lane's throwaway root in every root name; the two pre-resolved exports cleared."""
+    env = _build_cm_script_env(lane.root, lane.project)
+    for name in ("PGAI_TASKS_DIR", "PGAI_PROJECT_ROOT", "PGAI_PROJECT_NAME", "VERDICT_NOW_EPOCH"):
+        env.pop(name, None)
+    env["PGAI_AGENT_KANBAN_TEMP_DIR"] = str(lane.root / "tmp")
+    (lane.root / "tmp").mkdir(exist_ok=True)
+    return env
+
+
+def _wake_prerequisite_check(lane: _ApprovalGateLane, readme: pathlib.Path) -> tuple[list[str], str]:
+    """The wake's check_prerequisites on *readme*, sourced for real: (stdout lines then ``rc=N``, stderr)."""
+    script = textwrap.dedent(f"""\
+        set -uo pipefail
+        TASKS_ROOT="{lane.tasks}"
+        log() {{ printf 'LOG: %s\\n' "$*"; }}
+        get_release_state_field() {{ echo none; }}
+        source "{_WAKE_TASK_ID_GATE}"
+        check_prerequisites "{readme}"
+        echo "rc=$?"
+    """)
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env=_sandbox_env(lane),
+        cwd=str(lane.root),
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    return result.stdout.splitlines(), result.stderr
+
+
+def _wake_release(lane: _ApprovalGateLane, readme: pathlib.Path) -> subprocess.CompletedProcess | None:
+    """What the wake does with the release task: run release.sh for it only when its prerequisites are met."""
+    lines, _stderr = _wake_prerequisite_check(lane, readme)
+    if lines[-1:] != ["rc=0"]:
+        return None
+    return lane.run(_RELEASE_SCRIPT, ["--detailed-exit"], {"PGAI_CM_SCRIPTED_RELEASE_TASK": _GATED_RELEASE_TASK})
+
+
+class TestRetiredApprovalGateAfterReopen:
+    """A cancel retires the cut's approval gate; when the same version is
+    opened again, by hand or by a task (the original open task included),
+    the cancelled cut's release task still waiting on that gate stays held:
+    the wake's check names the gate RETIRED, so the release never runs for
+    it and no tag is cut, and why.sh names the retired gate with the
+    wontdo.sh command that retires the release task."""
+
+    @pytest.mark.parametrize("reopen_task", [None, _GATE_OPEN_TASK], ids=["by-hand", "by-task"])
+    @pytest.mark.parametrize("gate_state", ["WONT-DO", "BACKLOG"])
+    def test_a_reopened_version_keeps_the_cancelled_cuts_release_held(
+        self, tmp_path: pathlib.Path, gate_state: str, reopen_task: str | None
+    ) -> None:
+        lane = _ApprovalGateLane(tmp_path, "approval-gate-reopen")
+        gate = lane.gate(_GATE_ID, gate_state)
+        (gate / "README.md").write_text(
+            (gate / "README.md").read_text(encoding="utf-8") + f"\n## RC Open Task\n{_GATE_OPEN_TASK}\n",
+            encoding="utf-8",
+        )
+        release_dir = lane.tasks / _GATED_RELEASE_TASK
+        release_dir.mkdir(parents=True)
+        readme = release_dir / "README.md"
+        readme.write_text(f"# Task\n\n## Prerequisites\n- {_GATE_ID}\n\n## Goal\nrelease\n", encoding="utf-8")
+        lane.set_state(release_dir, "WAITING")
+
+        refused = lane.run(_RELEASE_SCRIPT, ["--detailed-exit"])
+        assert refused.returncode == 9, _out(refused)
+        assert _wake_prerequisite_check(lane, readme)[0] == [f"{_GATE_ID}:{gate_state}", "rc=1"]
+
+        cancelled = lane.run(_CANCEL_RC_SCRIPT, ["--project", lane.project, "--key", lane.version, "--yes"])
+        assert cancelled.returncode == 0, _out(cancelled)
+        assert f"Retired approval gate {_GATE_ID}" in cancelled.stdout, _out(cancelled)
+        assert _wake_prerequisite_check(lane, readme)[0] == [f"{_GATE_ID}:RETIRED", "rc=1"]
+
+        reopened = lane.run(_OPEN_RC_SCRIPT, [lane.version, *([reopen_task] if reopen_task else [])])
+        assert reopened.returncode == 0, _out(reopened)
+        _commit_on_branch(lane.repo, lane.rc_branch, "again.txt", "RC work\n", "feat: RC work", return_branch="main")
+
+        lines, stderr = _wake_prerequisite_check(lane, readme)
+        assert lines == [f"{_GATE_ID}:RETIRED", "rc=1"], stderr
+        assert "of an earlier cut" not in stderr, stderr
+        assert _wake_release(lane, readme) is None
+        assert not _git_tag_exists(lane.repo, lane.version)
+        assert (gate / "status.md").read_text(encoding="utf-8").split("## State\n", 1)[1].strip() == gate_state
+
+        why = subprocess.run(
+            ["bash", str(_WHY_SCRIPT), "--project", lane.project],
+            capture_output=True,
+            text=True,
+            env=_sandbox_env(lane),
+            timeout=60,
+        )
+        line = why.stdout.strip()
+        assert f"{_GATED_RELEASE_TASK} waits on approval gate {_GATE_ID}, which was retired" in line, _out(why)
+        wontdo = f"{lane.root}/scripts/wontdo.sh --project {lane.project} --key {_GATED_RELEASE_TASK}"
+        assert line.endswith(f"remedy: retire the cancelled cut's task: {wontdo}"), _out(why)
+        assert "none needed" not in line, _out(why)

@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # team/scripts/lib/operator_ops.sh
-# Stateful operations module for operator CLI tools.
+# Shared prelude for operator CLI tools: an include guard and the path of
+# the resolve_item shim.
 #
-# Source this file to get the op_* functions in your shell:
+# Source it with:
 #   source "$(dirname "${BASH_SOURCE[0]}")/operator_ops.sh"
 #
 # DESIGN OVERVIEW
 # ---------------
-# This library is the canonical home for all state-mutation operations
-# performed by operator CLI tools (and future REST adapters).
-#
-# ARCHITECTURAL RULE (load-bearing):
-#   All state mutation lives here.  The op_* functions are side-effect-pure
-#   adapters: no argument parsing, no UI echo, no exit baked into them.
-#   They return status codes.
-#   CLI wrappers call these functions; they do not contain mutation logic.
+# This file holds no state-mutation logic and defines no op_* functions.
+# Every operator state change -- the item verbs, the halt verbs and the
+# queue-marker edits -- is Python, in pgai_agent_kanban.ops.write
+# (team/pgai_agent_kanban/ops/write.py); the Functions block below maps each
+# wrapper to its function. Sourcing this file gives a shell only the include
+# guard and _OPERATOR_OPS_SHIM, the path of resolve_item_shim.py.
 #
 # Bash baseline: bash 5.1+ (RHEL 9 / Rocky 9).
 #
@@ -26,23 +25,14 @@
 #
 # Functions
 # ---------
-#   (No op_* functions remain in this file — all have been ported to Python.)
+#   No op_* functions are defined in this file.  The item verbs are
+#   Python, in pgai_agent_kanban.ops.write (team/pgai_agent_kanban/ops/write.py),
+#   and each CLI wrapper calls its function there directly:
 #
-#   op_wontdo — REMOVED.  Logic now lives in wontdo_item() in
-#       pgai_agent_kanban.ops.write (Python).  wontdo.sh delegates to that
-#       module directly.  See team/pgai_agent_kanban/ops/write.py.
-#
-#   op_delete — REMOVED.  Logic now lives in delete_item() in
-#       pgai_agent_kanban.ops.write (Python).  delete.sh delegates to that
-#       module directly.  See team/pgai_agent_kanban/ops/write.py.
-#
-#   op_close — REMOVED.  Logic now lives in close_item() in
-#       pgai_agent_kanban.ops.write (Python).  close.sh delegates to that
-#       module directly.  See team/pgai_agent_kanban/ops/write.py.
-#
-#   op_intake — REMOVED.  Intake logic now lives in deposit_intake() in
-#       pgai_agent_kanban.ops.write (Python).  intake.sh delegates to that
-#       module directly.  See team/pgai_agent_kanban/ops/write.py.
+#   wontdo.sh — wontdo_item()
+#   delete.sh — delete_item()
+#   close.sh  — close_item()
+#   intake.sh — deposit_intake()
 #
 # Include guard
 # -------------
@@ -64,21 +54,17 @@ _OPERATOR_OPS_SH_LOADED=1
 
 # ---------------------------------------------------------------------------
 # Python resolve_item shim path.
-# All callers that previously called the bash resolve_item() now delegate
-# to the Python implementation via this shim script.
+# Callers resolve an item through the Python resolve_item() via this shim
+# script.
 # ---------------------------------------------------------------------------
 _OPERATOR_OPS_SHIM="$(cd "${BASH_SOURCE[0]%/*}" && pwd)/resolve_item_shim.py"
 
 # ---------------------------------------------------------------------------
-# Shared marker-sync helpers
+# Queue/backlog marker edits
 #
-# These are the single source of truth for queue/backlog marker mutations.
-# reset.sh sources this file and calls these helpers so all four terminal-
-# state tools (reset / close / wontdo / delete) use the same matching logic.
-#
-# Marker forms handled: [ ] [W] [A] [x] [B] [R] and combinations.
-# All helpers are operate-if-present: a missing file or unmatched item is
-# a no-op (return 0).
+# The marker writers are Python: set_marker, remove_marker and their
+# siblings in pgai_agent_kanban.ops.write, which reset, close, wontdo and
+# delete all go through. No marker helper is defined in this file.
 # ---------------------------------------------------------------------------
 
 

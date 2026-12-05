@@ -21,6 +21,9 @@ Tests cover:
      to --findings-file, and exits 0 (quality class); against the committed
      artifact it writes an empty findings array.
 
+  5. **No write outside the temp folder**: a version file whose bytes differ
+     from the package-data ICD_VERSION copy leaves that copy unchanged.
+
 All temp paths use pytest's tmp_path (redirected to the framework temp root
 by conftest.py when PGAI_AGENT_KANBAN_TEMP_DIR is set).  No bare /tmp paths.
 """
@@ -325,3 +328,23 @@ def test_regeneration_crash_is_a_could_not_check_finding(
     findings = json.loads(findings_file.read_text(encoding="utf-8"))
     assert len(findings) == 1, findings
     assert "could not be checked" in findings[0]["cause"], findings[0]
+
+
+def test_check_writes_no_package_version_copy(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A version file whose bytes differ from the package-data copy leaves that
+    copy untouched, so a drift between the two is left for the parity test."""
+    import pgai_agent_kanban.api.generate_icd as generator
+
+    package_copy = generator._PACKAGE_DATA_VERSION_FILE
+    original = package_copy.read_bytes()
+    # Same version once stripped, so the regeneration is still fresh; only the
+    # bytes differ from the package copy, which a sync would overwrite.
+    scratch_version = tmp_path / "ICD_VERSION"
+    scratch_version.write_bytes(_ICD_VERSION_FILE.read_bytes() + b"\n")
+    try:
+        assert _lint.check_freshness(icd_path=_ICD_ARTIFACT, version_file=scratch_version) is True
+        assert package_copy.read_bytes() == original, f"the check rewrote {package_copy}"
+        assert "synced" not in capsys.readouterr().out
+    finally:
+        if package_copy.read_bytes() != original:
+            package_copy.write_bytes(original)

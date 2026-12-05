@@ -23,6 +23,7 @@ import re
 
 import pytest
 
+from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 from tests.unit.shell_harness import run_bash
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -42,7 +43,7 @@ def _sandbox_root(tmp_path: pathlib.Path) -> pathlib.Path:
     (root / "projects" / "demo" / "bugs" / "BUG-0001-example.md").write_text(
         "# BUG-0001-example\n\n## Status\nrunning\n", encoding="utf-8"
     )
-    (root / "projects.cfg").write_text("[demo]\nenabled = true\n", encoding="utf-8")
+    (root / "projects.cfg").write_text("[project:demo]\nenabled = true\n", encoding="utf-8")
     (root / "logs").mkdir()
     (root / "logs" / "existing.log").write_text("pre-existing\n", encoding="utf-8")
     (root / "temp").mkdir()
@@ -182,6 +183,63 @@ def test_log_filter_refuses_an_unknown_option(tmp_path: pathlib.Path) -> None:
     assert re.search(r"remedy:\s+\S+/log-filter\.sh --help", result.stderr), result.stderr
     assert result.stdout == ""
     assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize(
+    "script, args",
+    [
+        ("why.sh", ["--bogus"]),
+        ("halt.sh", ["--project", "demo", "--bogus"]),
+        ("wontdo.sh", ["--project", "demo", "--key", "BUG-0001-example", "--bogus"]),
+    ],
+)
+def test_unknown_flag_names_the_flag_prints_the_usage_and_changes_nothing(
+    tmp_path: pathlib.Path, script: str, args: list[str]
+) -> None:
+    """An unknown flag exits 1 with the flag and the usage block on stderr;
+    nothing is halted, retired or written."""
+    result, root, before = _run_script(tmp_path, script, *args)
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert f"{script}: unknown argument: --bogus" in result.stderr
+    assert f"Usage: {script} [OPTIONS]" in result.stderr
+    assert "--help, -h" in result.stderr
+    assert result.stdout == ""
+    assert _snapshot(root) == before
+
+
+def test_kanban_status_refuses_an_unknown_argument_with_its_usage(tmp_path: pathlib.Path) -> None:
+    """An argument kanban-status.sh does not define is refused dual-channel
+    with its usage line and a runnable --help remedy; no board is printed."""
+    result, root, before = _run_script(tmp_path, "kanban-status.sh", "--project", "demo", "--bogus-flag")
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert "error:   kanban_status.unknown_argument" in result.stderr, result.stderr
+    assert "'--bogus-flag'" in result.stderr
+    assert "Usage: kanban-status.sh --project <name> [--kanban-root <path>] [--no-color]" in result.stderr
+    assert re.search(r"remedy:\s+\S+/kanban-status\.sh --help\n", result.stderr), result.stderr
+    assert result.stdout == ""
+    assert _snapshot(root) == before
+
+
+def test_kanban_status_refuses_an_unregistered_project_naming_the_registered_ones(tmp_path: pathlib.Path) -> None:
+    """--project with a name projects.cfg does not register exits 1 with
+    project_resolve.not_found, listing the registered names; no board."""
+    result, root, before = _run_script(tmp_path, "kanban-status.sh", "--project", "nosuch", "--no-color")
+    assert result.returncode == 1, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert "error:   project_resolve.not_found" in result.stderr, result.stderr
+    assert "no project matches 'nosuch'" in result.stderr
+    assert "(registered: demo)" in result.stderr
+    assert result.stdout == ""
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-color"], ["--kanban-root", "ROOT"], ["--no-color", "--kanban-root", "ROOT"]])
+def test_kanban_status_documented_flags_still_render_the_board(tmp_path: pathlib.Path, flags: list[str]) -> None:
+    """Every flag --help documents is still accepted for a registered project."""
+    root = tmp_path / "kanban_root"
+    args = [str(root) if flag == "ROOT" else flag for flag in flags]
+    result, _root, _before = _run_script(tmp_path, "kanban-status.sh", "--project", "demo", *args)
+    assert result.returncode == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    assert "Ship posture:" in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -341,3 +399,51 @@ def test_header_help_print_requires_a_path(tmp_path: pathlib.Path) -> None:
     )
     assert "rc=2" in result.stdout
     assert "a script path is required" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Every script answers --help with no kanban root anywhere
+# ---------------------------------------------------------------------------
+
+
+def _scripts_with_help() -> list[str]:
+    """Every script under scripts/ outside a lib/ directory whose source names --help (or argparse)."""
+    found = []
+    for path in sorted(_SCRIPTS_DIR.rglob("*")):
+        if path.suffix not in (".sh", ".py") or "lib" in path.relative_to(_SCRIPTS_DIR).parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "--help" in text or (path.suffix == ".py" and "argparse" in text):
+            found.append(str(path.relative_to(_SCRIPTS_DIR)))
+    return found
+
+
+@pytest.mark.parametrize("script", _scripts_with_help())
+def test_help_exits_zero_with_no_root_in_the_environment(tmp_path: pathlib.Path, script: str) -> None:
+    """Neither root variable set, no shell-env beside the script, a scratch
+    HOME and working directory: --help still exits 0 and writes nothing."""
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    temp = tmp_path / "temp"
+    for directory in (home, work, temp):
+        directory.mkdir()
+    runner = "python3" if script.endswith(".py") else "bash"
+    env = build_scrubbed_env(home_dir=home, extra_env={"PGAI_AGENT_KANBAN_TEMP_DIR": str(temp)})
+
+    result = run_bash(tmp_path, f"{runner} '{_SCRIPTS_DIR / script}' --help </dev/null", cwd=work, base_env=env)
+
+    assert result.returncode == 0, (
+        f"{script} --help exited {result.returncode} with no root\n"
+        f"stdout: {result.stdout[-600:]!r}\nstderr: {result.stderr[-600:]!r}"
+    )
+    assert result.stdout.strip() or result.stderr.strip(), f"{script} --help printed nothing"
+    written = [str(p) for d in (home, work) for p in d.rglob("*")]
+    assert written == [], f"{script} --help wrote {written}"
+
+
+def test_the_help_walk_finds_the_operator_scripts() -> None:
+    """The walk covers the scripts the root bootstrap is known to gate."""
+    walked = set(_scripts_with_help())
+    for script in ("cleanup-stale-artifact-only-branches.sh", "cleanup/purge-old-files.sh", "container-shell.sh"):
+        assert script in walked
+    assert len(walked) > 150, len(walked)

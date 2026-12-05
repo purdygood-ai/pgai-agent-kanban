@@ -32,6 +32,7 @@ try:
         _weekly_sentinel,
         _find_comment_pos,
         _is_every_minute,
+        lines_for_root,
     )
 except ImportError:
     import sys
@@ -46,6 +47,7 @@ except ImportError:
         _weekly_sentinel,
         _find_comment_pos,
         _is_every_minute,
+        lines_for_root,
     )
 
 
@@ -350,3 +352,38 @@ def test_next_firings_multiple_agents_in_crontab() -> None:
     assert "coder" in result
     assert "tester" in result
     assert "cleanup" in result
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "'/x/my root'/scripts/wake-batch.sh --agent=pm --sleep=0",
+        "'/x/my root/scripts/wake-batch.sh' --agent=pm",
+        '"/x/my root/scripts/wake-batch.sh" --agent=pm',
+        "/x/my\\ root/scripts/wake-batch.sh pm",
+    ],
+    ids=["quoted-root", "quoted-path", "double-quoted-path", "escaped-space"],
+)
+def test_next_firings_reads_a_quoted_or_escaped_script_path(command: str) -> None:
+    assert list(next_firings(f"*/5 * * * * {command}\n", now=_NOW)) == ["pm"]
+    assert list(next_firings("0 4 * * 0 '/x/my root'/scripts/cleanup.sh\n", now=_NOW)) == ["cleanup"]
+
+
+def test_lines_for_root_keeps_this_roots_lines_and_drops_other_installs_kanban_lines() -> None:
+    crontab = (
+        "PGAI_AGENT_KANBAN_ROOT_PATH=/b\n"
+        "*/5 * * * * /a/scripts/wake-batch.sh --agent=pm\n"
+        "*/5 * * * * '/a'/scripts/wake-batch.sh --agent=cm\n"
+        "*/5 * * * * $PGAI_AGENT_KANBAN_ROOT_PATH/scripts/wake-batch.sh --agent=coder\n"
+        "*/5 * * * * $UNSET_ROOT/scripts/wake-batch.sh --agent=writer\n"
+        "*/5 * * * * /b/scripts/wake-batch.sh --agent=tester\n"
+        "# BEGIN pgai-agent-kanban managed block: /b\n"
+        "0 4 * * 0 $UNSET_ROOT/scripts/cleanup.sh\n"
+        "# END pgai-agent-kanban managed block: /b\n"
+        "15 3 * * * /usr/local/bin/backup.sh\n"
+    )
+    kept = lines_for_root(crontab, "/b", environ={})
+
+    assert sorted(next_firings(kept, now=_NOW)) == ["cleanup", "coder", "tester"]
+    assert "/usr/local/bin/backup.sh" in kept and "PGAI_AGENT_KANBAN_ROOT_PATH=/b" in kept
+    assert sorted(next_firings(lines_for_root(crontab, "/a", environ={}), now=_NOW)) == ["cm", "pm"]

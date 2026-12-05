@@ -32,8 +32,12 @@
 #         7.  git commit -m "Release $ACTIVE_RC" (idempotency-guarded: skipped
 #             when the index is empty after the squash)
 #         7a. Fidelity gate: git diff --quiet $RC_BRANCH $MAIN_BRANCH, HALTing
-#             on divergence (Trigger 11); skipped on resume when
-#             release-notes/$ACTIVE_RC.md is already committed to HEAD
+#             on divergence (Trigger 11); skipped on resume only when a prior
+#             run of this release already committed its own release artifacts
+#             on $MAIN_BRANCH (release notes, CHANGELOG or VERSION commits for
+#             $ACTIVE_RC that the RC branch does not hold). Records the outcome
+#             in _CM_FIDELITY_GATE_OUTCOME (passed | skipped-resume) for the
+#             closing summary.
 #       Takes no arguments; reads REPO_ROOT, MAIN_BRANCH, RC_BRANCH, ACTIVE_RC,
 #       PROJECT_NAME (all set by cm_release_preflight / release.sh) and the
 #       ambient environment. Must be
@@ -41,7 +45,7 @@
 #       fidelity-gate paths call `cm_halt` or exit 5, which call `exit`
 #       directly, and its squash-commit failure path calls `exit 1` directly.
 #
-#       On return, MAIN_SHA and RC_SHA are set as globals — MAIN_SHA in
+#       On return, MAIN_SHA, RC_SHA and _CM_FIDELITY_GATE_OUTCOME are set as globals — MAIN_SHA in
 #       particular is read by cm_release_cleanup_on_exit (the script's EXIT
 #       trap, defined in release_preflight.sh) to decide whether a rollback
 #       is needed on later gate failure, so it is left as a plain (non-local)
@@ -133,7 +137,7 @@ cm_release_squash_to_main() {
       # never merged by hand -- the RC is cancelled and rebundled (or, when
       # the resolution matrix does not allow that, the project HALTs).
       _autoresolve_main_rc=0
-      _cm_autoresolve_ud_conflicts "$REPO_ROOT" "${RC_BRANCH} into ${MAIN_BRANCH}" "main" || _autoresolve_main_rc=$?
+      _cm_autoresolve_ud_conflicts "$REPO_ROOT" "${RC_BRANCH} into ${MAIN_BRANCH}" "$RC_BRANCH" || _autoresolve_main_rc=$?
       if [[ $_autoresolve_main_rc -ne 0 ]]; then
         cm_release_resolve_squash_conflict "$_squash_main_rc"
       fi
@@ -168,9 +172,10 @@ cm_release_squash_to_main() {
   fi
 
   # --- Step 7a: Fidelity gate ---
-  # After the squash commit on main and BEFORE release-notes and tag:
-  # assert that rc/<ACTIVE_RC> and $MAIN_BRANCH are byte-identical.
-  # At this moment no release-notes have landed, so no diff exclusions are needed.
+  # After the squash commit on main and BEFORE the release artifacts and tag:
+  # assert that rc/<ACTIVE_RC> and $MAIN_BRANCH are byte-identical. Release
+  # notes the RC branch already carries arrive on main through the squash, so
+  # they are on both sides and need no exclusion.
   # On divergence: print git diff --stat, write HALT, exit 1.
   # A clean gate prints a single OK line and continues.
   #
@@ -179,15 +184,24 @@ cm_release_squash_to_main() {
   # absorbed the RC's changes but the foreign commit is now present on main and
   # not in the RC — a difference the tag would silently lock in.
   #
-  # Idempotency (resume): if release-notes for this RC are already committed to
-  # main HEAD, the fidelity gate already passed on the prior run; skip it here.
-  # Main legitimately contains more commits than the RC branch at this point
-  # (the release artifacts from the prior run), so a diff would falsely fire.
+  # Idempotency (resume): a prior run of this release that got past this gate
+  # committed its own release artifacts on main (the subjects release_notes.sh
+  # and release_version_file.sh write for this version). Main then legitimately
+  # holds more than the RC branch, so a diff would falsely fire; skip it. Only
+  # such commits, on main and not on the RC branch, count as that evidence.
+  _CM_FIDELITY_GATE_OUTCOME="passed"
   _fidelity_resume=0
-  _fidelity_rn_ls="$(git -C "$REPO_ROOT" ls-tree --name-only HEAD "release-notes/${ACTIVE_RC}.md" 2>/dev/null)" || true
-  [[ -n "$_fidelity_rn_ls" ]] && _fidelity_resume=1
+  _fidelity_prior_subjects="$(git -C "$REPO_ROOT" log --format=%s "${RC_BRANCH}..${MAIN_BRANCH}" 2>/dev/null)" || true
+  while IFS= read -r _fidelity_subject; do
+    case "$_fidelity_subject" in
+      "Add release notes for ${ACTIVE_RC}" | "Polish release notes for ${ACTIVE_RC}" | \
+        "Update CHANGELOG.md for ${ACTIVE_RC}" | "Add committed VERSION for ${ACTIVE_RC}")
+        _fidelity_resume=1 ;;
+    esac
+  done <<<"$_fidelity_prior_subjects"
   if [[ $_fidelity_resume -eq 1 ]]; then
-    echo "[Step 7a] Fidelity gate: skip — release-notes/${ACTIVE_RC}.md already committed to $MAIN_BRANCH HEAD (resume path; gate passed on prior run)."
+    _CM_FIDELITY_GATE_OUTCOME="skipped-resume"
+    echo "[Step 7a] Fidelity gate: skipped (resume) — a prior run of ${ACTIVE_RC} already committed its release artifacts on $MAIN_BRANCH."
   else
     echo "[Step 7a] Fidelity gate: verifying rc/$ACTIVE_RC tree matches $MAIN_BRANCH after squash..."
     if git -C "$REPO_ROOT" diff --quiet "$RC_BRANCH" "$MAIN_BRANCH" 2>/dev/null; then

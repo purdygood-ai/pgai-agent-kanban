@@ -2,9 +2,9 @@
 # team/scripts/lib/cm/release_resolve.sh
 #
 # CM release stage: what cm/release.sh does instead of halting when a
-# mechanical step fails without damage. Sourced by release_squash.sh and
-# release_finalize.sh (below their own double-sourcing guards), so a caller
-# that sources either one resolves the function it needs.
+# mechanical step fails without damage. Sourced by release_squash.sh,
+# release_finalize.sh and release_close.sh (below their own double-sourcing
+# guards), so a caller that sources any one resolves the function it needs.
 #
 # Squash conflict (trigger 5) -- cm_release_resolve_squash_conflict
 #   The squash into main left unmerged paths the UD/DU auto-resolver could
@@ -24,12 +24,18 @@
 #   tag push), it narrates one dual-channel notice and appends one
 #   "## Push Lag Event" to release-state.md naming what did not reach the
 #   remote. The release still exits 0: the commits and the tag stay ahead of
-#   the remote in git, which is where the push-lag check reads them
-#   (scripts/cm/push-watchdog.sh, check-push-lag.sh), and that check pushes
-#   main and the tag once the remote accepts. An RC branch left on the
+#   the remote in git. The scheduled push-lag check (check-push-lag.sh)
+#   pushes main and the tag once the remote accepts only for an explicit
+#   push_to_remote = true; for any other value -- an absent key, which the
+#   release still pushes for, included -- nothing retries the push, and the
+#   notice says so and names scripts/cm/push-watchdog.sh, the command the
+#   operator runs (cm_release_push_lag_retry). An RC branch left on the
 #   remote is named in the event ("<branch> (still on <remote>; deletion
 #   failed)"), and push-watchdog.sh deletes it from there once the remote
-#   accepts and main is on it.
+#   accepts and main is on it. The event is appended once per version: a
+#   re-run that finds a Push Lag Event already naming ACTIVE_RC still
+#   narrates the notice but appends nothing (cm_release_record_missing,
+#   release_record_once.sh).
 #
 # Tag already on the remote (trigger 7) -- cm_release_resolve_tag_on_remote
 #   Step 13 found the release tag on the remote before cutting it. One
@@ -40,17 +46,22 @@
 #
 # Globals read: PROJECT_NAME, ACTIVE_RC, KANBAN_ROOT, REPO_ROOT,
 # MAIN_BRANCH, RC_BRANCH, MAIN_SHA, RC_SHA, RELEASE_TAG, RELEASE_STATE,
+# PP_PUSH_CFG_FILE (the config the release's push decision read),
 # _CM_RC_ORIGIN_DELETE_OUTCOME, _CM_PUSH_MAIN_OUTCOME, _CM_PUSH_TAGS_OUTCOME.
 # Written: MAIN_SHA is cleared after a cancelled RC (main is where the cancel
 # left it; the EXIT trap has nothing to roll back).
 # Dependencies (sourced before these run): cm_halt (release_preflight.sh),
 # pp_run_ops (pp_run_ops.sh), pgai_emit_error_contract (error_contract.sh).
+# Sourced here: cm_release_record_missing (release_record_once.sh).
 # No inline Python: every Python call is a module.
 
 # Guard against double-sourcing.
 if declare -F cm_release_resolve_squash_conflict >/dev/null 2>&1; then
     return 0
 fi
+
+# shellcheck source=release_record_once.sh
+source "$(dirname "${BASH_SOURCE[0]}")/release_record_once.sh"
 
 # Helper: the value of one key=value line in a module's output.
 # Usage: _cm_release_resolve_field <key> <output>
@@ -118,10 +129,15 @@ cm_release_resolve_squash_conflict() {
   fi
 
   [[ $rc -ne 0 ]] && reason="the cancel-and-rebundle module exited ${rc}; see the error block above"
+  # The module's own entry already asks about this HALT; cm_halt writes one
+  # only when that entry is missing.
+  local inbox_flag="--inbox"
+  [[ $rc -eq 0 && "$entry_id" == INBOX-* ]] && inbox_flag="--no-inbox"
   cm_halt \
     "cm-release.trigger-5.squash-conflict" \
     "Trigger 5: git merge --squash ${RC_BRANCH} into ${MAIN_BRANCH} conflicted on ${#paths[@]} path(s) (${paths[*]}); the squash was backed out (${MAIN_BRANCH} is at its pre-release commit) and the RC was not cancelled automatically: ${reason:-no reason reported}. Operator inbox entry: ${entry_id:-none}." \
-    "$(printf '%q' "${KANBAN_ROOT}/scripts/cm/cancel-rc.sh") --project $(printf '%q' "$PROJECT_NAME") --key $(printf '%q' "$ACTIVE_RC") --yes"
+    "$(printf '%q' "${KANBAN_ROOT}/scripts/cm/cancel-rc.sh") --project $(printf '%q' "$PROJECT_NAME") --key $(printf '%q' "$ACTIVE_RC") --yes" \
+    "$inbox_flag"
 }
 
 # cm_release_resolve_tag_on_remote <remote>
@@ -146,6 +162,26 @@ cm_release_resolve_tag_on_remote() {
   exit 6
 }
 
+# cm_release_push_lag_retry <remote>
+# Prints, as one clause, what retries a push <remote> refused, by the rule
+# check-push-lag.sh acts on (pp_push_lag_setting, push_decision.sh): the
+# check pushes main and the tag only for an explicit push_to_remote = true.
+# Any other value, an absent key included, promises no retry and names the
+# command the operator runs. A setting that cannot be read promises none.
+cm_release_push_lag_retry() {
+  local remote="$1" setting="unset"
+  declare -F pp_push_lag_setting >/dev/null 2>&1 \
+    || { declare -F _pp_load_push_decision >/dev/null 2>&1 && _pp_load_push_decision; }
+  declare -F pp_push_lag_setting >/dev/null 2>&1 && setting="$(pp_push_lag_setting "${PP_PUSH_CFG_FILE:-}")"
+  if [[ "$setting" == "true" ]]; then
+    printf 'the push-lag check pushes %s and the tag once %s accepts' "$MAIN_BRANCH" "$remote"
+    return 0
+  fi
+  printf 'nothing retries the push automatically (the push-lag check pushes only for push_to_remote = true; '
+  printf "this project's is %s): once %s accepts, run %s --project %s" "$setting" "$remote" \
+    "$(printf '%q' "${KANBAN_ROOT}/scripts/cm/push-watchdog.sh")" "$(printf '%q' "$PROJECT_NAME")"
+}
+
 # cm_release_record_push_lag <remote>
 # Returns 0 always: a push the remote refused never fails the release.
 cm_release_record_push_lag() {
@@ -157,14 +193,16 @@ cm_release_record_push_lag() {
   [[ ${#lagging[@]} -eq 0 ]] && return 0
   local watchdog
   watchdog="$(printf '%q' "${KANBAN_ROOT}/scripts/cm/push-watchdog.sh") --project $(printf '%q' "$PROJECT_NAME")"
-  # CONVERT: a push the remote refused leaves push lag for the push-lag
-  # check to retry; the release is complete locally and never stops on it.
+  # CONVERT: a push the remote refused leaves push lag, retried as
+  # cm_release_push_lag_retry says; the release is complete locally and
+  # never stops on it.
   # CENSUS-ANCHOR: release-resolve-push-lag-01
   pgai_emit_error_contract "cm-release.trigger-6.push-lag" \
-    "${ACTIVE_RC} shipped locally (tag ${RELEASE_TAG}), but ${remote} refused: $(IFS=';'; echo "${lagging[*]}"). No HALT was written: the push-lag check pushes ${MAIN_BRANCH} and the tag once ${remote} accepts." \
+    "${ACTIVE_RC} shipped locally (tag ${RELEASE_TAG}), but ${remote} refused: $(IFS=';'; echo "${lagging[*]}"). No HALT was written: $(cm_release_push_lag_retry "$remote")." \
     "$watchdog" \
     "$PROJECT_NAME"
-  if [[ -f "$RELEASE_STATE" ]]; then
+  if [[ -f "$RELEASE_STATE" ]] \
+      && cm_release_record_missing "$RELEASE_STATE" "Push Lag Event" "Version: ${ACTIVE_RC}"; then
     {
       printf '\n## Push Lag Event\n'
       printf 'Timestamp: %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"

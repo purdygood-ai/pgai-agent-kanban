@@ -63,5 +63,7 @@ fi
 export PYTHONPATH="${_TEAM_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 # Run the generator module.  Forward all arguments so the caller can pass
-# --output PATH, --refreeze or --help directly to generate_icd.py.
-exec python3 -m pgai_agent_kanban.api.generate_icd "$@"
+# --output PATH, --refreeze or --help directly to generate_icd.py.  -P keeps
+# the caller's CWD off the module search path, so the package always comes
+# from team/ above, never from a pgai_agent_kanban/ folder in the CWD.
+exec python3 -P -m pgai_agent_kanban.api.generate_icd "$@"

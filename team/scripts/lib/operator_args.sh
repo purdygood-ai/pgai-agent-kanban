@@ -115,6 +115,10 @@ _OPERATOR_ARGS_SH_LOADED=1
 #       associative array OPERATOR_FLAG_HELP before calling; an entry there
 #       replaces the built-in line for that flag.
 #       EXTRA_LINE arguments (zero or more) are printed after the flags block.
+#       When env_bootstrap.sh consumed --kanban-root for the calling script,
+#       its shared --kanban-root line is printed ahead of the --help line
+#       (after the flags when there is none), unless the declared flags or
+#       an EXTRA_LINE already describe the option.
 
 # ---------------------------------------------------------------------------
 # Locate and source the base argparse library.
@@ -530,8 +534,23 @@ operator_args_render_help_for_flags() {
         done
     done
 
+    # The shared --kanban-root line (env_bootstrap.sh), when the prelude
+    # consumed the option for this script and nothing here describes it;
+    # printed just ahead of the --help line, else after the flags.
+    local _oarhf_root_line=""
+    if [[ ! -v "_oarhf_described[kanban-root]" ]] && declare -F env_bootstrap_kanban_root_help >/dev/null; then
+        _oarhf_root_line="$(env_bootstrap_kanban_root_help)" || _oarhf_root_line=""
+    fi
     local _oarhf_f
     for _oarhf_f in "${_oarhf_valid_flags[@]}"; do
+        [[ "${_oarhf_f}" == "kanban-root" ]] && _oarhf_root_line=""
+    done
+
+    for _oarhf_f in "${_oarhf_valid_flags[@]}"; do
+        if [[ "${_oarhf_f}" == "help" && -n "${_oarhf_root_line}" ]]; then
+            printf '%s\n' "${_oarhf_root_line}"
+            _oarhf_root_line=""
+        fi
         if [[ "${_oarhf_f}" == "h" ]]; then
             # -h is shown on the --help line; it is not an option of its own.
             continue
@@ -546,6 +565,8 @@ operator_args_render_help_for_flags() {
             printf '  %-18s %s\n' "--${_oarhf_f}" "(no description)"
         fi
     done
+
+    [[ -z "${_oarhf_root_line}" ]] || printf '%s\n' "${_oarhf_root_line}"
 
     # Append any extra lines the wrapper supplied.
     local _oarhf_extra

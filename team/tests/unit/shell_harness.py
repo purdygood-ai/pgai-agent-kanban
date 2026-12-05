@@ -55,8 +55,12 @@ A caller whose verdict must not depend on the invoking shell passes
 ``tests.fixtures.scrubbed_subprocess_env.build_scrubbed_env`` -- and the
 subprocess then starts from exactly that mapping instead of from
 ``os.environ`` (docs/test-authoring-guidelines.md, "Subprocess environments
-are built from an explicit set, not inherited").  ``extra_env`` is still
-layered on top.  Omitting ``base_env`` keeps the inherited behavior above
+are built from an explicit set, not inherited").  The test run's own
+names (``TEST_RUN_ENV_NAMES``: the scratch root PGAI_TEST_TEMP_PARENT the
+temp resolvers rebase the default temp root under, and the provider
+tool-lookup path PGAI_PROVIDER_TOOL_PATH) are carried into a
+*base_env* that lacks them, so no child of the suite reaches the live temp
+root.  ``extra_env`` is still layered on top.  Omitting ``base_env`` keeps the inherited behavior above
 unchanged for every existing caller.
 
 USAGE
@@ -92,6 +96,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping
+
+from tests.fixtures.scrubbed_subprocess_env import inherited_test_run_env
 
 
 @dataclass(frozen=True)
@@ -170,7 +176,11 @@ def run_bash(
         given, it replaces the inherited ``os.environ`` copy outright -- a
         name absent from *base_env* (and from *extra_env*) is absent in the
         child, whatever the invoking shell exported.  Default ``None``
-        inherits ``os.environ`` as described above.
+        inherits ``os.environ`` as described above.  A
+        ``TEST_RUN_ENV_NAMES`` name (PGAI_TEST_TEMP_PARENT,
+        PGAI_PROVIDER_TOOL_PATH) set in the
+        pytest process and absent from *base_env* is carried in; pass it
+        blank, in *base_env* or *extra_env*, to read as unset.
 
     Returns
     -------
@@ -194,6 +204,9 @@ def run_bash(
       ``team/tests/fixtures/log_stub.py`` for log() injection.
     """
     env = dict(base_env) if base_env is not None else dict(os.environ)
+    if base_env is not None:
+        for name, value in inherited_test_run_env().items():
+            env.setdefault(name, value)
     if extra_env:
         env.update(extra_env)
 
@@ -213,3 +226,42 @@ def run_bash(
         stderr=result.stderr,
         returncode=result.returncode,
     )
+
+
+def printed_remedy(output: str, error_key: str) -> str:
+    """The ``remedy:`` command of the dual-channel refusal *error_key* in *output*.
+
+    Reads the first ``remedy:`` line after the ``error:`` line naming
+    *error_key*, exactly as printed (one leading run of spaces stripped), so a
+    test can run the command a reader would paste.
+    """
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("error:") and line.split(":", 1)[1].strip() == error_key:
+            for later in lines[index + 1 :]:
+                if later.startswith("remedy:"):
+                    return later.split(":", 1)[1].lstrip(" ")
+                if later.startswith("error:"):
+                    break
+    raise AssertionError(f"no remedy printed for {error_key} in:\n{output}")
+
+
+def run_printed_remedy(
+    tmp_path: Path,
+    output: str,
+    error_key: str,
+    *,
+    prelude: str = "",
+    extra_env: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> BashResult:
+    """Run the remedy *error_key*'s refusal printed in *output*, as printed.
+
+    *prelude* is bash run first in the same shell (a stub for a command the
+    test must not let reach the network, for example); *extra_env* is passed
+    to run_bash. Runs with *tmp_path* as the working directory, so a remedy
+    that only works from team/ fails.
+    """
+    remedy = printed_remedy(output, error_key)
+    script = f"{prelude}\n{remedy}" if prelude else remedy
+    return run_bash(tmp_path, script, extra_env=extra_env, cwd=tmp_path, timeout=timeout)

@@ -7,11 +7,36 @@
 #
 # Output sections:
 #   === Kanban Metadata ===
-#     Kanban version, PM mode, HALT state
+#     Kanban version, PM mode, HALT state: "off", or every active scope as
+#     the status bar words it, comma-separated ("HALT GLOBAL",
+#     "HALT-AFTER <project> until vX.Y.Z", ...), or "unknown" when the halt
+#     state could not be read
 #
 #   === Registered projects ===
-#     Per-project rows: name, workflow type, active RC, last released,
-#     max minor, max major
+#     Per-project rows: name, workflow type (release when project.cfg sets
+#     no workflow_type), active RC, last released, max minor, max major,
+#     max patch, then the project's size tables (example values):
+#       code     language   lines     files   in graph
+#                python     512,354   1,441   100%
+#                bash        68,917     421   100%
+#       tests    lines     files   functions
+#                460,244   1,126   14,279
+#       graph    state       nodes    edges     files         refreshed
+#                available   61,924   306,578   1,862/1,862   1h ago
+#     code: one row per language, its code lines and files, and its graph
+#     coverage ("--" for a language the graph does not cover); tests: test
+#     lines, test files, test functions; graph: the state, nodes, edges,
+#     files indexed over seen and the age of the last build or refresh,
+#     "partial" in place of "available". Columns are aligned and the figures
+#     thousands-separated. An unavailable graph prints its state alone,
+#     "graph    unavailable (<reason>)".
+#     A project with no code-graph cache prints "size: not built" instead.
+#     An unavailable project's code and tests tables are the census its
+#     last build recorded; with none recorded, only the graph row prints.
+#     The figures are the size census code-graph.sh --project <name> status
+#     --json reports for the project's dev-tree root, read from its cache
+#     (pgai_agent_kanban.lib.metrics size_lines -- the code-graph rows
+#     GET /agent-metrics returns).
 #
 # Usage:
 #   metadata.sh [--kanban-root <path>] [--no-color]
@@ -26,7 +51,8 @@
 #   NO_COLOR                            Set non-empty to disable colors
 #   TERM=dumb                           Also disables colors
 #
-# Read-only: this script never modifies any kanban state.
+# Read-only: this script never modifies any kanban state, never builds or
+# refreshes a code graph, and never runs a network git command.
 
 set -euo pipefail
 # -h/--help prints the header comment above and exits 0 before anything
@@ -34,6 +60,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -129,23 +156,9 @@ YELLOW="$(ansi_code yellow)"
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Read a field value from project.cfg (or PROJECT.cfg) without sourcing it.
-_cfg_field() {
-  local cfg_file="$1"
-  local field="$2"
-  grep -E "^[[:space:]]*${field}[[:space:]]*=" "$cfg_file" 2>/dev/null \
-    | head -n1 \
-    | sed 's/^[^=]*=[[:space:]]*//' \
-    | sed "s/^['\"]//; s/['\"]$//" \
-    | tr -d '[:space:]'
-}
-
 # _active_rc <project> none -- a project's Active RC, or "none" (lib/cm/common.sh).
 # shellcheck source=../lib/cm/common.sh
 source "${SCRIPT_DIR}/../lib/cm/common.sh"
-
-# Unset placeholder (em-dash fallback to hyphen if locale is restrictive)
-UNSET_PLACEHOLDER="—"
 
 # _ceiling_cell <accessor> <project> -- one version ceiling as the pane shows
 # it: the number in effect, "none" for an explicit no-ceiling, or "invalid"
@@ -165,6 +178,12 @@ _ceiling_cell() {
 # ---------------------------------------------------------------------------
 # shellcheck source=../lib/dashboard_common.sh
 source "${SCRIPT_DIR}/../lib/dashboard_common.sh"
+# shellcheck source=../lib/pp_run_ops.sh
+source "${SCRIPT_DIR}/../lib/pp_run_ops.sh"
+# dashboard_halt_rows / dashboard_halt_row_text: the status bar's own halt
+# reader and wording (lib/halt_scope.sh).
+# shellcheck source=lib/halt_scope.sh
+source "${SCRIPT_DIR}/lib/halt_scope.sh"
 
 # ---------------------------------------------------------------------------
 # Kanban-wide metadata
@@ -186,12 +205,25 @@ else
   PM_DISPLAY="automatic"
 fi
 
-# HALT state
-if [[ -f "${KANBAN_ROOT}/HALT" ]]; then
-  HALT_DISPLAY="on"
-else
-  HALT_DISPLAY="off"
-fi
+# HALT state: every scope the status bar shows, from the same reader over
+# the same project list -- a draining HALT-AFTER and a project's own HALT
+# included -- worded as the bar words it; "off" only when that reader found
+# nothing active, "unknown" when it could not read the state.
+HALT_DISPLAY=""
+while IFS=$'\t' read -r _halt_state _halt_scope _halt_described; do
+  case "$_halt_state" in
+    unknown)
+      HALT_DISPLAY="unknown"
+      break
+      ;;
+    halted|draining)
+      _halt_text="$(dashboard_halt_row_text "$_halt_state" "$_halt_scope" "$_halt_described")"
+      HALT_DISPLAY="${HALT_DISPLAY:+${HALT_DISPLAY}, }${_halt_text}"
+      ;;
+  esac
+done < <(dashboard_halt_rows "$KANBAN_ROOT")
+[[ -n "$HALT_DISPLAY" ]] || HALT_DISPLAY="off"
+unset _halt_state _halt_scope _halt_described _halt_text
 
 # ---------------------------------------------------------------------------
 # Output — Kanban Metadata section
@@ -214,6 +246,20 @@ while IFS= read -r _p; do
   REGISTERED_PROJECTS+=("$_p")
 done < <(KANBAN_ROOT="$KANBAN_ROOT" projects_cfg_list 2>/dev/null || true)
 
+# Size tables: one read of every project's code-graph row before the loop
+# (one Python process per render, not one per project). Each record is
+# PROJECT<TAB>LINE, one per printed line, already laid out (its spaces are
+# the tables' alignment); the lines are kept per project and printed under
+# the rows above. Reading never builds, refreshes or runs git.
+declare -A SIZE_LINES=()
+if [[ ${#REGISTERED_PROJECTS[@]} -gt 0 ]]; then
+  while IFS=$'\t' read -r _size_proj _size_line; do
+    [[ -z "$_size_proj" || -z "$_size_line" ]] && continue
+    SIZE_LINES["$_size_proj"]+="  ${_size_line}"$'\n'
+  done < <(pp_run_ops pgai_agent_kanban.lib.metrics size_lines \
+             --kanban-root "$KANBAN_ROOT" "${REGISTERED_PROJECTS[@]}" || true)
+fi
+
 if [[ ${#REGISTERED_PROJECTS[@]} -eq 0 ]]; then
   printf '%s(no projects registered)%s\n' "$DIM" "$RESET"
 else
@@ -221,23 +267,11 @@ else
     printf '\n'
     printf '%s%s%s\n' "${BOLD}" "$_proj" "$RESET"
 
-    # project.cfg for this project (prefer lowercase; fall back to uppercase for legacy installs)
-    _proj_root="$(pp_project_root "$_proj" 2>/dev/null)" || _proj_root=""
-    _cfg=""
-    if [[ -n "$_proj_root" ]]; then
-      if [[ -f "${_proj_root}/project.cfg" ]]; then
-        _cfg="${_proj_root}/project.cfg"
-      elif [[ -f "${_proj_root}/PROJECT.cfg" ]]; then
-        _cfg="${_proj_root}/PROJECT.cfg"
-      fi
-    fi
-
-    # workflow type
-    _workflow="${UNSET_PLACEHOLDER}"
-    if [[ -n "$_cfg" && -f "$_cfg" ]]; then
-      _wf="$(_cfg_field "$_cfg" "workflow_type")"
-      [[ -n "$_wf" ]] && _workflow="$_wf"
-    fi
+    # Workflow type in effect: project.cfg (or a legacy PROJECT.cfg)
+    # [project] workflow_type, or "release" -- the documented default --
+    # when the key, the file or the project root is absent (pp_workflow_type).
+    _workflow="$(pp_workflow_type "$_proj" 2>/dev/null)" || _workflow="release"
+    [[ -z "$_workflow" ]] && _workflow="release"
 
     # active RC
     _active_rc_val="$(_active_rc "$_proj" none)"
@@ -261,6 +295,7 @@ else
     printf '  %-16s %s\n' "max minor:"    "$_max_minor"
     printf '  %-16s %s\n' "max major:"    "$_max_major"
     printf '  %-16s %s\n' "max patch:"    "$_max_patch"
+    printf '%s' "${SIZE_LINES[$_proj]:-}"
   done
 fi
 

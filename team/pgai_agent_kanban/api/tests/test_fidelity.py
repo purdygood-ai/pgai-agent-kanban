@@ -1060,65 +1060,58 @@ class TestAdapterFidelity:
             "reset-after-close",
         )
 
-    def test_fidelity_reset_after_close_no_flake_100x(
+    def test_fidelity_reset_after_close_ignores_the_reset_log_clock(
         self,
-        tmp_path: pathlib.Path,
+        twin_sandboxes: tuple[pathlib.Path, pathlib.Path],
         dev_tree_team_dir: pathlib.Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Regression harness: test_fidelity_reset_after_close passes 100 consecutive
-        iterations without flake.
+        """The reset fidelity check holds when the two sandboxes' reset.log
+        lines carry different wall-clock times.
 
-        Each iteration materialises fresh twin sandboxes, closes both sides
-        (pre-condition), then performs the reset fidelity check.  All 100
-        iterations must pass identically, proving that the normalization of
-        logs/reset.log eliminates the wall-clock-timestamp nondeterminism that
-        caused intermittent failures.
-
-        This test deliberately avoids relying on pytest-randomly seed values —
-        the flake was timing-based, not order-based, so exercising the code
-        path 100 times in a tight loop is the correct harness.
+        logs/reset.log stamps each reset with the time it ran, so an API run
+        and a script run that land in different seconds write different
+        bytes. Rather than repeating the check until the two runs happen to
+        straddle a second, this case runs it once and moves every stamp in
+        the script sandbox's log to another day, so the comparison meets
+        differing timestamps on every run and fails at once if the reset-log
+        normalization stops stripping them.
         """
-        for iteration in range(100):
-            # Fresh twin sandboxes for each iteration so there is no
-            # cross-contamination between runs.
-            iter_base = tmp_path / f"iter_{iteration:03d}" / "base"
-            iter_api = tmp_path / f"iter_{iteration:03d}" / "api"
-            iter_script = tmp_path / f"iter_{iteration:03d}" / "script"
+        api_root, script_root = twin_sandboxes
 
-            _materialise_sandbox(iter_base)
-            _copy_sandbox(iter_base, iter_api)
-            _copy_sandbox(iter_base, iter_script)
-
-            # Pre-condition: close the task to DONE in both sandboxes.
-            for root in (iter_api, iter_script):
-                _run_script(
-                    "close.sh",
-                    {"project": _SANDBOX_PROJECT_NAME, "key": _SANDBOX_TASK_KEY},
-                    root,
-                )
-
-            # API side reset.
-            with _make_fidelity_client(iter_api, dev_tree_team_dir, monkeypatch) as client:
-                api_resp = client.post(
-                    "/operations/reset",
-                    json={"project": _SANDBOX_PROJECT_NAME, "key": _SANDBOX_TASK_KEY},
-                )
-
-            # Script side reset.
-            script_result = _run_script(
-                "reset.sh",
+        for root in (api_root, script_root):
+            _run_script(
+                "close.sh",
                 {"project": _SANDBOX_PROJECT_NAME, "key": _SANDBOX_TASK_KEY},
-                iter_script,
+                root,
             )
 
-            self._assert_twin_fidelity(
-                iter_api,
-                iter_script,
-                api_resp.status_code,
-                script_result,
-                f"reset-after-close (iteration {iteration + 1}/100)",
+        with _make_fidelity_client(api_root, dev_tree_team_dir, monkeypatch) as client:
+            api_resp = client.post(
+                "/operations/reset",
+                json={"project": _SANDBOX_PROJECT_NAME, "key": _SANDBOX_TASK_KEY},
             )
+
+        script_result = _run_script(
+            "reset.sh",
+            {"project": _SANDBOX_PROJECT_NAME, "key": _SANDBOX_TASK_KEY},
+            script_root,
+        )
+
+        reset_log = script_root / _RESET_LOG_RELPATH
+        raw = reset_log.read_text(encoding="utf-8")
+        assert _RESET_LOG_TIMESTAMP_RE.search(raw), f"{reset_log} holds no timestamp to move:\n{raw!r}"
+        reset_log.write_text(_RESET_LOG_TIMESTAMP_RE.sub("2000-01-01T00:00:00+00:00", raw), encoding="utf-8")
+        api_raw = (api_root / _RESET_LOG_RELPATH).read_bytes()
+        assert reset_log.read_bytes() != api_raw, "the two reset logs must differ before normalization"
+
+        self._assert_twin_fidelity(
+            api_root,
+            script_root,
+            api_resp.status_code,
+            script_result,
+            "reset-after-close, reset.log stamps a day apart",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1463,8 +1456,8 @@ class TestSetVersionCeilingEndpoint:
     ) -> None:
         """POST /operations/set-version-ceiling with no action flag returns non-zero exit_code.
 
-        At least one action (show, minor, major, no_minor, no_major) must be
-        supplied. Passing only ``project`` is refused by the shared function
+        At least one action (show, patch, minor, major, no_patch, no_minor,
+        no_major) must be supplied. Passing only ``project`` is refused by the shared function
         with exit code 1 and its refusal line in stderr -- the same line
         set-version-ceiling.sh prints. The envelope carries it: non-zero
         exit_code, HTTP 409 (a guard refused the call), refusal text in stderr.
@@ -1482,6 +1475,76 @@ class TestSetVersionCeilingEndpoint:
         assert "at least one action is required" in body["stderr"], (
             "The refusal must appear in stderr.\n" f"stdout: {body['stdout']}\nstderr: {body['stderr']}"
         )
+
+
+# ---------------------------------------------------------------------------
+# set-integration-tests endpoint tests
+# ---------------------------------------------------------------------------
+
+
+class TestSetIntegrationTestsEndpoint:
+    """Positive-path and guard-negative tests for POST /operations/set-integration-tests.
+
+    Covers:
+        - Positive path: dry-run request against the sandbox project returns exit_code 0.
+        - Guard-negative: omitting both action fields is refused with a non-zero
+          exit_code; the refusal message appears in stderr.
+        - Guard-negative: a level outside off|standard|full is refused 422,
+          dual-channel, by the shared function.
+
+    The route calls ``ops.write.set_integration_tests`` in process against
+    ``ApiConfig.kanban_root``, so these tests use ``ops_api_client``, whose
+    config names the sandbox (sandbox-proj has a project.cfg). Using
+    ``dry_run`` on the positive path means project.cfg is not modified.
+    """
+
+    def test_set_integration_tests_dry_run_returns_exit_code_0(
+        self,
+        ops_api_client: TestClient,
+    ) -> None:
+        """POST /operations/set-integration-tests with dry_run and level returns exit_code 0."""
+        resp = ops_api_client.post(
+            "/operations/set-integration-tests",
+            json={"project": _SANDBOX_PROJECT_NAME, "level": "full", "dry_run": True},
+        )
+
+        assert resp.status_code == 200, f"Expected HTTP 200 on success; got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 0, (
+            f"set-integration-tests must exit 0 in dry-run mode; got exit_code={body['exit_code']}.\n"
+            f"stdout: {body['stdout']}\nstderr: {body['stderr']}"
+        )
+
+    def test_set_integration_tests_no_action_returns_nonzero_exit_code_with_refusal(
+        self,
+        ops_api_client: TestClient,
+    ) -> None:
+        """POST /operations/set-integration-tests with no action field is refused at exit code 1, HTTP 409."""
+        resp = ops_api_client.post(
+            "/operations/set-integration-tests",
+            json={"project": _SANDBOX_PROJECT_NAME},
+        )
+
+        assert resp.status_code == 409, f"Expected HTTP 409 on refusal; got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 1, body
+        assert "at least one action is required (--show, --level)" in body["stderr"], body
+
+    def test_set_integration_tests_invalid_level_is_refused_dual_channel(
+        self,
+        ops_api_client: TestClient,
+    ) -> None:
+        """A level outside off|standard|full is refused 422 under set_integration_tests.invalid_level."""
+        resp = ops_api_client.post(
+            "/operations/set-integration-tests",
+            json={"project": _SANDBOX_PROJECT_NAME, "level": "fast"},
+        )
+
+        assert resp.status_code == 422, f"Expected HTTP 422 on refusal; got {resp.status_code}.\nbody: {resp.text}"
+        body = resp.json()
+        assert body["exit_code"] == 1, body
+        assert body["error"] == "set_integration_tests.invalid_level", body
+        assert "--level standard" in body["remedy"], body
 
 
 # ---------------------------------------------------------------------------

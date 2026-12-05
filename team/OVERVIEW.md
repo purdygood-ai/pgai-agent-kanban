@@ -54,7 +54,7 @@ Each project has its own `projects/<name>/README.md`: that project's test runner
 
 ## How to read the kanban's instruction stack
 
-The stack is four layers, read top down. Each layer holds only what is true at its level, and narrows the one above it.
+The stack is four layers, read top down. The wake prompt tells you to read layers 1–3, or says they are already in your system prompt and are not read again. Each layer holds only what is true at its level, and narrows the one above it.
 
 1. **Kanban-wide** — `DIRECTIVES.md` (rules that override everything), this file (orientation and principles), `SOP-core.md` (the shared law every role follows on every project), and the kanban `README.md`.
 2. **Your role** — `roles/<ROLE>.md`, your procedure, generic across projects. Your generic agent prompt states the same role in provider-neutral terms; where the two differ on mechanics, the role file wins.

@@ -33,6 +33,7 @@ import pathlib
 import re
 import textwrap
 
+import pytest
 
 from pgai_agent_kanban.cm.changelog_writer import (
     load_published_manifest,
@@ -729,10 +730,21 @@ class TestStructuralConformance:
         content = regenerate(repo_root, versions, [], bugs_dir)
         assert "None (bugfix release)" in content
 
-    def test_requirement_release_lists_its_requirement_under_implemented(self, tmp_path: pathlib.Path) -> None:
+    @pytest.mark.parametrize(
+        "requirement_bullet, implemented_line",
+        [
+            pytest.param("- v1.2.0-new-metrics-pane", "- v1.2.0-new-metrics-pane", id="document_name"),
+            pytest.param("- Requirements: v1.2.0 — New metrics pane", "- New metrics pane", id="template_heading"),
+            pytest.param("- v1.2.0 - New metrics pane", "- New metrics pane", id="version_heading"),
+        ],
+    )
+    def test_requirement_release_lists_its_requirement_under_implemented(
+        self, tmp_path: pathlib.Path, requirement_bullet: str, implemented_line: str
+    ) -> None:
         """A release built from a requirement, whose notes name it under Other
-        Changes, lists that requirement under Implemented -- never 'None
-        (bugfix release)'. Other bullets there stay out of the entry."""
+        Changes by its document name or its heading, lists that requirement
+        under Implemented -- never 'None (bugfix release)' -- a heading by its
+        title alone. Other bullets there stay out of the entry."""
         repo_root, bugs_dir, versions = _make_minimal_repo(
             tmp_path,
             versions_newest_first=["v1.2.0", "v1.1.0"],
@@ -744,7 +756,12 @@ class TestStructuralConformance:
                     # Continuation lines carry the fixture template's indent,
                     # which _make_release_notes dedents after substitution.
                     "other_changes": "\n        ".join(
-                        ["- v1.2.0-new-metrics-pane", "- v1.1.0-older-requirement", "- Tidied the logs"]
+                        [
+                            requirement_bullet,
+                            "- v1.1.0-older-requirement",
+                            "- Requirements: v1.1.0 — Older requirement",
+                            "- Tidied the logs",
+                        ]
                     ),
                 },
                 "v1.1.0": {"features": "None", "bug_fixes": "- **BUG-0001**: Some fix."},
@@ -753,7 +770,7 @@ class TestStructuralConformance:
         content = regenerate(repo_root, versions, [], bugs_dir)
         entry = content.split("## v1.2.0", 1)[1].split("\n## v1.1.0", 1)[0]
         implemented = entry.split("### Implemented", 1)[1].split("###", 1)[0]
-        assert "v1.2.0-new-metrics-pane" in implemented
+        assert [line for line in implemented.splitlines() if line.strip()] == [implemented_line]
         assert "None (bugfix release)" not in implemented
         assert "v1.1.0-older-requirement" not in implemented
         assert "Tidied the logs" not in implemented

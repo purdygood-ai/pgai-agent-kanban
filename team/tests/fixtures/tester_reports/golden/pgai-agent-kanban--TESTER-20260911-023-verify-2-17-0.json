@@ -93,7 +93,7 @@
       "title": "Deliverable — the launcher (`team/scripts/container-shell.sh`)",
       "heading": "Finding 5: Deliverable — the launcher (`team/scripts/container-shell.sh`)",
       "level": 3,
-      "body": "**Category:** pass\n\nBehaviorally verified (Step 6.5), not inspected. Ran the launcher with no\nflags against a stub `docker` on `PATH`:\n\n```\ncontainer-shell.sh: engine=docker image=pgai-agent-kanban-debian:latest kanban_root=... home=...\nSTUB-ENGINE-ARGS: run --rm -it -v <home>:<home> -v <root>:<root> -e HOME=<home> -e PGAI_AGENT_KANBAN_ROOT_PATH=<root> pgai-agent-kanban-debian:latest\n```\n\n- **Zero-flag launch** — resolved both paths from the environment the\n  `shell-env` bootstrap populates; no flag and no ad-hoc export needed.\n- **Default tag matches the documented build tag** — `pgai-agent-kanban-debian:latest`\n  in `_DEFAULT_IMAGE_TAG`, in the usage text, and in the `docker build -t ...`\n  command at `docs/docker.md:161`. The stale `pgai-agent-kanban-rocky:latest`\n  string appears nowhere in the tree (grepped, zero hits), satisfying the\n  ticket's explicit no-residue criterion.\n- **`--rm` disposability** — present in the assembled invocation above, and\n  asserted by `test_assembled_invocation_carries_the_rm_flag` rather than left\n  to inspection.\n- **Engine-portable flags only** — `run --rm -it -v -e`, all accepted by both\n  docker and podman, as `docs/docker.md` section Podman claims.\n- **Narration line** — matches the example in `docs/docker.md:252` verbatim.",
+      "body": "**Category:** pass\n\nBehaviorally verified (Step 6.5), not inspected. Ran the launcher with no\nflags against a stub `docker` on `PATH`:\n\n```\ncontainer-shell.sh: engine=docker image=pgai-agent-kanban-debian:latest kanban_root=... home=...\nSTUB-ENGINE-ARGS: run --rm -it -v <home>:<home> -v <root>:<root> -e HOME=<home> -e PGAI_AGENT_KANBAN_ROOT_PATH=<root> pgai-agent-kanban-debian:latest\n```\n\n- **Zero-flag launch** — resolved both paths from the environment the\n  `shell-env` bootstrap populates; no flag and no ad-hoc export needed.\n- **Default tag matches the documented build tag** — `pgai-agent-kanban-debian:latest`\n  in `_DEFAULT_IMAGE_TAG`, in the usage text, and in the `docker build -t ...`\n  command at `docs/docker.md:161`. The stale `pgai-agent-kanban-rocky9:latest`\n  string appears nowhere in the tree (grepped, zero hits), satisfying the\n  ticket's explicit no-residue criterion.\n- **`--rm` disposability** — present in the assembled invocation above, and\n  asserted by `test_assembled_invocation_carries_the_rm_flag` rather than left\n  to inspection.\n- **Engine-portable flags only** — `run --rm -it -v -e`, all accepted by both\n  docker and podman, as `docs/docker.md` section Podman claims.\n- **Narration line** — matches the example in `docs/docker.md:252` verbatim.",
       "filed_as": null,
       "filed_by": null,
       "severity": null,
@@ -324,5 +324,6 @@
   "raw": {
     "recommendation": "PASS",
     "systemic_risk": "low"
-  }
+  },
+  "integration_tests": null
 }

@@ -77,7 +77,14 @@
 # pgai_lock_release (lock_provenance.sh), each self-sourced when the caller
 # has not loaded it; log() is optional.
 
-_AGENT_RUN_REAP_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The path helpers (path_builtins.sh), from this file's own directory --
+# BASH_SOURCE[0] by parameter expansion, since the helpers are not defined
+# yet -- then that directory as an absolute path, resolved once at load.
+_AGENT_RUN_REAP_LIB_DIR="${BASH_SOURCE[0]%/*}"
+[[ "${_AGENT_RUN_REAP_LIB_DIR}" == "${BASH_SOURCE[0]}" ]] && _AGENT_RUN_REAP_LIB_DIR="."
+# shellcheck source=path_builtins.sh
+source "${_AGENT_RUN_REAP_LIB_DIR}/path_builtins.sh"
+path_abs_dir_into _AGENT_RUN_REAP_LIB_DIR "${BASH_SOURCE[0]}"
 if ! declare -F pp_run_ops >/dev/null 2>&1; then
     # shellcheck source=pp_run_ops.sh
     source "${_AGENT_RUN_REAP_LIB_DIR}/pp_run_ops.sh"

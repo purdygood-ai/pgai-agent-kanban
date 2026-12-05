@@ -14,6 +14,11 @@ Covered behaviour:
   * an empty project list, and text that is not JSON, render "(no projects
     registered)" in every section; projects with no active RC render "(no
     RC active in any project)";
+  * the Today block reads a descriptor's inline ``day`` record ahead of its
+    ``day_file`` when the record counts a task, and the ``day_file`` (else
+    no activity) when it counts none; it counts the RCs shipped that day
+    apart from the RCs the day's tasks touched, and shows the day's summed
+    task wall time, ``(unknown)`` only when no task carried a duration;
   * the Reliability section follows Current RC, ahead of the footer; a
     descriptor without a reliability file shows its placeholder (the
     streak lines themselves are covered by test_reliability_view.py);
@@ -23,7 +28,12 @@ Covered behaviour:
   * the verb prints the lines the function yields, and refuses a wrong
     argument count with exit 2;
   * metrics.sh, run as bash on a throwaway kanban root, prints the module's
-    lines.
+    lines; with a task's tokens.json on today's UTC day and no metrics/day/
+    folder its Today block shows that task, labelled with the UTC day even
+    when the local date differs, and the run creates no file under the root;
+  * on the old, dispatch and mixed task boards of
+    tests/fixtures/metrics_cases.py, metrics.sh prints one pane, whose Today
+    and Current RC blocks carry the tasks' summed top-level tokens.
 
 Every tree is built under pytest's tmp_path. Subprocesses run with an
 environment built from an explicit set and a throwaway HOME.
@@ -40,12 +50,14 @@ from datetime import datetime, UTC
 import pytest
 
 from pgai_agent_kanban.lib.metrics.metrics_pane import (
+    cache_hit_pct,
     fmt_blocked,
     fmt_elapsed_since,
     fmt_tokens,
     fmt_wall_time,
     metrics_pane_lines,
 )
+from tests.fixtures import metrics_cases
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
 
 _TEAM_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -78,7 +90,8 @@ def projects_json(tmp_path: pathlib.Path) -> str:
                     "total": {"input": 1_200_000, "output": 340_000, "cache_read": 45_000_000, "cache_write": 900_000}
                 },
                 "rcs_included": ["v1.2.0", "v1.2.1"],
-                "wall_time_minutes": 187.3,
+                "rcs_shipped": ["v1.2.0"],
+                "wall": {"seconds": 187.3 * 60, "task_count": 9},
                 "tasks": {"total": 12345},
             }
         ),
@@ -116,7 +129,8 @@ _EXPECTED_PLAIN = [
     "=== Today (2026-10-18) ===",
     "",
     "  alpha",
-    "    RCs shipped:  2",
+    "    RCs shipped:  1",
+    "    RCs touched:  2",
     "    Wall time:    3h 08m",
     "    Tokens:       47.4M  (cache hit: 95%)",
     "    Tasks:        12,345",
@@ -166,16 +180,16 @@ def test_fixture_projects_render_in_the_given_escapes_with_colour_on(projects_js
     assert len(lines) == len(_EXPECTED_PLAIN)
     assert lines[0] == f"{CYAN}{BOLD}=== Today (2026-10-18) ==={RESET}"
     assert lines[2] == f"  {BOLD}alpha{RESET}"
-    assert lines[9] == f"    {DIM}(no activity yet today){RESET}"
-    assert lines[14] == f"{CYAN}{BOLD}=== Current RC ==={RESET}"
-    assert lines[16] == f"  {BOLD}alpha v1.3.0{RESET}"
+    assert lines[10] == f"    {DIM}(no activity yet today){RESET}"
+    assert lines[15] == f"{CYAN}{BOLD}=== Current RC ==={RESET}"
+    assert lines[17] == f"  {BOLD}alpha v1.3.0{RESET}"
     assert lines[-2:] == [
         f"{DIM}Updated: {_UPDATED}{RESET}",
         f"{DIM}History CSV: projects/*/metrics/history.csv{RESET}",
     ]
     # Every figure line is unstyled: the same text as with colour off.
-    assert lines[3:8] == _EXPECTED_PLAIN[3:8]
-    assert lines[17:22] == _EXPECTED_PLAIN[17:22]
+    assert lines[3:9] == _EXPECTED_PLAIN[3:9]
+    assert lines[18:23] == _EXPECTED_PLAIN[18:23]
     # Green and yellow are accepted but draw nothing.
     assert not any(GREEN in line or YELLOW in line for line in lines)
 
@@ -226,6 +240,71 @@ def test_rc_rollup_without_wall_time_reads_elapsed_from_opened_at(tmp_path: path
         "    Blocked:  0",
         "    Tokens:   834K (so far)",
     ]
+
+
+def _today_block(lines: list[str]) -> list[str]:
+    return lines[: lines.index("=== Current RC ===")]
+
+
+def test_today_block_reads_the_inline_day_record_ahead_of_the_day_file(projects_json: str) -> None:
+    record = {
+        "rcs_included": ["v3.0.0"],
+        "rcs_shipped": [],
+        "tasks": {"total": 3, "by_agent": {"coder": 3}},
+        "tokens": {"total": {"input": 2_000, "output": 500, "cache_read": 0, "cache_write": 0}},
+        "wall": {"seconds": 3_000, "task_count": 2},
+    }
+    projects = json.loads(projects_json)
+    projects[0]["day"] = record  # alpha also has a day_file; the record wins
+    projects[1]["day"] = record
+
+    lines = _today_block(list(metrics_pane_lines(False, _TODAY, json.dumps(projects), now=_NOW)))
+
+    figures = ["    RCs shipped:  0", "    RCs touched:  1", "    Wall time:    50m"]
+    figures += ["    Tokens:       2K  (cache hit: 0%)", "    Tasks:        3"]
+    assert lines == ["=== Today (2026-10-18) ===", "", "  alpha", *figures, "", "  beta", *figures, ""] + [
+        "  gamma",
+        "    (no activity yet today)",
+        "",
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"rcs_included": [], "tasks": {"total": 0, "by_agent": {}}, "tokens": {"total": {"input": 0}}},
+        {"rcs_included": []},
+    ],
+    ids=["no-task", "no-task-count"],
+)
+def test_an_inline_day_record_that_counts_no_task_falls_back_to_the_day_file(projects_json: str, record: dict) -> None:
+    projects = json.loads(projects_json)
+    projects[0]["day"] = record  # alpha's day_file holds figures
+    projects[1]["day"] = record  # beta has no day_file
+
+    lines = _today_block(list(metrics_pane_lines(False, _TODAY, json.dumps(projects), now=_NOW)))
+
+    assert lines == _EXPECTED_PLAIN[: len(lines)]
+    assert lines[9:12] == ["  beta", "    (no activity yet today)", ""]
+
+
+@pytest.mark.parametrize(
+    "extra, shipped, wall",
+    [
+        ({"rcs_shipped": ["v3.0.0"], "wall": {"seconds": 90, "task_count": 1}}, "1", "2m"),
+        ({"rcs_shipped": [], "wall": {"seconds": 0, "task_count": 0}}, "0", "(unknown)"),
+        ({"wall": {"seconds": "90", "task_count": 1}}, "(unknown)", "(unknown)"),
+        ({}, "(unknown)", "(unknown)"),
+    ],
+    ids=["shipped-with-durations", "none-shipped-no-duration", "non-numeric-wall", "record-without-either"],
+)
+def test_today_block_counts_shipped_rcs_and_sums_task_wall_time(extra: dict, shipped: str, wall: str) -> None:
+    record = {"rcs_included": ["v3.0.0"], "tasks": {"total": 1}, "tokens": {"total": {"input": 10}}, **extra}
+    projects = json.dumps([{"name": "p", "day": record}])
+
+    lines = _today_block(list(metrics_pane_lines(False, _TODAY, projects, now=_NOW)))
+
+    assert lines[3:6] == [f"    RCs shipped:  {shipped}", "    RCs touched:  1", f"    Wall time:    {wall}"]
 
 
 @pytest.mark.parametrize(
@@ -347,3 +426,157 @@ def test_metrics_pane_script_prints_the_module_lines(tmp_path: pathlib.Path) -> 
     expected = list(metrics_pane_lines(False, today, descriptors))
     assert _without_clock(result.stdout.splitlines()) == _without_clock(expected), _diagnostic(result)
     assert "    Elapsed:  1h 01m" in result.stdout.splitlines()
+
+
+def test_metrics_pane_script_shows_todays_tasks_for_the_utc_day_without_writing(tmp_path: pathlib.Path) -> None:
+    """A task whose tokens.json is on today's UTC day shows in Today with no metrics/day/ folder.
+
+    The process time zone is UTC+14 and the render time 23:30 UTC, so the
+    local date is already the next day; the block uses and names the UTC
+    day. The task's RC has not shipped, so it is touched but not shipped;
+    its elapsed_seconds is the day's wall time. A project with no task that
+    day still shows no activity, the other blocks render as the module
+    renders them, and nothing is written under the kanban root. Once the
+    RC's release-state record reads shipped that day, it counts as shipped.
+    """
+    root = tmp_path / "root"
+    (root / "tmp").mkdir(parents=True)
+    (root / "projects.cfg").write_text("[project:busy]\npriority = 1\n\n[project:idle]\npriority = 2\n", "utf-8")
+    busy = root / "projects" / "busy"
+    task = busy / "tasks" / "CODER-20261018-001-thing"
+    (task / "artifacts").mkdir(parents=True)
+    (task / "README.md").write_text("# Task\n\n## Release Version\nv2.0.0\n\n## Role\nCODER\n", encoding="utf-8")
+    tokens = {"model": "claude-sonnet-4-6", "input_tokens": 4_000, "output_tokens": 1_000, "invocations": 1}
+    tokens["timestamp"] = "2026-10-18T23:10:00Z"
+    tokens["elapsed_seconds"] = 600
+    (task / "artifacts" / "tokens.json").write_text(json.dumps(tokens), encoding="utf-8")
+    later = busy / "tasks" / "CODER-20261019-002-next-utc-day"
+    (later / "artifacts").mkdir(parents=True)
+    (later / "artifacts" / "tokens.json").write_text(
+        json.dumps({**tokens, "input_tokens": 900_000, "timestamp": "2026-10-19T00:10:00Z"}), encoding="utf-8"
+    )
+    (busy / "release-state.md").write_text(
+        "## Active RC\nv2.0.0\n## RC Opened At\n2026-10-18T20:00:00Z\n## RC Opened By Task\nnone\n", encoding="utf-8"
+    )
+    (busy / "bugs").mkdir()
+    (busy / "bugs" / "BUG-0001-a-thing.md").write_text("**Severity:** low\n\n## Status\nopen\n", encoding="utf-8")
+    (root / "projects" / "idle").mkdir(parents=True)
+    before = sorted(str(path) for path in root.rglob("*"))
+    now = "2026-10-18T23:30:00+00:00"
+    env = build_scrubbed_env(
+        home_dir=tmp_path / "home",
+        extra_path_dirs=[pathlib.Path(sys.executable).parent],
+        extra_env={
+            "KANBAN_ROOT": str(root),
+            "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+            "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
+            "NO_COLOR": "1",
+            "TZ": "LOCAL-14",
+        },
+    )
+
+    result = subprocess.run(
+        ["bash", str(_METRICS_SH), "--kanban-root", str(root), "--now", now],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode == 0, _diagnostic(result)
+    lines = result.stdout.splitlines()
+    assert _today_block(lines) == [
+        "=== Today (2026-10-18) ===",
+        "",
+        "  busy",
+        "    RCs shipped:  0",
+        "    RCs touched:  1",
+        "    Wall time:    10m",
+        "    Tokens:       5K  (cache hit: 0%)",
+        "    Tasks:        1",
+        "",
+        "  idle",
+        "    (no activity yet today)",
+        "",
+    ], _diagnostic(result)
+    assert sorted(str(path) for path in root.rglob("*")) == before
+    descriptors = [
+        {
+            "name": name,
+            "rc": rc,
+            "rc_file": "",
+            "opened_at": opened_at,
+            "reliability_file": str(root / "projects" / name / "metrics" / "reliability.json"),
+            "bugs_dir": str(root / "projects" / name / "bugs"),
+            "kanban_root": str(root),
+        }
+        for name, rc, opened_at in (("busy", "v2.0.0", "2026-10-18T20:00:00Z"), ("idle", "", ""))
+    ]
+    expected = list(metrics_pane_lines(False, "2026-10-18", json.dumps(descriptors), now=datetime.fromisoformat(now)))
+    rest = lines[len(_today_block(lines)) :]
+    assert _without_clock(rest) == _without_clock(expected[len(_today_block(expected)) :]), _diagnostic(result)
+    assert "    Elapsed:  3h 30m" in rest
+    assert "    1 open / 0 deferred / 0 needs-operator" in rest
+
+    (busy / "release-state").mkdir()
+    (busy / "release-state" / "v2.0.0.json").write_text(
+        json.dumps({"rc": "v2.0.0", "outcome": "shipped", "closed_at": "2026-10-18T23:20:00Z"}), encoding="utf-8"
+    )
+    shipped = subprocess.run(
+        ["bash", str(_METRICS_SH), "--kanban-root", str(root), "--now", now],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=120,
+        check=False,
+    )
+    assert shipped.returncode == 0, _diagnostic(shipped)
+    assert _today_block(shipped.stdout.splitlines())[3:5] == ["    RCs shipped:  1", "    RCs touched:  1"]
+
+
+def test_metrics_pane_script_shows_one_pane_for_every_board_shape(tmp_path: pathlib.Path) -> None:
+    """metrics.sh on the old, dispatch and mixed task boards (one task's latest call failed
+    after costed calls), with the RC's metrics roll-up built as finalize builds it, prints the
+    same pane; its Today and Current RC blocks count every task and the tasks' summed
+    top-level tokens."""
+    panes = {}
+    for shape in metrics_cases.BOARD_SHAPES:
+        root = metrics_cases.build_task_board(tmp_path / shape / "root", shape)
+        (root / "tmp").mkdir()
+        built = metrics_cases.run_board_aggregator(root, "metrics", "--rc", metrics_cases.BOARD_RC)
+        assert built.returncode == 0, built.stderr
+        tokens_json = next((root / "projects" / metrics_cases.BOARD_PROJECT / "tasks").glob("*/artifacts/tokens.json"))
+        day = json.loads(tokens_json.read_text(encoding="utf-8"))["timestamp"][:10]
+        env = build_scrubbed_env(
+            home_dir=tmp_path / shape / "home",
+            extra_path_dirs=[pathlib.Path(sys.executable).parent],
+            extra_env={
+                "KANBAN_ROOT": str(root),
+                "PGAI_AGENT_KANBAN_ROOT_PATH": str(root),
+                "PGAI_AGENT_KANBAN_TEMP_DIR": str(root / "tmp"),
+                "NO_COLOR": "1",
+            },
+        )
+        result = subprocess.run(
+            ["bash", str(_METRICS_SH), "--kanban-root", str(root), "--now", f"{day}T13:00:00+00:00"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(tmp_path),
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, _diagnostic(result)
+        panes[shape] = _without_clock(result.stdout.splitlines())
+        expected = metrics_cases.board_totals(root)
+
+    assert panes["dispatch"] == panes["mixed"] == panes["old"]
+    lines = panes["old"]
+    tokens = fmt_tokens(expected["input"] + expected["output"] + expected["cache_read"] + expected["cache_write"])
+    today = _today_block(lines)
+    assert f"    Tokens:       {tokens}  (cache hit: {cache_hit_pct(expected):.0f}%)" in today
+    assert f"    Tasks:        {expected['tasks']}" in today
+    assert f"    Tokens:   {tokens} (so far)" in lines[len(today) :]

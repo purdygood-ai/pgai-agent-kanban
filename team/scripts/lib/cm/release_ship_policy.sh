@@ -22,7 +22,7 @@
 #             (release_verification_retry.sh): verification that did not
 #             run is requeued once (REQUEUE-VERIFICATION, exit 4; then
 #             VERIFICATION-PENDING, exit 4, until it finishes), then ships
-#             NON-FUNCTIONAL; an unrecognised state ships KNOWN-BUGS + a bug.
+#             NON-FUNCTIONAL; an unrecognised state or failed lookup ships KNOWN-BUGS + a bug.
 #         4b. the pre-squash hook (invoked via the caller-supplied callback —
 #             see "Why a callback" below; NOT a lib function in this file)
 #         4e. stamp release-notes ## Status placeholder with the ship decision
@@ -152,11 +152,11 @@ fi
 #   Step 4d's job, not this function's.
 # has_large_fix_effort: "yes" if any finding has Fix Effort=large; "no" otherwise.
 # task_found: "yes" if a TESTER task was located for this Release Version (regardless
-#   of its state); "no" if no TESTER task exists at all. This is passed explicitly
-#   (rather than inferred from tester_state=="none") so a TESTER task that was FOUND
-#   but has an empty/malformed State field is never confused with the "no TESTER task
-#   exists" case — see CM.md's "no TESTER task for this version" and
-#   "TESTER task found, state neither DONE nor BLOCKED" rows, which are distinct.
+#   of its state); "no" if no TESTER task exists at all; "unreadable" if the lookup
+#   failed (SHIP-KNOWN-BUGS, never the no-task SHIP-FUNCTIONAL). Passed explicitly (not
+#   inferred from tester_state=="none") so a FOUND TESTER task with an empty or malformed
+#   State is never confused with the "no TESTER task exists" case — see CM.md's "no TESTER
+#   task for this version" and "TESTER task found, state neither DONE nor BLOCKED" rows.
 # is_regression / integrity_damage: split the DONE-plus-systemic_risk=high row
 #   between HALT and a ship outcome. Read from the TESTER report by
 #   read_ship_policy_finding_dimensions (release_ship_policy_report.sh; see
@@ -252,10 +252,10 @@ cm_ship_policy() {
     return 0
   fi
 
-  # Row 7 (no report found): no TESTER task exists for this Release Version at
-  # all -- the "(no report, Test Required: false) -> Ship" row.
+  # Row 7 (no report found): no TESTER task exists for this Release Version -- the
+  # "(no report, Test Required: false) -> Ship" row; a failed lookup is SHIP-WITH-CONCERNS.
   if [[ "$task_found" != "yes" ]]; then
-    echo "SHIP-FUNCTIONAL"
+    if [[ "$task_found" == "unreadable" ]]; then echo "SHIP-KNOWN-BUGS"; else echo "SHIP-FUNCTIONAL"; fi
     return 0
   fi
 
@@ -335,8 +335,8 @@ cm_release_apply_ship_policy() {
   local pre_squash_hook_step_fn="$1"
 
   # --- Step 4c: Last-3-RCs-NON-FUNCTIONAL pattern check ---
-  # All of the last three shipped releases NON-FUNCTIONAL: HALT for operator review. A window
-  # already halted on was acknowledged by the unhalt and passes; a newer release forms a new one.
+  # All of the last three shipped releases NON-FUNCTIONAL: HALT for operator review. A window whose
+  # HALT was in place and then cleared passes (release_ship_policy_report.sh); a newer release forms a new one.
   echo "[Step 4c] Checking last-3-RCs-NON-FUNCTIONAL pattern..."
   cm_ship_posture_read
   local _NOTES_DIR_FOR_PATTERN_CHECK="${_CM_DECIDE_ONLY_NOTES_DIR:-$REPO_ROOT/release-notes}"
@@ -379,14 +379,13 @@ cm_release_apply_ship_policy() {
   # Locate the TESTER task's status.md and report.md for this RC in one pass
   # (read_ship_policy_tester_lookup, release_ship_policy_report.sh). RCs can
   # be cancelled and re-cut (roles/PM.md "RC immutability" / cm/cancel-rc.sh),
-  # so more than one TESTER attempt per Release Version is a supported,
-  # EXPECTED condition: the reader collects every candidate and prefers the
-  # most recently created DONE one, else the most recently created of any
-  # state, so the selection reflects the RC's CURRENT verification attempt
-  # rather than a stale one. ## Role and ## Release Version are matched by
-  # normalized token; a task that matched only after normalization is still
-  # selected — the RC is never treated as untested because of formatting —
-  # and the mismatch is narrated and filed as a bug below.
+  # so several TESTER attempts per Release Version are EXPECTED: the reader
+  # keeps the candidates of the RC's current open (release-state.md) and
+  # prefers the newest DONE one, else the newest of any state — the CURRENT
+  # verification attempt, never a cancelled open's. ## Role and ## Release
+  # Version are matched by normalized token; a task that matched only after
+  # normalization is still selected — the RC is never treated as untested
+  # because of formatting — and the mismatch is narrated and filed.
   _TESTER_STATUS="none"
   _TESTER_RECOMMENDATION="none"
   _TESTER_SYSTEMIC_RISK="none"
@@ -397,7 +396,7 @@ cm_release_apply_ship_policy() {
   local -a _lookup_lines=() _lookup_mismatches=()
   local _lookup_line _lookup_key _lookup_value
   local _mismatch_field="" _mismatch_raw=""
-  mapfile -t _lookup_lines < <(read_ship_policy_tester_lookup "$_CM_TASKS_DIR" "$ACTIVE_RC" 2>&1)
+  mapfile -t _lookup_lines < <(read_ship_policy_tester_lookup "$_CM_TASKS_DIR" "$ACTIVE_RC" "${RELEASE_STATE:-}" 2>&1)
   for _lookup_line in "${_lookup_lines[@]}"; do
     _lookup_key="${_lookup_line%%=*}"
     _lookup_value="${_lookup_line#*=}"
@@ -572,21 +571,17 @@ cm_release_apply_ship_policy() {
   # otherwise trip in the same run.
   "$pre_squash_hook_step_fn"
 
-  # --- Step 4e: Stamp release-notes ## Status placeholder with ship-policy decision ---
-  # When WRITER authors release notes on the RC branch before the ship decision is known,
-  # the notes file contains a "## Status: PENDING-RELEASE" placeholder (per CM.md convention).
-  # This step replaces that placeholder with the actual ship decision value
-  # (_RELEASE_NOTES_STATUS, set by Step 4d above) and commits the result on the RC branch
-  # so the squash carries the stamped notes directly to main.
-  #
-  # If no WRITER-authored notes file exists for this RC, this step is a no-op — Step 11a
-  # generates fresh notes with the correct status after the squash to main.
-  #
-  # Both placeholder checks read only the "## Status" section, outside HTML comments
-  # (cm_release_notes_status_has_placeholder); the word quoted elsewhere — a template
-  # comment, a rendered "## Bugs Skipped" rationale — is never the placeholder.
-  # Idempotency: if the placeholder is absent from ## Status (already stamped or never
-  # present), the step logs and skips — composing cleanly with idempotent re-run semantics.
+  # --- Step 4e: Stamp release-notes ## Status with the ship-policy decision ---
+  # WRITER-authored notes on the RC branch carry a "## Status" placeholder
+  # (PENDING-RELEASE, two-line or one-line "## Status: <value>" form). This step
+  # replaces it -- or a concrete value other than the decision's -- with
+  # _RELEASE_NOTES_STATUS (Step 4d), and commits on the RC branch so the squash
+  # carries the stamped notes to main. No notes file: a no-op (Step 11a generates).
+  # The placeholder checks read only the "## Status" section, outside HTML comments
+  # (cm_release_notes_status_has_placeholder). A Status that already reads the
+  # decision is left as written (cm_release_notes_keep_status), but the Known
+  # Issues / Bugs Skipped blocks and the auto-ship lines still land, so both paths
+  # ship the same records; re-runs leave the file byte-identical.
   # HALT triggers: the placeholder survives under ## Status after the stamp (stamp bug);
   # the stamp exits non-zero; no recognizable ## Status line found (malformed notes).
   echo "[Step 4e] Checking for WRITER-authored release notes to stamp..."
@@ -594,32 +589,32 @@ cm_release_apply_ship_policy() {
   if [[ ! -f "$_STAMP_NOTES_FILE" ]]; then
     echo "[Step 4e] No WRITER-authored release notes found at release-notes/${ACTIVE_RC}.md — skipping stamp (Step 11a will auto-generate)."
   else
-    # File exists — check whether its ## Status section holds the PENDING-RELEASE placeholder.
-    if ! cm_release_notes_status_has_placeholder "$_STAMP_NOTES_FILE"; then
-      # Placeholder is absent.  Either already stamped (re-run) or WRITER used a different value.
-      # Verify a recognizable ## Status line exists; warn if not.
-      if grep -qE "^## Status" "$_STAMP_NOTES_FILE" 2>/dev/null; then
-        echo "[Step 4e] step 4e: already complete, continuing — release-notes/${ACTIVE_RC}.md has no PENDING-RELEASE placeholder (already stamped or WRITER used a concrete status value)."
-      else
+    # File exists — does ## Status hold the placeholder, or a value other than the decision's?
+    if ! cm_release_notes_status_needs_stamp "$_STAMP_NOTES_FILE" "${_RELEASE_NOTES_STATUS}"; then
+      if [[ "$_CM_NOTES_STATUS_VERDICT" == "no-section" ]]; then
         cm_halt \
           "cm-release.trigger-9.notes-missing-status-heading" \
           "Trigger 9: release-notes/${ACTIVE_RC}.md exists but has no recognizable '## Status' heading, so the release record cannot state the actual ship decision." \
           "Inspect ${_STAMP_NOTES_FILE}, add a '## Status' heading with the value ${_RELEASE_NOTES_STATUS}, commit it on the RC branch, then re-run scripts/cm/release.sh."
       fi
+      cm_release_notes_keep_status "$_STAMP_NOTES_FILE" "${_RELEASE_NOTES_STATUS}" "${_KNOWN_ISSUE_NOTES_BLOCK}" "${_BUGS_SKIPPED_NOTES_BLOCK}"
     else
-      # Placeholder present — stamp. cm_stamp_release_notes_status also injects
+      # Placeholder or differing value — stamp. cm_stamp_release_notes_status also injects
       # non-empty "## Known Issues" / "## Bugs Skipped" blocks (see its doc).
-      echo "[Step 4e] Stamping release-notes/${ACTIVE_RC}.md: PENDING-RELEASE -> ${_RELEASE_NOTES_STATUS}..."
+      echo "[Step 4e] Stamping release-notes/${ACTIVE_RC}.md: ${_CM_NOTES_STATUS_FROM} -> ${_RELEASE_NOTES_STATUS}..."
       # Captured in-statement: under set -e a bare non-zero call would exit before the HALT below.
       local _stamp_py_rc=0
       cm_stamp_release_notes_status "$_STAMP_NOTES_FILE" "${_RELEASE_NOTES_STATUS}" "${_KNOWN_ISSUE_NOTES_BLOCK}" "${_BUGS_SKIPPED_NOTES_BLOCK}" \
-        || _stamp_py_rc=$?
+        "${_CM_NOTES_STAMP_MODE}" || _stamp_py_rc=$?
       if [[ $_stamp_py_rc -ne 0 ]]; then
         cm_halt \
           "cm-release.trigger-9.stamp-step-failed" \
-          "Trigger 9: the release-notes stamp step exited non-zero (rc=${_stamp_py_rc}) for release-notes/${ACTIVE_RC}.md — the PENDING-RELEASE placeholder could not be replaced." \
+          "Trigger 9: the release-notes stamp step exited non-zero (rc=${_stamp_py_rc}) for release-notes/${ACTIVE_RC}.md — the ## Status value ${_CM_NOTES_STATUS_FROM} could not be replaced." \
           "Inspect ${_STAMP_NOTES_FILE} for a malformed '## Status' block, fix it by hand, then re-run scripts/cm/release.sh."
       fi
+      # The stamp has rewritten the notes; until the commit below, a HALT's
+      # footer names the file as modified and uncommitted (cm_halt).
+      _CM_HALT_UNCOMMITTED_FILE="$_STAMP_NOTES_FILE"
 
       # Guard (BLOCK-WORTHY): the placeholder must be gone from ## Status after the stamp.
       if cm_release_notes_status_has_placeholder "$_STAMP_NOTES_FILE"; then
@@ -629,36 +624,38 @@ cm_release_apply_ship_policy() {
           "Inspect ${_STAMP_NOTES_FILE}, manually replace PENDING-RELEASE with ${_RELEASE_NOTES_STATUS} under '## Status', commit it, then re-run scripts/cm/release.sh."
       fi
 
-      # Guard: verify a recognizable ## Status line exists in the stamped notes.
-      if ! grep -qE "^## Status" "$_STAMP_NOTES_FILE" 2>/dev/null; then
+      # Guard: a ## Status heading, by the section reader's rule, survives the stamp.
+      if ! cm_release_notes_has_status_heading "$_STAMP_NOTES_FILE"; then
         cm_halt \
           "cm-release.trigger-9.stamped-notes-missing-status-heading" \
           "Trigger 9: release-notes/${ACTIVE_RC}.md has no recognizable '## Status' heading after the stamp attempt." \
           "Inspect ${_STAMP_NOTES_FILE}, add a '## Status' heading with the value ${_RELEASE_NOTES_STATUS}, commit it, then re-run scripts/cm/release.sh."
       fi
-      # One auto-ship line per stop the ship posture shipped through, under
-      # "## Known Issues"; nothing under matrix (release_ship_posture.sh).
-      cm_ship_posture_stamp_notes "$_STAMP_NOTES_FILE"
+    fi
+    # One auto-ship line per stop the ship posture shipped through, under
+    # "## Known Issues"; nothing under matrix (release_ship_posture.sh).
+    cm_ship_posture_stamp_notes "$_STAMP_NOTES_FILE"
 
-      echo "[Step 4e] Stamp complete. Committing stamped release notes on RC branch..."
-      git_step "git add release-notes stamp" git -C "$REPO_ROOT" add "release-notes/${ACTIVE_RC}.md"
-      if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
-        echo "[Step 4e] step 4e: already complete, continuing — release notes stamp commit already present (no staged changes)."
+    echo "[Step 4e] Committing stamped release notes on RC branch..."
+    git_step "git add release-notes stamp" git -C "$REPO_ROOT" add "release-notes/${ACTIVE_RC}.md"
+    if git -C "$REPO_ROOT" diff --cached --quiet 2>/dev/null; then
+      echo "[Step 4e] step 4e: already complete, continuing — release notes stamp commit already present (no staged changes)."
+    else
+      local _stamp_commit_out="" _stamp_commit_rc=0
+      _stamp_commit_out="$(git -C "$REPO_ROOT" commit -m "Stamp release-notes/${ACTIVE_RC}.md ## Status: ${_RELEASE_NOTES_STATUS}" \
+        -m "$(script_commit_trailer release-notes-status-stamp)" 2>&1)" || _stamp_commit_rc=$?
+      if [[ $_stamp_commit_rc -ne 0 ]]; then
+        echo "" >&2
+        echo "ERROR: git commit release-notes stamp failed (rc=${_stamp_commit_rc})" >&2
+        echo "$_stamp_commit_out" >&2
+        # CENSUS-ANCHOR: release-ship-policy-stamp-commit-failure-01
+        exit 1
       else
-        local _stamp_commit_out="" _stamp_commit_rc=0
-        _stamp_commit_out="$(git -C "$REPO_ROOT" commit -m "Stamp release-notes/${ACTIVE_RC}.md ## Status: ${_RELEASE_NOTES_STATUS}" 2>&1)" || _stamp_commit_rc=$?
-        if [[ $_stamp_commit_rc -ne 0 ]]; then
-          echo "" >&2
-          echo "ERROR: git commit release-notes stamp failed (rc=${_stamp_commit_rc})" >&2
-          echo "$_stamp_commit_out" >&2
-          # CENSUS-ANCHOR: release-ship-policy-stamp-commit-failure-01
-          exit 1
-        else
-          echo "$_stamp_commit_out"
-        fi
+        echo "$_stamp_commit_out"
       fi
       echo "[Step 4e] Release notes stamped and committed on ${RC_BRANCH}."
     fi
+    _CM_HALT_UNCOMMITTED_FILE=""
   fi
 
   # --- Step 4e (continued): stamp the known-issue carry-forward marker ---
@@ -666,7 +663,7 @@ cm_release_apply_ship_policy() {
   # directory write, not a notes write) so it lands on both notes paths.
   # Fires only on SHIP-KNOWN-ISSUE. Not committed to git: bugs/ is kanban
   # process state, not a path inside REPO_ROOT — same reasoning as
-  # release_finalize.sh Step 16b's ## Fixed In writeback, which this step
+  # release_close.sh Step 16b's ## Fixed In writeback, which this step
   # otherwise mirrors (idempotent, tolerant, non-fatal on error).
   echo "[Step 4e] Stamping known-issue carry-forward marker on causing bug(s)..."
   if [[ "$_SHIP_DECISION" != "SHIP-KNOWN-ISSUE" ]]; then
@@ -688,14 +685,14 @@ cm_release_apply_ship_policy() {
   #       root or outside projects/*/   projects/<name>/tasks/
   #   (d) PRIORITY-*.md outside         — priority-intake files outside their
   #       projects/<name>/priority/       sanctioned project priority/ directory
-  #   (e) requirements v*.md outside    — requirements-intake files outside their
-  #       projects/<name>/requirements/   sanctioned project requirements/ directory
+  #   (e) v[0-9]*.md outside            — version-named requirements-intake files
+  #       projects/<name>/requirements/   (vX.Y.Z-<slug>.md) outside that directory
   #
   # Legitimate paths that MUST pass silently:
   #   projects/<name>/artifacts/**        — document deliverables
   #   projects/<name>/tasks/*/artifacts/**— per-task outputs
   #   projects/<name>/priority/PRIORITY-*.md  — correctly-placed priority files
-  #   projects/<name>/requirements/v*.md      — correctly-placed requirements files
+  #   projects/<name>/requirements/v[0-9]*.md — correctly-placed requirements files
   #   team/templates/**                  — template source tree; files here are
   #                                        framework scaffolding, not intake strays
   #
@@ -762,12 +759,12 @@ cm_release_apply_ship_policy() {
         fi
       fi
 
-      # --- Pattern (e): requirements v*.md misplaced intake files ---
-      # Sanctioned location: projects/<name>/requirements/v*.md
-      # Any v*.md (requirements version file) outside projects/<name>/requirements/ is stray.
+      # --- Pattern (e): version-named requirements intake files (vX.Y.Z-<slug>.md) ---
+      # Only a v-then-digit basename is version-shaped; docs/vocabulary.md is not.
+      # Any v[0-9]*.md outside projects/<name>/requirements/ is stray.
       _basename_gpath_e="$(basename "$_gpath")"
-      if [[ "$_basename_gpath_e" == v*.md ]]; then
-        if [[ "$_gpath" != projects/*/requirements/v*.md ]]; then
+      if [[ "$_basename_gpath_e" == v[0-9]*.md ]]; then
+        if [[ "$_gpath" != projects/*/requirements/v[0-9]*.md ]]; then
           _guard_flagged+=("$_gpath  [stray: requirements-intake file outside projects/<name>/requirements/]")
           continue
         fi

@@ -5,9 +5,11 @@
 # install's config can be replicated on a new VPS without hand-copying files.
 #
 # This script is strictly READ-ONLY with respect to root config files:
-# it reads kanban.cfg, projects.cfg, shell-env, active-provider, and (with
-# --include-secrets) secrets, but NEVER modifies, renames, or recreates any of
-# them. The only output is the archive written to --file (default path below).
+# it reads kanban.cfg, projects.cfg, shell-env, claude-env, pseudocron.cfg,
+# pseudocron.env, a leftover active-provider file, and (with
+# --include-secrets) secrets, but NEVER modifies, renames, or
+# recreates any of them. The only output is the archive written to --file
+# (default path below).
 #
 # The archive is always created mode 0600 (owner read/write only), whatever
 # the caller's umask: with --include-secrets it carries the credentials the
@@ -19,7 +21,12 @@
 #   kanban.cfg
 #   projects.cfg
 #   shell-env
-#   active-provider
+#   claude-env
+#   pseudocron.cfg
+#   pseudocron.env    (credentials do not belong here; they stay in secrets)
+#   active-provider   (a leftover from older installs: the active provider
+#                     is kanban.cfg [providers] active, and the kanban no
+#                     longer reads or writes this file)
 #   MANIFEST          (embedded; not written into the live kanban root)
 #
 # Secrets handling:
@@ -66,7 +73,7 @@ START_TIMESTAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
 # Prefer the env var; fall back to the parent directory of this script's
 # own scripts/ directory (i.e., the kanban root that contains scripts/).
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
+KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 
 # Source operator_args.sh for parsing and uniform --help.
 # shellcheck source=lib/operator_args.sh
@@ -92,7 +99,8 @@ source "$_EXPORT_TEMP_SH"
 unset _EXPORT_TEMP_SH
 
 # Final guard: if the resolved root does not look like a kanban root, bail.
-if [[ ! -d "$KANBAN_ROOT" ]]; then
+# An empty root here means --help was asked for with no root (env_bootstrap.sh).
+if [[ -n "$KANBAN_ROOT" && ! -d "$KANBAN_ROOT" ]]; then
     echo "ERROR: kanban root not found: $KANBAN_ROOT" >&2
     echo "Set PGAI_AGENT_KANBAN_ROOT_PATH or run from the kanban scripts/ directory." >&2
     exit 1
@@ -202,7 +210,7 @@ mkdir -p "$STAGE_DIR"
 # ---------------------------------------------------------------------------
 # Collect files: always-included set, then conditionally secrets
 # ---------------------------------------------------------------------------
-ALWAYS_FILES=(kanban.cfg projects.cfg shell-env active-provider)
+ALWAYS_FILES=(kanban.cfg projects.cfg shell-env claude-env pseudocron.cfg pseudocron.env active-provider)
 INCLUDED_FILES=()
 MISSING_FILES=()
 

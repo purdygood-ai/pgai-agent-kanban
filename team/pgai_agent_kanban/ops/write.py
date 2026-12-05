@@ -32,23 +32,28 @@ Sentinel provenance:
 
 Blocked ledger:
 
-    unhalt, reset_item, close_item and wontdo_item close the matching block
-    on the project's blocked-interval ledger (pgai_agent_kanban.metrics.
-    blocked_ledger) through the shared stamps in pgai_agent_kanban.
-    task_status.  unhalt closes ``halt:project``: class human, cause chain
-    when the HALT it removed was raised by the chain (no operator record for
-    it in the sentinel-writes log), cause operator otherwise.  reset_item
-    closes ``task:<TASK-ID>`` with class human; close_item and wontdo_item
-    close it with class any.  Each closes only an open block, under the
+    unhalt, reset_item, delete_item, close_item and wontdo_item close the
+    matching block on the project's blocked-interval ledger
+    (pgai_agent_kanban.metrics.blocked_ledger) through the shared stamps in
+    pgai_agent_kanban.task_status.  unhalt closes ``halt:project``: class
+    human, cause chain when the HALT it removed was raised by the chain (no
+    operator record for it in the sentinel-writes log), cause operator
+    otherwise.  reset_item and delete_item close ``task:<TASK-ID>`` with
+    class human (reason_code ``reset`` / ``delete``); close_item and
+    wontdo_item close it with class any.  Each closes only an open block, under the
     version it was opened with, and is best-effort (CENSUS CLASS CONVERT):
     a ledger failure prints at most one stderr warning and never changes
     the operation, its exit code, or its REST twin's response.
 
 Functions:
 
-    halt(ctx, project)
-        Create PROJECT_ROOT/HALT.  Idempotent.  Records provenance when it
-        creates the file.
+    halt(ctx, project) -> str
+        Create PROJECT_ROOT/HALT, or mark a HALT the chain wrote as the
+        operator's.  Idempotent.  Records provenance when it changes the
+        file; returns HALT_CREATED, HALT_RECORDED or HALT_UNCHANGED.
+
+    halt_narration(project, halt_path, outcome) -> str
+        The one line halt.sh and POST /operations/halt print for an outcome.
 
     unhalt(ctx, project)
         Remove PROJECT_ROOT/HALT.  Idempotent.  A removal closes the
@@ -76,13 +81,22 @@ Functions:
         Remove a project's DEFER-LOW-BUGS campaign file.  Idempotent.
         Returns a CampaignChange.
 
-    set_version_ceiling(ctx, project, show=False, minor=None, major=None,
-                        no_minor=False, no_major=False, dry_run=False)
-        Show or set max_minor / max_major in the project's project.cfg
-        [versioning] section; --no-minor / --no-major write the explicit
-        no-ceiling spelling ``none``.  Every other line keeps its bytes;
+    set_version_ceiling(ctx, project, show=False, patch=None, minor=None, major=None,
+                        no_patch=False, no_minor=False, no_major=False, dry_run=False)
+        Show or set max_patch / max_minor / max_major in the project's
+        project.cfg [versioning] section; --no-patch / --no-minor /
+        --no-major write the explicit no-ceiling spelling ``none``.  Every other line keeps its bytes;
         the write is atomic and keeps the file's mode.  Returns a
         CeilingReport carrying the lines set-version-ceiling.sh prints.
+
+    set_integration_tests(ctx, project, show=False, level=None, dry_run=False)
+        Show or set the integration test level (off, standard or full) in
+        the project's project.cfg [testing] integration_tests line, adding
+        the line (and the section) when absent.  --show reads the value by
+        the rule pp_integration_tests shares (lib.integration_level).  Every
+        other line keeps its bytes; the write is atomic and keeps the file's
+        mode.  Returns an IntegrationTestsReport carrying the lines
+        set-integration-tests.sh prints.
 
     switch_provider(ctx, provider)
         Set kanban.cfg [providers] active to a recognized provider whose CLI
@@ -96,8 +110,9 @@ Functions:
         its number atomically (claim_next_bug_id): deposited as named when
         the number is free, renumbered to the next free number -- title and
         **Bug ID:** lines rewritten -- when it is taken; a BUG-* name that
-        fails the ledger filename contract, or a draft that reports the
-        same defect as a live bug (lib.bug_filing.find_same_defect), is
+        fails the ledger filename contract, a draft that reports the
+        same defect as a live bug (lib.bug_filing.find_same_defect), or a
+        copy of a closed bug's file (lib.bug_filing.find_closed_redraft), is
         refused before anything is written.  PRIORITY-* and requirements deposits are no-clobber (fail
         if the target exists).  Returns the deposited Path on success.
 
@@ -137,16 +152,19 @@ Functions:
         then promotes or carries it exactly as a bundled item.  Returns the
         bug's path.
 
-    wontdo_item(ctx, project, key)
+    wontdo_item(ctx, project, key, note="")
         Mark an agent task as WONT-DO.  Clears ## Blockers and ## Needs Human.
-        Flips the agent queue marker to [x].  Closes the task's open
-        blocked-ledger block with class any.
+        A non-empty note (the reason) is recorded in ## Close Note, directly
+        after ## State.  Flips the agent queue marker to [x].  Closes the
+        task's open blocked-ledger block with class any.
 
-    delete_item(ctx, project, key, force=False)
+    delete_item(ctx, project, key, force=False, dry_run=False)
         Delete a task (directory) or intake item (file) identified by key.
         Terminal-state guard: refuses non-terminal items unless force=True.
-        Terminal states: "done" and "wont-do" (case-insensitive; defined in
-        lib.terminal_states).
+        Terminal states: "done", "wont-do" and "duplicate", plus the retired
+        "superseded", read as "wont-do" (case-insensitive; defined in
+        lib.terminal_states).  dry_run applies the same resolution and
+        guard, raising the same refusals, and removes nothing.
 
     reset_item(ctx, project, key, keep_artifacts=False, force=False, discard_branch=False)
         Reset a task or intake item to a re-pickable state.
@@ -202,14 +220,15 @@ CLI usage (bash delegation shim):
     python3 -m pgai_agent_kanban.ops unhalt_global KANBAN_ROOT
     python3 -m pgai_agent_kanban.ops defer        KANBAN_ROOT PROJECT UNTIL
     python3 -m pgai_agent_kanban.ops undefer      KANBAN_ROOT PROJECT
-    python3 -m pgai_agent_kanban.ops set_version_ceiling KANBAN_ROOT PROJECT SHOW MINOR MAJOR
-                                                         NO_MINOR NO_MAJOR DRY_RUN
+    python3 -m pgai_agent_kanban.ops set_version_ceiling KANBAN_ROOT PROJECT SHOW PATCH MINOR MAJOR
+                                                         NO_PATCH NO_MINOR NO_MAJOR DRY_RUN
+    python3 -m pgai_agent_kanban.ops set_integration_tests KANBAN_ROOT PROJECT SHOW LEVEL DRY_RUN
     python3 -m pgai_agent_kanban.ops switch_provider KANBAN_ROOT PROVIDER
     python3 -m pgai_agent_kanban.ops deposit_intake PROJECT_ROOT FILE_PATH
     python3 -m pgai_agent_kanban.ops close_item  PROJECT_ROOT KEY [STATE] [NOTE] [DRY_RUN]
     python3 -m pgai_agent_kanban.ops set_needs_operator PROJECT_ROOT KEY QUESTION
-    python3 -m pgai_agent_kanban.ops wontdo_item PROJECT_ROOT KEY
-    python3 -m pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE]
+    python3 -m pgai_agent_kanban.ops wontdo_item PROJECT_ROOT KEY [NOTE]
+    python3 -m pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE] [DRY_RUN]
     python3 -m pgai_agent_kanban.ops reset_item  PROJECT_ROOT KEY [KEEP_ARTIFACTS] [FORCE] [DISCARD_BRANCH]
     python3 -m pgai_agent_kanban.ops set_marker    QUEUE_FILE KEY MARKER [IGNORE_CASE]
     python3 -m pgai_agent_kanban.ops remove_marker QUEUE_FILE KEY [IGNORE_CASE]
@@ -219,8 +238,9 @@ CLI usage (bash delegation shim):
     python3 -m pgai_agent_kanban.ops unmerged_branch_commits DEV_TREE BRANCH
 
 Note: the package-level entry point (python3 -m pgai_agent_kanban.ops) is the canonical
-CLI path.  Running this submodule directly via -m pgai_agent_kanban.ops.write triggers a
-runpy double-import RuntimeWarning because ops/__init__.py eagerly imports ops.write.
+CLI path.  Running this submodule directly via -m pgai_agent_kanban.ops.write runs it as
+__main__ beside a second copy that the modules it calls import (overwatch.inbox imports
+ops.write), which runpy warns about when the copy already exists.
 The _cli_main() function below is the implementation; __main__.py is the entry point.
 
 Exit codes: 0 success, 1 error (message on stderr).
@@ -229,15 +249,21 @@ For defer/undefer: 1 for every refusal (the dual-channel block on stderr) and
 For set_version_ceiling: 2 the project has no project.cfg, 1 every other refusal
     (no action, a ceiling that is not a non-negative integer -- the dual-channel
     block on stderr -- or a write failure); the report lines go to stdout.
-    PROJECT is the resolved name; SHOW, NO_MINOR, NO_MAJOR and DRY_RUN are
-    "true"/"false"; an empty MINOR or MAJOR leaves that ceiling alone.
+    PROJECT is the resolved name; SHOW, NO_PATCH, NO_MINOR, NO_MAJOR and
+    DRY_RUN are "true"/"false"; an empty PATCH, MINOR or MAJOR leaves that
+    ceiling alone.
+For set_integration_tests: the set_version_ceiling codes -- 2 the project has no
+    project.cfg, 1 every other refusal (no action, a level that is not off,
+    standard or full -- the dual-channel block on stderr -- or a write failure);
+    the report lines go to stdout. PROJECT is the resolved name; SHOW and
+    DRY_RUN are "true"/"false"; an empty LEVEL leaves the level alone.
 For switch_provider: 1 for every refusal (an unrecognized provider -- the
     dual-channel block on stderr -- a CLI missing from PATH, no kanban.cfg, no
     [providers] active key, a write failure); the confirmation goes to stdout.
 For deposit_intake: 2 routing refused (including a BUG-* name that fails the ledger
     filename contract), 3 target exists (PRIORITY-* and requirements only),
     4 filesystem error, 5 a BUG-* draft reporting the same defect as a live bug
-    (the dual-channel block on stderr names the live bug's ID).
+    or copying a closed bug's file (the dual-channel block on stderr names that bug's ID).
 For close_item/wontdo_item/delete_item: 2 ambiguous key, 3 not found, 4 state mutation failed,
     2 (delete) guard refused.  close_item: 1 a --state that is not a closed state, or
     duplicate with no note naming the surviving item (close.duplicate_pointer_missing).
@@ -275,6 +301,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from pgai_agent_kanban import task_status as _task_status
+from pgai_agent_kanban.env import resolve_kanban_root as _resolve_kanban_root
 from pgai_agent_kanban.lib import dev_tree as _dev_tree
 from pgai_agent_kanban.lib.atomic_write import atomic_write
 from pgai_agent_kanban.lib import branch_prefix as _branch_prefix
@@ -289,20 +316,36 @@ from pgai_agent_kanban.lib.error_contract import (
 from pgai_agent_kanban.lib.filename_contract import (
     INTAKE_FILENAME_NOT_BARE,
     INTAKE_ROUTES,
+    TARGET_MISMATCH,
+    TARGET_VERSION_MISMATCH,
     IntakeFilenameRefused,
     intake_destination,
+    renamed_for_target,
+    requirements_target,
+    target_mismatch_message,
 )
 from pgai_agent_kanban.lib.ledger_filename_contract import (
     build_remedy as _ledger_build_remedy,
     ledger_filename_re as _ledger_filename_re,
+    ledger_taken_re as _ledger_taken_re,
     next_free_number as _ledger_next_free_number,
+    suggest_valid_name as _ledger_suggest_valid_name,
 )
 from pgai_agent_kanban.lib.md_fields import read_field as _read_md_field
+from pgai_agent_kanban.lib.md_fields import set_status_text as _md_set_status_text
+from pgai_agent_kanban.lib.queue_scan import (  # noqa: F401 -- re-exported through pgai_agent_kanban.ops
+    CANONICAL_MARKERS,
+    bracket_marker,
+    parse_scan_rule,
+    scan_queue,
+    scan_verb,
+)
 from pgai_agent_kanban.lib.sentinel_provenance import (
     CAUSE_OPERATOR,
     record_sentinel_write,
     sentinel_cause,
 )
+from pgai_agent_kanban.lib import integration_level as _integration_level
 from pgai_agent_kanban.lib import temp_root as _temp_root
 from pgai_agent_kanban.lib.version_ceiling import (
     CEILING_SECTION,
@@ -323,6 +366,7 @@ from pgai_agent_kanban.lib.terminal_states import (
 )
 from pgai_agent_kanban.ops.context import OpsContext, context_for_project
 from pgai_agent_kanban.ops.errors import (
+    NO_CLOBBER_MARKER,
     Ambiguous,
     ContractError,
     IoError,
@@ -334,7 +378,13 @@ from pgai_agent_kanban.ops.errors import (
     cli_exit_code,
 )
 from pgai_agent_kanban.ops.resolve import ResolveResult, resolve_item, resolve_project_name
-from pgai_agent_kanban.overwatch.halt_provenance import installed_script_command
+from pgai_agent_kanban.ops.scheduler_path import read_scheduler_path, shell_env_remedy
+from pgai_agent_kanban.overwatch.halt_provenance import (
+    ORIGIN_CHAIN,
+    classify_halt,
+    installed_script_command,
+    operator_mark_line,
+)
 
 # Blocked-ledger vocabulary (pgai_agent_kanban.metrics.blocked_ledger) the
 # unhalt / reset / close / wontdo stamps write; see "Blocked ledger" above.
@@ -349,36 +399,96 @@ _BLOCK_CAUSE_CHAIN = "chain"
 # ---------------------------------------------------------------------------
 
 
-def halt(ctx: OpsContext, project: str) -> None:
-    """Create the HALT sentinel for the named project.
+#: :func:`halt` created the project's HALT.
+HALT_CREATED = "created"
+#: :func:`halt` found a HALT the chain wrote and marked it as the operator's.
+HALT_RECORDED = "recorded"
+#: :func:`halt` found the operator's own HALT and changed nothing.
+HALT_UNCHANGED = "unchanged"
 
-    Idempotent: if PROJECT_ROOT/HALT already exists, returns without error.
 
-    A HALT this call creates gets a provenance record (op ``halt``) in
+def halt(ctx: OpsContext, project: str) -> str:
+    """Create the HALT sentinel for the named project, or make an existing one the operator's.
+
+    With no HALT, creates an empty one.  Over a HALT the chain wrote (a CM
+    trigger, a HALT-AFTER promotion, an OVERWATCH repair or runaway stop) it
+    appends the operator mark (``halt_provenance.operator_mark_line``), so
+    the HALT reads as the operator's from then on: OVERWATCH neither clears
+    it nor removes it when a repair ends.  Over a HALT that already reads
+    as the operator's it changes nothing, so halting twice is idempotent.
+
+    A create or a mark gets a provenance record (op ``halt``) in
     ``<kanban_root>/logs/sentinel-writes.log`` -- see "Sentinel provenance"
-    in the module docstring.  An existing HALT is left alone and recorded
-    nowhere.
+    in the module docstring; an unchanged HALT is recorded nowhere.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
         project: Project name as registered in projects.cfg.
 
+    Returns:
+        HALT_CREATED, HALT_RECORDED or HALT_UNCHANGED.
+
     Raises:
         OpsError: If the project root does not exist or the sentinel cannot
-                  be created.
+                  be created or marked.
     """
     project_root = ctx.project_root(project)
     _require_dir(project_root, "halt")
 
     halt_path = project_root / "HALT"
     if halt_path.exists():
-        return
+        if classify_halt(halt_path, kanban_root=ctx.kanban_root).origin != ORIGIN_CHAIN:
+            return HALT_UNCHANGED
+        if _append_operator_mark(halt_path):
+            record_sentinel_write(ctx.kanban_root, halt_path, "halt")
+            return HALT_RECORDED
+        # The chain HALT was removed between the check and the append: the
+        # project is no longer halted, so halt it the ordinary way.
 
     try:
         halt_path.touch()
     except OSError as exc:
         raise OpsError(f"halt: failed to create HALT sentinel at {halt_path}: {exc}") from exc
     record_sentinel_write(ctx.kanban_root, halt_path, "halt")
+    return HALT_CREATED
+
+
+def _append_operator_mark(halt_path: Path) -> bool:
+    """Append the operator mark to the existing *halt_path*; False when the file is gone.
+
+    Opens without ``O_CREAT`` so a HALT removed meanwhile is never recreated
+    holding only the mark, and writes the line in one ``write`` call.
+    """
+    try:
+        fd = os.open(halt_path, os.O_WRONLY | os.O_APPEND)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise OpsError(f"halt: failed to mark the HALT at {halt_path} as the operator's: {exc}") from exc
+    try:
+        try:
+            ends_open = halt_path.stat().st_size > 0 and not halt_path.read_bytes().endswith(b"\n")
+        except OSError:
+            ends_open = False
+        line = ("\n" if ends_open else "") + operator_mark_line() + "\n"
+        os.write(fd, line.encode("utf-8"))
+    except OSError as exc:
+        raise OpsError(f"halt: failed to mark the HALT at {halt_path} as the operator's: {exc}") from exc
+    finally:
+        os.close(fd)
+    return True
+
+
+def halt_narration(project: str, halt_path: Path | str, outcome: str) -> str:
+    """The line ``halt.sh`` and ``POST /operations/halt`` print for a :func:`halt` *outcome*."""
+    if outcome == HALT_RECORDED:
+        return (
+            f"halt: project {project} was already halted by the chain ({halt_path}); "
+            "the operator's stop is recorded on it, so OVERWATCH leaves it in place until you unhalt"
+        )
+    if outcome == HALT_UNCHANGED:
+        return f"halt: project {project} already halted ({halt_path} exists; no change made)"
+    return f"halt: HALT signal set for project {project} ({halt_path})"
 
 
 def unhalt(ctx: OpsContext, project: str) -> None:
@@ -457,23 +567,33 @@ def halt_after(ctx: OpsContext, project: str, token: str = "rc") -> None:
     ``<kanban_root>/logs/sentinel-writes.log`` -- see "Sentinel provenance"
     in the module docstring -- and any rc-gate latch (``HALT-AFTER.rc-gate``,
     a drain satisfied while an RC was open) is removed, since it was latched
-    against the previous arm.  Re-arming the same token rewrites the file but
-    adds no record and keeps the latch.  The file holds only TOKEN either way.
+    against the previous arm.  Re-arming the same token over a sentinel still
+    in place rewrites the file but adds no record and keeps the latch; a latch
+    found with no sentinel beside it is removed before the arm.  The file
+    holds only TOKEN either way.
 
-    Supported tokens:
-        rc      — drain after current release candidate completes
-        pm      — drain after current PM task completes
-        coder   — drain after current CODER task completes
-        writer  — drain after current WRITER task completes
-        tester  — drain after current TESTER task completes
-        cm      — drain after current CM task completes
+    Supported tokens (any case), exactly the set
+    ``halt_after.token.canonical_token`` accepts -- the wake's reader
+    accepts the same set:
+        rc         — drain after current release candidate completes
+        rc:vX.Y.Z  — drain at that release boundary
+        pm         — drain after current PM task completes
+        coder      — drain after current CODER task completes
+        writer     — drain after current WRITER task completes
+        tester     — drain after current TESTER task completes
+        cm         — drain after current CM task completes
+
+    Any other token is refused before anything is written: an existing
+    sentinel keeps its bytes and none is created.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
         project: Project name as registered in projects.cfg.
-        token:   Drain event token.  Defaults to ``"rc"``.
+        token:   Drain event token, written as given.  Defaults to ``"rc"``.
 
     Raises:
+        Refused:  ``halt-after.token_invalid`` -- the token is not one the
+                  reader accepts (ops exit code 2).
         OpsError: If the project root does not exist or the sentinel cannot
                   be written.
     """
@@ -484,8 +604,30 @@ def halt_after(ctx: OpsContext, project: str, token: str = "rc") -> None:
     # imports this module, so a module-level import would be circular.
     from pgai_agent_kanban.halt_after.rc_gate import clear_latch
     from pgai_agent_kanban.halt_after.sentinel import write_halt_after
+    from pgai_agent_kanban.halt_after.token import SUPPORTED_TOKENS, canonical_token
+
+    if canonical_token(token) is None:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): a token the wake's
+        # reader does not accept is read as no sentinel at all, so the lane
+        # would never drain while the operator believes it will. Refused
+        # before the sentinel is touched.
+        # CENSUS-ANCHOR: write-halt-after-token-invalid-01
+        raise Refused(
+            format_error_contract(
+                "halt-after.token_invalid",
+                f"halt-after.sh: unsupported drain token '{token}' (supported, any case: "
+                f"{', '.join(sorted(SUPPORTED_TOKENS))}, or rc:vX.Y.Z); nothing was written.",
+                "Re-run with a supported token, e.g. "
+                + installed_script_command(ctx.kanban_root, "halt-after.sh", "--project", project, "--key", "rc"),
+            )
+        )
 
     halt_after_path = project_root / "HALT-AFTER"
+    if not halt_after_path.exists():
+        # A latch with no sentinel beside it was latched against an arm the
+        # operator has since removed: it never carries over to this arm, even
+        # when the token is the same.
+        clear_latch(project_root)
     try:
         # The one HALT-AFTER writer, shared with the drain step: atomic, so
         # a reader never sees a partial token.
@@ -775,12 +917,12 @@ def undefer(ctx: OpsContext, project: str) -> CampaignChange:
 
 
 # ---------------------------------------------------------------------------
-# set_version_ceiling -- project.cfg [versioning] max_minor / max_major
+# set_version_ceiling -- project.cfg [versioning] max_patch / max_minor / max_major
 # ---------------------------------------------------------------------------
 
 _CEILING_SECTION = CEILING_SECTION
-_CEILING_ACTIONS = "(--show, --minor, --major, --no-minor, --no-major)"
-_CEILING_KEYS = (("--minor", "max_minor"), ("--major", "max_major"))
+_CEILING_ACTIONS = "(--show, --patch, --minor, --major, --no-patch, --no-minor, --no-major)"
+_CEILING_KEYS = (("--patch", "max_patch"), ("--minor", "max_minor"), ("--major", "max_major"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -825,7 +967,7 @@ def _ceiling_value(value: int | str | None) -> str | None:
 
 
 def _ceiling_show_lines(cfg_file: Path) -> tuple[str, ...]:
-    """Return the ``max_minor=`` / ``max_major=`` lines --show prints.
+    """Return the ``max_patch=`` / ``max_minor=`` / ``max_major=`` lines --show prints.
 
     Each line shows the ceiling in effect, by the rule every reader shares
     (lib.version_ceiling): the configured number, the default marked
@@ -849,42 +991,50 @@ def set_version_ceiling(
     project: str,
     *,
     show: bool = False,
+    patch: int | str | None = None,
     minor: int | str | None = None,
     major: int | str | None = None,
+    no_patch: bool = False,
     no_minor: bool = False,
     no_major: bool = False,
     dry_run: bool = False,
 ) -> CeilingReport:
-    """Show, set or lift the max_minor / max_major ceilings in a project's project.cfg.
+    """Show, set or lift the max_patch / max_minor / max_major ceilings in a project's project.cfg.
 
     Steps, in order, each refusing before anything is written:
 
-    1. At least one of *show*, *minor*, *major*, *no_minor*, *no_major*
-       is asked for (``Refused``, a plain ``ERROR:`` line).
+    1. At least one of *show*, *patch*, *minor*, *major*, *no_patch*,
+       *no_minor*, *no_major* is asked for (``Refused``, a plain ``ERROR:``
+       line).
     2. Each ceiling being set is a non-negative integer
        (``set_version_ceiling.invalid_ceiling``, dual-channel).
     3. ``<project root>/project.cfg`` exists (``NotFound``).
 
     Then: *show* with no change asked for reports the values in effect;
     *dry_run* reports the planned changes; otherwise each change is applied
-    to the ``[versioning]`` section -- an existing ``max_minor`` /
-    ``max_major`` line becomes ``max_minor=N`` in place, a missing one is
-    added after the section's last key, and *no_minor* / *no_major* write
-    ``max_minor = none`` the same way (the explicit no-ceiling spelling: an
-    absent key is not "no ceiling", it is the documented default) -- and
+    to the ``[versioning]`` section -- an existing ``max_patch`` /
+    ``max_minor`` / ``max_major`` line becomes ``max_minor=N`` in place, a
+    missing one is added after the section's last key, and *no_patch* /
+    *no_minor* / *no_major* write ``max_minor = none`` the same way (the
+    explicit no-ceiling spelling: an absent key is not "no ceiling", it is
+    the documented default) -- and
     *show* then reports the new values (``13 (default)`` for an absent key,
     ``none`` for no ceiling). Every other byte of the file is kept, and the
     file is replaced atomically with its permission mode unchanged.
 
-    *no_minor* / *no_major* win over *minor* / *major*. A value is written
-    as given (``07`` stays ``07``).
+    *no_patch* / *no_minor* / *no_major* win over *patch* / *minor* /
+    *major*. A value is written as a plain decimal number, leading zeros
+    dropped (``08`` is written ``8``), so every reader compares it as
+    decimal.
 
     Args:
         ctx:      OpsContext carrying the kanban root path.
         project:  Registered project name (already resolved by the caller).
         show:     Report the ceilings (after any change).
+        patch:    New max_patch; None or ``""`` leaves it alone.
         minor:    New max_minor; None or ``""`` leaves it alone.
         major:    New max_major; None or ``""`` leaves it alone.
+        no_patch: Lift max_patch (write ``none``).
         no_minor: Lift max_minor (write ``none``).
         no_major: Lift max_major (write ``none``).
         dry_run:  Report the planned changes and write nothing.
@@ -899,7 +1049,9 @@ def set_version_ceiling(
     """
     requested = [
         (flag, key, _ceiling_value(value), remove)
-        for (flag, key), value, remove in zip(_CEILING_KEYS, (minor, major), (no_minor, no_major))
+        for (flag, key), value, remove in zip(
+            _CEILING_KEYS, (patch, minor, major), (no_patch, no_minor, no_major), strict=True
+        )
     ]
     if not show and all(value is None and not remove for _f, _k, value, remove in requested):
         raise Refused(f"ERROR: at least one action is required {_CEILING_ACTIONS}")
@@ -926,7 +1078,7 @@ def set_version_ceiling(
         raise NotFound(f"ERROR: project '{project}' not found — no project.cfg at: {cfg_file}")
 
     pending = [
-        (flag, key, NO_CEILING if remove else change)
+        (flag, key, NO_CEILING if remove else str(int(change)))
         for flag, key, change, remove in requested
         if remove or change is not None
     ]
@@ -963,12 +1115,163 @@ def set_version_ceiling(
 
 
 # ---------------------------------------------------------------------------
+# set_integration_tests -- project.cfg [testing] integration_tests
+# ---------------------------------------------------------------------------
+
+_LEVEL_ACTIONS = "(--show, --level)"
+
+
+@dataclasses.dataclass(frozen=True)
+class IntegrationTestsReport:
+    """What one set_integration_tests call did, and the lines it reports.
+
+    Attributes:
+        project:  The project whose project.cfg was read or edited.
+        cfg_file: Path of that project.cfg.
+        lines:    The lines set-integration-tests.sh prints on success, in
+                  order (empty when the level was changed without --show).
+        changed:  True when project.cfg was rewritten.
+    """
+
+    project: str
+    cfg_file: Path
+    lines: tuple[str, ...]
+    changed: bool
+
+    @property
+    def narration(self) -> str:
+        """The report lines joined by newlines (no trailing newline)."""
+        return "\n".join(self.lines)
+
+
+def set_integration_tests_exit_code(exc: OpsError) -> int:
+    """Return the exit code set-integration-tests.sh uses for *exc*.
+
+    The set-version-ceiling.sh codes for the same faults: 2 when the project
+    has no project.cfg (``NotFound``), 1 for every other refusal -- shared by
+    the ops CLI and POST /operations/set-integration-tests.
+    """
+    return set_version_ceiling_exit_code(exc)
+
+
+def _integration_tests_show_lines(cfg_file: Path) -> tuple[str, ...]:
+    """Return the one line --show prints: the level in effect, read as pp_integration_tests reads it.
+
+    ``off``, ``standard`` or ``full`` for an accepted value, ``standard
+    (default)`` for an absent or blank one, ``standard (invalid value
+    '<v>')`` for any other value (lib.integration_level).
+    """
+    return (_integration_level.read_level(cfg_file).display,)
+
+
+def set_integration_tests(
+    ctx: OpsContext,
+    project: str,
+    *,
+    show: bool = False,
+    level: str | None = None,
+    dry_run: bool = False,
+) -> IntegrationTestsReport:
+    """Show or set the integration test level in a project's project.cfg.
+
+    The level is ``[testing] integration_tests``: ``off``, ``standard`` or
+    ``full`` (lib.integration_level). Reporting only -- the gated runner
+    reports the level it ran at; nothing reads it as a gate.
+
+    Steps, in order, each refusing before anything is written:
+
+    1. At least one of *show*, *level* is asked for (``Refused``, a plain
+       ``ERROR:`` line).
+    2. *level* is one of ``off``, ``standard``, ``full``, matched after
+       trimming blanks, in any case
+       (``set_integration_tests.invalid_level``, dual-channel).
+    3. ``<project root>/project.cfg`` exists (``NotFound``).
+
+    Then: *show* with no change asked for reports the level in effect;
+    *dry_run* reports the planned change; otherwise the level is written in
+    lower case -- an existing ``integration_tests`` line in ``[testing]``
+    becomes ``integration_tests = <level>`` in place, a missing one is added
+    after the section's last key, and a missing ``[testing]`` section is
+    appended with the line -- and *show* then reports the new level. Every
+    other byte of the file is kept, and the file is replaced atomically with
+    its permission mode unchanged.
+
+    Args:
+        ctx:     OpsContext carrying the kanban root path.
+        project: Registered project name (already resolved by the caller).
+        show:    Report the level in effect (after any change).
+        level:   New level; None or ``""`` leaves it alone.
+        dry_run: Report the planned change and write nothing.
+
+    Returns:
+        The :class:`IntegrationTestsReport`.
+
+    Raises:
+        Refused:  No action, or a level that is not off, standard or full.
+        NotFound: The project has no project.cfg.
+        IoError:  project.cfg could not be read or rewritten.
+    """
+    change = (level or "").strip().lower() or None
+    if not show and change is None:
+        raise Refused(f"ERROR: at least one action is required {_LEVEL_ACTIONS}")
+
+    if change is not None and change not in _integration_level.LEVELS:
+        # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design
+        # -- the verb writes only a level the gated runner applies; any other
+        # value would be read as standard, with a warning, on every run, so
+        # it never reaches project.cfg.
+        # CENSUS-ANCHOR: integration-level-invalid-value-01
+        raise Refused(
+            format_error_contract(
+                "set_integration_tests.invalid_level",
+                f"set-integration-tests.sh: --level must be one of {', '.join(_integration_level.LEVELS)}; "
+                f"got: '{level}'.",
+                "Re-run with one of those levels, e.g. "
+                + installed_script_command(
+                    ctx.kanban_root, "set-integration-tests.sh", "--project", project, "--level", "standard"
+                ),
+            )
+        )
+
+    cfg_file = ctx.project_root(project) / "project.cfg"
+    if not cfg_file.is_file():
+        raise NotFound(f"ERROR: project '{project}' not found — no project.cfg at: {cfg_file}")
+
+    if change is None:
+        return IntegrationTestsReport(project, cfg_file, _integration_tests_show_lines(cfg_file), changed=False)
+
+    key = _integration_level.KEY
+    if dry_run:
+        lines = [f"[DRY-RUN] Would apply to: {cfg_file}", f"  set {key} = {change}"]
+        if show:
+            lines.append("  [--show would print after changes are applied]")
+        return IntegrationTestsReport(project, cfg_file, tuple(lines), changed=False)
+
+    try:
+        before = cfg_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IoError(f"ERROR: cannot read {cfg_file}: {exc}") from exc
+    # ``key = value``, the project.cfg template's own form.
+    after = ini.set_line_value(before, _integration_level.SECTION, key, change)
+    changed = after != before
+    if changed:
+        try:
+            atomic_write(cfg_file, after, prefix=".project.cfg.", preserve_mode=True)
+        except OSError as exc:
+            raise IoError(f"ERROR: failed to write {cfg_file}: {exc}") from exc
+
+    lines = _integration_tests_show_lines(cfg_file) if show else ()
+    return IntegrationTestsReport(project, cfg_file, lines, changed=changed)
+
+
+# ---------------------------------------------------------------------------
 # switch_provider -- kanban.cfg [providers] active
 # ---------------------------------------------------------------------------
 
 #: Recognized provider -> the CLI binary that must be on PATH to switch to it.
-#: The providers are the ones the wake path accepts (lib/active_provider.py);
-#: each one's CLI shares its name.
+#: The providers are the ones the wake path accepts (lib/active_provider.py),
+#: each with its own wake script, scripts/wake/<provider>.sh; each one's CLI
+#: shares its name.
 PROVIDER_CLIS = {name: name for name in VALID_PROVIDERS}
 
 _PROVIDERS_SECTION = "providers"
@@ -986,6 +1289,11 @@ class ProviderSwitch:
         cfg_file: Path of the kanban.cfg that was edited.
         changed:  True when kanban.cfg was rewritten (False when the
                   provider was already active).
+        scheduler_warning: The warning printed when the CLI is on this
+                  process's PATH but not on the PATH the scheduled wakes
+                  run with, naming the shell-env line that fixes it; ``""``
+                  when it is on both, the scheduler's PATH could not be
+                  read, or the call did not ask for the check.
     """
 
     previous: str
@@ -993,6 +1301,7 @@ class ProviderSwitch:
     cli: str
     cfg_file: Path
     changed: bool
+    scheduler_warning: str = ""
 
     @property
     def narration(self) -> str:
@@ -1001,8 +1310,9 @@ class ProviderSwitch:
             f"Active provider switched: {self.previous or '(none)'} → {self.provider}\n"
             f"  Updated: {self.cfg_file} [providers] active\n"
             f"  CLI confirmed in PATH: {self.cli}\n"
-            "\n"
-            "The change takes effect on the next cron tick (typically 1-2 minutes)."
+            + (f"  {self.scheduler_warning}\n" if self.scheduler_warning else "")
+            + "\n"
+            "The change takes effect on each agent's next wake: within 5 minutes on the default small tier."
         )
 
 
@@ -1013,14 +1323,21 @@ def _no_active_key(cfg_file: Path, provider: str) -> NotFound:
     )
 
 
-def switch_provider(ctx: OpsContext, provider: str) -> ProviderSwitch:
+def switch_provider(ctx: OpsContext, provider: str, *, check_scheduler: bool = False) -> ProviderSwitch:
     """Make *provider* the active LLM provider in kanban.cfg [providers].
 
     Steps, in order, each refusing before anything is written:
 
     1. *provider*, lowercased, is one of :data:`PROVIDER_CLIS`
        (``switch_provider.unknown_provider``, dual-channel).
-    2. That provider's CLI binary is on PATH (``Refused``).
+    2. That provider's CLI binary is on PATH (``Refused``). With
+       *check_scheduler* (switch-provider.sh), when it is on this PATH but
+       not on the PATH the scheduled wakes run with
+       (:func:`~pgai_agent_kanban.ops.scheduler_path.read_scheduler_path`,
+       which starts a shell to read the crontab), the switch goes ahead and
+       :attr:`ProviderSwitch.scheduler_warning` names the ``shell-env``
+       line that fixes it. The REST route leaves it off and starts no
+       process; ``GET /providers`` reports the same fact.
     3. ``<kanban root>/kanban.cfg`` exists (``NotFound``).
     4. Its ``[providers]`` section has an ``active`` key (``NotFound``).
 
@@ -1032,6 +1349,7 @@ def switch_provider(ctx: OpsContext, provider: str) -> ProviderSwitch:
     Args:
         ctx:      OpsContext carrying the kanban root path.
         provider: Provider name, any case.
+        check_scheduler: Also check the CLI against the scheduled wakes' PATH.
 
     Returns:
         The :class:`ProviderSwitch`.
@@ -1044,9 +1362,10 @@ def switch_provider(ctx: OpsContext, provider: str) -> ProviderSwitch:
     name = provider.lower()
     cli = PROVIDER_CLIS.get(name)
     if cli is None:
-        # BLOCK-WORTHY (docs/blocking-site-census.md): an unrecognized
-        # provider has no wake script, so writing it would leave every
-        # wake firing with nothing to dispatch to.
+        # BLOCK-WORTHY (docs/blocking-site-census.md): only a provider with
+        # a wake script (scripts/wake/<provider>.sh) is recognized, so
+        # writing any other name would leave every wake firing with nothing
+        # to dispatch to.
         # CENSUS-ANCHOR: switch-provider-unknown-01
         raise Refused(
             format_error_contract(
@@ -1058,7 +1377,8 @@ def switch_provider(ctx: OpsContext, provider: str) -> ProviderSwitch:
             )
         )
 
-    if shutil.which(cli) is None:
+    cli_path = shutil.which(cli)
+    if cli_path is None:
         raise Refused(
             f"switch-provider.sh: error: cannot switch to provider '{name}'\n"
             f"  CLI binary '{cli}' not found in PATH\n"
@@ -1090,7 +1410,20 @@ def switch_provider(ctx: OpsContext, provider: str) -> ProviderSwitch:
             atomic_write(cfg_file, after, prefix=".kanban.cfg.", preserve_mode=True)
         except OSError as exc:
             raise IoError(f"switch-provider.sh: error: failed to update '{cfg_file}': {exc}") from exc
-    return ProviderSwitch(previous, name, cli, cfg_file, changed)
+    warning = _scheduler_warning(ctx.kanban_root, cli, cli_path) if check_scheduler else ""
+    return ProviderSwitch(previous, name, cli, cfg_file, changed, warning)
+
+
+def _scheduler_warning(kanban_root: Path, cli: str, cli_path: str) -> str:
+    """The warning for a CLI the scheduled wakes cannot find, or ``""``."""
+    scheduler = read_scheduler_path(kanban_root)
+    if not scheduler.readable or scheduler.which(cli) is not None:
+        return ""
+    return (
+        f"WARNING: {cli_path} is not on the scheduler's PATH (read from the {scheduler.source}); "
+        f"scheduled wakes will not find {cli}. Add this line to {kanban_root / 'shell-env'}: "
+        f"{shell_env_remedy(cli_path)}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1195,7 +1528,8 @@ def route_intake_name(project: str, file_path: Path | str, kanban_root: Path | s
 # Machine key: a BUG-* intake name that fails the ledger filename contract.
 INTAKE_BUG_NAME_MALFORMED = "intake.bug_filename_malformed"
 
-# Machine key: a BUG-* draft reporting the same defect as a live bug.
+# Machine key: a BUG-* draft reporting the same defect as a live bug, or
+# a copy of a closed bug's file.
 INTAKE_BUG_SAME_DEFECT = "intake.same_defect"
 
 # Identity deposit_intake records in bugs/.bug-claims.log for each number it
@@ -1222,21 +1556,14 @@ _BUG_ID_LINE_RE = re.compile(
 def _suggest_bug_name(name: str, bugs_dir: Path) -> str:
     """Return a contract-valid ``BUG-NNNN-<slug>.md`` near *name*.
 
-    Keeps the name's own four-digit number when it has one (the claim
-    renumbers it if it is taken), otherwise uses the next free number; the
-    slug is the rest of the name lower-cased, with every run of characters
-    outside ``[a-z0-9]`` turned into one hyphen.  Used only to make a
-    refusal's remedy runnable.
+    The shared rule (``ledger_filename_contract.suggest_valid_name``): keeps
+    the name's own four-digit number when it has one (the claim renumbers it
+    if it is taken), otherwise uses the next free number; the slug is the
+    rest of the name lower-cased, with every run of characters outside
+    ``[a-z0-9]`` turned into one hyphen.  Used only to make a refusal's
+    remedy runnable.
     """
-    stem = name[:-3] if name.lower().endswith(".md") else name
-    rest = stem[len("BUG-") :]
-    m = re.match(r"([0-9]{4})(?:-|$)", rest)
-    number = int(m.group(1)) if m else 0
-    if number == 0:
-        number = _ledger_next_free_number(bugs_dir, "BUG")
-    words = re.sub(r"^(?:[0-9]+(?:-|$))+", "", rest)
-    slug = re.sub(r"[^a-z0-9]+", "-", words.lower()).strip("-") or "example"
-    return f"BUG-{number:04d}-{slug}.md"
+    return _ledger_suggest_valid_name(name, "BUG", bugs_dir)
 
 
 def _refuse_malformed_bug_name(project: str, src: Path, bugs_dir: Path, kanban_root: Path | str) -> None:
@@ -1273,16 +1600,20 @@ def _refuse_malformed_bug_name(project: str, src: Path, bugs_dir: Path, kanban_r
 
 
 def _refuse_same_defect(src: Path, bugs_dir: Path) -> None:
-    """Refuse a BUG-* draft that reports the same defect as a live bug.
+    """Refuse a BUG-* draft that reports the same defect as a live bug, or
+    that is a copy of a closed bug's file.
 
-    The rule is ``lib.bug_filing.find_same_defect``, the one same-defect
-    predicate: the draft's body cites a bug at open, running or
+    The live rule is ``lib.bug_filing.find_same_defect``, the one
+    same-defect predicate: the draft's body cites a bug at open, running or
     needs-operator as the defect it reports, or its slug differs from such a
     bug's slug only by re-file markers (a re-file word, an ordinal or a
-    trailing counter at its start or end).  The message names the live
-    bug's ID, file and status and why the draft matched; the remedy prints
-    that bug, whose record is where new evidence belongs.  Nothing has been
-    claimed or written when this raises.
+    trailing counter at its start or end).  Failing that,
+    ``lib.bug_filing.find_closed_redraft``: the draft has a closed bug's
+    slug and that bug's body, apart from its ID lines and the sections the
+    pipeline writes -- a stale draft of a report already filed.  The message
+    names the bug's ID, file and status and why the draft matched; the
+    remedy prints that bug.  Nothing has been claimed or written when this
+    raises.
 
     Raises:
         SameDefectRefused: dual-channel, ``intake.same_defect``.
@@ -1290,32 +1621,169 @@ def _refuse_same_defect(src: Path, bugs_dir: Path) -> None:
     """
     # Imported here, not at module level: lib.bug_filing imports
     # task_status, which imports this package while it initialises.
-    from pgai_agent_kanban.lib.bug_filing import find_same_defect
+    from pgai_agent_kanban.lib.bug_filing import find_closed_redraft, find_same_defect
 
     try:
         text = src.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise IoError(f"deposit_intake: cannot read {src}: {exc}") from exc
-    match = find_same_defect(str(bugs_dir), src.name, text)
+    match = find_same_defect(str(bugs_dir), src.name, text) or find_closed_redraft(str(bugs_dir), src.name, text)
     if match is None:
         return
     bug = match.bug
-    message = (
-        f"intake.sh: refusing {src.name}: it reports the same defect as {bug.bug_id} "
-        f"({bug.name}, status {bug.status}): {match.why}. Nothing was written. "
-        f"Cite {bug.bug_id} instead of filing the defect again; if the draft reports a "
-        f"different defect, reword it so it does not cite {bug.bug_id} as its defect, "
-        "or rename it so its slug names that defect, and re-run intake."
-    )
-    remedy = f"Read {bug.bug_id}, the live record of this defect, and add new evidence there: " + shlex.join(
-        ["cat", bug.path]
-    )
+    if match.rule == "redraft":
+        message = (
+            f"intake.sh: refusing {src.name}: it is a copy of {bug.bug_id} "
+            f"({bug.name}, status {bug.status}): {match.why}. Nothing was written. "
+            "The draft is a stale copy of a report already filed and closed; if the defect "
+            "has come back, write what happens now into the draft (a changed Symptom is "
+            "deposited as a new bug) and re-run intake."
+        )
+        remedy = f"Read {bug.bug_id}, the closed record this draft repeats: " + shlex.join(["cat", bug.path])
+    else:
+        message = (
+            f"intake.sh: refusing {src.name}: it reports the same defect as {bug.bug_id} "
+            f"({bug.name}, status {bug.status}): {match.why}. Nothing was written. "
+            f"Cite {bug.bug_id} instead of filing the defect again; if the draft reports a "
+            f"different defect, reword it so it does not cite {bug.bug_id} as its defect, "
+            "or rename it so its slug names that defect, and re-run intake."
+        )
+        remedy = f"Read {bug.bug_id}, the live record of this defect, and add new evidence there: " + shlex.join(
+            ["cat", bug.path]
+        )
     # AGENT-RESOLVABLE (docs/blocking-site-census.md): the defect already has
     # a live record, so the filer cites it -- or rewords a draft that reports
     # a different defect -- in the same session; nothing is claimed or
     # written and nothing needs a human.
     # CENSUS-ANCHOR: write-intake-bug-same-defect-01
     raise SameDefectRefused(INTAKE_BUG_SAME_DEFECT, message, remedy, bug.bug_id)
+
+
+def _refuse_target_version_mismatch(project: str, src: Path, kanban_root: Path | str) -> None:
+    """Refuse a requirements file whose ``## Target Version`` names another version than its file name.
+
+    The rule is ``lib.filename_contract.requirements_target``, the one
+    discovery applies: a ``vX.Y.Z-<slug>.md`` name carries the target
+    version, so a dotted ``## Target Version`` other than that version asks
+    for two.  An absent, empty, placeholder, ``auto`` or ``next-patch``
+    section, or the same version, is accepted.  The message names both
+    versions; the remedy renames the staged file to the version its section
+    names and re-runs the intake.sh installed under *kanban_root*.  Nothing
+    has been written when this raises.
+
+    Raises:
+        Refused: dual-channel, ``requirements.target_version_mismatch``.
+        IoError: The staged file cannot be read.
+    """
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise IoError(f"deposit_intake: cannot read {src}: {exc}") from exc
+    target = requirements_target(src.name, _task_status.section_value(text, "Target Version"))
+    if target.kind != TARGET_MISMATCH:
+        return
+    renamed = src.with_name(renamed_for_target(src.name, target))
+    remedy = (
+        "Rename the staged file to the version its ## Target Version names, then re-run intake: "
+        + shlex.join(["mv", str(src), str(renamed)])
+        + " && "
+        + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
+    )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): an invariant by design --
+    # the file asks for two versions, and planning either one releases the
+    # work under a version the operator did not name. Refused before any write.
+    # CENSUS-ANCHOR: write-intake-target-version-mismatch-01
+    raise Refused(
+        format_error_contract(
+            TARGET_VERSION_MISMATCH,
+            f"intake.sh: refusing {src.name}: {target_mismatch_message(src.name, target)}. Nothing was written.",
+            remedy,
+        )
+    )
+
+
+#: Machine key of the refusal for a PRIORITY-* or requirements name an archived item holds.
+INTAKE_ARCHIVED_NAME_TAKEN = "intake.archived_name_taken"
+
+
+def _free_intake_name(name: str, category: str, dirs: list[Path]) -> str:
+    """Return a name for *name* that no entry of *dirs* holds.
+
+    A ``PRIORITY-NNNN<rest>`` name keeps its ``<rest>`` (optional date and
+    slug) and takes the lowest number from the next free one up whose name
+    is free; any other name (a requirements file, or a priority name with no
+    four-digit number) keeps its stem and takes the first free ``-2``,
+    ``-3``, ... suffix before ``.md``.
+    """
+
+    def taken(candidate: str) -> bool:
+        return any((d / candidate).exists() for d in dirs)
+
+    m = _ledger_taken_re("PRIORITY").match(name) if category == "priority" else None
+    if m:
+        rest = name[m.end(1) :]
+        number = max(_ledger_next_free_number(d, "PRIORITY") for d in dirs)
+        while taken(f"PRIORITY-{number:04d}{rest}"):
+            number += 1
+        return f"PRIORITY-{number:04d}{rest}"
+    stem, dot, suffix = name.rpartition(".")
+    if not dot:
+        stem, suffix = name, ""
+    counter = 2
+    while taken(f"{stem}-{counter}{dot}{suffix}"):
+        counter += 1
+    return f"{stem}-{counter}{dot}{suffix}"
+
+
+def _refuse_archived_name(project: str, src: Path, dest_dir: Path, category: str, kanban_root: Path | str) -> None:
+    """Refuse a PRIORITY-* or requirements file whose name an archived item already holds.
+
+    The archive mirrors the live project (``archive/<project>/<category>/``),
+    so a live file carrying an archived item's name can never be archived:
+    the archive move refuses to replace the archived copy, and every later
+    archive run stops at it.  The message names the archived path and carries
+    the no-clobber marker, so the CLI exits 3 and the operator API answers
+    409, as for a live target that exists.  The remedy renames the staged file
+    to a name neither the live directory nor the archive holds
+    (:func:`_free_intake_name`) and re-runs the intake.sh installed under
+    *kanban_root*.  A *dest_dir* not shaped ``<kanban_root>/projects/<project>/<category>``
+    has no archive and is never refused here.  Nothing has been written when
+    this raises.
+
+    Raises:
+        OpsError: dual-channel, ``intake.archived_name_taken``.
+    """
+    # Imported here, not at module level: the archive package imports this
+    # module (queue-line moves), so a module-level import is circular.
+    from pgai_agent_kanban.archive.layout import archive_layout_for_category_dir
+
+    layout = archive_layout_for_category_dir(dest_dir, category)
+    if layout is None:
+        return
+    archive_dir = layout.category_dir(category)
+    archived = archive_dir / src.name
+    if not archived.exists():
+        return
+    renamed = src.with_name(_free_intake_name(src.name, category, [dest_dir, archive_dir]))
+    remedy = (
+        "Rename the staged file to a name the project and its archive do not hold, then re-run intake: "
+        + shlex.join(["mv", str(src), str(renamed)])
+        + " && "
+        + installed_script_command(kanban_root, "intake.sh", "--project", project, str(renamed))
+    )
+    # BLOCK-WORTHY (docs/blocking-site-census.md): placing the file would put
+    # a live item under an archived item's name; the archive move never
+    # replaces an archived copy, so every later archive run would stop at it
+    # and archive nothing after it. Refused before any write.
+    # CENSUS-ANCHOR: write-intake-archived-name-taken-01
+    raise OpsError(
+        format_error_contract(
+            INTAKE_ARCHIVED_NAME_TAKEN,
+            f"deposit_intake: target {NO_CLOBBER_MARKER}: {archived} -- an archived item holds the name "
+            f"{src.name}, so a live copy could never be archived. Nothing was written.",
+            remedy,
+        )
+    )
 
 
 def _renumber_bug_text(data: bytes, stem: str) -> bytes:
@@ -1432,7 +1900,8 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
     Routes purely by the basename of ``file_path`` (case-sensitive prefix
     match).  It does not validate file contents or check headings; content
     validation is the discovery pipeline's responsibility.  A BUG-* draft's
-    body is read only for the same-defect check below.  A BUG-* draft
+    body is read only for the same-defect check below, and a requirements
+    file's only for its ``## Target Version``.  A BUG-* draft
     is the one deposit that may be renamed: its number is claimed so no two
     bugs ever share one.
 
@@ -1462,6 +1931,11 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
           re-file markers (a re-file word, an ordinal or a trailing
           counter at its start or end).  An ID mentioned in passing is not
           a citation.
+        - A draft that is a copy of a closed bug's file -- the same slug,
+          and the same body apart from the ID lines and the sections the
+          pipeline writes (``lib.bug_filing.find_closed_redraft``) -- is
+          refused the same way, naming the closed bug.  The same slug with
+          a changed body is a new report and is deposited.
         - The number is claimed atomically (``claim_next_bug_id`` with the
           draft's own number preferred).  Free: the draft is deposited
           byte-identical under its own name.  Taken (a live bug or one in
@@ -1472,9 +1946,21 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
         - The claim's lock (``.claim-NNNN.lock``) is removed on every path
           and the claim is recorded in ``bugs/.bug-claims.log``.
 
+    Requirements files:
+        - A ``vX.Y.Z-<slug>.md`` name carries the target version.  A
+          ``## Target Version`` naming a different dotted version is
+          refused dual-channel (``requirements.target_version_mismatch``),
+          naming both versions, before anything is written
+          (``lib.filename_contract.requirements_target``, the rule
+          discovery applies).  An absent, empty or placeholder section,
+          ``auto`` or ``next-patch`` is deposited as written.
+
     PRIORITY-* and requirements deposits are no-clobber: a target that
     exists at the pre-check, or appears before placement, is left intact
-    and the deposit raises the no-clobber ``OpsError``.
+    and the deposit raises the no-clobber ``OpsError``.  A name an archived
+    item holds (``archive/<project>/<category>/<name>``) is refused the same
+    way, dual-channel (``intake.archived_name_taken``), naming the archived
+    path: a live copy under that name could never be archived.
 
     Copy semantics:
         - Source is never moved or deleted.  Copy semantics only.
@@ -1504,14 +1990,18 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
                    missing or not a regular file, or the destination
                    directory does not exist.
         Refused:   If the basename is not a bare file name, does not
-                   match any known intake prefix, or is a BUG-* name that
-                   fails the ledger filename contract.  Nothing is copied.
+                   match any known intake prefix, is a BUG-* name that
+                   fails the ledger filename contract, or is a requirements
+                   file whose ``## Target Version`` names a different
+                   version than its file name.  Nothing is copied.
         SameDefectRefused:
-                   If a BUG-* draft reports the same defect as a live bug
-                   (a Refused; exit code 5).  Nothing is copied.
+                   If a BUG-* draft reports the same defect as a live bug,
+                   or is a copy of a closed bug's file (a Refused; exit
+                   code 5).  Nothing is copied.
         OpsError:  If a PRIORITY-* or requirements target already exists
                    (no clobber), whether it was present at the pre-check or
-                   appeared before placement.
+                   appeared before placement, or an archived item holds
+                   its name.
         IoError:   If a filesystem error occurs during copy or placement.
     """
     src = Path(file_path)
@@ -1543,11 +2033,16 @@ def deposit_intake(ctx: OpsContext, project: str, file_path: Path | str) -> Path
         _refuse_same_defect(src, dest_dir)
         return _deposit_bug(src, dest_dir)
 
+    # --- requirements: the section and the file name name one version ---
+    if dest_subdir == "requirements":
+        _refuse_target_version_mismatch(project, src, ctx.kanban_root)
+
     target = dest_dir / basename
 
-    # --- Guard: no clobber ---
+    # --- Guard: no clobber, in the live directory and in the archive ---
     if target.exists():
         raise OpsError(f"deposit_intake: target already exists (no clobber): {target}")
+    _refuse_archived_name(project, src, dest_dir, dest_subdir, ctx.kanban_root)
 
     # --- Atomic copy: mktemp in dest dir → copy → chmod 644 → link → unlink ---
     # Using mktemp in the destination directory guarantees same-filesystem
@@ -1627,20 +2122,27 @@ def close_item(
     state: str = "done",
     note: str = "",
     dry_run: bool = False,
-) -> None:
+) -> str:
     """Set the terminal state on a task or intake item identified by key.
 
     For AGENT TASKS (task folder under tasks/):
-        Always writes DONE to ## State, clears ## Blockers to "none" and
-        ## Needs Human to "no", and flips the agent queue marker to [x].
-        The task's open block on the blocked ledger is closed, class any
-        (best-effort; see "Blocked ledger" in the module docstring).
-        The ``state`` argument is intake vocabulary and is ignored for tasks.
+        ``state`` ``wont-do`` retires the task through :func:`wontdo_item`
+        (the function wontdo.sh calls): ## State becomes WONT-DO and a
+        non-empty ``note`` is recorded in ## Close Note.  Any other closed
+        state (``done``, the default, or ``duplicate``) writes DONE to
+        ## State, recording a non-empty ``note`` in ## Close Note the same
+        way.  Either way ## Blockers is cleared to "none" and ## Needs Human
+        to "no", the agent queue marker flips to [x], and the task's open
+        block on the blocked ledger is closed, class any (best-effort; see
+        "Blocked ledger" in the module docstring).
 
     For INTAKE ITEMS (bug/priority/requirement):
         Sets ## Status to ``state`` (one of ``CLOSED_STATES``:
         done|wont-do|duplicate), optionally records ``note`` in a
         ## Close Note section, and flips the intake backlog marker to [x].
+        A file with no ## Status section (a requirement filed from a
+        template that had none) gets one, after ## Title when present,
+        else after the file's first ``# `` heading.
         ``duplicate`` needs a pointer: ``note`` must name the surviving
         item -- a bug, priority or requirement key other than this item's
         own, e.g. "duplicate of BUG-NNNN" -- and is recorded as given.  An
@@ -1659,13 +2161,18 @@ def close_item(
         state:   Terminal state for intake items.  One of ``CLOSED_STATES``
                  ("done", "wont-do", "duplicate"); a legacy alias such as
                  "superseded" is refused with a remedy naming "wont-do".
-                 Validated for agent tasks too, though tasks always close
-                 as DONE.  Defaults to "done".
-        note:    Optional free-form note recorded in ## Close Note section
-                 of intake items; required, and naming the surviving item,
-                 for "duplicate".  Ignored for agent tasks.
+                 For agent tasks "wont-do" writes WONT-DO and any other
+                 closed state DONE.  Defaults to "done".
+        note:    Optional free-form note recorded in the ## Close Note
+                 section of the item or task; required, and naming the
+                 surviving item, for an intake "duplicate".
         dry_run: When True, report the intended change to stdout without
                  writing anything.  Exits 0.
+
+    Returns:
+        The state written (or, with ``dry_run``, the state that would be
+        written): ``DONE`` or ``WONT-DO`` for a task, ``state`` for an
+        intake item.
 
     Raises:
         OpsError:  If ``state`` is not a closed state (a dual-channel
@@ -1676,12 +2183,18 @@ def close_item(
                    is missing, key resolves to a bad path, or the
                    status.md/intake file cannot be read.
         NotFound:  If no item matches the key.
-        Ambiguous: If the key prefix matches multiple items.
+        Ambiguous: If the key prefix matches multiple items (real run and
+                   ``dry_run`` alike); its message says nothing was changed
+                   and lists every candidate, never the resolver's
+                   first-match notice.
         IoError:   If the atomic write fails.
     """
     _check_close_state(state, project, key)
 
-    result = resolve_item(ctx, project, key)
+    try:
+        result = resolve_item(ctx, project, key)
+    except Ambiguous as exc:
+        raise _ambiguous_write_refusal("close_item", "close", "nothing was changed", key, exc) from exc
 
     if result.item_type == "task":
         task_dir = result.path
@@ -1690,17 +2203,24 @@ def close_item(
         if not status_file.is_file():
             raise OpsError(f"close_item: status.md not found for task {key!r}: {status_file}")
 
+        task_state = "WONT-DO" if state == "wont-do" else "DONE"
         if dry_run:
-            print(f"close_item (dry-run): would set task {key!r} state: " f"{result.state} -> DONE")
-            return
+            print(f"close_item (dry-run): would set task {key!r} state: " f"{result.state} -> {task_state}")
+            if note:
+                print(f"close_item (dry-run): would record note: {note}")
+            return task_state
 
-        _write_task_terminal_state(status_file, "DONE", "close_item")
+        if task_state == "WONT-DO":
+            wontdo_item(ctx, project, result.path.name, note=note)
+            return task_state
+
+        _write_task_terminal_state(status_file, task_state, "close_item", note=note)
         _close_task_block(ctx, project, result.path.name, _BLOCK_CLASS_ANY, "done")
 
         marker_file = _get_marker_file(ctx.project_root(project), result.item_type, result.path)
         marker_key = _get_item_key_in_marker(result.item_type, result.path)
         set_marker(marker_file, marker_key, "x")
-        return
+        return task_state
 
     # --- Intake item branch ---
     item_path = result.path
@@ -1712,7 +2232,7 @@ def close_item(
         print(f"close_item (dry-run): would set {result.item_type} {key!r} status: " f"{result.state} -> {state}")
         if note:
             print(f"close_item (dry-run): would record note: {note}")
-        return
+        return state
 
     _write_intake_close(item_path, state, note)
 
@@ -1722,6 +2242,7 @@ def close_item(
 
     if _canonical_state(result.state) == NEEDS_OPERATOR_STATE:
         _close_inbox_entries_for(ctx, project, item_path)
+    return state
 
 
 def _check_close_state(state: str, project: str, key: str) -> None:
@@ -2285,7 +2806,7 @@ def ride_along_item(ctx: OpsContext, project: str, key: str, requirement: Path |
 # ---------------------------------------------------------------------------
 
 
-def wontdo_item(ctx: OpsContext, project: str, key: str) -> None:
+def wontdo_item(ctx: OpsContext, project: str, key: str, note: str = "") -> None:
     """Mark an agent task as WONT-DO.
 
     Writes WONT-DO to ## State, clears ## Blockers to "none" and ## Needs Human
@@ -2293,26 +2814,62 @@ def wontdo_item(ctx: OpsContext, project: str, key: str) -> None:
     on the blocked ledger is closed, class any (best-effort).  Produces WONT-DO only;
     cannot set DONE through any argument combination.
 
+    A non-empty *note* is the reason the task is retired: it is written to
+    ## Close Note (replaced in place when present, else created directly after
+    ## State), in the same atomic write as the state.  With no note the write
+    is exactly the state change above and nothing else.
+
     The write is atomic: temp file in the same directory, then os.replace.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
         project: Project name as registered in projects.cfg.
         key:     Task folder name or identifying prefix.
+        note:    Optional reason recorded in ## Close Note; empty means none.
 
     Raises:
-        OpsError:  If the project root is missing, the resolved item is not a
-                   task, or status.md is absent.
+        OpsError:  If the project root is missing or status.md is absent; or
+                   ``wontdo.not_a_task`` (dual-channel) when the key resolves
+                   to an intake item, whose remedy is the ``close.sh ...
+                   --state wont-do`` command that retires that item, carrying
+                   *note* (or an example reason) as its ``--note``.
         NotFound:  If no task matches the key.
-        Ambiguous: If the prefix matches multiple tasks.
+        Ambiguous: If the prefix matches multiple items; its message says
+                   nothing was changed and lists every candidate, as
+                   close_item's and reset_item's do, never the resolver's
+                   first-match notice.
         IoError:   If the atomic write fails.
     """
-    result = resolve_item(ctx, project, key)
+    try:
+        result = resolve_item(ctx, project, key)
+    except Ambiguous as exc:
+        raise _ambiguous_write_refusal("wontdo_item", "retire", "nothing was changed", key, exc) from exc
 
     if result.item_type != "task":
+        item = result.path.stem if result.path.is_file() else result.path.name
+        # AGENT-RESOLVABLE (docs/blocking-site-census.md): the wrong verb for
+        # the target -- an intake item is retired by close.sh, which the
+        # remedy names with this project and item filled in. Refused before
+        # anything is written.
+        # CENSUS-ANCHOR: write-wontdo-not-a-task-01
         raise OpsError(
-            f"wontdo_item: refused to mark {key!r} as WONT-DO — key resolves to "
-            f"{result.item_type}, not a task. wontdo_item is a task-only operation."
+            format_error_contract(
+                "wontdo.not_a_task",
+                f"wontdo.sh: {item} is a {result.item_type}, not a task; wontdo.sh retires tasks only, "
+                f"so nothing was changed.",
+                installed_script_command(
+                    ctx.kanban_root,
+                    "close.sh",
+                    "--project",
+                    project,
+                    "--key",
+                    item,
+                    "--state",
+                    "wont-do",
+                    "--note",
+                    note or "not planned",
+                ),
+            )
         )
 
     task_dir = result.path
@@ -2321,7 +2878,7 @@ def wontdo_item(ctx: OpsContext, project: str, key: str) -> None:
     if not status_file.is_file():
         raise OpsError(f"wontdo_item: status.md not found for task {key!r}: {status_file}")
 
-    _write_task_terminal_state(status_file, "WONT-DO", "wontdo_item")
+    _write_task_terminal_state(status_file, "WONT-DO", "wontdo_item", note=note)
     _close_task_block(ctx, project, task_dir.name, _BLOCK_CLASS_ANY, "wont-do")
 
     marker_file = _get_marker_file(ctx.project_root(project), result.item_type, result.path)
@@ -2339,16 +2896,22 @@ def delete_item(
     project: str,
     key: str,
     force: bool = False,
-) -> None:
+    dry_run: bool = False,
+) -> ResolveResult:
     """Delete a task (directory) or intake item (file) identified by key.
 
     TERMINAL-STATE GUARD (the safety-critical property):
-        Deletion is refused unless the item is in a terminal state.
-        Terminal states are "done" and "wont-do" (case-insensitive).
+        Deletion is refused unless the item is in a terminal state:
+        "done", "wont-do" or "duplicate", or the retired "superseded",
+        which reads as "wont-do" (any case; ``lib.terminal_states.is_terminal``).
         Pass ``force=True`` to override the guard unconditionally.
 
     The guard exists because delete is irreversible: deleting an in-flight
     task causes data loss with no recovery path.
+
+    Deleting a task closes its open block on the blocked ledger with class
+    human, reason_code ``delete``; best-effort, and a task with no open
+    block writes nothing to the ledger.
 
     Args:
         ctx:     OpsContext carrying the kanban root path.
@@ -2356,16 +2919,29 @@ def delete_item(
         key:     Task folder name or intake file base name.
         force:   When True, skip the terminal-state guard and delete
                  regardless of state.
+        dry_run: When True, resolve the key and apply the guard exactly as
+                 a real run does -- raising the same refusals -- then return
+                 without removing anything or touching a queue file.
+
+    Returns:
+        The resolved item: deleted, or (``dry_run``) the one a real run
+        would delete.
 
     Raises:
         OpsError:  If the project root is missing or an argument is invalid.
         NotFound:  If no item matches the key.
-        Ambiguous: If the key prefix matches multiple items.
+        Ambiguous: If the key prefix matches multiple items (real run and
+                   ``dry_run`` alike); its message says nothing was deleted
+                   and lists every candidate, never the resolver's
+                   first-match notice.
         Refused:   If the guard rejects deletion (state is not terminal and
                    force is False).
         IoError:   If the filesystem deletion fails.
     """
-    result = resolve_item(ctx, project, key)
+    try:
+        result = resolve_item(ctx, project, key)
+    except Ambiguous as exc:
+        raise _ambiguous_write_refusal("delete_item", "delete", "nothing was deleted", key, exc) from exc
 
     # --- Terminal-state guard ---
     # Routes through the shared predicate from lib.terminal_states so the
@@ -2377,8 +2953,11 @@ def delete_item(
                 f"delete_item: refused to delete {key!r} — state is {result.state!r} "
                 f"(not a terminal state).\n"
                 f"delete_item: use --force to delete regardless, or move the item to "
-                f"done or wont-do first."
+                f"one of {', '.join(CLOSED_STATES)} first."
             )
+
+    if dry_run:
+        return result
 
     # --- Resolve marker file and key BEFORE deletion ---
     project_root = ctx.project_root(project)
@@ -2399,8 +2978,42 @@ def delete_item(
     # --- Remove marker line from the queue/backlog file ---
     if result.item_type == "task":
         remove_marker(marker_file, marker_key)
+        # The operator removed the task: close its open block on the blocked
+        # ledger as one a human cleared (best-effort; no open block writes nothing).
+        _close_task_block(ctx, project, result.path.name, _BLOCK_CLASS_HUMAN, "delete")
     else:
         remove_marker(marker_file, marker_key, ignore_case=True)
+    return result
+
+
+def _ambiguous_write_refusal(op: str, verb: str, outcome: str, key: str, exc: Ambiguous) -> Ambiguous:
+    """The refusal a write verb raises for an ambiguous KEY.
+
+    The resolver's message says it is resolving to the first match, which
+    holds for a read but not for a write: the write verbs refuse and change
+    nothing. This message says so and names every candidate, one
+    ``<op>:   <path>`` line each, then how to re-run with a key that names
+    one item. The candidates and first-match result are carried over
+    unchanged, so the exit code (2) and the REST status (409) stay those of
+    any other ``Ambiguous``.
+
+    Args:
+        op:      The ops function name every line starts with, e.g. ``close_item``.
+        verb:    What was refused, e.g. ``close`` ("refused to close ...").
+        outcome: What did not happen, e.g. ``nothing was changed``.
+        key:     The KEY as the caller gave it.
+        exc:     The resolver's ``Ambiguous``.
+    """
+    candidates = list(exc.candidates)
+    listing = "".join(f"\n{op}:   {candidate}" for candidate in candidates)
+    example = candidates[0].name.removesuffix(".md") if candidates else key
+    return Ambiguous(
+        f"{op}: refused to {verb} {key!r} — the key is ambiguous, so {outcome}; "
+        f"{len(candidates)} items match:{listing}\n"
+        f"{op}: give one item's whole name as the key, for example --key {example}",
+        candidates=candidates,
+        result=exc.result,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2478,14 +3091,19 @@ def reset_item(
     Raises:
         OpsError:     If the project root is missing or an argument is invalid.
         NotFound:     If no item matches the key.
-        Ambiguous:    If the key prefix matches multiple items.
+        Ambiguous:    If the key prefix matches multiple items; its message
+                      says nothing was changed and lists every candidate,
+                      never the resolver's first-match notice.
         Refused:      If the item is in WORKING state (agent task only), or if
                       a stale worktree exists and force is False.
         MountPinned:  If force is True and the stale worktree on-disk path is
                       an active mount target; no cleanup is attempted.
         IoError:      If a filesystem operation fails.
     """
-    result = resolve_item(ctx, project, key)
+    try:
+        result = resolve_item(ctx, project, key)
+    except Ambiguous as exc:
+        raise _ambiguous_write_refusal("reset_item", "reset", "nothing was changed", key, exc) from exc
     project_root = ctx.project_root(project)
     kanban_root = ctx.kanban_root
 
@@ -2619,11 +3237,11 @@ def _reset_agent_task(
     # does not handle them a second time.
     handled_branches: dict[str, str] = {}
     if dev_tree is not None and dev_tree.is_dir():
-        stale_wt = _detect_stale_worktree(dev_tree, task_id, branch_prefix)
+        stale_wt = _detect_stale_worktree(dev_tree, task_id, branch_prefix, project, kanban_root)
         if stale_wt.registration_exists or stale_wt.path_exists:
             if not force:
                 # Warn path: print diagnostic + recipe to stderr, then refuse.
-                _warn_stale_worktree(task_id, stale_wt)
+                _warn_stale_worktree(task_id, stale_wt, dev_tree)
                 raise Refused(
                     f"reset_item: REFUSED — task {task_id!r} has a stale worktree.\n"
                     f"  Run the three commands above to clear it, then retry.\n"
@@ -2729,12 +3347,14 @@ def _reset_intake_item(
 def _reset_intake_item_status_only(item_path: Path, current_status: str) -> None:
     """Reset an intake item's ## Status to 'open' without touching any marker file.
 
+    A file with no ## Status section gets one (:func:`_write_intake_status`).
+
     Args:
         item_path:      Path to the intake .md file.
         current_status: Current ## Status value (for the running-state warning).
 
     Raises:
-        OpsError: If the ## Status heading is absent.
+        OpsError: If the file cannot be read.
         IoError:  If the atomic write fails.
     """
     if current_status == "running":
@@ -2747,7 +3367,7 @@ def _reset_intake_item_status_only(item_path: Path, current_status: str) -> None
             file=_sys.stderr,
         )
 
-    _set_sections_or_raise(item_path, {"Status": "open"}, "reset_item")
+    _write_intake_status(item_path, {"Status": "open"}, "reset_item")
 
 
 def _write_requirement_reset(item_path: Path, current_status: str) -> None:
@@ -2762,8 +3382,12 @@ def _write_requirement_reset(item_path: Path, current_status: str) -> None:
         item_path:      Path to the requirement .md file.
         current_status: Current ## Status value (for the running-state warning).
 
+    A file with no ## Status section gets one holding ``open``
+    (:func:`_with_status_section`).
+
     Raises:
-        OpsError: If the ## Status heading is absent.
+        OpsError: If the file cannot be read, or its ## Status heading
+                  carries no value line.
         IoError:  If the atomic write fails.
     """
     if current_status == "running":
@@ -2781,12 +3405,17 @@ def _write_requirement_reset(item_path: Path, current_status: str) -> None:
     except OSError as exc:
         raise OpsError(f"reset_item: failed to read {item_path}: {exc}") from exc
 
-    new_text, n_status = re.subn(
-        r"(## Status\n(?:[ \t]*\n)*)([^\n]+)",
-        lambda m: m.group(1) + "open",
-        text,
-        count=1,
-    )
+    if _task_status.read_section(text, "Status") is None:
+        # A requirement filed without the heading reads as open to discovery;
+        # the reset writes it so the file says so.
+        new_text, n_status = _with_status_section(text, "open"), 1
+    else:
+        new_text, n_status = re.subn(
+            r"(## Status\n(?:[ \t]*\n)*)([^\n]+)",
+            lambda m: m.group(1) + "open",
+            text,
+            count=1,
+        )
 
     if n_status == 0:
         raise OpsError(f"reset_item: no ## Status heading found in {item_path}; left untouched")
@@ -3273,35 +3902,116 @@ class StaleWorktreeInfo:
     branch_pinned: bool | None
 
 
+def _worktree_override_base(kanban_root: Path | None = None) -> str:
+    """``PGAI_WORKTREE_BASE``, else ``kanban.cfg [paths] worktree_base``, without a trailing ``/``; ``""`` for none.
+
+    kanban.cfg is ``<kanban_root>/kanban.cfg``; with no *kanban_root* it is
+    ``$PGAI_AGENT_KANBAN_ROOT_PATH/kanban.cfg``. ``/`` reads as no override.
+    The twin of worktree.sh ``_wt_override_base``.
+    """
+    base = os.environ.get("PGAI_WORKTREE_BASE", "").strip()
+    if not base:
+        cfg_root: Path | None = Path(kanban_root) if kanban_root is not None else None
+        if cfg_root is None:
+            try:
+                cfg_root = _resolve_kanban_root()
+            except RuntimeError:
+                cfg_root = None  # PGAI_AGENT_KANBAN_ROOT_PATH unset: no kanban.cfg to read.
+        if cfg_root is not None:
+            base = (ini.read_line_value(cfg_root / "kanban.cfg", "paths", "worktree_base") or "").strip()
+    return "" if base == "/" else base.rstrip("/")
+
+
+def _worktree_base(project: str, kanban_root: Path | None = None) -> str:
+    """Return the directory the wake creates *project*'s task worktrees under.
+
+    The Python twin of worktree.sh ``pgai_worktree_base``, highest
+    precedence first:
+
+    1. ``PGAI_WORKTREE_BASE`` when set and not blank -- an override base.
+    2. ``kanban.cfg [paths] worktree_base`` when set -- an override base.
+       kanban.cfg is ``<kanban_root>/kanban.cfg``; with no *kanban_root* it
+       is ``$PGAI_AGENT_KANBAN_ROOT_PATH/kanban.cfg``, the file
+       ``pgai_worktree_base`` reads.
+       Under either override the base is ``<override>/<project>``, or
+       ``<override>`` when *project* is blank.
+    3. ``<temp root>/projects/<project>/worktrees`` -- the per-project
+       default the wake gets from ``PP_project_name``. Here the project is
+       the one the caller names, so the answer does not depend on whether
+       the caller's environment loaded a project config.
+    3b. ``<temp root>/worktrees`` when *project* is blank.
+
+    <temp root> is :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`
+    for the same kanban root (``pgai_temp_dir``'s answer). A base that is
+    ``/`` reads as no override, as in bash. Read-only: the directory is not
+    created.
+
+    Args:
+        project:     Project name the worktrees belong to; blank for none.
+        kanban_root: Kanban root whose kanban.cfg tiers 2 and 3 read, or
+                     None for the environment's.
+    """
+    project = (project or "").strip()
+    override = _worktree_override_base(kanban_root)
+    if override:
+        return os.path.join(override, project) if project else override
+    temp_root = _temp_root.resolve_temp_root(kanban_root)
+    if project:
+        return os.path.join(temp_root, "projects", project, "worktrees")
+    return os.path.join(temp_root, "worktrees")
+
+
+def _registered_worktree_path(dev_tree: Path, task_id: str) -> str | None:
+    """The worktree path ``<dev_tree>/.git/worktrees/<task_id>/gitdir`` names, or None when unreadable."""
+    try:
+        gitdir = (dev_tree / ".git" / "worktrees" / task_id / "gitdir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return os.path.dirname(gitdir) if gitdir else None
+
+
+def _legacy_worktree_path(dev_tree: Path, task_id: str, project: str, kanban_root: Path | None) -> str | None:
+    """``<override>/<task_id>`` when an earlier version put the task's worktree there and *dev_tree* registers it.
+
+    The layout an override base had before it was separated per project
+    (worktree.sh ``pgai_worktree_legacy_path``); None when there is no
+    override, no *project*, no directory there, or the registration of
+    *task_id* in *dev_tree* names another path -- another project's worktree
+    of the same task id is never answered.
+    """
+    override = _worktree_override_base(kanban_root)
+    if not override or not (project or "").strip():
+        return None
+    legacy = os.path.join(override, task_id)
+    if not os.path.isdir(legacy):
+        return None
+    registered = _registered_worktree_path(dev_tree, task_id)
+    if registered is None or os.path.realpath(registered) != os.path.realpath(legacy):
+        return None
+    return legacy
+
+
 def _detect_stale_worktree(
     dev_tree: Path,
     task_id: str,
     branch_prefix: str,
+    project: str = "",
+    kanban_root: Path | None = None,
 ) -> StaleWorktreeInfo:
     """Detect whether a stale worktree exists for the given task.
 
     This function is read-only: it inspects the git repository and filesystem
     but NEVER modifies anything.  Consumption (warn or teardown) is the
-    responsibility of the caller; in ticket 1 the result is only computed.
+    responsibility of the caller.
 
-    Worktree path convention: mirrors worktree.sh pgai_worktree_path.  The
-    resolved path is:
-        <PGAI_WORKTREE_BASE>/<task_id>          when PGAI_WORKTREE_BASE is set
-        <temp root>/projects/<PP_project_name>/worktrees/<task_id>
-                                                  per-project default (env unset)
-        <temp root>/worktrees/<task_id>           fallback when no project context
-
-    <temp root> is what :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`
-    returns with no kanban root given -- the answer worktree.sh's
-    pgai_temp_dir gives (PGAI_AGENT_KANBAN_TEMP_DIR, else kanban.cfg [paths]
-    tmp_root/tmp_subdir, else the documented last-resort root).
-
-    Because Python cannot source worktree.sh, this function uses the
-    PGAI_WORKTREE_BASE environment variable as the canonical override and
-    does not read kanban.cfg's [paths] worktree_base. That tier is only
-    relevant when an operator has set worktree_base; in that scenario the
-    operator may also set PGAI_WORKTREE_BASE explicitly — a supported
-    escape hatch.
+    Worktree path convention: ``<base>/<task_id>``, where ``<base>`` is
+    :func:`_worktree_base` for *project* and *kanban_root* -- the directory
+    worktree.sh's ``pgai_worktree_base`` gives the wake for that project
+    (``<PGAI_WORKTREE_BASE>/<project>``, else ``<kanban.cfg [paths]
+    worktree_base>/<project>``, else ``<temp root>/projects/<project>/worktrees``).
+    When nothing is there, a worktree an earlier version made at
+    ``<override>/<task_id>`` and *dev_tree* registers is the one found
+    (:func:`_legacy_worktree_path`).
 
     Registration detection: checks for the presence of the directory
     <dev_tree>/.git/worktrees/<task_id>.  Git creates this directory when a
@@ -3317,26 +4027,20 @@ def _detect_stale_worktree(
         task_id:       Task folder basename (e.g. CODER-20260607-001-slug).
         branch_prefix: Branch prefix from project.cfg (e.g. 'ai_'), used to
                        construct the expected feature branch name.
+        project:       Project the task belongs to (the name reset_item is
+                       given); blank selects the shared ``<temp root>/worktrees``.
+        kanban_root:   Kanban root whose kanban.cfg is read, or None for the
+                       environment's.
 
     Returns:
         StaleWorktreeInfo with the detection results.
     """
     feature_branch = f"{branch_prefix}feature/{task_id}"
 
-    # --- Resolve the expected worktree path (mirrors worktree.sh pgai_worktree_path) ---
-    pgai_worktree_base = os.environ.get("PGAI_WORKTREE_BASE", "").strip()
-    if pgai_worktree_base:
-        wt_base = pgai_worktree_base
-    else:
-        # Default: per-project subtree when PP_project_name is set (mirrors Tier 3).
-        temp_root = _temp_root.resolve_temp_root()
-        pp_project_name = os.environ.get("PP_project_name", "").strip()
-        if pp_project_name:
-            wt_base = os.path.join(temp_root, "projects", pp_project_name, "worktrees")
-        else:
-            wt_base = os.path.join(temp_root, "worktrees")
-
-    worktree_path: str | None = os.path.join(wt_base, task_id) if wt_base else None
+    # --- Resolve the worktree path (mirrors worktree.sh pgai_worktree_existing_path) ---
+    worktree_path: str | None = os.path.join(_worktree_base(project, kanban_root), task_id)
+    if not os.path.exists(worktree_path):
+        worktree_path = _legacy_worktree_path(dev_tree, task_id, project, kanban_root) or worktree_path
 
     # --- Check on-disk path existence ---
     path_exists = worktree_path is not None and os.path.isdir(worktree_path)
@@ -3367,7 +4071,7 @@ def _detect_stale_worktree(
     )
 
 
-def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo) -> None:
+def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo, dev_tree: Path | None = None) -> None:
     """Print the stale-worktree detection summary and removal recipe to stderr.
 
     Called when a stale worktree is detected and force is False.  The output
@@ -3380,10 +4084,13 @@ def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo) -> None:
     Args:
         task_id: Task folder basename (e.g. CODER-20260607-001-slug).
         stale:   Detection snapshot from _detect_stale_worktree.
+        dev_tree: The project dev tree the recipe's git commands run in;
+                 None prints ``<dev_tree>`` in its place.
     """
     import sys as _sys
 
     wt_path = stale.worktree_path or "<path-unknown>"
+    git_c = shlex.quote(str(dev_tree)) if dev_tree is not None else "<dev_tree>"
 
     found_parts = []
     if stale.registration_exists:
@@ -3400,8 +4107,8 @@ def _warn_stale_worktree(task_id: str, stale: StaleWorktreeInfo) -> None:
         f"  On-disk path: {wt_path}\n"
         f"\n"
         f"  To clear the stale worktree manually, run these three commands:\n"
-        f"    git -C <dev_tree> worktree remove --force {wt_path}\n"
-        f"    git -C <dev_tree> worktree prune\n"
+        f"    git -C {git_c} worktree remove --force {wt_path}\n"
+        f"    git -C {git_c} worktree prune\n"
         f"    rm -rf {wt_path}\n"
         f"\n"
         f"  Then retry the reset, or re-run with --force to have reset handle"
@@ -3503,7 +4210,10 @@ def _cleanup_stale_worktree(
     Raises:
         MountPinned: If the on-disk path is an active mount target.
         OpsError:    If git worktree remove --force fails and the directory
-                     still exists (or if shutil.rmtree fails).
+                     still exists, if shutil.rmtree fails, or if the
+                     worktree's registration or directory is still present
+                     after the remove, prune and rm -rf
+                     (``reset.worktree_cleanup_incomplete``).
     """
     import subprocess as _sp
     import sys as _sys
@@ -3551,11 +4261,12 @@ def _cleanup_stale_worktree(
                         f"  git stderr: {r.stderr.strip() or '(empty)'}\n"
                         f"  Manual cleanup required before retrying."
                     )
-                # Non-zero exit but directory is gone: acceptable (git may exit 1
-                # when the worktree was only partially registered).
+                # Non-zero exit but directory is gone (git may exit 1 when the
+                # worktree was only partially registered): the prune below
+                # drops the registration, and Step 3b checks that it did.
                 print(
                     f"reset: [worktree cleanup] git worktree remove exited {r.returncode}"
-                    f" but {wt_path!r} is already gone — treating as success",
+                    f" but {wt_path!r} is already gone — pruning the registration",
                     file=_sys.stderr,
                 )
             else:
@@ -3602,6 +4313,11 @@ def _cleanup_stale_worktree(
                 f"reset: [worktree cleanup] rm -rf completed",
                 file=_sys.stderr,
             )
+
+    # --- Step 3b: the worktree and its registration are really gone ---
+    # A removal git refused, or one aimed at a path the registration does not
+    # name, leaves the registration behind; the cleanup is then not done.
+    _require_worktree_gone(dev_tree, task_id, wt_path)
 
     # --- Step 4: delete the worktree-pinned feature branch ---
     # Try to identify the feature branch name from the stale detection snapshot:
@@ -3673,6 +4389,66 @@ def _cleanup_stale_worktree(
     return handled
 
 
+def _registered_worktree_path(dev_tree: Path, task_id: str) -> str | None:
+    """The worktree path ``<dev_tree>/.git/worktrees/<task_id>/gitdir`` names, or None.
+
+    git writes ``<worktree>/.git`` there when it adds the worktree; the
+    trailing ``/.git`` is dropped. None when the file is absent, unreadable
+    or empty.
+    """
+    try:
+        text = (dev_tree / ".git" / "worktrees" / task_id / "gitdir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    return text[: -len("/.git")] if text.endswith("/.git") else text
+
+
+def _require_worktree_gone(dev_tree: Path, task_id: str, wt_path: str | None) -> None:
+    """Raise unless the task's worktree registration and on-disk path are both gone.
+
+    Run after the forced cleanup's remove, prune and rm -rf, so a cleanup
+    that left the worktree registered (or its directory in place) is
+    reported as failed rather than as complete.
+
+    Raises:
+        OpsError: naming what is left, with the commands that clear it.
+    """
+    registration = dev_tree / ".git" / "worktrees" / task_id
+    registered = registration.is_dir()
+    on_disk = wt_path is not None and os.path.isdir(wt_path)
+    if not registered and not on_disk:
+        return
+    left: list[str] = []
+    target = wt_path
+    if registered:
+        named = _registered_worktree_path(dev_tree, task_id)
+        target = named or wt_path
+        left.append(f"git registration {registration} (worktree {named or 'path unknown'})")
+    if on_disk:
+        left.append(f"on-disk directory {wt_path}")
+    git_c = shlex.quote(str(dev_tree))
+    remedy = f"git -C {git_c} worktree remove --force {shlex.quote(target)} && " if target else ""
+    remedy += f"git -C {git_c} worktree prune"
+    if on_disk:
+        remedy += f" && rm -rf {shlex.quote(str(wt_path))}"
+    remedy += f" && git -C {git_c} worktree list"
+    # BLOCK-WORTHY (docs/blocking-site-census.md): resetting while the task's
+    # worktree is still registered would report a cleanup that did not
+    # happen and leave the feature branch pinned for the next dispatch.
+    # Raised before the reset changes the task.
+    # CENSUS-ANCHOR: write-reset-worktree-cleanup-incomplete-01
+    raise OpsError(
+        format_error_contract(
+            "reset.worktree_cleanup_incomplete",
+            f"reset: [worktree cleanup] FAILED for task {task_id!r} — still present: "
+            f"{'; '.join(left)}. The task was not reset; clear what is left, then re-run the reset.",
+            remedy,
+        )
+    )
+
+
 def _close_task_block(ctx: OpsContext, project: str, task_id: str, block_class: str, reason_code: str) -> None:
     """Close task *task_id*'s open block on the project's blocked ledger.
 
@@ -3718,19 +4494,21 @@ def _append_reset_log(kanban_root: Path, task_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _write_task_terminal_state(status_file: Path, state: str, op: str) -> None:
+def _write_task_terminal_state(status_file: Path, state: str, op: str, *, note: str = "") -> None:
     """Write STATE to ## State, clear ## Blockers and ## Needs Human atomically.
 
     Used by close_item (DONE) and wontdo_item (WONT-DO).  The sections are
     read and rewritten through ``pgai_agent_kanban.task_status`` — the one
     status.md implementation — in a single atomic write; ## Blockers and
-    ## Needs Human are reset only when present, and every other section is
-    preserved byte-for-byte.
+    ## Needs Human are reset only when present, a non-empty *note* is written
+    to ## Close Note (created directly after ## State when absent), and every
+    other section is preserved byte-for-byte.
 
     Args:
         status_file: Path to the task's status.md.
         state:       New state string to write (e.g. "DONE", "WONT-DO").
         op:          Calling operation name, used in error messages.
+        note:        Optional close reason for ## Close Note; empty writes none.
 
     Raises:
         OpsError: If status.md cannot be read or has no ## State heading.
@@ -3748,15 +4526,18 @@ def _write_task_terminal_state(status_file: Path, state: str, op: str) -> None:
     for heading, value in (("Blockers", "none"), ("Needs Human", "no")):
         if _task_status.read_section(text, heading) is not None:
             updates[heading] = value
+    if note:
+        updates["Close Note"] = note
 
-    _set_sections_or_raise(status_file, updates, op)
+    _set_sections_or_raise(status_file, updates, op, insert_after="State" if note else None)
 
 
 def _write_intake_close(item_path: Path, state: str, note: str) -> None:
     """Write STATE to ## Status and optionally record NOTE in ## Close Note.
 
-    A missing ## Close Note section is created directly after ## Status.
-    The write is a single atomic ``task_status.set_sections`` call.
+    A missing ## Status section is created (see :func:`_write_intake_status`);
+    a missing ## Close Note section is created directly after ## Status.
+    The write is one atomic rewrite of the file.
 
     Args:
         item_path: Path to the intake .md file.
@@ -3765,13 +4546,54 @@ def _write_intake_close(item_path: Path, state: str, note: str) -> None:
                    to ## Close Note.
 
     Raises:
-        OpsError: If the file cannot be read or has no ## Status heading.
+        OpsError: If the file cannot be read.
         IoError:  If the atomic write fails.
     """
     updates = {"Status": state}
     if note:
         updates["Close Note"] = note
-    _set_sections_or_raise(item_path, updates, "close_item", insert_after="Status")
+    _write_intake_status(item_path, updates, "close_item")
+
+
+def _with_status_section(text: str, value: str) -> str:
+    """Return *text* carrying a ``## Status`` section; *text* itself when it has one.
+
+    An absent section is created holding *value*: directly after the
+    ``## Title`` section when the file has one, else after the first
+    ``# `` heading line (the file title), else at the start
+    (``md_fields.set_status_text``).
+    """
+    if _task_status.read_section(text, "Status") is not None:
+        return text
+    if _task_status.read_section(text, "Title") is not None:
+        return _task_status.replace_section(text, "Status", value, insert_after="Title")
+    return _md_set_status_text(text, value)
+
+
+def _write_intake_status(item_path: Path, updates: dict[str, str], op: str) -> None:
+    """Write *updates* (``Status`` first) to an intake file in one atomic rewrite.
+
+    A file with no ``## Status`` section gets one
+    (:func:`_with_status_section`), so an item filed without the heading can
+    still be closed or reset; a file that has it is written exactly as
+    :func:`_set_sections_or_raise` writes it. Any other absent section in
+    *updates* is created directly after ## Status.
+
+    Raises:
+        OpsError: If the file cannot be read (naming *op*).
+        IoError:  If the atomic write fails.
+    """
+
+    def _transform(text: str) -> str:
+        text = _with_status_section(text, updates["Status"])
+        for heading, body in updates.items():
+            text = _task_status.replace_section(text, heading, body, insert_after="Status")
+        return text
+
+    try:
+        _task_status.rewrite_status_file(item_path, _transform)
+    except _task_status.TaskStatusError as exc:
+        _raise_for_task_status_error(exc, item_path, updates, op)
 
 
 def _set_sections_or_raise(
@@ -3790,12 +4612,24 @@ def _set_sections_or_raise(
     try:
         _task_status.set_sections(target, updates, insert_after=insert_after)
     except _task_status.TaskStatusError as exc:
-        if exc.error_key == "task-status.write-failed":
-            raise IoError(f"_atomic_write: {exc.message}") from exc
-        if exc.error_key == "task-status.missing-section":
-            heading = next((h for h in updates if f"'## {h}'" in exc.message), "section")
-            raise OpsError(f"{op}: no ## {heading} heading found in {target}; left untouched") from exc
-        raise OpsError(f"{op}: {exc.message}") from exc
+        _raise_for_task_status_error(exc, target, updates, op)
+
+
+def _raise_for_task_status_error(
+    exc: _task_status.TaskStatusError, target: Path, updates: dict[str, str], op: str
+) -> NoReturn:
+    """Raise the ops error a ``task_status`` refusal of a write to *target* maps to.
+
+    A failed write becomes ``IoError`` (as every writer in this module
+    reports one); a missing heading or unreadable file becomes ``OpsError``
+    naming *op*.
+    """
+    if exc.error_key == "task-status.write-failed":
+        raise IoError(f"_atomic_write: {exc.message}") from exc
+    if exc.error_key == "task-status.missing-section":
+        heading = next((h for h in updates if f"'## {h}'" in exc.message), "section")
+        raise OpsError(f"{op}: no ## {heading} heading found in {target}; left untouched") from exc
+    raise OpsError(f"{op}: {exc.message}") from exc
 
 
 def _write_or_raise_io(target: Path, content: str) -> None:
@@ -3893,7 +4727,9 @@ def _get_item_key_in_marker(item_type: str, item_path: Path) -> str:
 # Queue-marker helpers (public)
 #
 # The one implementation of the queue-line marker write, and of the queue
-# reads the wake acts on (queue_markers, scan_queue).  A queue line is a
+# reads the wake acts on (queue_markers here; scan_queue, parse_scan_rule,
+# bracket_marker and CANONICAL_MARKERS in lib/queue_scan, imported above and
+# re-exported, so a scan loads no ops module).  A queue line is a
 # Markdown list item: leading "- ", the bracketed marker, the item key, and an
 # optional description.  Reading is liberal (any spacing around the dash and
 # key, any bracket content including the "[]" alias); writing is canonical
@@ -3901,11 +4737,6 @@ def _get_item_key_in_marker(item_type: str, item_path: Path) -> str:
 # line except the bracket content, so the list prefix and description suffix
 # survive byte-for-byte.
 # ---------------------------------------------------------------------------
-
-#: The five marker characters a queue line may carry, in state order:
-#: BACKLOG, WAITING, WORKING, BLOCKED, DONE/WONT-DO.
-CANONICAL_MARKERS: tuple[str, ...] = (" ", "W", "A", "B", "x")
-
 
 def _canonical_marker(marker: str) -> str:
     """Return the canonical form of *marker*, or raise OpsError.
@@ -4104,172 +4935,6 @@ def queue_markers(
     return markers
 
 
-def bracket_marker(content: str) -> str:
-    """Return the marker a queue line's bracket *content* reads as.
-
-    Surrounding whitespace is dropped, so ``[ W ]`` reads "W".  A bracket
-    holding only whitespace (``[ ]``) reads as the pending marker " "; the
-    empty ``[]`` alias reads as "" so a reader can tell the two apart (the
-    wake's pending scan serves ``[ ]`` lines and leaves ``[]`` ones alone).
-    """
-    stripped = content.strip()
-    if stripped:
-        return stripped
-    return " " if content else ""
-
-
-# A queue line as the wake's scans read it: an optional "- ", a bracketed
-# marker, then the key and an optional description.
-_QUEUE_LINE_RE = re.compile(r"^\s*-?\s*\[([^\]\n]*)\]\s+(\S+)(?:\s+.*)?$")
-
-
-def _task_state_body(status_file: Path) -> str:
-    """Return the ``## State`` body of *status_file*, stripped and uppercased.
-
-    ``""`` when the file does not exist, the heading is absent, or the body
-    is empty.  The whole body is used (no first-line or bold handling), so a
-    value reads exactly as the writer left it.
-
-    Raises:
-        IoError: The file exists but cannot be read (an OS error, or bytes
-                 that are not valid UTF-8).  :func:`scan_queue` catches it
-                 per task, so one bad file never fails a whole scan.
-    """
-    if not status_file.is_file():
-        return ""
-    try:
-        text = status_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise IoError(f"scan_queue: cannot read {status_file}: {exc}") from exc
-    return (_task_status.read_section(text, "State") or "").strip().upper()
-
-
-def _narrate_unreadable_status(key: str, status_file: Path, exc: IoError) -> None:
-    """Name a task :func:`scan_queue` left out because its status.md is unreadable.
-
-    One stderr line: the key, the file, the reason, and that the rest of
-    the scan went on.  The wake's log captures it, so the bad file is named
-    on every firing until it is fixed.
-    """
-    reason = str(exc.__cause__ or exc)
-    print(
-        f"scan_queue: WARNING: skipped {key}: cannot read {status_file} ({reason}); "
-        "the other tasks are still scanned. To bring the task back, rewrite the "
-        "file as valid UTF-8 (iconv -f utf-8 -t utf-8 -c drops the invalid bytes)",
-        file=sys.stderr,
-    )
-
-
-def parse_scan_rule(rule: str) -> tuple[frozenset[str], frozenset[str] | None]:
-    """Parse a ``MARKERS=STATES`` scan rule for :func:`scan_queue`.
-
-    MARKERS is one or more queue-marker characters (space for pending);
-    the two characters ``[]`` inside it name the empty-bracket alias, which
-    a rule matches only when it names it.  STATES is ``*`` (any state,
-    status.md need not exist) or a comma list of ``## State`` values, where
-    an empty item stands for an empty or absent ``## State`` (or no
-    status.md at all).  ``" B=,BACKLOG"`` selects ``[ ]`` and ``[B]`` lines
-    whose task is BACKLOG or has no state yet; ``" []=WAITING"`` selects
-    ``[ ]`` and ``[]`` lines whose task is WAITING.
-
-    Returns:
-        ``(markers, states)``: the marker strings (see
-        :func:`bracket_marker`; "" is the alias) and the states, or
-        ``None`` for ``*``.
-
-    Raises:
-        OpsError: no ``=``, no marker, or a character that is not a marker.
-    """
-    marker_text, sep, states = rule.partition("=")
-    if not sep or not marker_text:
-        raise OpsError(f"scan_queue: rule {rule!r} is not MARKERS=STATES " "(for example 'W=*' or ' B=,BACKLOG')")
-    alias = "[]" in marker_text
-    chars = marker_text.replace("[]", "")
-    unknown = sorted({char for char in chars if char not in CANONICAL_MARKERS})
-    if unknown:
-        raise OpsError(
-            f"scan_queue: rule {rule!r} names {', '.join(map(repr, unknown))}, "
-            "not one of the queue markers ' ', 'W', 'A', 'B', 'x'"
-        )
-    markers = frozenset(chars) | ({""} if alias else set())
-    if states.strip() == "*":
-        return markers, None
-    return markers, frozenset(item.strip().upper() for item in states.split(","))
-
-
-def scan_queue(
-    queue_file: Path | str,
-    tasks_root: Path | str,
-    rules: list[tuple[frozenset[str], frozenset[str] | None]],
-    *,
-    id_pattern: str | None = None,
-    limit: int = 0,
-    unreadable: list[Path] | None = None,
-) -> list[str]:
-    """Return the keys of queue lines selected by *rules*, in file order.
-
-    A line is selected when its marker (read by :func:`bracket_marker`) is
-    one of the markers of the first rule that names it, and its
-    task's ``## State`` body — read from ``<tasks_root>/<key>/status.md``
-    through :func:`pgai_agent_kanban.task_status.read_section`, stripped
-    and uppercased, ``""`` when there is no status.md or no value — is one
-    of that rule's states (or the rule's states are ``None``: any).
-
-    Args:
-        queue_file: The agent backlog file.
-        tasks_root: Directory holding one folder per task key.
-        rules:      ``(markers, states)`` pairs, see :func:`parse_scan_rule`.
-        id_pattern: A regex every key must match from its start; keys that
-                    do not are skipped, so they never become a path.
-        limit:      Stop after this many keys; 0 means no limit.
-        unreadable: When given, each status.md the scan could not read is
-                    appended to it.
-
-    A task whose status.md a rule needs but cannot be read -- bytes that are
-    not valid UTF-8, or an OS error -- is left out of the result and named
-    in one stderr line; the other tasks are still scanned, so one bad file
-    never empties a whole queue's scan.  A rule whose states are ``None``
-    never reads status.md, so such a task is still selected by it.
-
-    Raises:
-        IoError: the queue file cannot be read.
-    """
-    path = Path(queue_file)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise IoError(f"scan_queue: cannot read queue file {path}: {exc}") from exc
-    canonical = re.compile(id_pattern) if id_pattern else None
-    found: list[str] = []
-    for line in text.splitlines():
-        m = _QUEUE_LINE_RE.match(line)
-        if m is None:
-            continue
-        key = m.group(2)
-        if canonical is not None and not canonical.match(key):
-            continue
-        marker = bracket_marker(m.group(1))
-        rule = next((r for r in rules if marker in r[0]), None)
-        if rule is None:
-            continue
-        states = rule[1]
-        if states is not None:
-            status_file = Path(tasks_root) / key / "status.md"
-            try:
-                state = _task_state_body(status_file)
-            except IoError as exc:
-                _narrate_unreadable_status(key, status_file, exc)
-                if unreadable is not None:
-                    unreadable.append(status_file)
-                continue
-            if state not in states:
-                continue
-        found.append(key)
-        if limit and len(found) >= limit:
-            break
-    return found
-
-
 def remove_marker(
     queue_file: Path | str,
     item_key: str,
@@ -4401,6 +5066,37 @@ def _require_dir(path: Path, op: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+#: The ops CLI verbs :func:`_cli_main` serves. ``ops/__main__.py`` routes each
+#: of them here except ``scan_queue``, which it runs through
+#: ``lib.queue_scan.ops_cli_main`` (same output and exit status) so a scan
+#: loads no ops verb module.
+CLI_VERBS: tuple[str, ...] = (
+    "halt",
+    "unhalt",
+    "halt_after",
+    "halt_global",
+    "unhalt_global",
+    "defer",
+    "undefer",
+    "set_version_ceiling",
+    "set_integration_tests",
+    "switch_provider",
+    "deposit_intake",
+    "close_item",
+    "set_needs_operator",
+    "wontdo_item",
+    "delete_item",
+    "reset_item",
+    "set_marker",
+    "remove_marker",
+    "render_marker",
+    "render_ensure_marker",
+    "get_markers",
+    "scan_queue",
+    "unmerged_branch_commits",
+)
+
+
 def _cli_main(argv: list[str] | None = None) -> int:
     """CLI shim for bash wrapper delegation.
 
@@ -4412,13 +5108,14 @@ def _cli_main(argv: list[str] | None = None) -> int:
         python3 -m pgai_agent_kanban.ops unhalt_global KANBAN_ROOT
         python3 -m pgai_agent_kanban.ops defer        KANBAN_ROOT PROJECT UNTIL
         python3 -m pgai_agent_kanban.ops undefer      KANBAN_ROOT PROJECT
-        python3 -m pgai_agent_kanban.ops set_version_ceiling KANBAN_ROOT PROJECT SHOW MINOR MAJOR
-                                                             NO_MINOR NO_MAJOR DRY_RUN
+        python3 -m pgai_agent_kanban.ops set_version_ceiling KANBAN_ROOT PROJECT SHOW PATCH MINOR MAJOR
+                                                             NO_PATCH NO_MINOR NO_MAJOR DRY_RUN
+        python3 -m pgai_agent_kanban.ops set_integration_tests KANBAN_ROOT PROJECT SHOW LEVEL DRY_RUN
         python3 -m pgai_agent_kanban.ops switch_provider KANBAN_ROOT PROVIDER
         python3 -m pgai_agent_kanban.ops close_item  PROJECT_ROOT KEY [STATE] [NOTE] [DRY_RUN]
         python3 -m pgai_agent_kanban.ops set_needs_operator PROJECT_ROOT KEY QUESTION
-        python3 -m pgai_agent_kanban.ops wontdo_item PROJECT_ROOT KEY
-        python3 -m pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE]
+        python3 -m pgai_agent_kanban.ops wontdo_item PROJECT_ROOT KEY [NOTE]
+        python3 -m pgai_agent_kanban.ops delete_item PROJECT_ROOT KEY [FORCE] [DRY_RUN]
         python3 -m pgai_agent_kanban.ops reset_item  PROJECT_ROOT KEY [KEEP_ARTIFACTS] [FORCE] [DISCARD_BRANCH]
         python3 -m pgai_agent_kanban.ops set_marker    QUEUE_FILE KEY MARKER [IGNORE_CASE]
         python3 -m pgai_agent_kanban.ops remove_marker QUEUE_FILE KEY [IGNORE_CASE]
@@ -4437,7 +5134,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
            also used by reset_item for WORKING state refusal or stale-worktree-without-force
         3  Not found; also set_marker/remove_marker with no line for KEY
         4  State mutation failed / I/O error; also reset_item mount-pinned path
-        5  deposit_intake: a BUG-* draft reporting the same defect as a live bug
+        5  deposit_intake: a BUG-* draft reporting the same defect as a live bug,
+           or a copy of a closed bug's file
     """
     args = argv if argv is not None else sys.argv[1:]
 
@@ -4445,7 +5143,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
         print(
             "write: VERB argument is required\n"
             "  verbs: halt, unhalt, halt_after, halt_global, unhalt_global,"
-            " defer, undefer, set_version_ceiling, switch_provider, deposit_intake,"
+            " defer, undefer, set_version_ceiling, set_integration_tests, switch_provider,"
+            " deposit_intake,"
             " close_item, set_needs_operator, wontdo_item, delete_item, reset_item,"
             " set_marker, remove_marker",
             file=sys.stderr,
@@ -4462,7 +5161,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 return 1
             project_root = Path(rest[0])
             ctx, project = context_for_project(project_root)
-            halt(ctx, project)
+            outcome = halt(ctx, project)
+            print(halt_narration(project, ctx.project_root(project) / "HALT", outcome))
 
         elif verb == "unhalt":
             if len(rest) != 1:
@@ -4479,7 +5179,13 @@ def _cli_main(argv: list[str] | None = None) -> int:
             project_root = Path(rest[0])
             token = rest[1] if len(rest) > 1 else "rc"
             ctx, project = context_for_project(project_root)
-            halt_after(ctx, project, token)
+            try:
+                halt_after(ctx, project, token)
+            except Refused as exc:
+                # The unsupported-token refusal, through the shared emitter
+                # like every other dual-channel CLI refusal; exit 2.
+                _print_refusal(exc)
+                return cli_exit_code(exc)
 
         elif verb == "halt_global":
             if len(rest) != 1:
@@ -4502,6 +5208,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
 
         elif verb == "set_version_ceiling":
             return _cli_set_version_ceiling(rest)
+
+        elif verb == "set_integration_tests":
+            return _cli_set_integration_tests(rest)
 
         elif verb == "switch_provider":
             return _cli_switch_provider(rest)
@@ -4548,7 +5257,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
             note = rest[3] if len(rest) > 3 else ""
             dry_run = len(rest) > 4 and rest[4] == "1"
             ctx, project = context_for_project(project_root)
-            close_item(ctx, project, key, state=state, note=note, dry_run=dry_run)
+            written = close_item(ctx, project, key, state=state, note=note, dry_run=dry_run)
+            if not dry_run:
+                print(f"close: {key} closed (status: {written})")
 
         elif verb == "set_needs_operator":
             return _cli_set_needs_operator(rest)
@@ -4562,8 +5273,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 return 1
             project_root = Path(rest[0])
             key = rest[1]
+            note = rest[2] if len(rest) > 2 else ""
             ctx, project = context_for_project(project_root)
-            wontdo_item(ctx, project, key)
+            wontdo_item(ctx, project, key, note=note)
 
         elif verb == "delete_item":
             if len(rest) < 2:
@@ -4575,8 +5287,15 @@ def _cli_main(argv: list[str] | None = None) -> int:
             project_root = Path(rest[0])
             key = rest[1]
             force = len(rest) > 2 and rest[2] == "1"
+            dry_run = len(rest) > 3 and rest[3] == "1"
             ctx, project = context_for_project(project_root)
-            delete_item(ctx, project, key, force=force)
+            found = delete_item(ctx, project, key, force=force, dry_run=dry_run)
+            if dry_run:
+                # What a real run would delete: type, path and state, one per
+                # line, the resolver shim's shape (delete.sh prints the preview).
+                print(found.item_type)
+                print(found.path)
+                print(found.state)
 
         elif verb == "reset_item":
             if len(rest) < 2:
@@ -4680,16 +5399,9 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 print(f"[{found}]")
 
         elif verb == "scan_queue":
-            if len(rest) < 5 or not rest[3].isdigit():
-                print(
-                    "write scan_queue: QUEUE_FILE, TASKS_ROOT, ID_PATTERN, LIMIT (a "
-                    "number, 0 for all) and at least one MARKERS=STATES rule are required",
-                    file=sys.stderr,
-                )
-                return 1
-            rules = [parse_scan_rule(rule) for rule in rest[4:]]
-            for key in scan_queue(Path(rest[0]), Path(rest[1]), rules, id_pattern=rest[2] or None, limit=int(rest[3])):
-                print(key)
+            # lib/queue_scan owns the verb (its snapshot runs it too); an
+            # OpsError it raises is reported by the handler below.
+            return scan_verb(rest)
 
         elif verb == "unmerged_branch_commits":
             # The committed-work test the reset path applies, for a bash caller
@@ -4708,7 +5420,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
             print(
                 f"write: unknown verb {verb!r}\n"
                 "  verbs: halt, unhalt, halt_after, halt_global, unhalt_global,"
-                " defer, undefer, set_version_ceiling, switch_provider, deposit_intake,"
+                " defer, undefer, set_version_ceiling, set_integration_tests, switch_provider,"
+                " deposit_intake,"
                 " close_item, set_needs_operator, wontdo_item, delete_item, reset_item,"
                 " set_marker, remove_marker, render_marker, render_ensure_marker,"
                 " get_markers, scan_queue, unmerged_branch_commits",
@@ -4795,27 +5508,29 @@ def _cli_set_needs_operator(rest: list[str]) -> int:
 
 
 def _cli_set_version_ceiling(rest: list[str]) -> int:
-    """Run ``set_version_ceiling KANBAN_ROOT PROJECT SHOW MINOR MAJOR NO_MINOR NO_MAJOR DRY_RUN``.
+    """Run ``set_version_ceiling KANBAN_ROOT PROJECT SHOW PATCH MINOR MAJOR NO_PATCH NO_MINOR NO_MAJOR DRY_RUN``.
 
     Prints the report lines to stdout. Exits 2 when the project has no
     project.cfg and 1 on every other refusal (set_version_ceiling_exit_code).
     """
-    if len(rest) != 8:
+    if len(rest) != 10:
         print(
-            "write set_version_ceiling: KANBAN_ROOT, PROJECT, SHOW, MINOR, MAJOR, NO_MINOR, "
-            "NO_MAJOR and DRY_RUN arguments are required",
+            "write set_version_ceiling: KANBAN_ROOT, PROJECT, SHOW, PATCH, MINOR, MAJOR, NO_PATCH, "
+            "NO_MINOR, NO_MAJOR and DRY_RUN arguments are required",
             file=sys.stderr,
         )
         return 1
-    kanban_root, project, show, minor, major, no_minor, no_major, dry_run = rest
+    kanban_root, project, show, patch, minor, major, no_patch, no_minor, no_major, dry_run = rest
     ctx = OpsContext(kanban_root=Path(kanban_root))
     try:
         report = set_version_ceiling(
             ctx,
             project,
             show=show == "true",
+            patch=patch,
             minor=minor,
             major=major,
+            no_patch=no_patch == "true",
             no_minor=no_minor == "true",
             no_major=no_major == "true",
             dry_run=dry_run == "true",
@@ -4828,6 +5543,32 @@ def _cli_set_version_ceiling(rest: list[str]) -> int:
     return 0
 
 
+def _cli_set_integration_tests(rest: list[str]) -> int:
+    """Run ``set_integration_tests KANBAN_ROOT PROJECT SHOW LEVEL DRY_RUN``.
+
+    Prints the report lines to stdout. Exits 2 when the project has no
+    project.cfg and 1 on every other refusal (set_integration_tests_exit_code).
+    """
+    if len(rest) != 5:
+        print(
+            "write set_integration_tests: KANBAN_ROOT, PROJECT, SHOW, LEVEL and DRY_RUN arguments are required",
+            file=sys.stderr,
+        )
+        return 1
+    kanban_root, project, show, level, dry_run = rest
+    ctx = OpsContext(kanban_root=Path(kanban_root))
+    try:
+        report = set_integration_tests(
+            ctx, project, show=show == "true", level=level, dry_run=dry_run == "true"
+        )
+    except OpsError as exc:
+        _print_refusal(exc)
+        return set_integration_tests_exit_code(exc)
+    for line in report.lines:
+        print(line)
+    return 0
+
+
 def _cli_switch_provider(rest: list[str]) -> int:
     """Run ``switch_provider KANBAN_ROOT PROVIDER``; every refusal exits 1."""
     if len(rest) != 2:
@@ -4835,7 +5576,7 @@ def _cli_switch_provider(rest: list[str]) -> int:
         return 1
     ctx = OpsContext(kanban_root=Path(rest[0]))
     try:
-        change = switch_provider(ctx, rest[1])
+        change = switch_provider(ctx, rest[1], check_scheduler=True)
     except OpsError as exc:
         _print_refusal(exc)
         return 1

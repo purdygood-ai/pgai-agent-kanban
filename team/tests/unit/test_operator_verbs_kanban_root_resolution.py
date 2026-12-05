@@ -18,6 +18,17 @@ for every entry point; ``project_paths.sh``'s ``_pp_kanban_root`` reads
      disagree, ``PGAI_AGENT_KANBAN_ROOT_PATH`` is used when ``KANBAN_ROOT``
      is unset or empty, and with neither set it fails closed with the
      ``KANBAN_ROOT is not set`` line and no ``$HOME`` default.
+  4. ``why.sh`` given ``--kanban-root`` with no directory after it -- an
+     option-shaped word such as ``--details``, or nothing -- exits 1 with
+     env_bootstrap.sh's dual-channel ``kanban_root.needs_directory``
+     refusal naming the word, prints no raw ``realpath:`` text and nothing
+     on stdout, and changes nothing under the root the environment names.
+  5. Every entry point that sources env_bootstrap.sh with no ``set -e`` in
+     effect at that line stops on the prelude's refusal: given
+     ``--kanban-root --x`` or a trailing ``--kanban-root`` it exits 1 with
+     the ``kanban_root.needs_directory`` block as its only output -- no
+     stdout, no filtered stdin, no status line, no usage text -- and a pane
+     loop never enters its loop.
 
 Every verb runs as a real subprocess against a sandbox kanban root under
 pytest's ``tmp_path``, from a working directory outside the repository,
@@ -53,6 +64,39 @@ _VERBS = {
     "deep-verify-status": ("deep-verify-status.sh", "--project", _PROJECT),
 }
 
+# Entry points (paths under team/scripts/) whose env_bootstrap.sh source line
+# runs with no `set -e` in effect, so only their own `|| exit 1` stops them
+# when the prelude refuses. cm/finalize.sh, cm/open-rc.sh and cm/release.sh
+# carry the same guard but parse their arguments before the prelude runs, so
+# their own parser answers these forms first; they are not listed.
+_UNSTRICT_PRELUDE_CALLERS = (
+    "log-filter.sh",
+    "dashboard/cadence-loop.sh",
+    "dashboard/activation-hook-sender.sh",
+    "dashboard/training-logs.sh",
+    "dashboard/status-right.sh",
+    "dashboard/logs.sh",
+    "dashboard/debug-logs.sh",
+    "dashboard/status-bottom-loop.sh",
+    "dashboard/status-bottom.sh",
+    "dashboard/agent-metrics.sh",
+    "dashboard/data.sh",
+    "dashboard/show-active.sh",
+    "dashboard/show-attention.sh",
+    "dashboard/show-header.sh",
+    "dashboard/show-metrics.sh",
+    "dashboard/show-multi.sh",
+    "dashboard/show-progress.sh",
+    "dashboard/show-queues.sh",
+    "dashboard/show-status-window.sh",
+    "cm/cancel-rc.sh",
+    "cm/finalize-release.sh",
+    "cm/open-doc.sh",
+)
+
+# Input on stdin, so a filter that ran anyway (log-filter.sh) would echo it.
+_STDIN_PROBE = "line one ERROR\nline two\n"
+
 
 # ---------------------------------------------------------------------------
 # Sandbox and helpers
@@ -81,8 +125,12 @@ def _run(
     tmp_path: pathlib.Path,
     argv: list[str],
     roots: dict[str, str],
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run *argv* under an explicit environment carrying only *roots* as root names."""
+    """Run *argv* under an explicit environment carrying only *roots* as root names.
+
+    *stdin_text*, when given, is fed on stdin; otherwise stdin is /dev/null.
+    """
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     temp_dir = tmp_path / "framework-tmp"
@@ -101,7 +149,7 @@ def _run(
         env=env,
         cwd=str(cwd),
         timeout=60,
-        stdin=subprocess.DEVNULL,
+        **({"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}),
     )
 
 
@@ -214,3 +262,71 @@ def test_kanban_root_fails_closed_with_neither_name_set(tmp_path: pathlib.Path) 
     assert result.returncode != 0, _diagnostic(result)
     assert result.stdout == "", _diagnostic(result)
     assert _PP_UNSET_LINE in result.stderr, _diagnostic(result)
+
+
+# ---------------------------------------------------------------------------
+# 4. --kanban-root with no directory after it is refused before anything runs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "named"),
+    [
+        (["--kanban-root", "--details"], "got '--details'"),
+        (["--details", "--kanban-root"], "nothing followed it"),
+        (["--kanban-root=-x"], "got '-x'"),
+    ],
+    ids=["option-shaped-word", "nothing-after", "option-shaped-joined"],
+)
+def test_why_refuses_a_kanban_root_with_no_directory_after_it(
+    args: list[str], named: str, root: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """A root the environment names is never fallen back to: the refusal comes first and the root is untouched."""
+    before = _snapshot(root)
+
+    result = _run(tmp_path, ["bash", str(_SCRIPTS_DIR / "why.sh"), *args], {"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)})
+
+    assert result.returncode == 1, _diagnostic(result)
+    assert "error:   kanban_root.needs_directory" in result.stderr, _diagnostic(result)
+    message = next(line for line in result.stderr.splitlines() if line.startswith("message:"))
+    assert "--kanban-root needs a directory" in message and named in message, _diagnostic(result)
+    remedy = next(line for line in result.stderr.splitlines() if line.startswith("remedy:"))
+    assert "--kanban-root " in remedy and "<" not in remedy, _diagnostic(result)
+    assert "realpath" not in result.stderr, _diagnostic(result)
+    assert result.stdout == "", _diagnostic(result)
+    assert _snapshot(root) == before, "the refused why.sh run changed the root"
+
+
+@pytest.mark.parametrize(
+    ("args", "named"),
+    [
+        (["--kanban-root", "--x"], "got '--x'"),
+        (["--kanban-root"], "nothing followed it"),
+    ],
+    ids=["option-shaped-word", "nothing-after"],
+)
+@pytest.mark.parametrize("script", _UNSTRICT_PRELUDE_CALLERS)
+def test_unstrict_prelude_caller_stops_on_the_refusal(
+    script: str, args: list[str], named: str, root: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """The refusal block is the whole output: nothing the script itself would print follows it.
+
+    The 60-second subprocess timeout in _run bounds the pane loops, which
+    would otherwise run until killed had they gone past the refusal.
+    """
+    before = _snapshot(root)
+
+    result = _run(
+        tmp_path,
+        ["bash", str(_SCRIPTS_DIR / script), *args],
+        {"PGAI_AGENT_KANBAN_ROOT_PATH": str(root)},
+        stdin_text=_STDIN_PROBE,
+    )
+
+    assert result.returncode == 1, _diagnostic(result)
+    assert result.stdout == "", _diagnostic(result)
+    lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert [line.split(":", 1)[0] for line in lines] == ["error", "message", "remedy"], _diagnostic(result)
+    assert lines[0] == "error:   kanban_root.needs_directory", _diagnostic(result)
+    assert "--kanban-root needs a directory" in lines[1] and named in lines[1], _diagnostic(result)
+    assert _snapshot(root) == before, f"the refused {script} run changed the root"

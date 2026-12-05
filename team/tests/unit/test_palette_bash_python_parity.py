@@ -423,6 +423,7 @@ def test_perturbed_temp_copy_of_semantic_palette_fails_parity_naming_diverging_k
     lib_dir.mkdir(parents=True)
     shutil.copy(_DASHBOARD_PALETTE_SH, lib_dir / "dashboard_palette.sh")
     shutil.copy(_TEAM_DIR / "scripts" / "lib" / "script_common.sh", lib_dir / "script_common.sh")
+    shutil.copy(_TEAM_DIR / "scripts" / "lib" / "path_builtins.sh", lib_dir / "path_builtins.sh")
     shutil.copy(_TEAM_DIR / "scripts" / "lib" / "error_contract.sh", lib_dir / "error_contract.sh")
 
     config_dir = perturbed_root / "config"

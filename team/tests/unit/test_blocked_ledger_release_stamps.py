@@ -14,6 +14,8 @@ Coverage:
   - A record removal (the wake's terminal transition) closes the block with
     class any.
   - ops.write.reset_item on a blocked task closes its block with class human.
+  - ops.write.delete_item (forced) on a blocked task closes its block with
+    class human, reason_code delete; a task with no open block writes nothing.
   - ops.write.unhalt removing a project HALT with no operator record in the
     sentinel-writes log closes halt:project with class human; with an
     ``op=halt`` record it closes with cause operator and never class human.
@@ -41,7 +43,7 @@ from pgai_agent_kanban.metrics.blocked_ledger import (
     block_intervals,
 )
 from pgai_agent_kanban.ops.context import OpsContext
-from pgai_agent_kanban.ops.write import close_item, reset_item, unhalt, wontdo_item
+from pgai_agent_kanban.ops.write import close_item, delete_item, reset_item, unhalt, wontdo_item
 from pgai_agent_kanban.overwatch.block_record import (
     load_block_record,
     remove_block_record,
@@ -309,6 +311,44 @@ def test_unwritable_ledger_never_changes_the_reset(root: pathlib.Path) -> None:
 
     assert "## State\nBACKLOG" in status.read_text(encoding="utf-8")
     assert [r["kind"] for r in _records(root)] == ["block-start"]
+
+
+# ---------------------------------------------------------------------------
+# delete_item: the operator removed the task
+# ---------------------------------------------------------------------------
+
+
+def test_forced_delete_of_a_blocked_task_closes_its_block_with_class_human(root: pathlib.Path) -> None:
+    _release_state(root, _RC)
+    status = _task(root)
+    write_block_record(status, "per_task_timeout", "CODER")
+
+    delete_item(OpsContext(kanban_root=root), _PROJECT, _TASK_ID, force=True)
+
+    assert not status.parent.exists()
+    records = _records(root)
+    assert [r["kind"] for r in records] == ["block-start", "block-end"]
+    end = records[1]
+    assert (end["version"], end["source"], end["class"], end["reason_code"]) == (
+        _RC,
+        f"task:{_TASK_ID}",
+        "human",
+        "delete",
+    )
+    [block] = block_intervals(str(_ledger(root)))
+    assert block["end"] is not None, "the deleted task's block is still open"
+    assert (block["class"], block["resolution_reason_code"]) == ("human", "delete")
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["delete", "dry-run"])
+def test_delete_of_a_task_with_no_open_block_writes_nothing(root: pathlib.Path, dry_run: bool) -> None:
+    _release_state(root, _RC)
+    _task(root, state="DONE")
+
+    delete_item(OpsContext(kanban_root=root), _PROJECT, _TASK_ID, dry_run=dry_run)
+
+    assert _records(root) == []
+    assert not _ledger(root).exists()
 
 
 # ---------------------------------------------------------------------------

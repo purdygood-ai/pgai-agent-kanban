@@ -156,12 +156,14 @@ from pgai_agent_kanban.task_status import read_section  # noqa: E402
 # The notes-file date rule, shared with the operator's full CHANGELOG rebuild.
 from pgai_agent_kanban.cm.release_notes_date import read_release_date  # noqa: E402
 
-# The first-sentence split and the commit-id / RC-branch / task-id scrub are
-# the release-notes generator's, so a CHANGELOG line and a release-notes
-# bullet cut and clean the same Symptom the same way.
+# The first-sentence split, the commit-id / RC-branch / task-id scrub and the
+# requirement-title label strip are the release-notes generator's, so a
+# CHANGELOG line and a release-notes bullet cut and clean the same text the
+# same way.
 from pgai_agent_kanban.cm.release_notes_generator import (  # noqa: E402
     _first_sentence as _notes_first_sentence,
     _strip_provenance_refs,
+    strip_requirement_label as _strip_requirement_label,
 )
 
 # ---------------------------------------------------------------------------
@@ -648,18 +650,32 @@ def _join_bullet_continuations(lines: list[str]) -> list[str]:
 def _requirement_bullets(version: str, other_changes: list[str] | None) -> list[str]:
     """The Other Changes bullets of *version*'s notes that name its requirement.
 
-    A release built from a requirements document is named, in its own
-    notes, by that document's name: ``<version>-<slug>`` (``v1.2.0-new-pane``),
-    one bullet. The notes generator placed such a bullet under Other Changes
-    when the requirement's Category was not one it mapped, so a bullet that
-    is exactly the release's own version followed by a slug is the
-    requirement this release implemented, and belongs under Implemented.
+    Notes generated before a requirements document was always a feature can
+    name the release's requirement under Other Changes, one bullet in one of
+    two shapes: the document's name, ``<version>-<slug>``
+    (``v1.2.0-new-pane``), kept as written; or its heading, the release's
+    own version after an optional ``Requirements:`` label and before a
+    separator (``Requirements: v1.2.0 — Spend ceiling``), listed by the
+    title alone (``- Spend ceiling``, see strip_requirement_label). Either is
+    the requirement this release implemented, and belongs under Implemented.
+    A bullet naming another version stays out.
     """
     if not other_changes:
         return []
     bare = version[1:] if version.startswith(("v", "V")) else version
     name_re = re.compile(rf"^-\s+v?{re.escape(bare)}-[A-Za-z0-9][A-Za-z0-9._-]*\s*$")
-    return [line.strip() for line in _clean_content_lines(other_changes) if name_re.match(line.strip())]
+    heading_re = re.compile(
+        rf"^-\s+(?:requirements?\s*:\s*)?v?{re.escape(bare)}(?:\s+[-\u2013\u2014]+|\s*[\u2013\u2014:])\s*\S",
+        re.IGNORECASE,
+    )
+    bullets: list[str] = []
+    for line in _clean_content_lines(other_changes):
+        line = line.strip()
+        if name_re.match(line):
+            bullets.append(line)
+        elif heading_re.match(line):
+            bullets.append("- " + _strip_requirement_label(line[1:]))
+    return bullets
 
 
 def parse_release_notes(version: str, notes_path: pathlib.Path) -> ReleaseEntry:

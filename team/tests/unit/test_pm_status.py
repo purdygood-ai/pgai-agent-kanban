@@ -9,6 +9,8 @@ Covers:
   - extract_task_id_from_queue_line(): extract (task_id, is_done) from a queue line.
   - scan_queue_files(): scan a directory of per-agent backlog files.
   - check_desync(): detect mismatches between queue markers and status.md states.
+  - main() --project: read a registered project's tasks under projects/<name>/.
+  - main()'s task listing: the archive, queues and plans folders are not tasks.
 
 All filesystem interactions use tmp_path.  No subprocess calls, no live
 kanban tree access, no bare /tmp paths.
@@ -33,6 +35,7 @@ try:
         extract_task_id_from_queue_line,
         scan_queue_files,
         check_desync,
+        main,
     )
 except ImportError:
     import sys
@@ -44,6 +47,7 @@ except ImportError:
         extract_task_id_from_queue_line,
         scan_queue_files,
         check_desync,
+        main,
     )
 
 
@@ -551,3 +555,159 @@ def test_check_desync_ignores_blocked_and_waiting_as_not_done(
 
     desyncs = check_desync(tasks_dir, team_root)
     assert desyncs == []
+
+
+# ---------------------------------------------------------------------------
+# main() --project — a project's own tasks
+# ---------------------------------------------------------------------------
+
+
+def _run_main(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    """Run main() with *argv*; return its exit status (0 when it returns)."""
+    monkeypatch.setattr("sys.argv", ["pm_status.py", *argv])
+    try:
+        main()
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return 0
+
+
+def test_main_project_lists_that_projects_tasks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--project NAME reads <root>/projects/NAME/tasks, not <root>/tasks."""
+    tasks_dir = tmp_path / "projects" / "my-project" / "tasks"
+    _make_task_status(tasks_dir, "CODER-20260101-001-in-project", "WORKING")
+    (tasks_dir / "queues").mkdir()
+    _make_task_status(tmp_path / "projects" / "other" / "tasks", "CODER-20260101-002-elsewhere", "WORKING")
+
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), "--project", "my-project", "-v")
+
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "CODER-20260101-001-in-project" in out
+    assert "CODER-20260101-002-elsewhere" not in out
+
+
+def test_main_project_reads_the_root_from_the_environment(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without --team-root, --project takes the root from PGAI_AGENT_KANBAN_ROOT_PATH,
+    whatever PGAI_PROJECT_ROOT a wake left exported."""
+    _make_task_status(tmp_path / "projects" / "my-project" / "tasks", "CODER-20260101-001-in-project", "BACKLOG")
+    monkeypatch.setenv("PGAI_AGENT_KANBAN_ROOT_PATH", str(tmp_path))
+    monkeypatch.setenv("PGAI_PROJECT_ROOT", str(tmp_path / "projects" / "other"))
+    monkeypatch.delenv("PGAI_TASKS_DIR", raising=False)
+
+    status = _run_main(monkeypatch, "--project", "my-project")
+
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "CODER-20260101-001-in-project" in out
+
+
+def test_main_project_with_an_empty_tasks_dir_exits_zero(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A just-created project (only tasks/queues/) prints that no task matched and exits 0."""
+    (tmp_path / "projects" / "my-project" / "tasks" / "queues").mkdir(parents=True)
+
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), "--project", "my-project", "-v")
+
+    assert status == 0
+    assert "No tasks found" in capsys.readouterr().out
+
+
+def test_main_project_does_not_list_the_archive_folder_as_a_task(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With only tasks/queues and the tasks/archive cleanup creates, no task is listed or counted."""
+    tasks_dir = tmp_path / "projects" / "my-project" / "tasks"
+    (tasks_dir / "queues").mkdir(parents=True)
+    (tasks_dir / "archive" / "requirements").mkdir(parents=True)
+
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), "--project", "my-project")
+
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "No tasks found" in out
+    assert "archive" not in out
+    assert "Total:" not in out
+
+
+@pytest.mark.parametrize("folder", ["archive", "queues", "plans"])
+def test_main_lists_a_real_task_without_status_beside_a_non_task_folder(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: str
+) -> None:
+    """A real task folder with no status.md is still NO-STATUS; the kanban's own folder is not counted."""
+    tasks_dir = tmp_path / "projects" / "my-project" / "tasks"
+    (tasks_dir / folder).mkdir(parents=True)
+    (tasks_dir / "CODER-20260101-001-no-status").mkdir()
+    _make_task_status(tasks_dir, "CODER-20260101-002-working", "WORKING")
+
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), "--project", "my-project", "-v")
+
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "Total: 2 " in out
+    assert out.count("State: NO-STATUS") == 1
+    assert "CODER-20260101-001-no-status" in out
+    assert "CODER-20260101-002-working" in out
+    assert f" {folder}\n" not in out
+
+
+def test_main_project_names_the_create_command_for_a_missing_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unknown project exits 1 naming the tasks directory and create-project.sh."""
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), "--project", "absent")
+
+    err = capsys.readouterr().err
+    assert status == 1
+    assert str(tmp_path / "projects" / "absent" / "tasks") in err
+    assert f"{tmp_path}/scripts/create-project.sh --project absent" in err
+
+
+@pytest.mark.parametrize("name", ["My_App", "../escape", "-lead"])
+def test_main_project_refuses_a_name_the_project_rule_rejects(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """A --project value that is not a project name is a usage error (exit 2)."""
+    status = _run_main(monkeypatch, "--team-root", str(tmp_path), f"--project={name}")
+
+    assert status == 2
+    assert "is not a project name" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [["--project", "demo"], [], ["--queues"], ["--check-desync"]])
+def test_main_without_a_root_prints_one_line_naming_team_root(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    """No --team-root and no root variable: one usage line naming --team-root, exit 2."""
+    for name in ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT", "PGAI_PROJECT_ROOT", "PGAI_TASKS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+    status = _run_main(monkeypatch, *argv)
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1, captured.err
+    assert captured.err.startswith("pm_status.py: error: ")
+    assert "--team-root PATH" in captured.err and "--kanban-root" not in captured.err
+
+
+def test_main_project_root_names_the_root_without_project(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without --project, a wake's PGAI_PROJECT_ROOT alone still names the tasks to list."""
+    for name in ("PGAI_AGENT_KANBAN_ROOT_PATH", "KANBAN_ROOT", "PGAI_TASKS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    _make_task_status(tmp_path / "tasks", "CODER-20260101-001-in-root", "WORKING")
+    monkeypatch.setenv("PGAI_PROJECT_ROOT", str(tmp_path))
+
+    status = _run_main(monkeypatch)
+
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "CODER-20260101-001-in-root" in out

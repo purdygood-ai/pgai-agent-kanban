@@ -3,9 +3,10 @@
 # Comprehensive historical audit report for a named project.
 #
 # Thin bash wrapper around team/pgai_agent_kanban/reports/project_summary.py.
-# All argument parsing, data loading, and rendering is done in Python; this
-# script resolves the kanban root, activates the venv when present, and
-# delegates immediately.
+# The wrapper itself answers -h/--help with this header (no kanban root
+# needed) and parses --kanban-root; it resolves the kanban root, activates the
+# venv when present, and passes every other argument to the Python module,
+# which does the remaining argument parsing, data loading, and rendering.
 #
 # Usage:
 #   project-summary.sh [options]
@@ -24,8 +25,7 @@
 #   -h, --help            Show this help and exit.
 #
 # Environment:
-#   PGAI_AGENT_KANBAN_ROOT_PATH         Kanban root (default: ~/pgai_agent_kanban).
-#   PGAI_AGENT_KANBAN_ROOT_PATH  Kanban root path.
+#   PGAI_AGENT_KANBAN_ROOT_PATH         Kanban root (when unset, read from this install's shell-env).
 #   ANTHROPIC_API_KEY                   Required when --llm is used.
 #
 # Exit codes:
@@ -33,6 +33,14 @@
 #   1  Usage error or unrecoverable configuration failure.
 
 set -euo pipefail
+
+# -h/--help prints this header and exits 0 before anything needs a kanban
+# root, so the usage is readable with PGAI_AGENT_KANBAN_ROOT_PATH unset.
+# shellcheck source=lib/header_help.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/header_help.sh"
+header_help_exit_if_requested "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
+
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/env_bootstrap.sh"
 
@@ -43,7 +51,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TEAM_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${TEAM_DIR}/.." && pwd)"
 
-# Source shared Python-helper resolver (live-install anchor first — D3 fix).
+# Source shared Python-helper resolver (the install's own copy only).
 # The resolver lives in dashboard/lib/ relative to scripts/.
 # shellcheck source=dashboard/lib/helper_resolver.sh
 source "${SCRIPT_DIR}/dashboard/lib/helper_resolver.sh"
@@ -64,9 +72,6 @@ while [[ $_i -lt ${#_args[@]} ]]; do
             exit 1
         fi
         KANBAN_ROOT_OVERRIDE="${_args[$_i]}"
-    elif [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
-        # Let Python print its own help (more detailed)
-        PASS_THROUGH_ARGS+=("$arg")
     else
         PASS_THROUGH_ARGS+=("$arg")
     fi
@@ -90,22 +95,16 @@ if [[ -f "$VENV_ACTIVATE" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Locate the Python module via shared helper resolver (live-install anchor first — D3 fix).
+# Locate the Python module in the install through the shared helper resolver.
 # ---------------------------------------------------------------------------
-# resolve_dashboard_helper probes $KANBAN_ROOT/pgai_agent_kanban/<rel> first,
-# then $PGAI_DEV_TREE_PATH/team/pgai_agent_kanban/<rel> as a fallback.
-# For project-summary.sh, KANBAN_ROOT = PGAI_AGENT_KANBAN_ROOT_PATH (already exported).
-# PGAI_DEV_TREE_PATH may be empty in a live-install-only layout; the resolver handles that.
+# resolve_dashboard_helper finds $PGAI_AGENT_KANBAN_ROOT_PATH/pgai_agent_kanban/<rel>
+# only; a dev tree is never searched. When the module is missing it prints one
+# stderr line naming the missing install path, and this script exits 1.
 MODULE_PATH="$(resolve_dashboard_helper \
     "$PGAI_AGENT_KANBAN_ROOT_PATH" \
-    "${PGAI_DEV_TREE_PATH:-}" \
     "reports/project_summary.py")"
 
 if [[ -z "$MODULE_PATH" ]]; then
-    # Neither live-install anchor nor dev-tree fallback contained the module.
-    echo "ERROR: project_summary.py not found at:" >&2
-    echo "  ${PGAI_AGENT_KANBAN_ROOT_PATH}/pgai_agent_kanban/reports/project_summary.py" >&2
-    echo "  ${PGAI_DEV_TREE_PATH:-<unset>}/team/pgai_agent_kanban/reports/project_summary.py" >&2
     exit 1
 fi
 

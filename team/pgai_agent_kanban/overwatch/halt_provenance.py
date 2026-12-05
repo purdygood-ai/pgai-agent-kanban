@@ -43,20 +43,35 @@ remedy that names any other operator script builds it with
 ``halt-global.sh``, through ``ops.write.halt`` / ``halt_global``) create an
 empty HALT and write no block.
 
+The operator mark
+-----------------
+An operator who halts a project whose HALT the chain wrote does not get a
+new file: ``ops.write.halt`` appends one line to the existing HALT::
+
+    # halt-operator: held by the operator since <UTC time>; only the operator removes this HALT
+
+(:func:`operator_mark_line`). The chain's own lines stay for the readers that
+display them, but the mark makes the HALT the operator's: a decision wake
+never clears it, and an OVERWATCH repair whose HALT it is leaves it in place
+when the repair ends. :func:`has_operator_mark` is the one test for it; the
+bash side (``overwatch_protocol.sh``) matches the same key.
+
 Classification
 --------------
 :func:`classify_halt` answers in this order:
 
 1. No file -> ``absent``.
 2. A file that cannot be read -> ``operator``.
-3. A ``# halt-writer:`` line naming a chain writer -> ``chain``, with its
+3. A ``# halt-operator:`` line (the operator mark) -> ``operator``, with the
+   writer and reason the rest of the body names.
+4. A ``# halt-writer:`` line naming a chain writer -> ``chain``, with its
    reason and trigger. A writer outside CHAIN_WRITERS -> ``operator``.
-4. Bodies written before the block existed are still read as the chain's:
+5. Bodies written before the block existed are still read as the chain's:
    the CM header ``# HALT created by CM at ...`` (reason from its
    ``# error:`` or ``# Reason:`` line) and the OVERWATCH repair marker
    ``# overwatch-repair-halt: ... fn=<fn>``.
-5. Any other non-blank body -> ``operator``.
-6. A blank body is looked up in ``<kanban_root>/logs/sentinel-writes.log``:
+6. Any other non-blank body -> ``operator``.
+7. A blank body is looked up in ``<kanban_root>/logs/sentinel-writes.log``:
    the latest record for the path has ``op=promote`` and its digest still
    matches the file -> ``chain`` (an empty HALT-AFTER promotion);
    ``op=halt`` or ``halt_global`` -> ``operator``; no record, or any other
@@ -75,10 +90,12 @@ case in the key, ``_`` or ``-`` in a writer name, CRLF endings.
 
 Public API
 ----------
-    ORIGIN_CHAIN, ORIGIN_OPERATOR, ORIGIN_ABSENT
+    ORIGIN_CHAIN, ORIGIN_OPERATOR, ORIGIN_ABSENT, OPERATOR_MARK_KEY
     WRITER_CM_RELEASE, WRITER_HALT_AFTER_PROMOTION, WRITER_OVERWATCH_REPAIR,
     WRITER_OVERWATCH_RUNAWAY, WRITER_ZERO_PROGRESS_CAP, CHAIN_WRITERS
     provenance_lines(writer, reason, trigger=None) -> list[str]
+    operator_mark_line(at=None) -> str
+    has_operator_mark(text) -> bool
     installed_script_command(kanban_root, script, *args) -> str
     halt_command(kanban_root, project) -> str
     halt_global_command(kanban_root) -> str
@@ -101,6 +118,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
 import json
 import os
 import pathlib
@@ -130,6 +148,7 @@ __all__ = [
     "CHAIN_WRITERS",
     "ORIGIN_ABSENT",
     "ORIGIN_CHAIN",
+    "OPERATOR_MARK_KEY",
     "ORIGIN_OPERATOR",
     "WRITER_CM_RELEASE",
     "WRITER_HALT_AFTER_PROMOTION",
@@ -140,7 +159,9 @@ __all__ = [
     "classify_halt",
     "halt_command",
     "halt_global_command",
+    "has_operator_mark",
     "installed_script_command",
+    "operator_mark_line",
     "provenance_lines",
     "trigger_number",
     "unhalt_command",
@@ -182,6 +203,8 @@ _READ_CAP = 65536
 _WRITER_KEY = "halt-writer"
 _REASON_KEY = "halt-reason"
 _TRIGGER_KEY = "halt-trigger"
+#: The key of the line an operator halt appends to a chain HALT (see "The operator mark").
+OPERATOR_MARK_KEY = "halt-operator"
 
 
 def _key_line_re(key: str) -> re.Pattern[str]:
@@ -192,6 +215,7 @@ def _key_line_re(key: str) -> re.Pattern[str]:
 _WRITER_RE = _key_line_re(_WRITER_KEY)
 _REASON_RE = _key_line_re(_REASON_KEY)
 _TRIGGER_RE = _key_line_re(_TRIGGER_KEY)
+_OPERATOR_MARK_RE = _key_line_re(OPERATOR_MARK_KEY)
 
 # The header cm_halt has always written, and CM.md's hand-written HALT
 # template carries (the same pattern the resolution stage classifies on).
@@ -222,7 +246,7 @@ class HaltProvenance:
         trigger: The CM trigger number (``"5"``, ``"5b"``) for a CM HALT
                  that names one; None otherwise.
         source:  Where the answer came from: ``body``, ``cm-header``,
-                 ``repair-marker``, ``sentinel-log``, ``unrecognized-body``,
+                 ``repair-marker``, ``operator-mark``, ``sentinel-log``, ``unrecognized-body``,
                  ``no-record``, ``unreadable`` or ``absent``.
         detail:  One plain sentence saying why the origin is what it is.
         fleet_scope: True for the kanban root's own HALT, which is always
@@ -307,6 +331,22 @@ def provenance_lines(writer: str, reason: str, trigger: str | None = None) -> li
     if number.lower() not in _NO_VALUE:
         lines.append(f"# {_TRIGGER_KEY}: {number}")
     return lines
+
+
+def operator_mark_line(at: datetime.datetime | None = None) -> str:
+    """The line an operator halt appends to a chain HALT, without a newline.
+
+    Args:
+        at: When the operator halted (default: now); written in UTC.
+    """
+    moment = (at or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    stamp = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"# {OPERATOR_MARK_KEY}: held by the operator since {stamp}; only the operator removes this HALT"
+
+
+def has_operator_mark(text: str) -> bool:
+    """True when the HALT body *text* carries the operator mark (any spacing or case)."""
+    return _OPERATOR_MARK_RE.search(text.replace("\r\n", "\n").replace("\r", "\n")) is not None
 
 
 def _installed_script(kanban_root: str | os.PathLike[str], script: str) -> str:
@@ -489,6 +529,19 @@ def classify_halt(
         return _from_log(halt, root, path_text, fleet)
 
     found = _from_body(text)
+    if has_operator_mark(text):
+        writer, reason, trigger, _source = found or (None, None, None, None)
+        return HaltProvenance(
+            path_text,
+            ORIGIN_OPERATOR,
+            writer,
+            reason,
+            trigger,
+            "operator-mark",
+            "the operator halted this project over the HALT the chain wrote (its # halt-operator: line), "
+            "so it is read as the operator's",
+            fleet,
+        )
     if found is None:
         return HaltProvenance(
             path_text,

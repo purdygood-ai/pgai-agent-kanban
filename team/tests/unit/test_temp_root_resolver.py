@@ -14,8 +14,9 @@ installed layout, so the copy's self-locate step reads
 ``<sandbox>/install/kanban.cfg`` and never a kanban.cfg next to this
 checkout. The copy runs in a fresh ``python3 -I`` subprocess whose
 environment is built from an explicit set (``build_scrubbed_env``) plus
-the row's own PGAI_AGENT_KANBAN_TEMP_DIR / PGAI_AGENT_KANBAN_ROOT_PATH, so
-nothing the pytest process inherited decides what "unset" means. Both
+the row's own PGAI_AGENT_KANBAN_TEMP_DIR / PGAI_AGENT_KANBAN_ROOT_PATH /
+PGAI_TEST_TEMP_PARENT, so nothing the pytest process inherited decides what
+"unset" means. Both
 answers are read: the override honoured, and ignored.
 
 Covers:
@@ -67,7 +68,7 @@ _RESOLVER_FILES = (
     "lib/temp_root.py",
 )
 
-_KANBAN_VARS = ("PGAI_AGENT_KANBAN_TEMP_DIR", "PGAI_AGENT_KANBAN_ROOT_PATH")
+_KANBAN_VARS = ("PGAI_AGENT_KANBAN_TEMP_DIR", "PGAI_AGENT_KANBAN_ROOT_PATH", "PGAI_TEST_TEMP_PARENT")
 
 # Runs inside the subprocess: import the copied resolver from argv[1], call
 # it with the explicit kanban root in argv[2] (JSON null = none), print both
@@ -245,6 +246,14 @@ def test_every_case_is_drivable_by_a_resolver_without_an_explicit_root(case: Tem
             and not c.override
             and c.expected == "{fallback}"
             and c.covers == "filesystem-root invariant",
+        ),
+        (
+            "a test scratch root rebasing the default root",
+            lambda c: c.test_temp_parent and c.covers == "test scratch root" and "{sandbox}/scratch/" in c.expected,
+        ),
+        (
+            "a test scratch root leaving the override verbatim",
+            lambda c: c.test_temp_parent and c.override and c.expected == c.override,
         ),
     ],
 )

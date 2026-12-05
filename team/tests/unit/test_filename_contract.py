@@ -394,6 +394,84 @@ class TestSingleSourceStructural:
 # ---------------------------------------------------------------------------
 
 
+class TestRequirementsTarget:
+    """requirements_target: the version in a file name is the target unless the section asks otherwise."""
+
+    @pytest.mark.parametrize(
+        "name, section, kind, version",
+        [
+            ("v0.3.0-big-feature.md", "vX.Y.Z", "from-name", "v0.3.0"),
+            ("v0.3.0-big-feature.md", "", "from-name", "v0.3.0"),
+            ("v0.3.0-big-feature.md", "TBD", "from-name", "v0.3.0"),
+            ("v0.3.0-big-feature.md", "auto", "next-patch", ""),
+            ("v0.3.0-big-feature.md", "Next-Patch", "next-patch", ""),
+            ("v0.3.0-big-feature.md", "v0.3.0", "explicit", "v0.3.0"),
+            ("v0.3.0-big-feature.md", "0.3.0 (planned)", "explicit", "v0.3.0"),
+            ("v0.3.0-big-feature.md", "v0.4.0", "mismatch", "v0.4.0"),
+            ("v0.10.0-x.md", "v0.9.0", "mismatch", "v0.9.0"),
+            ("BUG-0001-x.md", "", "next-patch", ""),
+            ("BUG-0001-x.md", "v1.2.3", "explicit", "v1.2.3"),
+            ("v20260712-label.md", "", "next-patch", ""),
+        ],
+    )
+    def test_the_target_is_read_from_the_name_and_the_section_together(
+        self, name: str, section: str, kind: str, version: str
+    ) -> None:
+        from pgai_agent_kanban.lib.filename_contract import requirements_target
+
+        target = requirements_target(name, section)
+
+        assert (target.kind, target.version) == (kind, version)
+
+    def test_a_mismatch_message_names_both_versions_and_the_rename(self) -> None:
+        from pgai_agent_kanban.lib.filename_contract import requirements_target, target_mismatch_message
+
+        target = requirements_target("v0.3.0-big-feature.md", "v0.4.0")
+        message = target_mismatch_message("v0.3.0-big-feature.md", target)
+
+        assert "v0.4.0" in message and "v0.3.0" in message
+        assert "v0.4.0-big-feature.md" in message
+
+    @pytest.mark.parametrize(
+        "section, lines",
+        [
+            ("vX.Y.Z", ["from-name", "v0.3.0", "v0.3.0"]),
+            ("auto", ["next-patch", "", "v0.3.0"]),
+            ("0.3.0", ["explicit", "v0.3.0", "v0.3.0"]),
+        ],
+    )
+    def test_the_target_command_prints_the_decision_one_field_per_line(
+        self, tmp_path: pathlib.Path, section: str, lines: list
+    ) -> None:
+        script = _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh"
+        args = ["bash", str(script), "pgai_agent_kanban.lib.filename_contract", "target", "v0.3.0-x.md", section]
+
+        result = subprocess.run(args, capture_output=True, text=True, cwd=str(tmp_path), timeout=60)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split("\n")[:3] == lines
+
+    def test_the_target_command_adds_the_mismatch_reason(self, tmp_path: pathlib.Path) -> None:
+        script = _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh"
+        args = ["bash", str(script), "pgai_agent_kanban.lib.filename_contract", "target", "v0.3.0-x.md", "v0.4.0"]
+
+        result = subprocess.run(args, capture_output=True, text=True, cwd=str(tmp_path), timeout=60)
+
+        assert result.returncode == 0, result.stderr
+        kind, version, name_version, reason = result.stdout.splitlines()
+        assert (kind, version, name_version) == ("mismatch", "v0.4.0", "v0.3.0")
+        assert "v0.4.0-x.md" in reason
+
+    def test_the_target_command_refuses_a_wrong_argument_list(self, tmp_path: pathlib.Path) -> None:
+        script = _TEAM_DIR / "scripts" / "lib" / "pp_run_ops.sh"
+        args = ["bash", str(script), "pgai_agent_kanban.lib.filename_contract", "target", "v0.3.0-x.md"]
+
+        result = subprocess.run(args, capture_output=True, text=True, cwd=str(tmp_path), timeout=60)
+
+        assert result.returncode == 2
+        assert "usage:" in result.stderr
+
+
 class TestEligibilityFilenameGateSemantics:
     """Behavioral tests for the semantics-aware filename gate in discovery.
 

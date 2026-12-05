@@ -320,8 +320,13 @@ def halt_after_version(reason: str | None, release_state_path: str | os.PathLike
 
 
 def halt_after_resume_text(version: str) -> str:
-    """The inbox question for a cleared HALT-AFTER drain, verbatim as specified."""
-    return f"stopped after rc:{version} as armed; resume with unhalt"
+    """The inbox question for a cleared HALT-AFTER drain.
+
+    Written only once the HALT is already cleared under
+    ``halt_after_auto_resume = true``, so it reports the resume and asks for
+    nothing; it never tells the operator to run unhalt.
+    """
+    return f"stopped after rc:{version} as armed; the chain was resumed, nothing to do"
 
 
 # ---------------------------------------------------------------------------

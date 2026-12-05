@@ -12,21 +12,53 @@
 # script strips the leading "<AGENT> " token off the SAME display text
 # roster_band_fetch_entries produces, so a row's NEXT column is always
 # byte-identical to what the roster band shows for that agent under an
-# identical crontab and clock.
+# identical crontab and clock. The schedule is the crontab, or, when it
+# schedules no kanban entry and the kanban root has a pseudocron.cfg, that
+# pseudocron schedule (lib/schedule_text.sh).
 #
 # LAST FIRED and LAST RESULT are read from the agent's own cron log
 # ($KANBAN_ROOT/logs/cron-<agent>.log, lower-cased -- the same log
 # cron-tail.sh tails and event-band.sh merges). LAST RESULT is distilled
 # from the wake's own terminal "done: completed=N ... reason=\"...\""
-# line (team/scripts/lib/wake_driver.sh), or, when the wake never reached
-# that line this firing, the line that explains why:
+# line (team/scripts/lib/wake_driver.sh), from the firing line
+# team/scripts/wake-batch.sh ends the same way when it starts no batch
+# ("wake-batch(<agent>): done: completed=0 reason=\"...\""), or, when the
+# wake never reached either line this firing, the line that explains why:
 #   - "completed <N>"       -- done: completed=<N> with N >= 1
-#   - "idle (no BACKLOG)"   -- done: completed=0, no HALT/contention reason
-#   - "HALT skip"           -- a HALT (or per-project HALT) skip line
+#   - "idle (no BACKLOG)"   -- done: completed=0, reason "no more BACKLOG
+#                              tasks"
+#   - "idle (unchanged)"    -- done: completed=0, reason "nothing changed
+#                              since the last idle pass..." (a firing that
+#                              skipped every project for its idle stamp);
+#                              these two are the only reasons read as idle
+#   - "HALT skip"           -- a HALT (or per-project HALT) skip line, or a
+#                              done: completed=0 whose reason names HALT:
+#                              "HALT flag detected at ...", "per-project
+#                              HALT flag detected at ...", or the firing
+#                              line's "HALT present at ..."
 #   - "contended"           -- "repo lock held by ... deferring for an
 #                              end-of-iteration retry" (no done: line this
-#                              firing -- the lock holder pre-empted it)
-# Exactly one of these four renders; the raw log line is never shown.
+#                              firing -- the lock holder pre-empted it), or
+#                              a done: completed=0 whose reason is a held lock
+#   - another done: completed=0 reason renders a short fixed label for each
+#     known wake stop reason ("provider paused", "stop file", ...) and the
+#     reason text itself, trimmed to the column, for an unknown one.
+#   - "stop file"           -- also a "stop file present at ..." line of its
+#                              own (team/scripts/lib/wake_common.sh stopping
+#                              the batch, its retry pass, or a lock wait)
+#   - a batch that entered no project (its "done: iterated 0 project(s)"
+#     line is the newest) reads its own reason, never the previous batch's
+#     result: "stop file", "HALT skip", "project disabled" (every project it
+#     reached is enabled=false in projects.cfg) or "no project run".
+#   - a cleanup run's closing "cleanup: result: <text>" or
+#     "cleanup_logs: result: <text>" line (team/scripts/lib/cleanup_result.sh)
+#     reads as its <text> -- "nothing to do", "cleaned 12", ... -- trimmed to
+#     the column.
+# The raw log line is never shown.
+#
+# The CLEANUP row reads both cleanup jobs' logs -- cron-cleanup.log
+# (cleanup.sh) and cron-cleanup-logs.log (cleanup_logs.sh) -- and shows the
+# one that fired last; its NEXT column is the roster's, as for every row.
 #
 # An agent whose cron log does not exist yet (a freshly installed
 # schedule entry that has not fired once) renders the literal value
@@ -38,7 +70,7 @@
 #   CODER      no log yet           no log yet            :24 (in 1:52)
 #   OVERWATCH  2026-09-18 03:30:05  contended             Thu 3am
 #
-# When the crontab resolves no roster agents at all:
+# When neither the crontab nor a pseudocron.cfg resolves a roster agent:
 #   AGENT      LAST FIRED           LAST RESULT           NEXT
 #   no roster agents found — manual mode only
 #
@@ -47,12 +79,13 @@
 #
 # Options:
 #   --kanban-root <path>   Override the kanban root (default:
-#                          PGAI_AGENT_KANBAN_ROOT_PATH or ~/pgai_agent_kanban)
+#                          PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)
 #   --no-color             Disable ANSI color output
 #   -h, --help             Show this help and exit
 #
 # Log path pattern read per agent:
 #   $KANBAN_ROOT/logs/cron-<agent>.log
+#   (CLEANUP also reads $KANBAN_ROOT/logs/cron-cleanup-logs.log)
 #
 # Environment:
 #   PGAI_AGENT_KANBAN_ROOT_PATH  — kanban root directory
@@ -72,6 +105,7 @@ set -euo pipefail
 # shellcheck source=../lib/header_help.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/header_help.sh"
 header_help_exit_if_requested "${BASH_SOURCE[0]}" "$@"
+ENV_BOOTSTRAP_KEEP_KANBAN_ROOT=1  # this script reads --kanban-root itself
 # shellcheck source=../lib/env_bootstrap.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/env_bootstrap.sh"
 
@@ -94,6 +128,10 @@ source "${SCRIPT_DIR}/../lib/script_common.sh"
 # renders one row per agent, never a packed multi-entry line.
 # shellcheck source=lib/roster_band.sh
 source "${SCRIPT_DIR}/lib/roster_band.sh"
+# The schedule text every schedule reader parses: the crontab, or on a
+# pseudocron host its pseudocron.cfg written as crontab lines.
+# shellcheck source=lib/schedule_text.sh
+source "${SCRIPT_DIR}/lib/schedule_text.sh"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -159,6 +197,50 @@ _status_band_row() {
 }
 
 # ---------------------------------------------------------------------------
+# _status_band_reason_label <reason>
+#
+# Sets STATUS_BAND_LAST_RESULT for a "done: completed=0" line from its
+# reason="..." text, matched against the wake's own stop-reason strings
+# (team/scripts/lib/wake_driver.sh, wake_driver_idle.sh, wake_project.sh)
+# and the firing line's (team/scripts/wake-batch.sh: "HALT present at
+# ...", "nothing changed since the last idle pass..."). Every pattern is
+# anchored at the reason's own leading text, so a word inside a reason's
+# arguments -- a stop-file path holding "HALT", say, or a project skipped
+# for its HALT named after an idle skip -- never changes its label. Only
+# "no more BACKLOG tasks" and "nothing changed since the last idle pass"
+# read as idle; an unrecognised reason is shown as its own text, trimmed to
+# the column, and an empty one as "completed 0".
+# ---------------------------------------------------------------------------
+_status_band_reason_label() {
+  local reason="$1"
+  case "$reason" in
+    "no more BACKLOG tasks in "*" queue") STATUS_BAND_LAST_RESULT="idle (no BACKLOG)" ;;
+    "nothing changed since the last idle pass"*) STATUS_BAND_LAST_RESULT="idle (unchanged)" ;;
+    "HALT flag detected at "* | "HALT_OVERWATCH flag detected at "* | "per-project HALT flag detected at "*)
+                                          STATUS_BAND_LAST_RESULT="HALT skip" ;;
+    "HALT present at "*)                  STATUS_BAND_LAST_RESULT="HALT skip" ;;
+    "provider "*" paused at its usage limit"*) STATUS_BAND_LAST_RESULT="provider paused" ;;
+    "provider CLI refused"*)              STATUS_BAND_LAST_RESULT="provider refused" ;;
+    "repo lock held "*)                   STATUS_BAND_LAST_RESULT="contended" ;;
+    "chain lost repo lock ownership"*)    STATUS_BAND_LAST_RESULT="lost repo lock" ;;
+    "blocked tasks need human attention"*) STATUS_BAND_LAST_RESULT="blocked (human)" ;;
+    "stop file present"*)                 STATUS_BAND_LAST_RESULT="stop file" ;;
+    "reached MAX_TASKS_PER_WAKE"*)        STATUS_BAND_LAST_RESULT="task cap" ;;
+    "reached MAX_RUNTIME_SECONDS"*)       STATUS_BAND_LAST_RESULT="batch time cap" ;;
+    "reached MAX_PROJECT_SECONDS"*)       STATUS_BAND_LAST_RESULT="project time cap" ;;
+    "task ended in BLOCKED state"*)       STATUS_BAND_LAST_RESULT="task BLOCKED" ;;
+    "unexpected exit code "*)             STATUS_BAND_LAST_RESULT="unexpected exit" ;;
+    "")                                   STATUS_BAND_LAST_RESULT="completed 0" ;;
+    *)
+      if (( ${#reason} > _COL_RESULT_W )); then
+        reason="${reason:0:_COL_RESULT_W-3}..."
+      fi
+      STATUS_BAND_LAST_RESULT="$reason"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # _status_band_distill <log_file>
 #
 # Populates STATUS_BAND_LAST_FIRED and STATUS_BAND_LAST_RESULT from the
@@ -170,18 +252,38 @@ _status_band_row() {
 # "YYYY-MM-DD HH:MM:SS".
 #
 # LAST RESULT is distilled by scanning from the end of the file for the
-# first line matching one of three shapes, in the order encountered (a
+# first line matching one of five shapes, in the order encountered (a
 # real wake log only ever ends in one of them for a given firing):
 #   1. a lock-contention deferral line               -> "contended"
 #   2. a HALT / per-project-HALT skip line            -> "HALT skip"
-#   3. the wake's own "done: completed=N ... reason=" line
+#   3. the wake's own "done: completed=N ... reason=" line, or the
+#      wake-batch.sh firing line of a firing that started no batch, which
+#      ends the same way (a minute with no batch log file still has one)
 #        N >= 1                                       -> "completed N"
-#        N == 0, reason names HALT                    -> "HALT skip"
-#        N == 0, otherwise (no more BACKLOG tasks, a
-#          project-cap/task-cap stop, etc.)            -> "idle (no BACKLOG)"
+#        N == 0                                       -> the reason's label
+#          (_status_band_reason_label above)
+#   4. a "stop file present at ..." line              -> "stop file"
+#   5. a cleanup run's "cleanup: result: <text>" or
+#      "cleanup_logs: result: <text>" line             -> <text>, trimmed
+#
+# A batch's own last line is "done: iterated N project(s)". When the newest
+# one reads N == 0 the batch entered no project, so no line before it
+# belongs to that batch's result except its reason: the scan goes on for a
+# stop-file or HALT line (shapes 4 and 2) and counts disabled-project skip
+# lines ("project <name>: disabled in projects.cfg ...") until it reaches
+# the line that closed an earlier batch or firing (another "done:" line).
+# There it stops: "project disabled" when a disabled skip was seen, else
+# "no project run" -- never the earlier batch's result.
 #
 # Scan window is capped to the log's last 5000 lines so a years-old,
 # ever-appended cron log never makes a render tick slow.
+#
+# The scan is one awk pass (_STATUS_BAND_SCAN_AWK below) over
+# `tail -n 5000 | tac`: bash never loops over a log line, so a pass costs
+# the same whether the window ends in a result line or holds none. awk
+# runs in the caller's locale, as the bash matching it replaces did, and
+# hands back the timestamp, the result's kind and its raw text; the labels
+# and the trim to the column are made here, in bash, exactly as before.
 #
 # Both outputs default to "no log yet" when <log_file> does not exist,
 # "no data yet" / "no result yet" when it exists but no matching line was
@@ -189,6 +291,89 @@ _status_band_row() {
 # that predates the timestamped log() convention) -- never blank, and
 # never a raw log line.
 # ---------------------------------------------------------------------------
+
+# The backward scan over one log's window, newest line first. It prints
+# four lines: LAST FIRED ("YYYY-MM-DD HH:MM:SS", or empty for none), the
+# result's kind, its text, and a closing "." that keeps an empty text line
+# from being stripped by the command substitution. The kinds:
+#   (empty)  no result line in the window
+#   label    the text is the verdict as shown ("contended", "completed 3")
+#   reason   the text is a done: completed=0 line's reason, for
+#            _status_band_reason_label
+#   cleanup  the text is a cleanup run's result text, for the column trim
+#
+# The caller appends one unterminated line to the window, and the scan
+# reads every line but the last: a window whose final line has no newline
+# (a log of one line not yet terminated) is then skipped exactly as a
+# `read` loop skips it, without an awk extension to tell the two apart.
+#
+# A "done: completed=N ... reason=\"...\"" line's count is the digits after
+# the line's first "done: completed=", and its reason is the text inside the
+# last reason="..." that has a closing quote -- the captures a POSIX regex
+# match of 'done: completed=([0-9]+).*reason="([^"]*)"' gives, taken with
+# index() so no awk extension is needed. A cleanup line's text is what
+# follows "result:" and its spaces, less trailing spaces, as a POSIX capture
+# of 'result:[[:space:]]*(.*[^[:space:]])[[:space:]]*$' gives.
+_STATUS_BAND_SCAN_AWK='
+function settle(kind, text) {
+  result_kind = kind
+  result_text = text
+}
+function done_line(line,    head, count, rest, from, at, after, quote, reason) {
+  match(line, /done: completed=[0-9]+/)
+  head = length("done: completed=")
+  count = substr(line, RSTART + head, RLENGTH - head)
+  if (count ~ /^0*[1-9][0-9]*$/) {
+    settle("label", "completed " count)
+    return
+  }
+  rest = substr(line, RSTART + RLENGTH)
+  reason = ""
+  from = 1
+  while ((at = index(substr(rest, from), "reason=\"")) > 0) {
+    after = substr(rest, from + at - 1 + length("reason=\""))
+    quote = index(after, "\"")
+    if (quote > 0) reason = substr(after, 1, quote - 1)
+    from = from + at
+  }
+  settle("reason", reason)
+}
+function scan(line,    text) {
+  if (line == "") return
+  if (fired == "" && line ~ /^\[[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][^]]*\]/)
+    fired = substr(line, 2, 10) " " substr(line, 13, 8)
+  if (result_kind != "") return
+  if (zero_batch) {
+    # Inside the newest batch, one that entered no project: only its own
+    # reason counts, and an earlier batch closing line ends the search.
+    if (line ~ /done: /) settle("label", disabled ? "project disabled" : "no project run")
+    else if (line ~ /HALT[-_A-Za-z]* flag detected/ || line ~ /per-project HALT present/) settle("label", "HALT skip")
+    else if (line ~ /stop file present at /) settle("label", "stop file")
+    else if (line ~ /: disabled in projects\.cfg/) disabled = 1
+  } else if (line ~ /^\[[^]]*\][[:space:]]+cleanup(_logs)?:[[:space:]]+result:[[:space:]]*.*[^[:space:]][[:space:]]*$/) {
+    text = line
+    sub(/^\[[^]]*\][[:space:]]+cleanup(_logs)?:[[:space:]]+result:[[:space:]]*/, "", text)
+    sub(/[[:space:]]+$/, "", text)
+    settle("cleanup", text)
+  } else if (line ~ /done: iterated 0+ project/) zero_batch = 1
+  else if (line ~ /repo lock held by.*deferring for an end-of-iteration retry/) settle("label", "contended")
+  else if (line ~ /HALT[-_A-Za-z]* flag detected/ || line ~ /per-project HALT present/) settle("label", "HALT skip")
+  else if (line ~ /done: completed=[0-9]+.*reason="[^"]*"/) done_line(line)
+  else if (line ~ /stop file present at /) settle("label", "stop file")
+}
+NR > 1 && (fired == "" || result_kind == "") { scan(held) }
+{ held = $0 }
+END {
+  # A batch that entered no project, scanned back to the window start
+  # without meeting an earlier closing line, still reads as its own reason.
+  if (result_kind == "" && zero_batch) settle("label", disabled ? "project disabled" : "no project run")
+  print fired
+  print result_kind
+  print result_text
+  print "."
+}
+'
+
 _status_band_distill() {
   local log_file="$1"
   STATUS_BAND_LAST_FIRED="no log yet"
@@ -199,61 +384,63 @@ _status_band_distill() {
   STATUS_BAND_LAST_FIRED="no data yet"
   STATUS_BAND_LAST_RESULT="no result yet"
 
-  local line
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
+  # A command substitution, not a process substitution: bash waits for
+  # every process of the pipeline before going on, so none outlives the
+  # renderer to be left for PID 1 to reap (one zombie per render under a
+  # PID 1 that never reaps). awk reads its input to the end, so tac is
+  # never cut off mid-write. A log tail cannot read (a permissions change
+  # under the pane, say) scans as an empty window: the placeholders stay.
+  local _sbd_out _sbd_fields=()
+  _sbd_out="$({ tail -n 5000 "$log_file" | tac || true; printf 'x'; } | awk "$_STATUS_BAND_SCAN_AWK")" || true
+  mapfile -t _sbd_fields <<<"$_sbd_out"
+  (( ${#_sbd_fields[@]} >= 4 )) || return 0
 
-    if [[ "$STATUS_BAND_LAST_FIRED" == "no data yet" ]] \
-       && [[ "$line" =~ ^\[([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})[^]]*\] ]]; then
-      STATUS_BAND_LAST_FIRED="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
-    fi
-
-    if [[ "$STATUS_BAND_LAST_RESULT" == "no result yet" ]]; then
-      if [[ "$line" =~ repo\ lock\ held\ by.*deferring\ for\ an\ end-of-iteration\ retry ]]; then
-        STATUS_BAND_LAST_RESULT="contended"
-      elif [[ "$line" =~ HALT[-_A-Za-z]*\ flag\ detected ]] \
-        || [[ "$line" =~ per-project\ HALT\ present ]]; then
-        STATUS_BAND_LAST_RESULT="HALT skip"
-      elif [[ "$line" =~ done:\ completed=([0-9]+).*reason=\"([^\"]*)\" ]]; then
-        local _sbd_count="${BASH_REMATCH[1]}" _sbd_reason="${BASH_REMATCH[2]}"
-        if [[ "$_sbd_count" =~ ^0*[1-9][0-9]*$ ]]; then
-          STATUS_BAND_LAST_RESULT="completed ${_sbd_count}"
-        elif [[ "$_sbd_reason" == *HALT* ]]; then
-          STATUS_BAND_LAST_RESULT="HALT skip"
-        else
-          STATUS_BAND_LAST_RESULT="idle (no BACKLOG)"
-        fi
+  local _sbd_fired="${_sbd_fields[0]}" _sbd_kind="${_sbd_fields[1]}" _sbd_text="${_sbd_fields[2]}"
+  [[ -n "$_sbd_fired" ]] && STATUS_BAND_LAST_FIRED="$_sbd_fired"
+  case "$_sbd_kind" in
+    label)
+      STATUS_BAND_LAST_RESULT="$_sbd_text"
+      ;;
+    reason)
+      _status_band_reason_label "$_sbd_text"
+      ;;
+    cleanup)
+      STATUS_BAND_LAST_RESULT="$_sbd_text"
+      if (( ${#STATUS_BAND_LAST_RESULT} > _COL_RESULT_W )); then
+        STATUS_BAND_LAST_RESULT="${STATUS_BAND_LAST_RESULT:0:_COL_RESULT_W-3}..."
       fi
-    fi
+      ;;
+  esac
+  return 0
+}
 
-    if [[ "$STATUS_BAND_LAST_FIRED" != "no data yet" ]] \
-       && [[ "$STATUS_BAND_LAST_RESULT" != "no result yet" ]]; then
-      break
-    fi
-  done < <(tail -n 5000 "$log_file" | tac)
+# ---------------------------------------------------------------------------
+# _status_band_distill_newer <log_file>
+#
+# Distils <log_file> as _status_band_distill does and keeps its values in
+# STATUS_BAND_LAST_FIRED / STATUS_BAND_LAST_RESULT only when it fired later
+# than the log already distilled into them: a timestamp outranks "no data
+# yet", which outranks "no log yet", and of two timestamps the later wins.
+# ---------------------------------------------------------------------------
+_status_band_fired_rank() {
+  case "$1" in
+    "no log yet") printf '0' ;;
+    "no data yet") printf '1' ;;
+    *) printf '2' ;;
+  esac
+}
 
-  # The loop breaks long before the producer above reaches EOF, and the
-  # renderer exits soon after its last call here, so an un-waited process
-  # substitution would outlive the script and be left for PID 1 to reap --
-  # under a PID 1 that never reaps, one zombie per render. Waiting for it
-  # (`$!` names the process substitution) collects it here instead. The
-  # loop's input is untouched, so the distilled values are too. Its status
-  # is non-zero whenever the early break closed the pipe under it (SIGPIPE),
-  # which is expected, so it is never allowed to fail the function.
-  wait "$!" 2>/dev/null || true
-
-  # The while loop's own exit status is whatever its last executed body
-  # command returned (bash's documented behaviour for `while`/`until`) --
-  # here that is the `break` guard's compound test. A log whose scanned
-  # window never satisfies both halves (a log mid-firing, freshly
-  # created, or carrying only stagger/timing lines) leaves that test
-  # false on the final iteration, so the loop -- and with it this
-  # function, whose last statement the loop is -- would otherwise return
-  # non-zero and abort an unguarded caller under `set -euo pipefail`.
-  # STATUS_BAND_LAST_FIRED / STATUS_BAND_LAST_RESULT are already set
-  # correctly (to their placeholders or a real distilled value) by this
-  # point regardless of how the loop ended, so an explicit success
-  # return is always correct here.
+_status_band_distill_newer() {
+  local kept_fired="$STATUS_BAND_LAST_FIRED" kept_result="$STATUS_BAND_LAST_RESULT"
+  _status_band_distill "$1"
+  local kept_rank new_rank
+  kept_rank="$(_status_band_fired_rank "$kept_fired")"
+  new_rank="$(_status_band_fired_rank "$STATUS_BAND_LAST_FIRED")"
+  if (( new_rank < kept_rank )) \
+     || { (( new_rank == kept_rank )) && ! [[ "$STATUS_BAND_LAST_FIRED" > "$kept_fired" ]]; }; then
+    STATUS_BAND_LAST_FIRED="$kept_fired"
+    STATUS_BAND_LAST_RESULT="$kept_result"
+  fi
   return 0
 }
 
@@ -262,8 +449,7 @@ _status_band_distill() {
 # band renderer uses, so agent identity, order, and NEXT text can never
 # drift from what that band shows for the same crontab and clock.
 # ---------------------------------------------------------------------------
-CRONTAB_TEXT=""
-CRONTAB_TEXT=$("${PGAI_CRONTAB_CMD:-crontab}" -l 2>/dev/null) || CRONTAB_TEXT=""
+CRONTAB_TEXT="$(dashboard_schedule_text "$KANBAN_ROOT" "$CRON_PARSER_LIB")"
 NOW_TS="$(date +%s)"
 
 roster_band_fetch_entries "$ROSTER_ENTRIES_PY" "$CRON_PARSER_LIB" "$CRONTAB_TEXT" "$NOW_TS"
@@ -287,6 +473,10 @@ for _sb_i in "${!ROSTER_BAND_AGENTS[@]}"; do
 
   _sb_log_file="${LOG_DIR}/cron-${_sb_agent,,}.log"
   _status_band_distill "$_sb_log_file"
+  # The cleanup row covers both cleanup jobs: cleanup_logs.sh logs apart.
+  if [[ "${_sb_agent,,}" == "cleanup" ]]; then
+    _status_band_distill_newer "${LOG_DIR}/cron-cleanup-logs.log"
+  fi
 
   _status_band_row "$_sb_agent" "$STATUS_BAND_LAST_FIRED" "$STATUS_BAND_LAST_RESULT" "$_sb_next"
 done

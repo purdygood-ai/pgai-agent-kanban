@@ -10,7 +10,11 @@
 # directories, writes VERSION, and installs the crontab/pseudocron schedule.
 #
 # If the install target already looks like an existing kanban installation,
-# install.sh refuses and directs the operator to upgrade.sh instead.
+# install.sh refuses and directs the operator to upgrade.sh instead. With
+# --force it installs over it: the wake schedule is kept unless --wake-tier is
+# given (the crontab is left untouched and pseudocron.cfg is kept), and every
+# file under the installed directories that the source tree does not ship is
+# moved to retired/<UTC timestamp>/ (see "Orphan sweep").
 # It also refuses, before depositing anything, a source tree that has no
 # team/scripts/lib/version_stamp.sh (the helper that writes VERSION).
 #
@@ -27,7 +31,8 @@
 #   tracks previously-installed agents in $KANBAN_ROOT/.installed-subagents so
 #   that agents removed from the manifest are cleaned up on subsequent installs.
 #   Wrappers go to $CLAUDE_CONFIG_DIR/agents/ for Claude Code (default
-#   ~/.claude/agents/) and ~/.codex/agents/ for Codex. Non-kanban agent files
+#   ~/.claude/agents/) and $CODEX_HOME/agents/ for Codex (default
+#   ~/.codex/agents/). Non-kanban agent files
 #   in those directories are NEVER deleted — only agents that this installer
 #   previously wrote (as recorded in .installed-subagents).
 #
@@ -53,7 +58,8 @@
 # Prerequisites:
 #   - bash 4+          (macOS ships bash 3; install bash via Homebrew if needed)
 #   - git              (required to clone/update the repo)
-#   - Python 3.12+     (the wake scripts refuse to start on an older interpreter)
+#   - Python 3.12+     (the wake, the OVERWATCH sweep, both cleanup scripts and
+#                      every operator command refuse an older interpreter)
 #   - pytest           (required for run-unit-tests.sh and run-integration-tests.sh)
 #                      install: pip install pytest --break-system-packages
 #   - claude CLI       (Claude Code; install from https://claude.com/claude-code)
@@ -119,6 +125,18 @@ fi
 source "$_ARGPARSE_LIB"
 unset _ARGPARSE_LIB
 
+# Helpers for installing over a root that already holds an install
+# (existing_install_present, existing_install_pseudocron_tier,
+# existing_install_orphans, existing_install_move_aside).
+_EXISTING_INSTALL_LIB="${_INSTALL_SCRIPT_DIR}/team/scripts/lib/existing_install.sh"
+if [[ ! -f "$_EXISTING_INSTALL_LIB" ]]; then
+  echo "[install] ERROR: existing_install.sh not found: $_EXISTING_INSTALL_LIB" >&2
+  exit 1
+fi
+# shellcheck source=team/scripts/lib/existing_install.sh
+source "$_EXISTING_INSTALL_LIB"
+unset _EXISTING_INSTALL_LIB
+
 # --- Args ---
 FORCE=false
 DRY_RUN=false
@@ -126,6 +144,9 @@ DRY_RUN=false
 # Operators wanting higher cadence pass --wake-tier medium or --wake-tier large.
 # This default matches install-crontab.sh's own default and install.sh's documented behavior.
 WAKE_TIER="small"
+# WAKE_TIER_GIVEN: true when --wake-tier (or --crontab-tier) named a cadence.
+# Without it, an install over an existing root keeps that root's schedule.
+WAKE_TIER_GIVEN=false
 # --no-system-cron: skip the OS crontab installation step entirely.  The OS crontab
 # is left exactly as-is (no writes, no probes).  Intended for cron-less / Docker /
 # customer-site deployments and CI environments.  pseudocron is ALWAYS installed
@@ -157,9 +178,9 @@ installs the staged skills into each provider's skills directory (see those
 options below).
 
 This is the FRESH-INSTALL path only.  If the install target already exists,
-install.sh refuses with a "use upgrade.sh" message.  Use --force to bypass
-the existence guard for a clean reinstall (e.g., after manually removing the
-target directory).
+install.sh refuses with a "use upgrade.sh" message.  With --force it
+installs over the existing install instead (see --force below), the repair
+path upgrade.sh names.
 
 Seeded intake templates:
   Every registered project's bugs/templates/BUG-TEMPLATE.md,
@@ -206,7 +227,9 @@ Subagent installation:
   found in the state file but no longer in the manifest is removed. Agents not
   in the state file (placed by the operator or another tool) are never touched.
   If the state file is missing, the installer treats the run as a fresh install
-  and deletes nothing existing.
+  and deletes nothing existing. The agent files and the manifest are also
+  staged in \$KANBAN_ROOT/subagents/, which scripts/install-agents.sh deploys
+  from to put the installed version's agent files back in a provider home.
 
 Skill staging:
   Every skill shipped under the repository's skills/<provider>/<name>/ is
@@ -223,7 +246,8 @@ Skill staging:
 Wake cadence tier:
   Pass --wake-tier small|medium|large to select the wake schedule at install time.
   Also accepted as --wake-tier=small|medium|large.
-  When the flag is omitted, the default tier (small) is applied.  The tier controls
+  When the flag is omitted, a fresh install gets the default tier (small); an
+  install over an existing one keeps its schedule (see below).  The tier controls
   how frequently agents fire and applies to BOTH the OS crontab and pseudocron:
 
     small   Every 5 minutes per agent, integer-minute phase offsets.
@@ -241,6 +265,10 @@ Wake cadence tier:
             The pseudocron config is still installed, at the default tier (small).
             Accepted for parity with upgrade.sh --wake-tier none.
 
+  Over an existing install, --force without --wake-tier keeps the installed
+  schedule: the crontab is left untouched and pseudocron.cfg is kept as it
+  is. Pass --wake-tier to apply a tier there.
+
   To change the tier after installation, re-run:
     \$KANBAN_ROOT/scripts/install-crontab.sh --wake-tier <tier>
     \$KANBAN_ROOT/scripts/install-pseudocron.sh --wake-tier <tier>
@@ -254,15 +282,21 @@ Scheduler selection:
 
 Options:
   --force                Overwrite existing files without prompting (clean reinstall).
-                         NOTE: does not bypass the "existing install" precondition check;
-                         it only controls per-file overwrite behavior during deposit.
+                         Also bypasses the "existing install" precondition check, so
+                         it installs over a root that already holds an install. There
+                         it keeps the wake schedule unless --wake-tier is given, and
+                         moves every file under the installed directories that the
+                         source tree does not ship to retired/<UTC timestamp>/
+                         (restore by moving it back), so installing an older tag
+                         leaves no files of the newer release behind.
   --dry-run              Show what would be installed without writing anything;
                          does NOT modify \$KANBAN_ROOT/.installed-subagents
   --add-claude-agents    Deploy provider-agent wrappers to \$CLAUDE_CONFIG_DIR/agents/
                          (default ~/.claude/agents/). Without this flag, NOTHING is written there
                          (no files, no directory creation, no prompts). Use on machines where the
                          Claude Code CLI is installed.
-  --add-codex-agents     Deploy provider-agent wrappers to ~/.codex/agents/.
+  --add-codex-agents     Deploy provider-agent wrappers to \$CODEX_HOME/agents/
+                         (default ~/.codex/agents/).
                          Without this flag, NOTHING is written under ~/.codex (no files, no directory
                          creation, no prompts). Use on machines where the Codex CLI is installed.
                          Note: pass --add-claude-agents --add-codex-agents together to deploy wrappers
@@ -272,7 +306,8 @@ Options:
   --add-claude-skills    After the skill staging deposit, install every skill in the staging
                          directory into \$CLAUDE_CONFIG_DIR/skills/ (default ~/.claude/skills/) by
                          running scripts/install-skills.sh --provider claude --force.
-  --add-codex-skills     The same for ~/.codex/skills/ (--provider codex).
+  --add-codex-skills     The same for \$CODEX_HOME/skills/ (default ~/.codex/skills/;
+                         --provider codex).
                          Without these flags NOTHING is written to a provider's skills directory;
                          the shipped skills are still staged under \$KANBAN_ROOT/skills/. Like the
                          agent flags, a flag installs its provider even when kanban.cfg
@@ -389,7 +424,7 @@ fi
 if argparse_has "wake-tier"; then
   WAKE_TIER="${ARGPARSE_FLAGS[wake-tier]}"
   case "$WAKE_TIER" in
-    small|medium|large) ;;
+    small|medium|large) WAKE_TIER_GIVEN=true ;;
     none)
       # No OS crontab, exactly as --no-system-cron. The pseudocron config
       # (inert until pseudocron.py is started) keeps the default tier.
@@ -414,6 +449,7 @@ if argparse_has "crontab-tier"; then
     small|medium|large)
       echo "[install] DEPRECATED: --crontab-tier=${_dep_ct}; use --wake-tier ${_dep_ct} instead." >&2
       WAKE_TIER="$_dep_ct"
+      WAKE_TIER_GIVEN=true
       ;;
     *)
       err "Invalid tier '${_dep_ct}'. Choose: small, medium, or large."
@@ -567,9 +603,28 @@ fi
 PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT"
 export PGAI_AGENT_KANBAN_ROOT_PATH
 
+# INSTALL_OVER_EXISTING: the target already holds an install (kanban.cfg,
+# VERSION or scripts/), decided before anything is written. Without --force
+# the precondition below refuses such a root; with it, the install keeps the
+# root's wake schedule unless --wake-tier is given (see "Scheduler hooks")
+# and moves aside the files the source tree does not ship (see "Orphan
+# sweep").
+INSTALL_OVER_EXISTING=false
+if existing_install_present "$KANBAN_ROOT"; then
+  INSTALL_OVER_EXISTING=true
+fi
+
 info "Source repo: $SCRIPT_DIR"
 info "Install target: $KANBAN_ROOT"
-info "Provider wrappers: \$CLAUDE_CONFIG_DIR/agents/ (default ~/.claude/agents/), ~/.codex/agents/ (per kanban.cfg [providers] available)"
+info "Provider wrappers: \$CLAUDE_CONFIG_DIR/agents/ (default ~/.claude/agents/), \$CODEX_HOME/agents/ (default ~/.codex/agents/) (per kanban.cfg [providers] available)"
+# With no controlling terminal no prompt can be answered: say so once here.
+# Every terminal test below (this script's, the schedule installers' and
+# lib/safe_overwrite.sh's) is silent, so the run prints no shell error.
+if { exec 3<>/dev/tty; } 2>/dev/null; then
+  exec 3>&-
+else
+  info "No terminal: prompts are skipped and take their default answer."
+fi
 info ""
 
 # ---------------------------------------------------------------------------
@@ -579,39 +634,32 @@ info ""
 # exists and contains kanban-install artifacts (kanban.cfg, VERSION, or a
 # scripts/ subdirectory), refuse and redirect the operator to upgrade.sh.
 #
-# Use --force to bypass this guard for a clean reinstall (e.g., after manually
-# removing the target directory).
+# --force skips this guard and installs over the existing install, the repair
+# path upgrade.sh names.
 # ---------------------------------------------------------------------------
 if [[ "$DRY_RUN" != "true" ]] && [[ "$FORCE" != "true" ]]; then
   if [[ -d "$KANBAN_ROOT" ]]; then
-    # Check for any of the canonical install artifacts.
-    _looks_like_install=false
-    for _artifact in kanban.cfg VERSION scripts; do
-      if [[ -e "${KANBAN_ROOT}/${_artifact}" ]]; then
-        _looks_like_install=true
-        break
-      fi
-    done
-    unset _artifact
-
-    if [[ "$_looks_like_install" == "true" ]]; then
+    if [[ "$INSTALL_OVER_EXISTING" == "true" ]]; then
       err "ERROR: This looks like an existing pgai-agent-kanban installation:"
       err "  ${KANBAN_ROOT}"
       err ""
       err "install.sh is the fresh-install path and will not overwrite operator state."
       err "To upgrade an existing installation, use upgrade.sh instead:"
       err ""
-      err "  ./upgrade.sh"
+      # The root's own upgrade.sh, else (a root holding no scripts/ yet) this
+      # checkout's; both are given the root and this checkout as the source.
+      _install_upgrade_sh="${KANBAN_ROOT}/scripts/upgrade.sh"
+      [[ -f "$_install_upgrade_sh" ]] || _install_upgrade_sh="${REPO_SOURCE_DIR}/team/scripts/upgrade.sh"
+      err "  PGAI_AGENT_KANBAN_ROOT_PATH=$(printf '%q' "$KANBAN_ROOT") $(printf '%q' "$_install_upgrade_sh")${REQUESTED_VERSION:+ $(printf '%q' "$REQUESTED_VERSION")} --dev-tree $(printf '%q' "$REPO_SOURCE_DIR")"
       err ""
       err "If you want a clean reinstall (operator removes state first):"
       err "  rm -rf \"${KANBAN_ROOT}\""
       err "  ./install.sh"
       err ""
-      err "Or to force overwrite without the safety check (advanced use only):"
+      err "Or to install over it, overwriting the shipped files (the repair path upgrade.sh names):"
       err "  ./install.sh --force"
       exit 1
     fi
-    unset _looks_like_install
   fi
 fi
 
@@ -655,7 +703,7 @@ PY_VERSION="${PY_MAJOR}.${PY_MINOR}"
 
 if [[ "$PY_MAJOR" -lt 3 ]] || [[ "$PY_MAJOR" -eq 3 && "$PY_MINOR" -lt 12 ]]; then
   warn "Python $PY_VERSION detected — version 3.12+ is required"
-  warn "the wake scripts refuse to start on Python older than 3.12"
+  warn "the wake, the OVERWATCH sweep, the cleanup scripts and every operator command refuse Python older than 3.12"
   warn "Consider activating a newer Python in your bashrc"
 else
   ok "Python $PY_VERSION OK"
@@ -687,6 +735,38 @@ if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
   warn "Install it with: pip install pyyaml --break-system-packages"
 else
   ok "pyyaml found"
+fi
+
+# The tree-sitter bindings the code-graph bash extractor imports are asked of
+# the same probe, one module at a time so the warning names each one missing.
+# Their absence is a warning, never a refusal: bash extraction falls back to
+# patterns. The pins match requirements.txt.
+_install_ts_missing=()
+for _install_ts_module in tree_sitter tree_sitter_bash; do
+  if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
+      python3 -m pgai_agent_kanban.lib.module_probe "$_install_ts_module" >/dev/null 2>&1; then
+    _install_ts_missing+=("$_install_ts_module")
+  fi
+done
+if [[ ${#_install_ts_missing[@]} -gt 0 ]]; then
+  warn "${_install_ts_missing[*]} not found — bash code-graph extraction falls back to patterns"
+  warn "Install them with: pip install 'tree-sitter>=0.25,<0.27' 'tree-sitter-bash>=0.25,<0.26' --break-system-packages"
+else
+  ok "tree_sitter and tree_sitter_bash found"
+fi
+unset _install_ts_missing _install_ts_module
+
+# The optional tree-sitter language pack the code graph's generic extractor
+# loads grammars from is asked of the same probe. It is informational only:
+# install.sh never installs it (its wheels have a higher platform floor than
+# the core dependencies; requirements-codegraph-languages.txt carries the
+# floor and the install command), and its result never changes the exit
+# status. Absent, it prints one info line naming that file.
+if ! PYTHONPATH="${_INSTALL_SCRIPT_DIR}/team${PYTHONPATH:+:${PYTHONPATH}}" \
+    python3 -m pgai_agent_kanban.lib.module_probe tree_sitter_language_pack >/dev/null 2>&1; then
+  info "tree_sitter_language_pack not found (optional) — code-graph languages beyond Python and bash stay uncovered; to add them see requirements-codegraph-languages.txt"
+else
+  ok "tree_sitter_language_pack found"
 fi
 
 # The source tree must carry the shared version-stamp helper.
@@ -734,6 +814,36 @@ info ""
 # Reset to empty at script start; set to "all" or "quit" by user during a run.
 _INSTALL_PATH_BULK_CHOICE=""
 
+# --- Helper: the shell-env text for a fresh root ---
+# _install_write_shell_env <example> <root>
+# Prints <example> with its first commented PGAI_AGENT_KANBAN_ROOT_PATH
+# export replaced by an active one defaulting to <root>; every other line is
+# printed unchanged. With no example file, or none carrying that export,
+# prints a short header and the export alone. The root is escaped for a
+# double-quoted string (\ " $ `), so any path round-trips.
+_install_write_shell_env() {
+  local example="$1" root="$2" line replaced=false
+  local quoted="$root"
+  quoted="${quoted//\\/\\\\}"
+  quoted="${quoted//\"/\\\"}"
+  quoted="${quoted//\$/\\\$}"
+  quoted="${quoted//\`/\\\`}"
+  local export_line="export PGAI_AGENT_KANBAN_ROOT_PATH=\"\${PGAI_AGENT_KANBAN_ROOT_PATH:-${quoted}}\""
+  if [[ -f "$example" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$replaced" == "false" && "$line" =~ ^[[:space:]]*#[[:space:]]*export[[:space:]]+PGAI_AGENT_KANBAN_ROOT_PATH= ]]; then
+        printf '%s\n' "$export_line"
+        replaced=true
+      else
+        printf '%s\n' "$line"
+      fi
+    done < "$example"
+  fi
+  if [[ "$replaced" == "false" ]]; then
+    printf '%s\n' "# shell-env — written by install.sh; see shell-env_example for what else goes here." "$export_line"
+  fi
+}
+
 # --- Helper: copy a file or directory tree ---
 # For directories, uses cp -rT semantics to merge contents into dst
 # rather than nesting src inside dst on re-install.
@@ -769,7 +879,7 @@ install_path() {
     if [[ "$FORCE" != "true" ]]; then
       # Interactive prompt path.  Guard against no-TTY context.
       local _ip_tty_ok=false
-      if exec 3<>/dev/tty 2>/dev/null; then
+      if { exec 3<>/dev/tty; } 2>/dev/null; then
         exec 3>&-
         _ip_tty_ok=true
       fi
@@ -849,8 +959,8 @@ if [[ "$DRY_RUN" != "true" ]]; then
   # --- Seed claude-env from template (no-clobber) ---
   # claude-env holds runtime tuning the installed `claude` binary reads. A
   # template nobody has is a template nobody uses, so — like kanban.cfg above,
-  # and unlike shell-env/secrets below (deliberately opt-in; PATH and OAuth
-  # tokens are personal) — claude-env is auto-seeded from claude-env_example
+  # and unlike secrets (deliberately opt-in; OAuth tokens are personal) —
+  # claude-env is auto-seeded from claude-env_example
   # on a fresh install. Create-if-absent only: an existing claude-env (from a
   # prior install or an operator's own edits) is never touched.
   _claude_env_template="${SCRIPT_DIR}/claude-env_example"
@@ -865,6 +975,25 @@ if [[ "$DRY_RUN" != "true" ]]; then
     info "claude-env already exists — skipping template copy"
   fi
   unset _claude_env_template
+
+  # --- Write shell-env exporting the installed root (no-clobber) ---
+  # Every entry point under scripts/ that is started without
+  # PGAI_AGENT_KANBAN_ROOT_PATH exported finds <root>/shell-env from its own
+  # location and takes the root from it (scripts/lib/env_bootstrap.sh); with
+  # no shell-env it stops at that check. So a fresh root gets one: the text
+  # of shell-env_example with its commented "Kanban root" export made active
+  # and set to this root, every other line left commented. Create-if-absent
+  # only: an existing shell-env is the operator's and is never rewritten.
+  if [[ -e "$KANBAN_ROOT/shell-env" ]]; then
+    info "shell-env already exists — kept as it is (not rewritten): $KANBAN_ROOT/shell-env"
+    _INSTALL_SHELL_ENV_STATE="kept"
+  else
+    _INSTALL_SHELL_ENV_STATE="written"
+    _install_abs_root="$(cd "$KANBAN_ROOT" && pwd)"
+    _install_write_shell_env "${SCRIPT_DIR}/shell-env_example" "$_install_abs_root" > "$KANBAN_ROOT/shell-env"
+    ok "Initialized: shell-env (exports PGAI_AGENT_KANBAN_ROOT_PATH=$_install_abs_root; the rest of shell-env_example stays commented)"
+    unset _install_abs_root
+  fi
 fi
 
 # --- Install kanban tree ---
@@ -933,6 +1062,55 @@ for doc_item in "${DOCS_TO_INSTALL[@]}"; do
 done
 unset doc_item DOCS_MANIFEST DOCS_TO_INSTALL doc_line
 
+# --- Stage the provider agent files ---
+# subagents/ (one <name>.md per agent and the MANIFEST.txt naming them) is a
+# repository-root directory like docs/, so the team/ item loop never reaches
+# it. It is laid down at $KANBAN_ROOT/subagents/ so scripts/install-agents.sh
+# can deploy the installed version's agent files into a provider home without
+# this checkout; the provider deploy below still copies from this tree.
+if [[ -d "$SCRIPT_DIR/subagents" ]]; then
+  install_path "$SCRIPT_DIR/subagents" "$KANBAN_ROOT/subagents" "subagents"
+fi
+
+# ---------------------------------------------------------------------------
+# Orphan sweep: --force over an existing install moves aside every file under
+# the directories just deposited that the source tree does not ship -- a file
+# a newer release left behind when an older tag is installed over it -- so
+# the root does not end up a mix of two releases. Each one is moved, never
+# deleted, to retired/<UTC-ts>/<relative-path> (restore by moving it back).
+# The rules are existing_install_orphans' (team/scripts/lib/
+# existing_install.sh): operator plugin directories, caches and generated
+# files are never moved, and projects/, kanban.cfg and the other operator
+# files at the root are outside the scanned directories.
+# ---------------------------------------------------------------------------
+if [[ "$FORCE" == "true" && "$INSTALL_OVER_EXISTING" == "true" && "$DRY_RUN" != "true" ]]; then
+  _orphan_dirs=()
+  for item in roles scripts pm-agent workflows pgai_agent_kanban halt_after templates demos config read-order; do
+    [[ -d "$SCRIPT_DIR/team/$item" ]] && _orphan_dirs+=("$item")
+  done
+  [[ -d "$SCRIPT_DIR/docs" ]] && _orphan_dirs+=("docs")
+  _orphan_ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  _orphan_moved=0
+  _orphan_kept=0
+  info "Checking the installed directories for files the source tree does not ship..."
+  while IFS= read -r _orphan_rel; do
+    [[ -n "$_orphan_rel" ]] || continue
+    if existing_install_move_aside "$KANBAN_ROOT" "$_orphan_ts" "$_orphan_rel"; then
+      warn "Orphan moved aside: ${_orphan_rel} -> retired/${_orphan_ts}/${_orphan_rel} (restore by moving back)"
+      _orphan_moved=$(( _orphan_moved + 1 ))
+    else
+      warn "Orphan (left in place): ${_orphan_rel} -- retired/${_orphan_ts}/${_orphan_rel} already exists or the move failed"
+      _orphan_kept=$(( _orphan_kept + 1 ))
+    fi
+  done < <(existing_install_orphans "$KANBAN_ROOT" "$SCRIPT_DIR" "${_orphan_dirs[@]}")
+  if [[ $(( _orphan_moved + _orphan_kept )) -eq 0 ]]; then
+    info "No orphaned files: every file in the installed directories is in the source tree."
+  else
+    info "Orphans: ${_orphan_moved} moved aside to retired/${_orphan_ts}/, ${_orphan_kept} left in place."
+  fi
+  unset item _orphan_dirs _orphan_ts _orphan_moved _orphan_kept _orphan_rel
+fi
+
 # Copy the example template files (but not as the active files — leave that to the user).
 # kanban.cfg_example is the consolidated INI config template.
 # shell-env_example and secrets_example replace the deprecated bashrc.
@@ -955,18 +1133,17 @@ for example in kanban.cfg_example shell-env_example secrets_example projects.cfg
   install_path "$src" "$dst" "$example"
 done
 
-# Note: install.sh does NOT auto-seed shell-env or secrets from their templates.
-# Both are operator-opt-in (PATH, OAuth tokens are personal). Operator copies
-# them manually:
-#   cp shell-env_example shell-env
+# Note: install.sh does NOT auto-seed secrets from its template: it is
+# operator-opt-in (OAuth tokens and API keys are personal). Operator copies it
+# manually:
 #   cp secrets_example secrets && chmod 600 secrets
 #
-# In contrast, kanban.cfg and claude-env ARE auto-seeded (see "Seed kanban.cfg
-# from template" and "Seed claude-env from template" blocks earlier in
-# install.sh) — the framework needs kanban.cfg to read tunables, and a
-# claude-env template nobody has is a template nobody uses. Both are
-# create-if-absent only: an existing file is never overwritten by either
-# seed block.
+# In contrast, kanban.cfg, claude-env and shell-env ARE written (see the
+# "Seed kanban.cfg from template", "Seed claude-env from template" and "Write
+# shell-env" blocks earlier in install.sh) — the framework needs kanban.cfg to
+# read tunables, a claude-env template nobody has is a template nobody uses,
+# and every entry point reads the root from shell-env. All three are
+# create-if-absent only: an existing file is never overwritten.
 
 # Make sure runtime directories exist.
 # Per-project runtime state lives under projects/<name>/.
@@ -983,9 +1160,8 @@ if [[ "$DRY_RUN" != "true" ]]; then
   #                           (coder.log, pm.log, ...) across all projects. Lines
   #                           self-identify via [<task_id>] prefix.
   #   logs/debug/archive/   — daily-rotated debug logs (managed by cleanup.sh)
-  #   logs/training/<role>/ — reasoning-trace corpus (kanban-wide)
-  #                           Copied here when PGAI_REASONING_TRACE=1 after a task
-  #                           reaches DONE; downstream PO-training corpus.
+  #   logs/training/<role>/ — created here; the wake copies task notes per
+  #                           project, to projects/<name>/logs/training/<role>/.
   #   locks/                — flock files
   mkdir -p "${KANBAN_ROOT}/logs"
   mkdir -p "${KANBAN_ROOT}/logs/agents"
@@ -1146,13 +1322,15 @@ if [[ "$DRY_RUN" != "true" ]]; then
   fi
 
   # projects.cfg is NOT seeded by install.sh. Register projects via:
-  #   scripts/create-project.sh --project <name>  — bootstrap a new project
-  #   scripts/add-project.sh <name>         — register an existing project
+  #   scripts/create-project.sh --project NAME  — bootstrap a new project
+  #   scripts/add-project.sh --project NAME     — register an existing project
   # A fresh install therefore has an empty (or absent) projects.cfg until
   # the operator registers their first project.
   info "projects.cfg not seeded — register projects via scripts/create-project.sh"
 
-  # Generate cron-suggested.txt from template by substituting __KANBAN_ROOT__ and __CLAUDE_PATH__
+  # Generate cron-suggested.txt from template by substituting __KANBAN_ROOT__,
+  # __PYTHON_PATH__ and __CLAUDE_PATH__. __PYTHON_PATH__ is the folder of the
+  # 3.12+ python3 on this PATH (pgai_python_dir), as install-crontab.sh writes it.
   if [[ -f "$SCRIPT_DIR/team/scripts/cron-suggested.template.txt" ]]; then
     mkdir -p "$KANBAN_ROOT/scripts"
     CLAUDE_PATH=$(command -v claude 2>/dev/null) || true
@@ -1162,11 +1340,23 @@ if [[ "$DRY_RUN" != "true" ]]; then
       CLAUDE_DIR="/usr/local/bin"
       warn "claude binary not found in PATH; defaulting __CLAUDE_PATH__ to $CLAUDE_DIR in cron-suggested.txt"
     fi
+    # shellcheck source=team/scripts/lib/python_version_guard.sh
+    source "$SCRIPT_DIR/team/scripts/lib/python_version_guard.sh"
+    _install_python_prefix=""
+    if _install_python_dir="$(pgai_python_dir 2>/dev/null)"; then
+      [[ "$_install_python_dir" != "$CLAUDE_DIR" ]] && _install_python_prefix="${_install_python_dir}:"
+    else
+      _install_python_dir=""
+      warn "no Python 3.12+ python3 on PATH; cron-suggested.txt's PATH line gets no interpreter folder"
+    fi
     sed -e "s|__KANBAN_ROOT__|${KANBAN_ROOT}|g" \
+        -e "s|__PYTHON_PATH__:|${_install_python_prefix}|g" \
+        -e "s|__PYTHON_PATH__|${_install_python_dir}|g" \
         -e "s|__CLAUDE_PATH__|${CLAUDE_DIR}|g" \
       "$SCRIPT_DIR/team/scripts/cron-suggested.template.txt" \
       > "$KANBAN_ROOT/scripts/cron-suggested.txt"
-    ok "Generated: scripts/cron-suggested.txt (claude dir: $CLAUDE_DIR)"
+    ok "Generated: scripts/cron-suggested.txt (python dir: ${_install_python_dir:-none}, claude dir: $CLAUDE_DIR)"
+    unset _install_python_dir _install_python_prefix
   else
     warn "Source missing (skipping): team/scripts/cron-suggested.template.txt"
   fi
@@ -1199,8 +1389,8 @@ fi
 #   - DRY_RUN=true prints intentions without touching the filesystem.
 #   - projects/<name>/logs/ is assumed to already exist (seeded by create-project.sh);
 #     this pass only adds the two subtrees.
-#   - logs/training/<role>/ receives each finished task's reasoning trace
-#     (written by the wake when tracing is on); this pass only creates it.
+#   - logs/training/<role>/ receives each finished task's notes
+#     (copied by the wake when task notes are on); this pass only creates it.
 _projects_cfg_file="${KANBAN_ROOT}/projects.cfg"
 _install_projects_lib="${_INSTALL_SCRIPT_DIR}/team/scripts/lib/projects.sh"
 if [[ -f "$_projects_cfg_file" ]]; then
@@ -1412,7 +1602,9 @@ done
 # --- Write state file: record what THIS install copied (for next-run cleanup) ---
 # Single file at $KANBAN_ROOT/.installed-subagents tracks the manifest set the
 # most recent install.sh wrote. It is provider-agnostic (the same agent names
-# are deployed to every configured provider), so one state file suffices.
+# are deployed to every configured provider), so one state file suffices; a
+# name the manifest dropped stays in it while any provider's agents directory
+# still holds the file, so a later deploy to that provider removes it.
 #
 # Strict opt-in: only update the state file when at least one provider's
 # deployment block actually ran.  If neither --add-claude-agents nor
@@ -1514,7 +1706,8 @@ unset _staged_providers _skill_record_paths _skill_file
 # --- Provider skills (opt-in: --add-claude-skills / --add-codex-skills) ---
 # After the staging deposit, each flagged provider gets every skill in the
 # staging directory installed into its skills directory (provider_skills_dir:
-# $CLAUDE_CONFIG_DIR/skills/, default ~/.claude/skills/, and ~/.codex/skills/)
+# $CLAUDE_CONFIG_DIR/skills/, default ~/.claude/skills/, and $CODEX_HOME/skills/,
+# default ~/.codex/skills/)
 # by the installed scripts/install-skills.sh --provider <provider> --force —
 # deploy_provider_skills in team/scripts/lib/subagent_deploy.sh, the step
 # upgrade.sh runs for the same flags. Without a provider's flag nothing is
@@ -1554,6 +1747,25 @@ info ""
 # Both use WAKE_TIER to select the cadence template.
 # The pseudocron config is always laid down so cron-less deployments work out of
 # the box; it does nothing until pseudocron.py is launched by the operator.
+#
+# Over an existing install with no --wake-tier (INSTALL_OVER_EXISTING, no
+# WAKE_TIER_GIVEN) the root keeps its schedule: the crontab is not touched,
+# so a pseudocron host with an empty host crontab gets no host wake lines,
+# and install-pseudocron.sh runs with --keep-existing at the tier
+# pseudocron.cfg's own "# Tier:" header names, leaving the file as it is.
+_KEEP_SCHEDULE=false
+if [[ "$INSTALL_OVER_EXISTING" == "true" && "$WAKE_TIER_GIVEN" != "true" ]]; then
+  _KEEP_SCHEDULE=true
+fi
+_PSEUDOCRON_TIER="$WAKE_TIER"
+_PSEUDOCRON_ARGS=()
+if [[ "$_KEEP_SCHEDULE" == "true" ]]; then
+  _pc_existing_tier="$(existing_install_pseudocron_tier "$KANBAN_ROOT")"
+  [[ "$_pc_existing_tier" != "none" ]] && _PSEUDOCRON_TIER="$_pc_existing_tier"
+  unset _pc_existing_tier
+  _PSEUDOCRON_ARGS=(--keep-existing)
+fi
+_PSEUDOCRON_ARGS=("--wake-tier=${_PSEUDOCRON_TIER}" "${_PSEUDOCRON_ARGS[@]+"${_PSEUDOCRON_ARGS[@]}"}")
 
 # ---------------------------------------------------------------------------
 # Temp-root guard (defense-in-depth): skip BOTH scheduler installs
@@ -1619,6 +1831,9 @@ _INSTALL_CRONTAB_SH="$KANBAN_ROOT/scripts/install-crontab.sh"
 if [[ "$NO_SYSTEM_CRON" == "true" ]]; then
   info "Crontab: skipped — --no-system-cron or --wake-tier none set (cron-less / Docker deployment)."
   info "pseudocron will be installed below for use with team/scripts/pseudocron.py."
+elif [[ "$_KEEP_SCHEDULE" == "true" ]]; then
+  info "Crontab: left untouched — installing over an existing install without --wake-tier keeps its wake schedule."
+  info "To change the tier: $KANBAN_ROOT/scripts/install-crontab.sh --wake-tier=<small|medium|large> --yes"
 elif [[ "$DRY_RUN" == "true" ]]; then
   info "[dry-run] would install crontab (tier: ${WAKE_TIER}) via install-crontab.sh --wake-tier=${WAKE_TIER}"
 elif [[ "$_is_temp_root" == "true" ]]; then
@@ -1690,49 +1905,60 @@ unset _INSTALL_CRONTAB_SH
 # ---------------------------------------------------------------------------
 _INSTALL_PSEUDOCRON_SH="$KANBAN_ROOT/scripts/install-pseudocron.sh"
 
+if [[ "$_KEEP_SCHEDULE" == "true" ]]; then
+  info "Pseudocron: keeping the existing pseudocron.cfg (tier: ${_PSEUDOCRON_TIER}) — no --wake-tier given over an existing install."
+fi
 if [[ "$DRY_RUN" == "true" ]]; then
-  info "[dry-run] would install pseudocron config (tier: ${WAKE_TIER}) via install-pseudocron.sh --wake-tier=${WAKE_TIER}"
+  info "[dry-run] would install pseudocron config (tier: ${_PSEUDOCRON_TIER}) via install-pseudocron.sh ${_PSEUDOCRON_ARGS[*]}"
 elif [[ "$_is_temp_root" == "true" ]]; then
   info "Pseudocron: skipped — install target ($KANBAN_ROOT) is under a temp/test directory (temp-target guard)."
   info "This is expected when running tests or CI.  To install pseudocron files on a real host:"
-  info "  $KANBAN_ROOT/scripts/install-pseudocron.sh --wake-tier=${WAKE_TIER}"
+  info "  $KANBAN_ROOT/scripts/install-pseudocron.sh ${_PSEUDOCRON_ARGS[*]}"
 elif [[ ! -f "$_INSTALL_PSEUDOCRON_SH" ]]; then
   warn "install-pseudocron.sh not found at $_INSTALL_PSEUDOCRON_SH — skipping pseudocron installation"
   warn "Ensure the kanban tree was installed correctly and re-run install.sh."
-  warn "To install manually: $KANBAN_ROOT/scripts/install-pseudocron.sh --wake-tier=${WAKE_TIER}"
+  warn "To install manually: $KANBAN_ROOT/scripts/install-pseudocron.sh ${_PSEUDOCRON_ARGS[*]}"
 else
   # Delegate to install-pseudocron.sh with the selected wake tier.
   # --yes is passed for the same reasons as the crontab hook above.
-  info "Pseudocron: installing tier '${WAKE_TIER}' via install-pseudocron.sh..."
+  info "Pseudocron: installing tier '${_PSEUDOCRON_TIER}' via install-pseudocron.sh..."
   _pc_result=0
-  PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" "$_INSTALL_PSEUDOCRON_SH" --wake-tier="${WAKE_TIER}" --yes || _pc_result=$?
+  PGAI_AGENT_KANBAN_ROOT_PATH="$KANBAN_ROOT" "$_INSTALL_PSEUDOCRON_SH" "${_PSEUDOCRON_ARGS[@]}" --yes || _pc_result=$?
 
   case "$_pc_result" in
     0)
-      ok "Pseudocron: ready (tier: ${WAKE_TIER})"
+      ok "Pseudocron: ready (tier: ${_PSEUDOCRON_TIER})"
       ;;
     2)
       warn "Pseudocron: not installed (operator declined)."
-      warn "To install manually, run: $KANBAN_ROOT/scripts/install-pseudocron.sh --wake-tier=${WAKE_TIER}"
+      warn "To install manually, run: $KANBAN_ROOT/scripts/install-pseudocron.sh ${_PSEUDOCRON_ARGS[*]}"
       ;;
     *)
       warn "Pseudocron: installation failed (install-pseudocron.sh exited $_pc_result)."
       warn "To install manually:"
-      warn "  $KANBAN_ROOT/scripts/install-pseudocron.sh --wake-tier=${WAKE_TIER}"
+      warn "  $KANBAN_ROOT/scripts/install-pseudocron.sh ${_PSEUDOCRON_ARGS[*]}"
       ;;
   esac
 
   unset _pc_result
 fi
-unset _INSTALL_PSEUDOCRON_SH _is_temp_root
+unset _INSTALL_PSEUDOCRON_SH _is_temp_root _KEEP_SCHEDULE _PSEUDOCRON_TIER _PSEUDOCRON_ARGS
 
 # --- Final summary ---
 ok "Installation complete!"
 echo ""
 echo "${C_BOLD}Next steps:${C_RESET}"
 echo ""
-echo "  1. Add these lines to your shell profile (.bashrc, .zshrc, etc.):"
+# Every command below runs as printed on the root just installed, once step 3
+# has created the project it names (my-project; use your own name throughout).
+echo "  1. Kanban root:"
 echo ""
+case "${_INSTALL_SHELL_ENV_STATE:-}" in
+  written) echo "       # $KANBAN_ROOT/shell-env exports it; every script under scripts/ reads it there." ;;
+  kept)    echo "       # $KANBAN_ROOT/shell-env was kept as it was; it must export PGAI_AGENT_KANBAN_ROOT_PATH." ;;
+  *)       echo "       # (dry run) a real install writes $KANBAN_ROOT/shell-env exporting it." ;;
+esac
+echo "       # Python tools started directly need it in your shell; add to your profile:"
 echo "       ${C_BOLD}export PGAI_AGENT_KANBAN_ROOT_PATH=\"$KANBAN_ROOT\"${C_RESET}"
 echo ""
 echo "  2. Review and customize your config:"
@@ -1740,18 +1966,20 @@ echo ""
 echo "       # Framework operational settings live in kanban.cfg (INI format):"
 echo "       \$EDITOR \"$KANBAN_ROOT/kanban.cfg\""
 echo "       # See kanban.cfg_example for documented options."
-echo "       # In particular set [paths] dev_tree_path — upgrade.sh requires it."
+echo "       # upgrade.sh needs a dev tree: its --dev-tree PATH, PGAI_DEV_TREE_PATH or [paths]"
+echo "       # dev_tree_path (leave that key empty on a multi-project install)."
 echo ""
 echo "  3. Register your first project:"
 echo ""
-echo "       \"$KANBAN_ROOT/scripts/create-project.sh\" --project pgai-chomp-man"
-echo "       # Then edit projects/pgai-agent-kanban/project.cfg to set dev_tree_path and git_repo_url."
-echo "       # (For any other project, replace pgai-agent-kanban with your project name.)"
+echo "       \"$KANBAN_ROOT/scripts/create-project.sh\" --project my-project"
+echo "       # Then edit projects/my-project/project.cfg to set dev_tree_path and git_repo_url."
 echo ""
-echo "  4. (Optional) Configure shell environment (PATH, venv, KANBAN_ROOT):"
+echo "  4. (Optional) Add PATH or virtualenv lines to the shell environment:"
 echo ""
-echo "       cp \"$KANBAN_ROOT/shell-env_example\" \"$KANBAN_ROOT/shell-env\""
 echo "       \$EDITOR \"$KANBAN_ROOT/shell-env\""
+echo "       # Every script under scripts/ sources it, whether the root comes from your profile,"
+echo "       # --kanban-root or the script's own install, and keeps the root it was given."
+echo "       # A Python 3.12+ virtualenv activated here is the python3 those scripts run on."
 echo ""
 echo "  5. (Optional) Configure credentials (OAuth tokens, API keys):"
 echo ""
@@ -1767,32 +1995,30 @@ echo "       cp \"$KANBAN_ROOT/secrets_example\" \"$KANBAN_ROOT/secrets\""
 echo "       chmod 600 \"$KANBAN_ROOT/secrets\""
 echo "       \$EDITOR \"$KANBAN_ROOT/secrets\""
 echo ""
-echo "  6. Scheduling was installed above (crontab and/or pseudocron)."
-echo "     To review or customize the wake cadence:"
+echo "  6. Scheduling was installed above (crontab and/or pseudocron); nothing to add."
+echo "     To change the wake cadence later, re-run the installer for that scheduler:"
 echo ""
-echo "       # Review the suggested cron entries first:"
-echo "       cat \"$KANBAN_ROOT/scripts/cron-suggested.txt\""
-echo "       # Then install them:"
-echo "       crontab -e"
-echo "       # (Paste the contents of cron-suggested.txt into your crontab)"
+echo "       \"$KANBAN_ROOT/scripts/install-crontab.sh\" --help"
+echo "       \"$KANBAN_ROOT/scripts/install-pseudocron.sh\" --help"
 echo ""
 echo "  7. Try the PM agent on a sample requirements doc:"
 echo ""
 echo "       cp \"$KANBAN_ROOT/templates/agent/REQUIREMENTS-TEMPLATE.md\" ~/my-project.md"
 echo "       \$EDITOR ~/my-project.md"
-echo "       \"$KANBAN_ROOT/scripts/pm-agent.sh\" ~/my-project.md --dry-run"
+echo "       \"$KANBAN_ROOT/scripts/pm-agent.sh\" ~/my-project.md --project my-project --dry-run"
 echo ""
 echo "  8. When ready, wake an agent:"
 echo ""
-echo "       \"$KANBAN_ROOT/scripts/wake.sh\" coder        # wake coder agent (one task)"
-echo "       \"$KANBAN_ROOT/scripts/wake.sh\" pm           # wake pm agent (reads pm_backlog.md)"
+echo "       \"$KANBAN_ROOT/scripts/wake.sh\" --agent=coder   # wake coder agent (one task)"
+echo "       \"$KANBAN_ROOT/scripts/wake.sh\" --agent=pm      # wake pm agent (reads pm_backlog.md)"
 echo "       \"$KANBAN_ROOT/scripts/wake-batch.sh\" --agent=coder --max-tasks=5   # multiple tasks"
 echo ""
 echo "  9. Review status anytime:"
 echo ""
-echo "       python3 \"$KANBAN_ROOT/pm-agent/pm_status.py\" -v"
+echo "       python3 \"$KANBAN_ROOT/pm-agent/pm_status.py\" --team-root \"$KANBAN_ROOT\" --project my-project -v"
 echo ""
-echo "See $KANBAN_ROOT/README.md for the full documentation."
+echo "See $KANBAN_ROOT/docs/OPERATIONS.md for running the kanban, and"
+echo "$KANBAN_ROOT/docs/operator-commands.md for every operator command."
 echo ""
 
 # --- Write VERSION and VERSION_DETAIL files (last step before exit) ---
