@@ -12,7 +12,9 @@ The temp name list (team/pgai_agent_kanban/lib/temp_names.py):
      default is one day and unwind-rc-*-backup-* has fourteen. Every
      accepted variable-name site names a file in the tree holding its
      statement, and states a reason.
-  3. worktrees, wakeup, token_capture and detached are the containers;
+  3. worktrees, wakeup, token_capture, detached and test-runs are the
+     containers, test-runs made by the unit runner's scratch-root helper
+     with the default age rule;
      dashboard (the dashboard state's old folder) is purge with the default
      age rule; the names the wake, the gated runners and the
      provider adapters make are listed with their class.
@@ -267,9 +269,17 @@ def test_the_default_age_rule_is_one_day_and_only_unwind_backups_differ() -> Non
     assert {entry.pattern for entry in TEMP_NAMES if entry.age_days != DEFAULT_AGE_DAYS} == {"unwind-rc-*-backup-*"}
 
 
-def test_the_containers_are_worktrees_wakeup_token_capture_and_detached() -> None:
+def test_the_containers_are_worktrees_wakeup_token_capture_detached_and_test_runs() -> None:
     containers = {entry.pattern for entry in TEMP_NAMES if entry.temp_class == CONTAINER}
-    assert containers == {"worktrees", "wakeup", "token_capture", "detached"}
+    assert containers == {"worktrees", "wakeup", "token_capture", "detached", "test-runs"}
+
+
+def test_test_runs_is_a_container_the_scratch_root_helper_makes_with_the_default_age_rule() -> None:
+    entry = lookup("test-runs")
+    assert entry is not None and entry.pattern == "test-runs"
+    expected = (CONTAINER, DEFAULT_AGE_DAYS, "team/scripts/lib/gated_runner_lint.sh")
+    assert (entry.temp_class, entry.age_days, entry.creator) == expected
+    assert "pgai-test-run.*" in entry.note
 
 
 def test_dashboard_is_purge_with_the_default_age_rule() -> None:

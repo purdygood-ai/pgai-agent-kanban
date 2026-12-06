@@ -689,6 +689,7 @@ lib/docker_use.sh -> lib/exit_trap.sh
 lib/env_bootstrap.sh -> lib/error_contract.sh
 lib/env_bootstrap.sh -> lib/kanban_root_option.sh
 lib/error_contract.sh -> lib/refusal_ledger.sh
+lib/gated_runner_lint.sh -> lib/lock_provenance.sh
 lib/gated_runner_lint.sh -> lib/pp_run_ops.sh
 lib/git_boundary_guard.sh -> lib/error_contract.sh
 lib/git_boundary_guard.sh -> lib/temp.sh

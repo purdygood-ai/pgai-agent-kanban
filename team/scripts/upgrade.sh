@@ -3072,7 +3072,12 @@ if [[ ${#_UPG_SKILLS_KEPT[@]} -gt 0 ]]; then
   echo "  Skills kept:       $(_upg_join_skills "${_UPG_SKILLS_KEPT[@]}") (no longer shipped; edited, so left in place and now yours)"
 fi
 echo "  Operator skills:   $(_upg_join_skills "${_UPG_OPERATOR_SKILLS[@]+"${_UPG_OPERATOR_SKILLS[@]}"}") (operator-owned; left alone)"
-echo "  Container images:  rebuild with $KANBAN_ROOT/scripts/container-build.sh --all"
+# The rebuild names the checkout this upgrade read, so it runs as printed on an
+# install with no [paths] dev_tree_path, and --latest, because a build leaves
+# pgai-kanban:latest on the old image unless told to move it. FLAVOR stays a
+# word: reading the flavor pgai-kanban:latest names would need the engine.
+echo "  Container images:  rebuild with '${KANBAN_ROOT}/scripts/container-build.sh' --all --latest FLAVOR --dev-tree '${_UPG_ORIGINAL_DEV_TREE:-$DEV_TREE}'"
+echo "                     (FLAVOR: the flavor the container runs, e.g. debian; the same command with --list in place of --all --latest FLAVOR, run before the rebuild, shows which flavor pgai-kanban:latest names)"
 echo ""
 echo "${C_BOLD}Protected (preserved):${C_RESET}"
 echo "  kanban.cfg, projects.cfg, secrets, shell-env, claude-env, pseudocron.env"

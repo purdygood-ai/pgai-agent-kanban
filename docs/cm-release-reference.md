@@ -315,7 +315,7 @@ Then the cold-build lane: `scripts/run-cold-build-tests.sh` collects the whole o
 | Module | What it exercises |
 |---|---|
 | `test_docker_cold_build.py` | The Dockerfile cold-build sweep: every flavor under every installed engine, no cache, base image force-repulled. |
-| `test_docker_build_fixture.py` | `docker build` against each `docker/<flavor>/` Dockerfile, parametrized over both flavors. |
+| `test_docker_build_fixture.py` | `docker build` against each `docker/<flavor>/` Dockerfile, parametrized over every flavor the run selects (by default every flavor `team/config/container-images.txt` declares). |
 | `test_dashboard_smoke_container.py` | The in-container dashboard smoke harness — `dashboard/create.sh --no-tmux` inside each built flavor image, asserting no pane's external command comes back missing. |
 | `test_dashboard_operator_window.py` | Operator-window geometry and teardown, statically and again inside a live tmux session in a built image. |
 | `test_container_shell_launcher.py` | The workspace-container launcher's own contract: flag validation, required-path failures, and which engine binary it resolves and execs. |

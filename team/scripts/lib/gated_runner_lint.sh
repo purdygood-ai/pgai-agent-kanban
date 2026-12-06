@@ -846,22 +846,29 @@ gated_runner_pytest_basetemp_cleanup() {
 # Per-run scratch root (the unit runner)
 # ---------------------------------------------------------------------------
 # run-unit-tests.sh starts every pytest session with PGAI_AGENT_KANBAN_TEMP_DIR,
-# TMPDIR and PGAI_TEST_TEMP_PARENT naming a folder of its own, outside the
-# live temp root, so what the tests write never lands in the root wakes and
-# the dashboard use. The runner's own outputs stay at the live root.
+# TMPDIR and PGAI_TEST_TEMP_PARENT naming a folder of its own, kept in the
+# live temp root's test-runs/ folder, so what the tests write never lands in
+# the root's other entries (projects/, api/, doc/, locks and ledgers) that
+# wakes and the dashboard use. The runner's own outputs stay at the live
+# root.
 #
 # gated_runner_scratch_root_create <live-temp-root>
 #   Creates, and prints on stdout, a fresh folder <parent>/pgai-test-run.XXXXXX.
 #   <parent> is PGAI_TEST_TEMP_PARENT when it names an existing directory
-#   outside <live-temp-root> -- a run started from inside another run's test
-#   session nests in that session's scratch root, which goes with it -- and
-#   the system temp folder (temp.sh's _PGAI_TEMP_DEFAULT_PARENT, /tmp)
-#   otherwise. The name matches neither bare-/tmp residue shape (pgai_*,
-#   tmp.*), so pgai_tmp_cleanliness_check never reports it. When even the
-#   system temp folder sits inside <live-temp-root> (an override naming /tmp
-#   itself) the folder is still made there, with one narration line on
-#   stderr. Returns 1, printing the reason on stderr, when the folder cannot
-#   be made.
+#   outside <live-temp-root> or inside <live-temp-root>/test-runs/ -- a run
+#   started from inside another run's test session nests in that session's
+#   scratch root, which goes with it -- and <live-temp-root>/test-runs
+#   otherwise, made when it is missing. The folder holds a runner record,
+#   .runner-record: the lock-provenance key=value lines (holder, pid, op,
+#   task, acquired_at, pid_start, boot_id) naming the calling shell ($$, the
+#   runner itself even from inside a command substitution). While that pid
+#   is the same live process, neither the temp purge
+#   (pgai_agent_kanban.cleanup.temp_plan) nor cleanup/test-cleanup.sh
+#   removes the folder, however old its files look, so a live run's pytest
+#   basetemp inside it survives every sweep; once the runner has ended, the
+#   purge removes a test-runs/pgai-test-run.* folder when it is old and no
+#   process works in it. Returns 1, printing the reason on stderr, when
+#   <live-temp-root> is empty or the folder cannot be made.
 #
 # gated_runner_scratch_root_release <path> <exit-code>
 #   Removes <path> when <exit-code> is 0 and keeps it otherwise, printing one
@@ -885,24 +892,59 @@ _gated_runner_path_within() {
 gated_runner_scratch_root_create() {
   local live_root="${1:-}"
   local parent="${PGAI_TEST_TEMP_PARENT:-}"
-  local system_parent="${_PGAI_TEMP_DEFAULT_PARENT:-}"
-  if [[ -z "$system_parent" ]]; then
-    echo "gated_runner_lint.sh: gated_runner_scratch_root_create needs _PGAI_TEMP_DEFAULT_PARENT; source team/scripts/lib/temp.sh before calling it" >&2
+  while [[ "$live_root" == */ && "$live_root" != "/" ]]; do live_root="${live_root%/}"; done
+  if [[ -z "$live_root" || "$live_root" == "/" ]]; then
+    echo "gated_runner_lint.sh: gated_runner_scratch_root_create needs the live temp root as its argument (got '${1:-}'); pass \"\${PGAI_AGENT_KANBAN_TEMP_DIR}\" after sourcing team/scripts/lib/temp.sh" >&2
     return 1
   fi
+  local runs_dir="${live_root}/test-runs"
   while [[ "$parent" == */ && "$parent" != "/" ]]; do parent="${parent%/}"; done
-  if [[ -z "$parent" || "$parent" == "/" || ! -d "$parent" ]] || _gated_runner_path_within "$parent" "$live_root"; then
-    parent="$system_parent"
-  fi
-  if _gated_runner_path_within "$parent" "$live_root"; then
-    echo "[gated-runner] scratch root: the system temp folder ${parent} is inside the live temp root ${live_root}; the scratch root is made there anyway" >&2
+  if [[ -z "$parent" || "$parent" == "/" || ! -d "$parent" ]] \
+    || { _gated_runner_path_within "$parent" "$live_root" && ! _gated_runner_path_within "$parent" "$runs_dir"; }; then
+    parent="$runs_dir"
   fi
   local made=""
-  if ! made="$(mktemp -d "${parent%/}/pgai-test-run.XXXXXX" 2>&1)"; then
+  if ! made="$(mkdir -p -- "$parent" 2>&1)"; then
+    echo "gated_runner_lint.sh: could not make the scratch-root folder ${parent}: ${made}" >&2
+    return 1
+  fi
+  if ! made="$(mktemp -d "${parent}/pgai-test-run.XXXXXX" 2>&1)"; then
     echo "gated_runner_lint.sh: could not make a scratch root under ${parent}: ${made}" >&2
     return 1
   fi
+  _gated_runner_scratch_root_record "$made"
   printf '%s\n' "$made"
+}
+
+# The runner record's file name inside a scratch root. Its readers spell the
+# same name: cleanup/test-cleanup.sh and
+# pgai_agent_kanban.cleanup.temp_plan (_TEST_RUN_RECORD).
+GATED_RUNNER_SCRATCH_RECORD_NAME=".runner-record"
+
+# _gated_runner_scratch_root_record <scratch-root>: write the runner record
+# (header, gated_runner_scratch_root_create). The start time and boot id
+# come from lock_provenance.sh's own readers, sourced in a subshell so its
+# exit hook never joins the runner's. A record that cannot be written leaves
+# one stderr line and the run goes on: the folder is then judged by age and
+# working directory alone, as before records existed.
+_gated_runner_scratch_root_record() {
+  local root="$1" pid="$$" identity="" written=""
+  identity="$(
+    # shellcheck source=lock_provenance.sh
+    source "${_GATED_RUNNER_LINT_LIB_DIR}/lock_provenance.sh" >/dev/null 2>&1 || exit 0
+    start="$(pgai_proc_start_time "$pid")"
+    boot="$(pgai_boot_id)"
+    [[ -n "$start" ]] && printf 'pid_start=%s\n' "$start"
+    [[ -n "$boot" ]] && printf 'boot_id=%s\n' "$boot"
+  )" || identity=""
+  if ! written="$({
+    printf 'holder=%s\npid=%s\nop=unit-test-scratch-root\ntask=%s\nacquired_at=%s\n%s' \
+      "${0##*/}" "$pid" "${PGAI_TASK_ID:-none}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      "${identity:+${identity}$'\n'}" > "${root}/${GATED_RUNNER_SCRATCH_RECORD_NAME}"
+  } 2>&1)"; then
+    echo "gated_runner_lint.sh: could not write the runner record in ${root}: ${written}; the temp sweeps judge this scratch root by age alone" >&2
+  fi
+  return 0
 }
 
 gated_runner_scratch_root_release() {

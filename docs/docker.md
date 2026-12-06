@@ -336,21 +336,28 @@ This path replaces steps 6 to 9. Do not also start a scheduler by hand; see
 The host and the container are two ways to run one kanban, and exactly one runs
 at a time: the host runs on cron, the container on pseudocron. `container-up.sh`
 enforces that at start. **It refuses, with exit `1` and before any engine call,
-while your crontab carries a kanban wake line**: a job line that runs
-`scripts/wake-batch.sh`, `scripts/wake.sh` or `scripts/wake-now.sh`. Comments,
-including a commented-out wake line, do not count. There is no override flag.
+while your crontab carries a wake line of this kanban root**: a job line that
+runs `<root>/scripts/wake-batch.sh`, `<root>/scripts/wake.sh` or
+`<root>/scripts/wake-now.sh`, the root being the one `container-up.sh` acts on.
+Another kanban root's wake lines do not count, and neither do comments,
+including a commented-out wake line. There is no override flag.
 
 The refusal (error key `container_up.host_cron_wake_lines`) counts the wake
 lines without printing them, because a crontab line can carry environment
 assignments. Its remedy is a command of this shape, with your home directory
-filled in:
+and kanban root filled in:
 
 ```
-crontab -l > /home/you/crontab-before-container-up.bak && crontab -l | grep -Ev 'scripts/wake(-batch|-now)?\.sh' | crontab -
+crontab -l > /home/you/crontab-before-container-up.bak && crontab -l | grep -Ev '^[[:space:]]*[@*[:digit:]].*[^/[:alnum:]._-](/home/you/pgai_agent_kanban)/scripts/(cleanup/cleanup\.sh|cleanup/cleanup_logs\.sh|overwatch-sweep\.sh|wake-batch\.sh|wake-now\.sh|wake\.sh)([^/[:alnum:]._-]|$)' | crontab -
 ```
 
 It saves your crontab to `~/crontab-before-container-up.bak`, then reinstalls
-it without the wake lines. Run `container-up.sh` again afterwards. A plain
+it without this root's kanban job lines: its wake, `scripts/overwatch-sweep.sh`,
+`scripts/cleanup/cleanup.sh` and `scripts/cleanup/cleanup_logs.sh` jobs, which
+the container's pseudocron runs instead. Another kanban root's lines and every
+other line are kept. When a crontab line reaches the root through another
+spelling, a symlink say, the pattern names that spelling too. Run
+`container-up.sh` again afterwards. A plain
 `upgrade.sh` run does not put the lines back: without `--wake-tier` it changes
 the crontab only to repair its `PATH` line. Only `upgrade.sh --wake-tier small`,
 `medium` or `large`, or `install-crontab.sh`, reinstalls them. A kanban root
@@ -380,7 +387,7 @@ inside an agent wake included.
 
 In order, it:
 
-1. Checks your crontab for kanban wake lines, as above.
+1. Checks your crontab for this kanban root's wake lines, as above.
 2. Resolves the container name (`[docker] container_name`, default
    `pgai-kanban`, or `--name`) and the image (`[docker] image`, default
    `pgai-kanban:latest`, `--image-tag`, or `--flavor FLAVOR` for
@@ -389,7 +396,9 @@ In order, it:
    for `pgai-kanban:latest` or `pgai-kanban:FLAVOR` the remedy is the same
    command with `--build`. `--build` first builds a missing `pgai-kanban` image
    with `scripts/container-build.sh`, and `--rebuild` builds it even when
-   present; a failed build stops before the run. Neither ever builds or pulls
+   present; a failed build stops before the run. The build reads its checkout
+   from `PGAI_DEV_TREE_PATH`, else `kanban.cfg [paths] dev_tree_path`, and is
+   refused (`container_build.no_checkout`) when neither names one. Neither ever builds or pulls
    an image that is not a `pgai-kanban` name: that is refused
    (`container_up.image_not_buildable`). An image that is not a kanban image
    (its entrypoint is not `/entrypoint.sh`) is refused before the run
@@ -436,7 +445,7 @@ started.
 |---|---|
 | `-t, --image-tag TAG` | Image to run: a kanban image (`pgai-kanban:TAG`), never a base image. Default `[docker] image`, else `pgai-kanban:latest`. |
 | `--flavor FLAVOR` | Short for `--image-tag pgai-kanban:FLAVOR`. Not with `--image-tag`. |
-| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. |
+| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. The build reads its checkout from `PGAI_DEV_TREE_PATH`, else `kanban.cfg [paths] dev_tree_path`, and is refused (`container_build.no_checkout`) when neither names one. |
 | `--rebuild` | As `--build`, but build even when the image is present. |
 | `--name NAME` | Container name. Default `[docker] container_name`, else `pgai-kanban`. |
 | `--mount HOST:CONTAINER` | Extra bind mount. Repeatable. |
@@ -563,9 +572,9 @@ It prints one block:
 | `scheduler` | `running` with its pid, or `not running`. |
 | `last heartbeat` | The age and time of the last `fired (minute=NN)` line in `logs/pseudocron.log`, or `none`. It is read even when the container is down, so it shows how long ago the board last beat. |
 | `agent sessions` | How many agent sessions run in the container, then one line per session: role and task ID. |
-| `host crontab` | How many kanban wake lines your crontab carries, or `no kanban wake lines`. |
+| `host crontab` | How many of this kanban root's wake lines your crontab carries, or `no kanban wake lines`. Another kanban root's wake lines are not counted. |
 
-`ERROR:` lines follow the block when your crontab has wake lines while the
+`ERROR:` lines follow the block when your crontab has this root's wake lines while the
 container runs, or when more than one scheduler runs in it. `--json` prints the
 same report as one JSON object, and `--name NAME` reads a container other than
 `[docker] container_name`.
@@ -1064,8 +1073,11 @@ flavor, several, or every declared one, each tagged `pgai-kanban:<flavor>`.
 # One flavor.
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" debian
 
-# Every declared flavor, in their listed order: the rebuild after an upgrade.
-"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" --all
+# Every declared flavor, in their listed order, with --latest: the rebuild after an upgrade.
+# --latest keeps pgai-kanban:latest on the flavor the container runs (debian here;
+# --list, run before the rebuild, names it); without it the default tag stays on
+# the image built before the upgrade.
+"$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" --all --latest debian
 
 # Build nothing: each flavor, whether its image exists, and what latest names.
 "$PGAI_AGENT_KANBAN_ROOT_PATH/scripts/container-build.sh" --list
@@ -1319,7 +1331,7 @@ The practical consequences:
 | `--name NAME` | The managed container to attach to. Default `[docker] container_name`, else `pgai-kanban`. |
 | `-t, --image-tag TAG` | Image for a temporary container: a kanban image (`pgai-kanban:TAG`), never a base image. Default `[docker] image`, else `pgai-kanban:latest`. |
 | `--flavor FLAVOR` | Short for `--image-tag pgai-kanban:FLAVOR`, for example `--flavor rocky9`. Not with `--image-tag`. |
-| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. |
+| `--build` | Build a missing `pgai-kanban` image with `scripts/container-build.sh` before starting it; `pgai-kanban:latest` is built from the first declared flavor and set to it. The build reads its checkout from `PGAI_DEV_TREE_PATH`, else `kanban.cfg [paths] dev_tree_path`, and is refused (`container_build.no_checkout`) when neither names one. |
 | `--rebuild` | As `--build`, but build even when the image is present. |
 | `--mount HOST:CONTAINER` | Add an extra bind mount to a temporary container. Repeatable. |
 | `--kanban-root PATH` | Override `PGAI_AGENT_KANBAN_ROOT_PATH`. |
@@ -1458,8 +1470,8 @@ collide, and the logs read like a haunting. The ritual below exists to guarantee
 exactly one heartbeat.
 
 The ritual is for the workspace shell. On the detached path `container-up.sh`
-performs it for you: it refuses to start while the host crontab carries kanban
-wake lines, and it starts one scheduler and never a second. See
+performs it for you: it refuses to start while the host crontab carries this
+kanban root's wake lines, and it starts one scheduler and never a second. See
 [Run the kanban in a container](#run-the-kanban-in-a-container).
 
 **1. Keep the host crontab off.** You already did this if you installed the

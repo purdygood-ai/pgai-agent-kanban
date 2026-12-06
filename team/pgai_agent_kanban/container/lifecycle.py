@@ -15,7 +15,8 @@ answers the questions those scripts ask, from text the scripts hand it:
 * **Heartbeat** — the age of the last ``fired (minute=NN)`` line in
   ``<kanban root>/logs/pseudocron.log``.
 * **Host-crontab wake lines** — the non-comment crontab lines that invoke
-  a kanban wake script (``crontab -l`` output).
+  a kanban wake script of this kanban root (``crontab -l`` output), and the
+  ``grep -E`` pattern that removes the root's wake, sweep and cleanup jobs.
 * **Temp root** — the kanban's temp root (resolved by
   :func:`pgai_agent_kanban.lib.temp_root.resolve_temp_root`) and whether
   the container mounts it, read from the inspect output's ``Mounts`` list.
@@ -96,8 +97,13 @@ Verbs:
   heartbeat         last heartbeat in ``logs/pseudocron.log``;
                     ``--since`` ignores heartbeats before a start time.
                     0 when one is found, 3 when none.
-  crontab-wake-lines  prints each kanban wake line of a crontab.
-                    0 when there is at least one, 3 when none.
+  crontab-wake-lines  prints each kanban wake line of a crontab; with a
+                    kanban root (``--kanban-root`` or the environment) only
+                    that root's.  0 when there is at least one, 3 when none.
+  crontab-removal-pattern  prints the ``grep -E`` pattern matching every
+                    wake, OVERWATCH-sweep and cleanup job line of the kanban
+                    root (``--kanban-root`` or the environment), for
+                    ``grep -Ev`` to remove.  0.
   sessions          running agent sessions, wake drivers and OVERWATCH
                     sweeps (needs ``--kanban-root`` and the ``ps`` table):
                     one ``role= task= pid= provider=`` line per session,
@@ -163,6 +169,10 @@ __all__ = [
     "WakeDriver",
     "build_status_report",
     "classify_query_failure",
+    "CRONTAB_JOB_SCRIPTS",
+    "CRONTAB_WAKE_SCRIPTS",
+    "crontab_job_lines",
+    "crontab_removal_pattern",
     "crontab_wake_lines",
     "heartbeat_log_path",
     "list_agent_sessions",
@@ -861,10 +871,27 @@ def read_heartbeat(
 # A crontab environment assignment: NAME=value (optionally spaced).
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
 
-# A kanban wake script reached through the install's scripts/ directory,
-# as the shipped templates do: <root>/scripts/wake-batch.sh, and the other
-# wake entry points beside it.
-_WAKE_SCRIPT_RE = re.compile(r"(?:^|[\s/'\"=;&|(])scripts/wake(?:-batch|-now)?\.sh(?=$|[\s'\";&|)])")
+#: The kanban wake entry points a host crontab fires: the lines whose
+#: presence means cron drives the board.
+CRONTAB_WAKE_SCRIPTS = WAKE_DRIVER_SCRIPTS
+
+#: Every kanban job a host crontab runs from ``<root>/scripts/``, as the
+#: shipped ``crontab-*.example`` templates do: the wake entry points, the
+#: OVERWATCH sweep and the two cleanups. The container's pseudocron runs the
+#: same jobs, so none of them may stay on the host while it runs.
+CRONTAB_JOB_SCRIPTS = CRONTAB_WAKE_SCRIPTS | OVERWATCH_SWEEP_SCRIPTS | {"cleanup/cleanup.sh", "cleanup/cleanup_logs.sh"}
+
+# Characters a path in a crontab command is made of; any other character
+# (a quote, whitespace, '=', ';', ...) ends one. The removal pattern's
+# bracket expression [/[:alnum:]._-] names the same set.
+_PATH_PUNCTUATION = frozenset("/._-")
+
+# The characters an extended regular expression gives a meaning to.
+_ERE_SPECIAL = frozenset("\\.[]()*+?{}|^$")
+
+
+def _is_path_char(char: str) -> bool:
+    return char.isalnum() or char in _PATH_PUNCTUATION
 
 
 def _cron_command(line: str) -> str | None:
@@ -877,26 +904,140 @@ def _cron_command(line: str) -> str | None:
     return fields[-1]
 
 
-def crontab_wake_lines(crontab_text: str) -> list[str]:
-    """The kanban wake lines in crontab text, stripped, in file order.
+def _cron_job_commands(crontab_text: str) -> list[tuple[str, str]]:
+    """Each job line of crontab text, stripped, with its command part.
 
-    A wake line is a job line (a five-field or ``@keyword`` schedule then a
-    command) whose command invokes a kanban wake script under a
-    ``scripts/`` directory -- ``scripts/wake-batch.sh`` as every shipped
-    ``crontab-*.example`` does, or ``scripts/wake.sh`` /
-    ``scripts/wake-now.sh``. Blank lines, comments (including a
-    commented-out wake line), environment assignments and every other job
-    are not wake lines.
+    Blank lines, comments (a commented-out job included) and environment
+    assignments are not job lines.
     """
-    found = []
+    jobs = []
     for raw in (crontab_text or "").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or _ENV_ASSIGNMENT_RE.match(line):
             continue
         command = _cron_command(line)
-        if command is not None and _WAKE_SCRIPT_RE.search(command):
+        if command is not None:
+            jobs.append((line, command))
+    return jobs
+
+
+def _relative_script_re(scripts: Iterable[str]) -> re.Pattern:
+    """A script in *scripts* reached through any ``scripts/`` directory."""
+    names = "|".join(re.escape(s) for s in sorted(scripts))
+    return re.compile(rf"(?:^|[\s/'\"=;&|(])scripts/(?:{names})(?=$|[\s'\";&|)])")
+
+
+def _script_root_spellings(command: str, scripts: Iterable[str]) -> list[str]:
+    """The absolute directory spellings ``D`` for which *command* names
+    ``D/scripts/S``, S one of *scripts*.
+
+    The script path ends at a character that is not a path character
+    (``"/srv/kanban/scripts/wake-batch.sh" --agent=pm`` names
+    ``/srv/kanban``). Its start is not known from the text alone -- a quoted
+    root may hold a space -- so every ``/`` before it that starts a path, at
+    the start of the command or after a non-path character, gives one
+    candidate; the caller keeps those that name its root. A relative
+    ``scripts/S`` gives none.
+    """
+    found = []
+    for script in sorted(scripts):
+        needle = f"/scripts/{script}"
+        at = command.find(needle)
+        while at >= 0:
+            end = at + len(needle)
+            if end == len(command) or not _is_path_char(command[end]):
+                for i in range(at):
+                    if command[i] == "/" and (i == 0 or not _is_path_char(command[i - 1])):
+                        found.append(command[i:at])
+            at = command.find(needle, at + 1)
+    return found
+
+
+def _names_root(spelling: str, kanban_root: os.PathLike | str) -> bool:
+    """Whether the directory *spelling* is *kanban_root*: the same path as
+    written, or the same directory once symlinks are resolved."""
+    if not spelling:
+        return False
+    if os.path.normpath(spelling) in _root_forms(kanban_root):
+        return True
+    return os.path.realpath(spelling) == os.path.realpath(os.fspath(kanban_root))
+
+
+def crontab_job_lines(
+    crontab_text: str,
+    kanban_root: os.PathLike | str | None = None,
+    *,
+    scripts: Iterable[str] = CRONTAB_JOB_SCRIPTS,
+) -> list[str]:
+    """The kanban job lines in crontab text, stripped, in file order.
+
+    A job line (a five-field or ``@keyword`` schedule then a command) is a
+    kanban job when its command runs one of *scripts* -- by default
+    :data:`CRONTAB_JOB_SCRIPTS` -- under a ``scripts/`` directory. Blank
+    lines, comments (a commented-out job included), environment assignments
+    and every other job are not.
+
+    With *kanban_root*, a line counts only when the script's path lies under
+    that root: ``<root>/scripts/<script>`` with the root as written or
+    resolved through symlinks, a root holding a space included. Another
+    root's lines do not count, and neither does a relative
+    ``scripts/<script>`` path, since cron runs a job from the user's home
+    and the line alone does not say which root it reaches. Without a root,
+    any ``scripts/<script>`` path counts.
+    """
+    scripts = frozenset(scripts)
+    relative = _relative_script_re(scripts) if kanban_root is None else None
+    found = []
+    for line, command in _cron_job_commands(crontab_text):
+        if relative is not None:
+            if relative.search(command):
+                found.append(line)
+        elif any(_names_root(s, kanban_root) for s in _script_root_spellings(command, scripts)):
             found.append(line)
     return found
+
+
+def crontab_wake_lines(crontab_text: str, kanban_root: os.PathLike | str | None = None) -> list[str]:
+    """The kanban wake lines in crontab text, stripped, in file order.
+
+    A wake line is a job line whose command invokes a kanban wake script
+    under a ``scripts/`` directory -- ``scripts/wake-batch.sh`` as every
+    shipped ``crontab-*.example`` does, or ``scripts/wake.sh`` /
+    ``scripts/wake-now.sh``. With *kanban_root*, only that root's wake lines
+    count (:func:`crontab_job_lines`); the sweep and cleanup jobs are never
+    wake lines.
+    """
+    return crontab_job_lines(crontab_text, kanban_root, scripts=CRONTAB_WAKE_SCRIPTS)
+
+
+def _ere_escape(text: str) -> str:
+    return "".join("\\" + c if c in _ERE_SPECIAL else c for c in text)
+
+
+def crontab_removal_pattern(crontab_text: str, kanban_root: os.PathLike | str) -> str:
+    """The ``grep -E`` pattern matching every kanban job line of
+    *kanban_root* in a crontab, for ``grep -Ev`` to remove.
+
+    It matches a job line -- one starting with a schedule (a digit, ``*``
+    or ``@``), so comments and environment assignments are kept -- whose
+    command names ``<root>/scripts/<script>`` for each script of
+    :data:`CRONTAB_JOB_SCRIPTS`, the path set off by a non-path character
+    on both sides. The root spellings are the root as given and resolved,
+    plus every spelling *crontab_text*'s job lines use for it (a symlink to
+    the root, say), so the pattern removes exactly the lines
+    :func:`crontab_job_lines` reports for the root and keeps another root's.
+    The pattern is plain ERE (POSIX classes, no back-references), for GNU
+    and BSD grep alike.
+    """
+    spellings = {s for s in _root_forms(kanban_root) if s}
+    for _line, command in _cron_job_commands(crontab_text):
+        for spelling in _script_root_spellings(command, CRONTAB_JOB_SCRIPTS):
+            if _names_root(spelling, kanban_root):
+                spellings.add(spelling)
+    roots = "|".join(_ere_escape(s) for s in sorted(spellings, key=lambda s: (-len(s), s)))
+    names = "|".join(_ere_escape(s) for s in sorted(CRONTAB_JOB_SCRIPTS))
+    edge = "[^/[:alnum:]._-]"
+    return f"^[[:space:]]*[@*[:digit:]].*{edge}({roots})/scripts/({names})({edge}|$)"
 
 
 # ---------------------------------------------------------------------------
@@ -1028,9 +1169,11 @@ def build_status_report(
     reported even when the container is down (the age shows how long ago
     the board last beat). With *scheduler_root*, only a scheduler running
     that root's ``scripts/pseudocron.py`` counts (:func:`scheduler_processes`).
-    *temp_root* is the temp root to report (:func:`temp_root_mount`); None
-    resolves it with :func:`resolve_temp_root` for *kanban_root*. The temp
-    root is information: it adds no error line and never changes the exit code.
+    With *kanban_root*, only that root's host-crontab wake lines count
+    (:func:`crontab_wake_lines`); without it, any root's do. *temp_root* is
+    the temp root to report (:func:`temp_root_mount`); None resolves it with
+    :func:`resolve_temp_root` for *kanban_root*. The temp root is
+    information: it adds no error line and never changes the exit code.
     """
     now = now or _utc_now()
     live = list(processes) if container.running else []
@@ -1040,7 +1183,7 @@ def build_status_report(
     if kanban_root is not None:
         sessions = tuple(list_agent_sessions(kanban_root, live))
         heartbeat = read_heartbeat(heartbeat_log_path(kanban_root), now=now)
-    wake_lines = tuple(crontab_wake_lines(crontab_text))
+    wake_lines = tuple(crontab_wake_lines(crontab_text, kanban_root))
 
     errors = []
     if container.running and wake_lines:
@@ -1243,9 +1386,39 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "crontab-wake-lines",
         help="kanban wake lines in crontab text",
-        description="Print each kanban wake line of a crontab ('crontab -l' output). Exit 0 when there is at least one, 3 when none.",
+        description=(
+            "Print each kanban wake line of a crontab ('crontab -l' output); with a kanban root, only the "
+            "lines whose wake script lies under that root. Exit 0 when there is at least one, 3 when none."
+        ),
     )
     _add_common(p, input_help="file holding the crontab text")
+    p.add_argument(
+        "--kanban-root",
+        metavar="PATH",
+        default=None,
+        help=(
+            "kanban root whose wake lines count, a path with spaces included; another root's do not "
+            "(default: $PGAI_AGENT_KANBAN_ROOT_PATH; with neither, any root's count)"
+        ),
+    )
+
+    p = sub.add_parser(
+        "crontab-removal-pattern",
+        help="grep -E pattern matching a kanban root's job lines in crontab text",
+        description=(
+            "Print the 'grep -E' pattern matching every job line of a crontab ('crontab -l' output) that "
+            "runs this root's wake, overwatch-sweep or cleanup scripts, for 'grep -Ev' to remove; another "
+            "root's lines, comments, assignments and other jobs do not match. The crontab text adds any "
+            "other spelling its lines use for the root (a symlink). Exit 0."
+        ),
+    )
+    _add_common(p, input_help="file holding the crontab text")
+    p.add_argument(
+        "--kanban-root",
+        metavar="PATH",
+        default=None,
+        help="kanban root whose job lines the pattern matches (default: $PGAI_AGENT_KANBAN_ROOT_PATH)",
+    )
 
     p = sub.add_parser(
         "sessions",
@@ -1340,9 +1513,17 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return EXIT_YES if hb.found else EXIT_NO
 
     if args.command == "crontab-wake-lines":
-        lines = crontab_wake_lines(_read_input(args.input))
+        lines = crontab_wake_lines(_read_input(args.input), _kanban_root_arg(args.kanban_root))
         _emit(args.format, {"wake_lines": lines}, lines)
         return EXIT_YES if lines else EXIT_NO
+
+    if args.command == "crontab-removal-pattern":
+        root = _kanban_root_arg(args.kanban_root)
+        if root is None:
+            parser.error("crontab-removal-pattern needs --kanban-root (or PGAI_AGENT_KANBAN_ROOT_PATH set)")
+        pattern = crontab_removal_pattern(_read_input(args.input), root)
+        _emit(args.format, {"pattern": pattern}, [pattern])
+        return EXIT_YES
 
     if args.command == "sessions":
         root = _kanban_root_arg(args.kanban_root)

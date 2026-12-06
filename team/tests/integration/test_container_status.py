@@ -8,8 +8,8 @@ scripts/container-status.sh reports the kanban container in one block:
     3, 3, 3 and 0;
   * the JSON carries the state, image, uptime, the temp root and whether
     the container mounts it, scheduler, last heartbeat age, agent sessions
-    (role and task ID) and whether the host crontab carries kanban wake
-    lines -- counted, never echoed;
+    (role and task ID) and whether the host crontab carries this kanban
+    root's wake lines -- counted, never echoed;
   * the temp root reads mounted, not mounted, or unknown when there is no
     container, and changes neither the exit code nor the ERROR lines;
   * the plain block prints each of those fields, and an ERROR line when the

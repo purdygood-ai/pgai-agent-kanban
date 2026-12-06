@@ -12,7 +12,10 @@ one place the lifecycle scripts read the kanban container's state from:
   * the heartbeat -- the last ``fired (minute=NN)`` line in
     logs/pseudocron.log; a banner-only log or no log has none;
   * host-crontab wake lines -- the shipped templates' wake-batch.sh lines,
-    and nothing that is a comment, an assignment or another job;
+    and nothing that is a comment, an assignment or another job; with a
+    kanban root only that root's (as written, resolved or spelled through a
+    symlink); the removal pattern, run through grep -Ev, drops the root's
+    wake, sweep and cleanup job lines and keeps everything else;
   * agent sessions -- liveness records whose pid runs in the container and
     whose command line names the record's task or provider;
   * wake drivers -- wake-batch.sh, wake.sh and wake-now.sh processes in the
@@ -54,6 +57,8 @@ from pgai_agent_kanban.container.lifecycle import (
     Process,
     build_status_report,
     classify_query_failure,
+    crontab_job_lines,
+    crontab_removal_pattern,
     crontab_wake_lines,
     list_agent_sessions,
     parse_container_state,
@@ -166,9 +171,9 @@ def _write_record(kanban_root: pathlib.Path, task_id: str, pid: int, holder: str
     path.write_text(f"holder={holder}\npid={pid}\nop=dispatch\ntask={task_id}\n", encoding="utf-8")
 
 
-def _template_crontab(name: str) -> str:
+def _template_crontab(name: str, root: os.PathLike | str = "/srv/kanban") -> str:
     text = (_TEMPLATES / name).read_text(encoding="utf-8")
-    return text.replace("__KANBAN_ROOT__", "/srv/kanban").replace("__CLAUDE_PATH__", "/usr/local/bin")
+    return text.replace("__KANBAN_ROOT__", str(root)).replace("__CLAUDE_PATH__", "/usr/local/bin")
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +487,9 @@ def test_shipped_template_wake_lines_are_detected(template):
     ]
     assert expected, f"{template} carries no wake-batch.sh job line to detect"
     assert crontab_wake_lines(text) == expected
+    assert crontab_wake_lines(text, "/srv/kanban") == expected
+    assert crontab_wake_lines(text, "/srv/kanban/") == expected
+    assert crontab_wake_lines(text, "/srv/other") == []
 
 
 def test_empty_crontab_has_no_wake_lines():
@@ -515,14 +523,158 @@ def test_wake_line_forms_beyond_the_template_are_detected():
 
 def test_crontab_verb_prints_wake_lines_and_exits_zero_only_when_present(tmp_path, kanban_root):
     result = _lifecycle_cli(
-        tmp_path, kanban_root, "crontab-wake-lines", input_text=_template_crontab("crontab-small.example")
+        tmp_path, kanban_root, "crontab-wake-lines", input_text=_template_crontab("crontab-small.example", kanban_root)
     )
     assert result.returncode == 0, _diagnostic(result)
-    assert all('/scripts/wake-batch.sh"' in line for line in result.stdout.splitlines()), _diagnostic(result)
+    assert result.stdout.splitlines(), _diagnostic(result)
+    assert all(f'"{kanban_root}/scripts/wake-batch.sh"' in line for line in result.stdout.splitlines()), _diagnostic(
+        result
+    )
 
     result = _lifecycle_cli(tmp_path, kanban_root, "crontab-wake-lines", input_text="# nothing here\n")
     assert result.returncode == 3, _diagnostic(result)
     assert result.stdout == "", _diagnostic(result)
+
+
+def test_crontab_verb_counts_only_the_kanban_root_it_is_given(tmp_path, kanban_root):
+    text = _template_crontab("crontab-small.example", "/srv/other")
+    # The environment names kanban_root: another root's wake lines are none.
+    result = _lifecycle_cli(tmp_path, kanban_root, "crontab-wake-lines", input_text=text)
+    assert result.returncode == 3, _diagnostic(result)
+    assert result.stdout == "", _diagnostic(result)
+
+    result = _lifecycle_cli(tmp_path, kanban_root, "crontab-wake-lines", "--kanban-root", "/srv/other", input_text=text)
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout.splitlines() == crontab_wake_lines(text, "/srv/other"), _diagnostic(result)
+
+
+# A crontab line no kanban owns, which every removal must keep.
+_NON_KANBAN_JOB = "15 3 * * * /usr/local/bin/backup.sh --nightly >> /var/log/backup.log 2>&1"
+
+
+def _other_root_wake_lines(root: str) -> str:
+    return (
+        f'*/5 * * * * "{root}/scripts/wake-batch.sh" --agent=pm --sleep=0 >> "{root}/logs/cron-pm.log" 2>&1\n'
+        f"3-59/5 * * * * {root}/scripts/wake.sh --agent=coder\n"
+    )
+
+
+def test_wake_lines_of_two_roots_count_only_the_root_under_test(tmp_path):
+    root_a = tmp_path / "kanban a"
+    root_b = tmp_path / "kanban a2"
+    nested = tmp_path / "opt" / root_a.relative_to("/")
+    text = (
+        _template_crontab("crontab-small.example", root_a)
+        + _other_root_wake_lines(str(root_b))
+        + _other_root_wake_lines(str(nested))
+        + f"*/2 * * * * cd '{root_a}' && scripts/wake.sh --agent=cm\n"
+        + _NON_KANBAN_JOB
+        + "\n"
+    )
+    own = [line.strip() for line in _template_crontab("crontab-small.example", root_a).splitlines()]
+    expected = [line for line in own if line and not line.startswith("#") and "/scripts/wake-batch.sh" in line]
+    assert len(expected) == 5
+
+    assert crontab_wake_lines(text, root_a) == expected
+    assert crontab_wake_lines(text, root_b) == _other_root_wake_lines(str(root_b)).splitlines()
+    assert crontab_wake_lines(text, tmp_path / "kanban") == []
+    # Without a root every wake line counts, a relative one included.
+    assert len(crontab_wake_lines(text)) == 5 + 2 + 2 + 1
+
+
+def test_only_another_roots_wake_lines_count_none(tmp_path):
+    text = 'MAILTO=""\n' + _other_root_wake_lines("/srv/other") + _NON_KANBAN_JOB + "\n"
+    assert crontab_wake_lines(text, tmp_path / "kanban") == []
+    assert crontab_job_lines(text, tmp_path / "kanban") == []
+
+
+def test_wake_lines_spelled_through_a_symlink_count_for_the_root(tmp_path):
+    root = tmp_path / "real-root"
+    root.mkdir()
+    link = tmp_path / "link-root"
+    link.symlink_to(root)
+    text = _template_crontab("crontab-small.example", link)
+    assert len(crontab_wake_lines(text, root)) == 5
+    assert len(crontab_wake_lines(text, link)) == 5
+    assert crontab_wake_lines(text, tmp_path / "elsewhere") == []
+
+
+def test_sweep_and_cleanup_lines_are_job_lines_but_not_wake_lines(tmp_path):
+    text = _template_crontab("crontab-small.example", tmp_path)
+    jobs = crontab_job_lines(text, tmp_path)
+    wakes = crontab_wake_lines(text, tmp_path)
+    extra = [line for line in jobs if line not in wakes]
+    assert [re.search(r"/scripts/(\S+?\.sh)", line).group(1) for line in extra] == [
+        "cleanup/cleanup.sh",
+        "overwatch-sweep.sh",
+        "cleanup/cleanup_logs.sh",
+    ]
+    assert crontab_job_lines(text) == jobs
+
+
+def _grep_remove(pattern: str, text: str) -> str:
+    result = subprocess.run(["grep", "-Ev", pattern], input=text, capture_output=True, text=True, timeout=30)
+    assert result.returncode in (0, 1), result.stderr
+    return result.stdout
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["crontab.example", "crontab-small.example", "crontab-medium.example", "crontab-large.example"],
+)
+@pytest.mark.parametrize("root_name", ["kanban", "kan ban", "k'an.b+an[1](x)"])
+def test_removal_pattern_drops_every_job_line_of_the_root_and_keeps_the_rest(tmp_path, template, root_name):
+    root = tmp_path / root_name
+    other = f"{root}2"
+    own = _template_crontab(template, root)
+    before = own + _template_crontab(template, other) + _NON_KANBAN_JOB + "\n"
+    own_jobs = crontab_job_lines(before, root)
+    assert len(own_jobs) > len(crontab_wake_lines(before, root)), "the template carries sweep or cleanup jobs"
+
+    after = _grep_remove(crontab_removal_pattern(before, root), before)
+
+    assert crontab_job_lines(after, root) == []
+    assert crontab_job_lines(after, other) == crontab_job_lines(before, other)
+    assert crontab_wake_lines(after, other), "the other root's wake lines are kept"
+    assert _NON_KANBAN_JOB in after.splitlines()
+    removed = [line.strip() for line in before.splitlines() if line not in after.splitlines()]
+    assert removed == own_jobs
+
+
+def test_removal_pattern_drops_a_root_spelled_through_a_symlink_and_keeps_comments(tmp_path):
+    root = tmp_path / "real-root"
+    root.mkdir()
+    link = tmp_path / "link-root"
+    link.symlink_to(root)
+    commented = f'# */5 * * * * "{root}/scripts/wake-batch.sh" --agent=pm'
+    assignment = f"PGAI_AGENT_KANBAN_ROOT_PATH={root}"
+    before = "\n".join([assignment, commented, *_other_root_wake_lines(str(link)).splitlines(), _NON_KANBAN_JOB]) + "\n"
+
+    after = _grep_remove(crontab_removal_pattern(before, root), before)
+
+    assert after.splitlines() == [assignment, commented, _NON_KANBAN_JOB]
+
+
+def test_removal_pattern_verb_prints_the_pattern_and_needs_a_root(tmp_path, kanban_root):
+    text = _template_crontab("crontab-small.example", kanban_root)
+    result = _lifecycle_cli(tmp_path, kanban_root, "crontab-removal-pattern", input_text=text)
+    assert result.returncode == 0, _diagnostic(result)
+    assert result.stdout == crontab_removal_pattern(text, kanban_root) + "\n", _diagnostic(result)
+
+    result = _lifecycle_cli(tmp_path, kanban_root, "crontab-removal-pattern", "--format", "json", input_text=text)
+    assert json.loads(result.stdout) == {"pattern": crontab_removal_pattern(text, kanban_root)}, _diagnostic(result)
+
+    env = _env(tmp_path, kanban_root)
+    env.pop("PGAI_AGENT_KANBAN_ROOT_PATH")
+    env.pop("KANBAN_ROOT")
+    result = _run(
+        [sys.executable, "-m", "pgai_agent_kanban.container.lifecycle", "crontab-removal-pattern"],
+        env=env,
+        cwd=tmp_path,
+        input_text=text,
+    )
+    assert result.returncode == 2, _diagnostic(result)
+    assert "needs --kanban-root" in result.stderr, _diagnostic(result)
 
 
 def test_fake_crontab_stub_lists_its_text_and_refuses_changes(tmp_path, kanban_root):
@@ -934,7 +1086,7 @@ def test_status_report_running_with_scheduler_session_and_cron_conflict(kanban_r
         state,
         processes=table,
         kanban_root=kanban_root,
-        crontab_text=_template_crontab("crontab-small.example"),
+        crontab_text=_template_crontab("crontab-small.example", kanban_root),
         now=_NOW,
     )
     assert report.exit_code == 0
@@ -947,6 +1099,17 @@ def test_status_report_running_with_scheduler_session_and_cron_conflict(kanban_r
     assert data["host_crontab"]["wake_lines_present"] is True
     text = render_status_text(report)
     assert any(line.startswith("ERROR: host crontab carries") for line in text.splitlines()), text
+
+    # Another root's wake lines are not this kanban's conflict.
+    other = build_status_report(
+        state,
+        processes=table,
+        kanban_root=kanban_root,
+        crontab_text=_template_crontab("crontab-small.example", "/srv/other"),
+        now=_NOW,
+    )
+    assert other.to_dict()["host_crontab"]["wake_lines_present"] is False
+    assert not any(line.startswith("ERROR: host crontab") for line in render_status_text(other).splitlines())
 
 
 @pytest.mark.parametrize(

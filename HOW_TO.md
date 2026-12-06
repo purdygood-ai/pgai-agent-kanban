@@ -102,27 +102,32 @@ the host (see "The wake tiers" below).
 
 The install target defaults to `~/pgai_agent_kanban`; override it with the
 `PGAI_AGENT_KANBAN_ROOT_PATH` environment variable. Pointing that variable
-somewhere else is also how you run a second install on one host — give the
-second one `--no-system-cron` so it does not overwrite the first one's
-crontab. Left at their defaults, both installs then also share the temp root
-(`/tmp/pgai_kanban_tmp`) and the container name (`pgai-kanban`), so give the
-second install its own of each in its `kanban.cfg` — for example:
+somewhere else is also how you run a second install on one host. Its
+crontab lines sit beside the first install's: the crontab install rewrites
+only the kanban lines for its own root and keeps another install's block. The
+two installs may share the temp root (`/tmp/pgai_kanban_tmp`): an install's
+cleanup leaves another install's project temp subtrees alone
+([docs/disk-hygiene.md](docs/disk-hygiene.md), "Unregistered projects").
+Left at their defaults, though, both installs also share the container name
+(`pgai-kanban`), the dashboard session name (`pgai-kanban-dashboard`) and the
+API port (`8300`), so give the second install its own of each in its
+`kanban.cfg` — for example:
 
 ```ini
-[paths]
-tmp_subdir = pgai_kanban_tmp_2
+[dashboard]
+session_name = pgai-kanban-dashboard-2
 
 [docker]
 container_name = pgai-kanban-2
+
+[api]
+port = 8301
 ```
 
-An install's cleanup leaves another install's project temp subtrees alone
-([docs/disk-hygiene.md](docs/disk-hygiene.md), "Unregistered projects").
-Give the second install its own dashboard session name too, as
-`session_name` under `[dashboard]` in its `kanban.cfg`: both default to
-`pgai-kanban-dashboard`, and a dashboard script refuses a session another
-install built ([docs/dashboard.md](docs/dashboard.md), "Two installs on one
-host").
+A dashboard script refuses a session another install built
+([docs/dashboard.md](docs/dashboard.md), "Two installs on one host"), and
+`scripts/api-server.sh` names another install's server on the port and will
+not stop it ([docs/operator-api.md](docs/operator-api.md)).
 
 A fresh install registers no projects; create your first one next (section
 2). Nothing needs exporting first. Every script under `scripts/` finds the
@@ -173,7 +178,8 @@ inside a container pointed at the same kanban root fire the same jobs twice.
 Pick one per install.
 
 To run the kanban detached in a container rather than on host cron, build its
-image with `scripts/container-build.sh` (`--all` builds every declared flavor,
+image with `scripts/container-build.sh` (`--all --latest FLAVOR` builds every
+declared flavor and points `pgai-kanban:latest` at the one the container runs,
 the rebuild after an upgrade), then use `container-up.sh`, `container-status.sh`
 and `container-down.sh`, which start, report on and soft-stop one named
 container with its scheduler inside.
@@ -601,9 +607,9 @@ project's own history rather than from the configured ceiling:
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 448 RC(s), 3876 task(s), window = every rollup available at render time (v1.27.1 .. v3.35.4). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 451 RC(s), 3905 task(s), window = every rollup available at render time (v1.27.1 .. v4.0.1). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (estimate, not measured):** ~161 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~162 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 

@@ -211,9 +211,14 @@ def test_unknown_flavor_is_refused_with_the_valid_flavor_list(sandbox: _Sandbox)
 # ---------------------------------------------------------------------------
 
 
-def test_tag_replaces_latest(sandbox: _Sandbox) -> None:
-    argv = _one_command(sandbox.run(["debian", "--tag", "dev", "--dry-run"]))
-    assert _flag_values(argv, "-t") == ["pgai-kanban:debian", "pgai-kanban:dev"]
+@pytest.mark.parametrize(
+    "tag,expected",
+    [("dev", ["pgai-kanban:debian", "pgai-kanban:dev"]), ("debian", ["pgai-kanban:debian"])],
+    ids=["other-tag", "tag-equals-flavor"],
+)
+def test_tag_replaces_latest(sandbox: _Sandbox, tag: str, expected: list[str]) -> None:
+    argv = _one_command(sandbox.run(["debian", "--tag", tag, "--dry-run"]))
+    assert _flag_values(argv, "-t") == expected
     assert "pgai-kanban:latest" not in argv
 
 
@@ -466,6 +471,17 @@ def test_module_build_arguments_shape() -> None:
     assert argv[:2] == ["build", "--no-cache"]
     assert _flag_values(argv, "-t") == ["pgai-kanban:debian", "pgai-kanban:t1"]
     assert argv[-1] == str(_REPO_ROOT)
+
+
+@pytest.mark.parametrize(
+    "tag,expected",
+    [(None, ["pgai-kanban:debian", "pgai-kanban:latest"]), ("debian", ["pgai-kanban:debian"])],
+    ids=["default-tag", "tag-equals-flavor"],
+)
+def test_module_build_arguments_tag_each_reference_once(tag: str | None, expected: list[str]) -> None:
+    kwargs = {} if tag is None else {"tag": tag}
+    argv = image_build.build_arguments("debian", repo_root=_REPO_ROOT, **kwargs)
+    assert _flag_values(argv, "-t") == expected
 
 
 def test_module_refuses_unknown_flavor_and_bad_tag() -> None:

@@ -23,9 +23,9 @@
 #                    container is down: it shows how long ago the board beat)
 #   agent sessions   the agent dispatches running in the container, by role
 #                    and task ID
-#   host crontab     whether the invoking user's crontab carries kanban wake
-#                    lines, with an ERROR line when it does while the
-#                    container runs (two schedulers would drive one board)
+#   host crontab     whether the invoking user's crontab carries this kanban
+#                    root's wake lines, with an ERROR line when it does while
+#                    the container runs (two schedulers would drive one board)
 #
 # --json prints the same report as one JSON object for machine use; the
 # temp root is its "temp_root" object (path, mounted, and the mount found). The
@@ -85,8 +85,9 @@ Show the kanban container's status in one block: container state (running,
 stopped or absent), image, uptime, the kanban's temp root and whether the
 container mounts it, whether the scheduler runs, the age of its last
 heartbeat, the agent sessions running in it (role and task ID), and whether
-the host crontab carries kanban wake lines -- an ERROR line when it does
-while the container runs.
+the host crontab carries this kanban root's wake lines -- an ERROR line when
+it does while the container runs. Another kanban root's wake lines are not
+counted.
 
 Options:
   --json        Print the report as one JSON object instead of the block.

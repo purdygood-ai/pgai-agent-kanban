@@ -10,7 +10,11 @@ root (``PGAI_AGENT_KANBAN_TEMP_DIR``) and the kanban root
 ``/tmp`` is never scanned and nothing under it is removed. A held wake lock
 is one the test process itself takes in that scratch root. A folder inside a
 project temp subtree whose owner marker (``.kanban-root``) names another
-kanban root is never removed.
+kanban root is never removed. A stale unit-test scratch root is listed both
+where the unit runner makes it (``<kanban temp root>/test-runs/``) and
+directly in the system temp folder, where earlier versions made it; one whose
+runner record (``.runner-record``) names a process still running -- this
+test process -- is kept with one line naming it, however old it looks.
 """
 
 from __future__ import annotations
@@ -75,6 +79,9 @@ def temp_folders(tmp_path: pathlib.Path) -> dict[str, pathlib.Path]:
         "kanban_stale_tmp": _make_dir(kanban_tmp, "tmp.kanban", stale=True),
         "kanban_fresh_tmp": _make_dir(kanban_tmp, "tmp.recent", stale=False),
         "kanban_live_named": _make_dir(kanban_tmp, "crontab_seam.Xy12Zw", stale=True),
+        "runs_stale_root": _make_dir(kanban_tmp / "test-runs", "pgai-test-run.Old123", stale=True),
+        "runs_fresh_root": _make_dir(kanban_tmp / "test-runs", "pgai-test-run.New123", stale=False),
+        "runs_other": _make_dir(kanban_tmp / "test-runs", "tmp.notarun", stale=True),
     }
 
 
@@ -85,8 +92,12 @@ def test_dry_run_lists_only_the_kanbans_own_stale_test_folders(
 
     assert result.returncode == 0, result.stderr
     listed = {line for line in result.stdout.splitlines() if line.startswith("/")}
-    assert listed == {str(temp_folders["stale_run_root"]), str(temp_folders["kanban_stale_tmp"])}, result.stdout
-    assert "Dry run: 2 stale kanban test directories" in result.stdout
+    assert listed == {
+        str(temp_folders["stale_run_root"]),
+        str(temp_folders["kanban_stale_tmp"]),
+        str(temp_folders["runs_stale_root"]),
+    }, result.stdout
+    assert "Dry run: 3 stale kanban test directories" in result.stdout
     for path in temp_folders.values():
         assert path.exists(), f"the dry run removed {path}"
 
@@ -97,10 +108,12 @@ def test_delete_removes_the_listed_folders_and_leaves_a_foreign_tmp_folder(
     result = _run(tmp_path, temp_folders["system_tmp"], temp_folders["kanban_tmp"], "--delete")
 
     assert result.returncode == 0, result.stderr
-    assert "Removing 2 stale kanban test directories" in result.stdout
+    assert "Removing 3 stale kanban test directories" in result.stdout
     assert not temp_folders["stale_run_root"].exists()
     assert not temp_folders["kanban_stale_tmp"].exists()
-    for kept in ("foreign_tmp", "fresh_run_root", "kanban_fresh_tmp", "kanban_live_named"):
+    assert not temp_folders["runs_stale_root"].exists()
+    kept_names = ("foreign_tmp", "fresh_run_root", "kanban_fresh_tmp", "kanban_live_named", "runs_fresh_root", "runs_other")
+    for kept in kept_names:
         assert temp_folders[kept].exists(), f"--delete removed {kept}: {temp_folders[kept]}"
     assert (temp_folders["foreign_tmp"] / "inside.txt").read_text(encoding="utf-8") == "in use\n"
 
@@ -238,3 +251,32 @@ def test_delete_removes_a_stale_folder_under_a_subtree_this_roots_marker_names(t
     assert result.returncode == 0, result.stderr
     assert "Removing 1 stale kanban test directory" in result.stdout
     assert not ours.exists()
+
+
+@pytest.mark.parametrize("place", ["test-runs", "system-tmp"])
+def test_delete_keeps_an_old_scratch_root_whose_runner_is_still_running(tmp_path: pathlib.Path, place: str) -> None:
+    system_tmp = tmp_path / "system_tmp"
+    kanban_tmp = system_tmp / "pgai_kanban_tmp"
+    kanban_tmp.mkdir(parents=True)
+    parent = kanban_tmp / "test-runs" if place == "test-runs" else system_tmp
+    live = _make_dir(parent, "pgai-test-run.Live12", stale=False)
+    ended = _make_dir(parent, "pgai-test-run.Done12", stale=False)
+    (live / ".runner-record").write_text(
+        f"holder=run-unit-tests.sh\npid={os.getpid()}\nop=unit-test-scratch-root\ntask=none\n", encoding="utf-8"
+    )
+    (ended / ".runner-record").write_text(
+        "holder=run-unit-tests.sh\npid=999999999\nop=unit-test-scratch-root\ntask=none\n", encoding="utf-8"
+    )
+    old = time.time() - _STALE_AGE_S
+    for path in (live, ended):
+        os.utime(path, (old, old))
+
+    result = _run(tmp_path, system_tmp, kanban_tmp, "--delete")
+
+    assert result.returncode == 0, result.stderr
+    assert live.is_dir() and (live / "inside.txt").exists(), result.stdout
+    assert f"Kept {live}: the test run using it is still running (holder=run-unit-tests.sh pid={os.getpid()} " in (
+        result.stdout
+    )
+    assert not ended.exists(), result.stdout
+    assert "Removing 1 stale kanban test directory" in result.stdout

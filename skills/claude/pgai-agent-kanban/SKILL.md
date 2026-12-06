@@ -115,15 +115,15 @@ bash scripts/install-skills.sh [--provider claude|codex] [--force]   # the same 
 ```
 Logging in is the operator's (`claude` or `codex login` in their own shell). Never write a provider's credential file, and never copy one provider's key into another's. Settings a provider has no equivalent for are reported, not silently dropped: `docs/OPERATIONS.md`, "Every setting, on every provider".
 
-**The kanban runs in a container.** The schedule is the host's cron or the container's own scheduler, never both: `container-up.sh` refuses while the host crontab carries kanban wake lines.
+**The kanban runs in a container.** The schedule is the host's cron or the container's own scheduler, never both: `container-up.sh` refuses while the host crontab carries wake lines of its own kanban root.
 ```bash
 bash scripts/container-up.sh --flavor <flavor> --build   # build the image when it is missing, start it detached with its scheduler, wait for the first heartbeat
-bash scripts/container-build.sh --all   # rebuild every declared flavor after an upgrade; --list shows flavors and what is built
+bash scripts/container-build.sh --all --latest <flavor>   # rebuild every declared flavor after an upgrade, keeping the default tag on the flavor the container runs; --list shows flavors and what is built
 bash scripts/container-status.sh    # state, image, heartbeat age, agent sessions; exit 3 when it is not running
 bash scripts/container-shell.sh     # a shell in the running container; a temporary one when none runs (--new forces that)
 bash scripts/container-down.sh      # soft stop: waits for running agents, then removes it (--now skips the wait)
 ```
-Without `--flavor`, `container-up.sh` starts the image `kanban.cfg` `[docker]` names; without `--build` a missing image is refused with the same command plus `--build`, and `--rebuild` builds even when it exists. `container-build.sh` builds from the kanban's checkout and `--latest <flavor>` moves the default tag. Only kanban images (`pgai-kanban:<flavor>`) are started: a base image given as `--image-tag` is refused. `[docker]` also names the engine (`docker_exe`), the container (`container_name`) and the shell prompt (`shell_prompt`). A soft stop never writes or removes a HALT. A host or VPS install is the usual setup; the container is an option, and image builds are heavy work on the host: build, or run a deep-verify that builds images, only when the operator asks.
+Without `--flavor`, `container-up.sh` starts the image `kanban.cfg` `[docker]` names; without `--build` a missing image is refused with the same command plus `--build`, and `--rebuild` builds even when it exists. `container-build.sh` (and so `--build`) builds from the checkout `PGAI_DEV_TREE_PATH` or `kanban.cfg [paths] dev_tree_path` names, and is refused when neither is set; `--latest <flavor>` moves the default tag. Only kanban images (`pgai-kanban:<flavor>`) are started: a base image given as `--image-tag` is refused. `[docker]` also names the engine (`docker_exe`), the container (`container_name`) and the shell prompt (`shell_prompt`). A soft stop never writes or removes a HALT. A host or VPS install is the usual setup; the container is an option, and image builds are heavy work on the host: build, or run a deep-verify that builds images, only when the operator asks.
 
 **The operator wants a project checked in depth (deep-verify).** Deep-verify runs the project's own `deep-verify.sh` hook against the current commit: slow checks written as code, such as installing from nothing in several setups. It calls no model and stops nothing; each failed check becomes one bug in the project's queue (cited, not filed twice, while that bug is open), and the lane fixes it like any other.
 ```bash

@@ -358,10 +358,11 @@ An entry's age is the time since the newest modification time of the entry and o
 | `detached/<task>/<name>/` (a detached runner job) | Kept while its supervisor or job group leader is alive, by the pid and start time the runner recorded. Otherwise removed 1 day after its `exit` file, or, with no `exit`, 1 day after the time in `started`. |
 | `wakeup/` entries | `wakeup/stop` is kept at any age; the rest are removed once older than 1 day. |
 | `token_capture/` entries | Removed once older than 1 day. |
+| `test-runs/pgai-test-run.*` (a unit-test scratch root) | Kept while the runner its `.runner-record` names is still running, or a process works inside it; otherwise removed once older than 1 day. Any other `test-runs/` entry is judged as an unlisted name. |
 | Agent scratch: an unlisted entry in a project subtree | Removed once older than `[cleanup] scratch_max_days` (default `7`); `0` keeps it at any age. |
 | An unlisted install-wide entry, provider session folders (`claude-*`, `codex-*`, `gemini-*`) and agent `sandbox-*` and `tester*-*` folders included | Kept at any age. |
 
-The temp root, the project subtrees and the container folders themselves (`worktrees`, `wakeup`, `token_capture`, `detached`) are never removed. Two more guards hold everywhere:
+The temp root, the project subtrees and the container folders themselves (`worktrees`, `wakeup`, `token_capture`, `detached`, `test-runs`) are never removed. Two more guards hold everywhere:
 
 - **The stop file is kept.** Neither the stop file the wake checks, wherever `[wake] stop_file` puts it, nor `<temp root>/wakeup/stop` is ever removed; the rest of the entry that holds one is swept as usual.
 - **Processes are stopped first.** A directory goes only after every process working inside it is stopped: SIGTERM, then SIGKILL after `KILL_GRACE_SECONDS` (default 30), each logged with its pid and command. A directory an operator's terminal is working in is kept, and the log says why.
@@ -483,11 +484,11 @@ The step logs one line per item removed or kept, with the reason a kept item sta
 
 ## The unit-test scratch root
 
-`run-unit-tests.sh` keeps the unit suite out of the live temp root. Every run that starts pytest first makes its own scratch root, `pgai-test-run.XXXXXX` in `/tmp` (inside `PGAI_TEST_TEMP_PARENT` when that names an existing folder outside the live temp root, so a run started from inside another run's tests nests in it). Each pytest launch gets `PGAI_AGENT_KANBAN_TEMP_DIR`, `TMPDIR` and `PGAI_TEST_TEMP_PARENT` naming it.
+`run-unit-tests.sh` keeps the unit suite out of the temp-root folders wakes and the dashboard use. Every run that starts pytest first makes its own scratch root, `<temp root>/test-runs/pgai-test-run.XXXXXX`, making `test-runs/` when it is missing (inside `PGAI_TEST_TEMP_PARENT` instead when that names an existing folder outside the live temp root or inside `test-runs/`, so a run started from inside another run's tests nests in it). Each pytest launch gets `PGAI_AGENT_KANBAN_TEMP_DIR`, `TMPDIR` and `PGAI_TEST_TEMP_PARENT` naming it.
 
 - **What lands there.** The pytest basetemp, every `tmp_path` and `mktemp` file, the fake crontab, and the temp root of any fixture kanban root that would otherwise resolve to the live one (no `[paths]`, or `tmp_root = /tmp`): both resolvers, `pgai_temp_dir` and `resolve_temp_root`, rebase it under `PGAI_TEST_TEMP_PARENT`.
 - **What stays at the live temp root.** The runner's own outputs: the `*.exit` files, `lint/*.json`, the findings file, the green ledger, durations and coverage.
-- **Green removes, red keeps.** After a run that exits 0 the scratch root is removed. After any other exit it is kept for inspection, and one `[gated-runner] scratch root kept for inspection` line names it and the `rm -rf` that removes it.
+- **Green removes, red keeps.** After a run that exits 0 the scratch root is removed. After any other exit it is kept for inspection, and one `[gated-runner] scratch root kept for inspection` line names it and the `rm -rf` that removes it. The scheduled temp purge removes a kept scratch root once it is older than one day and no process works inside it ("What goes and what stays", above). `scripts/cleanup/test-cleanup.sh` also looks in the system temp folder, for scratch roots earlier versions left there.
 - **No scratch root, no run.** When it cannot be made, the run stops before pytest with exit 2.
 
 The integration runner does not make a scratch root. The replay line each run prints is in [test-authoring-guidelines.md](test-authoring-guidelines.md), "The two gated test scripts".

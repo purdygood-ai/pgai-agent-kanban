@@ -235,7 +235,7 @@ reports a row whose Decision is missing or outside this set as
 | 92 | Provider CLI refuses the stack flag | `team/scripts/lib/wake_driver_stack_fallback.sh` · `_wd_run_provider_with_stack_flag_fallback` (`wake-driver-stack-fallback-01`) | With `[providers] stack_in_system_prompt` true, a call exits non-zero and its output refuses `--append-subagent-system-prompt-file` as an unknown option (`claude_cli_rejected_stack_flag`, `provider_claude.sh`; never the row 67 signature, which keeps its own handling) while the task still reads WORKING. One `wake-driver-stack-flag-refused` contract names the key; the call is made once more without the flag and with the "read the governance stack" body, inside the same watchdog budget, and a batch memo (`wake-batch-<agent>-<epoch>.<pid>/stack-flag-refused` under the framework temp root) makes the key read false for the rest of the wake batch. A second failure is the call's own result | CONVERT | none | yes |
 | 93 | Live temp check | `team/scripts/run-unit-tests.sh` (via `lib/gated_runner_lint.sh`'s `gated_runner_live_temp_check` and `pgai_agent_kanban.testing.live_temp`), recorded per instance by `gated_runner_run_instance_check` -- one finding per new entry -- and, under the default `[testing] live_temp_check = warn`, never changing the runner's exit | An entry appeared in the live temp root's top level or `projects/` between the listing taken just before pytest and the end of the suite that no wake, dashboard, cron or agent in a concurrent wake makes (not on the temp name list, not a provider session folder, not an agent scratch folder such as `sandbox-XXXXXX` or `tester055-bugs-XXXX`, not a registered project's runner scratch root `pgai_<name>_tmp` such as `pgai_myapp_tmp` while `projects.cfg` registers a project, not a project registered in `projects.cfg`) -- a test wrote the live root by literal path instead of the run's scratch root. `off` takes no listing; under `fail` row 94 exits | CONVERT | none | yes |
 | 94 | Live temp check under `fail` | `team/scripts/run-unit-tests.sh` · `run-unit-tests-live-temp-fail-01` | With `[testing] live_temp_check = fail`, every test passed but row 93 found at least one entry. Exit 1 with the dual-channel `run-unit-tests.live-temp-entries` error naming the count and the live root; the remedy lists each entry. An invariant the operator opted into: the default `warn` only records the findings | BLOCK-WORTHY | none | n/a |
-| 95 | Unit-run scratch root unavailable | `team/scripts/run-unit-tests.sh` · `run-unit-tests-scratch-root-01` | The per-run scratch root (`pgai-test-run.XXXXXX` in `/tmp`, or in `PGAI_TEST_TEMP_PARENT`) cannot be made. Exit 2 before pytest with the dual-channel `run-unit-tests.scratch-root-unavailable` error and a `runner_incomplete` finding: without it the suite would write the live temp root | BLOCK-WORTHY | none | n/a |
+| 95 | Unit-run scratch root unavailable | `team/scripts/run-unit-tests.sh` · `run-unit-tests-scratch-root-01` | The per-run scratch root (`pgai-test-run.XXXXXX` in `<temp root>/test-runs/`, or in `PGAI_TEST_TEMP_PARENT`) cannot be made. Exit 2 before pytest with the dual-channel `run-unit-tests.scratch-root-unavailable` error and a `runner_incomplete` finding: without it the suite would write the live temp root | BLOCK-WORTHY | none | n/a |
 | 96 | Dashboard state remover: path outside the state folder | `team/scripts/dashboard/lib/state_dir.sh` · `dashboard_state_remove` (`dashboard-state-remove-01`) | `dashboard_state_remove`, which `kill.sh` removes a session's dashboard state and the whole state folder through, is given a path that, with symlinks resolved and `..` collapsed, is neither `<kanban root>/logs/dashboard` nor inside it (the kanban root, its `logs/`, a symlink leading out, a blank path). It emits `dashboard-state.remove-outside-state-folder` and returns 1 before any `rm`, removing nothing | BLOCK-WORTHY | none | n/a |
 | 97 | Dashboard session whose build never finished | `team/scripts/dashboard/create.sh` (`dashboard-create-session-incomplete-01`) | A tmux session of the dashboard's name exists without the `@pgai_build_complete` marker the build sets as its last step (an earlier run stopped after `new-session`, or one is still building it). It emits `dashboard_create.session_incomplete` naming the `kill.sh --session` and `create.sh` commands that rebuild it, and exits 1 without attaching | BLOCK-WORTHY | none | n/a |
 | 98 | Dashboard attach to a session whose build never finished | `team/scripts/dashboard/attach.sh` (`dashboard-attach-session-incomplete-01`) | `attach.sh` finds the tmux session of the dashboard's name without the `@pgai_build_complete` marker the build sets as its last step (an earlier `create.sh` stopped after `new-session`, or one is still building it). It emits `dashboard_attach.session_incomplete` naming the `kill.sh --session` and `create.sh` commands that rebuild it, and exits 1 without attaching | BLOCK-WORTHY | none | n/a |
@@ -853,13 +853,27 @@ orphan holds it (a child that outlived its killed wake, say), and the
 waiter defers and narrates `lock.provenance.orphan_holder` instead of
 reaping. Same inventory posture as the markers above.
 
+`team/scripts/release-locks.sh` carries one marker of its own,
+`# CENSUS-ANCHOR: release-locks-cli-release-required-01`, directly above
+the `exit 1` that refuses `--release` given no lock name — a trailing
+`--release`, `--release` followed by another flag (`--release --force`),
+`--release=`, or an empty word — with the same key `locks-release-required-01`
+uses (`release_locks.release_required`), before anything is listed or
+released. Declared `BLOCK-WORTHY` inline: a release request naming no lock
+has no target to act on, and falling through to the read-only listing
+would exit 0, so a caller checking the exit code would believe a release
+happened. The remedy is the installed `release-locks.sh` under the kanban
+root with no flags, which lists every lock by name.
+`release-locks.sh` is not on `_CENSUS_BASH_FILES`, so this entry is
+inventory in the same sense as the markers above.
+
 `team/pgai_agent_kanban/ops/locks.py` carries six markers in
 `release_lock`, the one function `release-locks.sh --release` (through
 `pp_run_ops`) and `POST /operations/release-locks` both call; each declares
 `BLOCK-WORTHY` inline and raises `LockRefusal` before anything on disk
 changes. `locks-release-required-01` (`release_locks.release_required`,
-exit 1) refuses a call naming no lock — the script lists instead and the
-route refuses 422 first, so it guards direct callers.
+exit 1) refuses a call naming no lock — the script and the route both
+refuse first, so it guards direct callers.
 `locks-release-not-found-01` (`release_locks.not_found`, exit 3) and
 `locks-release-ambiguous-01` (`release_locks.ambiguous`, exit 2) are the
 name-resolution refusals common to every operator key: no target, or more
@@ -2558,10 +2572,11 @@ an unknown argument, a missing value, `--image` in place of `--image-tag`,
 `--flavor` together with `--image-tag`, or a `--heartbeat-timeout` that is
 not whole seconds);
 `container-up-host-cron-01` (`container_up.host_cron_wake_lines`, exit 1,
-before any engine call: the invoking user's crontab carries a kanban wake
-line, so cron already drives the board -- cron XOR pseudocron, no override
-flag; the remedy saves the crontab to a backup and reinstalls it without the
-wake lines); `container-up-crontab-check-01`
+before any engine call: the invoking user's crontab carries a wake line of
+this kanban root, so cron already drives the board -- cron XOR pseudocron, no
+override flag; another root's wake lines are not counted. The remedy saves the
+crontab to a backup and reinstalls it without this root's wake, overwatch-sweep
+and cleanup job lines, keeping another root's lines and every other line); `container-up-crontab-check-01`
 (`container_up.crontab_check_failed`, exit 1: the wake-line check itself
 could not run, so a second scheduler cannot be ruled out);
 `container-up-engine-not-found-01` (`container_up.engine_not_found`, exit 1);
@@ -3505,6 +3520,7 @@ team/pgai_agent_kanban/ops/locks.py:locks-release-orphan-holder-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-orphan-not-released-01 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-release-orphan-not-released-02 BLOCK-WORTHY
 team/pgai_agent_kanban/ops/locks.py:locks-acquire-provenance-01 BLOCK-WORTHY
+team/scripts/release-locks.sh:release-locks-cli-release-required-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/cancel.py:cancel-confirmation-required-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/cancel.py:cancel-branch-prefix-01 BLOCK-WORTHY
 team/pgai_agent_kanban/cm/cancel.py:cancel-git-remote-name-01 BLOCK-WORTHY

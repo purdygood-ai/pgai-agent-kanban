@@ -1017,6 +1017,10 @@ def test_dry_run_on_every_listed_name_lists_exactly_the_expected_removals(tmp_pa
             if name == "detached":
                 # detached/<task>/<job>/: the task folder holds a job, so only the job goes.
                 inside = _aged(path / "CODER-20260101-005-done" / "run-1")
+            elif name == "test-runs":
+                # Only a unit-test scratch root goes; any other entry of test-runs/ is kept.
+                inside = _aged(path / "pgai-test-run.k7")
+                _aged(path / "CODER-20260101-005-done")
             else:
                 inside = _aged(path / "CODER-20260101-005-done")
             _age(path, _OLD)

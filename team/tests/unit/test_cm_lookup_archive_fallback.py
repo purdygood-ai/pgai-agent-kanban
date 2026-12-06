@@ -487,6 +487,24 @@ def test_live_bug_file_wins_over_an_archived_one_with_the_same_number(tmp_path: 
     assert "A stale archived title." not in render
 
 
+def test_archived_duplicate_bug_is_not_a_known_issue_and_its_file_is_untouched(tmp_path: pathlib.Path) -> None:
+    box = _ledger_sandbox(tmp_path)
+    repo = _repo(tmp_path)
+    archive_dir = _archived_bugs_dir(box)
+    archive_dir.mkdir(parents=True)
+    duplicate = archive_dir / "BUG-0007-export-stalls.md"
+    duplicate.write_text(
+        _bug_text(duplicate.stem, "duplicate", "Export stalls on a large project.", affects="v1.0.0"),
+        encoding="utf-8",
+    )
+    before = duplicate.read_bytes()
+
+    render = _regenerate(repo, box)
+
+    assert "Export stalls on a large project" not in render
+    assert duplicate.read_bytes() == before, "a render must not rewrite an archived duplicate"
+
+
 def test_load_bugs_reads_the_archive_only_when_asked(tmp_path: pathlib.Path) -> None:
     box = _ledger_sandbox(tmp_path)
     _archive_now(box)

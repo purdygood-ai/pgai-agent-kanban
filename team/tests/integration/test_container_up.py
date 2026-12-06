@@ -16,9 +16,11 @@ scripts/container-up.sh runs the kanban detached in one named container:
   * it is idempotent: a container already running with a live scheduler gets
     no run and no second scheduler; one running without a scheduler gets a
     scheduler and no run; a stopped one is removed and recreated;
-  * cron XOR pseudocron: with a kanban wake line in the user's crontab it
-    refuses (exit 1, dual-channel) before any engine call, and the remedy it
-    prints, run as printed, removes the wake lines;
+  * cron XOR pseudocron: with a wake line of this kanban root in the user's
+    crontab it refuses (exit 1, dual-channel) before any engine call, and
+    the remedy it prints, run as printed, removes this root's wake, sweep
+    and cleanup job lines and keeps another root's lines and every other
+    line; another root's wake lines alone are no refusal;
   * without --build a missing image is refused with no run, build or pull;
     for pgai-kanban:latest or a flavor tag the remedy is the same command
     with --build, and it runs as printed; any other remedy names
@@ -101,6 +103,16 @@ def _contract(stderr: str, error_prefix: str = "") -> dict:
             if line.startswith(prefix) and key not in fields:
                 fields[key] = line[len(prefix) :].strip()
     return fields
+
+
+def _template_crontab(root: pathlib.Path | str) -> str:
+    """The shipped crontab template, filled in for *root*."""
+    text = _CRONTAB_TEMPLATE.read_text(encoding="utf-8")
+    return (
+        text.replace("__KANBAN_ROOT__", str(root))
+        .replace("__PYTHON_PATH__", "/usr/bin")
+        .replace("__CLAUDE_PATH__", "/usr/local/bin")
+    )
 
 
 def _template_wake_line(root: pathlib.Path) -> str:
@@ -412,6 +424,9 @@ def test_host_cron_wake_line_refuses_before_any_engine_call(sandbox):
     fields = _contract(result.stderr)
     assert fields.get("error") == "container_up.host_cron_wake_lines", _diagnostic(result)
     assert "1 kanban wake line" in fields["message"]
+    assert f"of this kanban root ({sandbox.root}/scripts/wake-batch.sh)" in fields["message"]
+    assert "without this kanban's job lines" in fields["message"]
+    assert "overwatch-sweep.sh" in fields["message"] and "cleanup" in fields["message"]
     assert "--wake-tier none" not in fields["message"]
     assert "A plain upgrade.sh run does not put them back" in fields["message"]
     remedy = fields["remedy"]
@@ -440,14 +455,7 @@ def _install_stateful_crontab(bin_dir: pathlib.Path, text: str) -> pathlib.Path:
     return store
 
 
-def test_cron_refusal_remedy_removes_the_wake_lines_when_run_as_printed(sandbox):
-    keep = "15 3 * * * /usr/local/bin/backup.sh --nightly"
-    original = f"{keep}\n{_template_wake_line(sandbox.root)}\n"
-    store = _install_stateful_crontab(sandbox.cron_bin, original)
-    refused = sandbox.up()
-    assert refused.returncode == 1, _diagnostic(refused)
-    remedy = _contract(refused.stderr)["remedy"]
-
+def _apply_remedy(sandbox: _Sandbox, remedy: str) -> None:
     applied = subprocess.run(
         ["bash", "-c", remedy],
         capture_output=True,
@@ -458,14 +466,58 @@ def test_cron_refusal_remedy_removes_the_wake_lines_when_run_as_printed(sandbox)
     )
     assert applied.returncode == 0, _diagnostic(applied)
 
+
+def test_cron_refusal_remedy_removes_the_wake_lines_when_run_as_printed(sandbox):
+    keep = "15 3 * * * /usr/local/bin/backup.sh --nightly"
+    other_root = f"{sandbox.root}-other"
+    other_lines = [_template_wake_line(pathlib.Path(other_root))]
+    original = f"{keep}\n{_template_crontab(sandbox.root)}{other_lines[0]}\n"
+    assert len(lifecycle.crontab_job_lines(original, sandbox.root)) == 8
+    store = _install_stateful_crontab(sandbox.cron_bin, original)
+    refused = sandbox.up()
+    assert refused.returncode == 1, _diagnostic(refused)
+    fields = _contract(refused.stderr)
+    assert "5 kanban wake line" in fields["message"], _diagnostic(refused)
+
+    _apply_remedy(sandbox, fields["remedy"])
+
     after = store.read_text(encoding="utf-8")
-    assert lifecycle.crontab_wake_lines(after) == [], after
-    assert keep in after
+    assert lifecycle.crontab_job_lines(after, sandbox.root) == [], after
+    assert lifecycle.crontab_wake_lines(after, other_root) == other_lines, after
+    assert keep in after.splitlines()
     assert (sandbox.home / "crontab-before-container-up.bak").read_text(encoding="utf-8") == original
 
     retried = sandbox.up()
     assert retried.returncode == 0, _diagnostic(retried)
     assert len(sandbox.calls_named("run")) == 1
+
+
+def test_only_another_roots_wake_lines_are_no_refusal(sandbox):
+    install_fake_crontab(sandbox.cron_bin, _template_crontab(f"{sandbox.root}-other"))
+    result = sandbox.up()
+
+    assert result.returncode == 0, _diagnostic(result)
+    assert "container_up.host_cron_wake_lines" not in result.stderr, _diagnostic(result)
+    assert len(sandbox.calls_named("run")) == 1
+
+
+def test_cron_refusal_remedy_runs_as_printed_for_a_root_holding_a_space_and_a_quote(tmp_path):
+    sandbox = _Sandbox(tmp_path, root_name="kan ban's [root]")
+    keep = "15 3 * * * /usr/local/bin/backup.sh --nightly"
+    other_root = tmp_path / "kan ban's [root]2"
+    original = f"{_template_crontab(sandbox.root)}{_template_crontab(other_root)}{keep}\n"
+    store = _install_stateful_crontab(sandbox.cron_bin, original)
+    refused = sandbox.up()
+    assert refused.returncode == 1, _diagnostic(refused)
+    fields = _contract(refused.stderr)
+    assert fields.get("error") == "container_up.host_cron_wake_lines", _diagnostic(refused)
+
+    _apply_remedy(sandbox, fields["remedy"])
+
+    after = store.read_text(encoding="utf-8")
+    assert lifecycle.crontab_job_lines(after, sandbox.root) == [], after
+    assert lifecycle.crontab_job_lines(after, other_root) == lifecycle.crontab_job_lines(original, other_root)
+    assert keep in after.splitlines()
 
 
 # ---------------------------------------------------------------------------

@@ -1586,8 +1586,8 @@ def release_lock(
     locks_dir = _locks_dir(ctx)
     if not typed:
         # BLOCK-WORTHY (docs/blocking-site-census.md): a release that names no
-        # lock has no target to act on (the CLI lists instead; the route
-        # refuses before calling).
+        # lock has no target to act on (the CLI and the route both refuse
+        # before calling).
         # CENSUS-ANCHOR: locks-release-required-01
         raise LockRefusal(
             "release_locks.release_required",

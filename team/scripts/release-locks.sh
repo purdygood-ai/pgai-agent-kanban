@@ -65,14 +65,14 @@
 #   descriptor keeps it held after the holder exits. A live holder's file is
 #   never replaced or removed.
 #
-# Read-only by default: with no --release flag (or an empty one), this
-# script only reads $KANBAN_ROOT/locks/*.lock and
+# Read-only by default: with no --release flag, this script only reads $KANBAN_ROOT/locks/*.lock and
 # $KANBAN_ROOT/projects/*/locks/*.lock files.
 #
 # Exit codes:
 #   0  listing printed, or release succeeded (including a no-op re-release
 #      of a lock that was already gone)
-#   1  usage error
+#   1  usage error (an unknown flag, or --release with no or an empty name:
+#      release_locks.release_required, nothing listed or released)
 #   2  --release name matches more than one lock (candidates named)
 #   3  --release name matches no lock
 #   4  --release target's recorded holder pid is alive, or its recorded
@@ -98,6 +98,8 @@ source "${_LIB_DIR}/operator_args.sh"
 source "${_LIB_DIR}/script_common.sh"
 # shellcheck source=lib/pp_run_ops.sh
 source "${_LIB_DIR}/pp_run_ops.sh"
+# shellcheck source=lib/error_contract.sh
+source "${_LIB_DIR}/error_contract.sh"
 
 # ---------------------------------------------------------------------------
 # Declared flag vocabulary for this script.
@@ -110,6 +112,16 @@ OPERATOR_VALID_FLAGS=(release force help)
 #     and --help are already canonical booleans) ---
 operator_args_parse --extra-value-flags "release" "$@"
 
+# --release is outside the canonical vocabulary, so its Options line, with the
+# description of its value beneath it, is given here.
+declare -A OPERATOR_FLAG_HELP=(
+    [release]="  --release NAME     Release the named lock (see Behavior)
+         value: a lock's name (its lock-file basename with the
+                trailing .lock stripped), or an unambiguous prefix of
+                one. Ambiguous or unmatched names refuse rather than
+                guessing."
+)
+
 # ---------------------------------------------------------------------------
 # Usage / --help
 # ---------------------------------------------------------------------------
@@ -118,10 +130,6 @@ _USAGE_TEXT="$(operator_args_render_help_for_flags \
     "List every advisory lock under the kanban root's locks/ directory and each project's locks/ folder with its provenance, or release one named lock." \
     OPERATOR_VALID_FLAGS \
     "" \
-    "         value: a lock's name (its lock-file basename with the" \
-    "                trailing .lock stripped), or an unambiguous prefix of" \
-    "                one. Ambiguous or unmatched names refuse rather than" \
-    "                guessing." \
     "  (--force overrides the refusal to release a lock whose recorded" \
     "   holder pid is still alive: the holder is sent SIGTERM so its own" \
     "   exit path releases the lock, and this script waits up to twice" \
@@ -178,6 +186,21 @@ KANBAN_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH}"
 export KANBAN_ROOT
 
 _release_value="$(operator_args_get release)"
+
+# --release with no name -- a trailing --release, --release followed by
+# another flag, --release=, or --release "" (an unset variable expanded
+# empty) -- names no lock to release, so it is refused rather than read as
+# the listing: a caller checking the exit code would otherwise believe a
+# release happened.
+if { argparse_missing release || argparse_has release; } && [[ -z "${_release_value}" ]]; then
+    # BLOCK-WORTHY (docs/blocking-site-census.md): a release request naming
+    # no lock has no target to act on; refused, never guessed or listed.
+    pgai_emit_error_contract "release_locks.release_required" \
+        "release-locks.sh: --release needs a lock name and none was given (an empty name counts as none). Nothing was listed or released. Run the remedy to list every lock by name, then re-run with --release and one of those names." \
+        "$(printf '%q' "${KANBAN_ROOT}/scripts/release-locks.sh")"
+    # CENSUS-ANCHOR: release-locks-cli-release-required-01
+    exit 1
+fi
 
 # Exit codes pass through: 2 ambiguous, 3 not found, 4 live holder, 5 live
 # holder not released.

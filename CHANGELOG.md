@@ -6,6 +6,25 @@
 
 ---
 
+## v4.0.1 — 2026-12-06
+
+### Implemented
+None (bugfix release)
+
+### Fixed
+- **Container start on a host with more than one kanban root.** `scripts/container-up.sh` refuses to start while the host crontab still carries this kanban root's wake lines (`container_up.host_cron_wake_lines`). It now counts only lines whose command lies under this root; another root's lines no longer cause the refusal. The remedy it prints removes this root's lines only, and now also removes this root's OVERWATCH sweep and cleanup job lines, which it used to leave running on the host. `scripts/container-status.sh` counts the same way: its `host crontab` line reports this root's wake lines, and another root's are not counted.
+- **Container images.** A build whose tag equals its flavor (`scripts/container-build.sh` builds each flavor this way) tags the image once and reports it once, for example `built debian as pgai-kanban:debian`. The `Container images:` line at the end of `scripts/upgrade.sh` now prints a rebuild command that runs as printed: it carries `--latest FLAVOR`, because a build leaves `pgai-kanban:latest` on the old image unless told to move it, and `--dev-tree` with the checkout the upgrade read.
+- **Release notes and CHANGELOG.** A bug whose status is `duplicate` is no longer listed as a known issue, is given no public ID, and its file is not rewritten when the CHANGELOG is rendered. The `affects` clause of a known-issue line names the earliest published version at or after the version the bug records, as the fix clause already did.
+- **`release-locks.sh`.** `--release` with no lock name (also `--release=` and `--release --force`) is refused as a usage error with exit `1`; it used to print the lock list and exit `0`. `--help` lists `--release NAME` under Options with the description of its value.
+- **Unit-test scratch files.** `team/scripts/run-unit-tests.sh` makes its scratch root for each run under the kanban's temp root, in `<temp root>/test-runs/`, and no longer in the system temp folder. A passing run removes its scratch root; a failing run keeps it and names it. The scheduled temp purge removes a kept `test-runs/pgai-test-run.*` folder once it is older than one day, unless the run that made it is still going or a process is working inside it. `scripts/cleanup/test-cleanup.sh` lists such folders in both places, so folders an earlier version left in the system temp folder can still be found and removed.
+
+### Known Issues
+None
+
+*Details: [release-notes/v4.0.1.md](release-notes/v4.0.1.md)*
+
+---
+
 ## v4.0.0 — 2026-12-05
 
 ### Implemented

@@ -18,7 +18,8 @@ Classes
     Left in place by its creator for the purge to remove.
 ``container``
     A long-lived folder whose entries are swept, never the folder itself
-    (``worktrees``, ``wakeup``, ``token_capture``, ``detached``). Which
+    (``worktrees``, ``wakeup``, ``token_capture``, ``detached``,
+    ``test-runs``). Which
     entries go is the planner's rule for each container; the age rule is
     the one that applies to the entries.
 ``keep``
@@ -193,6 +194,13 @@ TEMP_NAMES: tuple[TempName, ...] = (
         "team/pgai_agent_kanban/lib/detached_run.py",
         CONTAINER,
         "detached/<task>/<name>/ job folders, kept while the supervisor or job group leader lives",
+    ),
+    _entry(
+        "test-runs",
+        "team/scripts/lib/gated_runner_lint.sh",
+        CONTAINER,
+        "unit-test scratch roots, test-runs/pgai-test-run.*, each removed once older than the age rule "
+        "while its runner has ended and no process works inside it",
     ),
     _entry(
         "token_capture",

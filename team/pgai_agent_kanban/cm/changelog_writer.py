@@ -776,6 +776,16 @@ def _earliest_published_gte(version: str, published: list[str]) -> str:
     return min(candidates, key=_parse_version)
 
 
+# A ## Status whose first word is "duplicate" (e.g. "duplicate", "duplicate: see
+# the original"): the bug it duplicates carries the defect.
+_DUPLICATE_STATUS_RE = re.compile(r"duplicate\b")
+
+
+def _is_duplicate(bug: BugRecord) -> bool:
+    """Return True when the bug was closed as a duplicate of another bug."""
+    return bool(_DUPLICATE_STATUS_RE.match(bug.status))
+
+
 def _bug_intersects_published(bug: BugRecord, published: list[str]) -> bool:
     """Return True if the bug's affected range intersects the PUBLISHED list.
 
@@ -785,10 +795,16 @@ def _bug_intersects_published(bug: BugRecord, published: list[str]) -> bool:
     and return False without emitting a warning (the warning is emitted by
     the caller that drives Public-ID assignment).
 
+    A bug closed as a duplicate never intersects: the bug it duplicates is
+    the defect record, so a duplicate is neither projected as a Known Issue
+    nor given a Public ID, and a render never rewrites its file.
+
     The affected range is [Affects, Fixed In) — open on the right for open
     bugs.  A bug "intersects published" if there exists any published version P
     such that P >= Affects AND (Fixed In is absent OR P < Fixed In).
     """
+    if _is_duplicate(bug):
+        return False  # The duplicated bug carries the defect
     if not bug.affects:
         return False  # Unverified affects — never disclose
     if not _looks_like_version_string(bug.affects):
@@ -978,11 +994,17 @@ def _render_known_issue(
         KI-A.B.C.n — symptom; affects vA · fix pending next release
         KI-A.B.C.n — symptom; affects vA · open
         KI-A.B.C.n — symptom; affects vA · won't fix — reason
+
+    vA is the earliest published version at or after the bug's ## Affects
+    value (a published value prints unchanged), so the line never names a
+    version a reader cannot find; with no such version the value prints as
+    written.
     """
     parts = [f"{public_id} — {_known_issue_title(bug.symptom)}"]
 
-    # Affects clause
-    affects_str = f"affects {bug.affects}"
+    # Affects clause — translated to the public coordinate, like the fix clause
+    pub_affects = _earliest_published_gte(bug.affects, published) if _looks_like_version_string(bug.affects) else ""
+    affects_str = f"affects {pub_affects or bug.affects}"
 
     # Fixed-in / status clause
     if "wontdo" in bug.status or "won't" in bug.status or "wont" in bug.status:
@@ -1392,7 +1414,9 @@ def regenerate(
     # Used by _render_fixed_items to join titles for bare KI IDs sourced from
     # release-notes Bugs-Resolved sections (e.g. "KI-1.0.0.1 — resolved").
     public_id_to_bug: dict[str, BugRecord] = {b.public_id: b for b in all_bugs if b.public_id}
-    carried_ids: set[str] = set(public_id_to_bug)
+    # A duplicate's persisted ID is not projected, so a line already
+    # published under it is kept as history like any other orphaned line.
+    carried_ids: set[str] = {pid for pid, b in public_id_to_bug.items() if not _is_duplicate(b)}
 
     # --- Parse release notes ---
     notes_dir = repo_root / "release-notes"

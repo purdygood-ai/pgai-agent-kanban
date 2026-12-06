@@ -200,21 +200,23 @@
 #
 # Scratch root: every run that starts pytest (a --pre-merge run's engine
 # included) first makes its own scratch root, pgai-test-run.XXXXXX in the
-# system temp folder (/tmp), outside the live temp root -- or inside
+# live temp root's test-runs/ folder (made when missing) -- or inside
 # PGAI_TEST_TEMP_PARENT when that names an existing folder outside the live
-# root, so a run started from inside another run's test session nests in
-# that session's scratch root (gated_runner_scratch_root_create in
-# team/scripts/lib/gated_runner_lint.sh). Each pytest launch gets
-# PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT naming it, so
-# every fixture folder, tmp_path, mktemp file and fixture kanban root with
-# no [paths] (or tmp_root = /tmp) lands there, never in the live temp root
+# root or inside its test-runs/, so a run started from inside another run's
+# test session nests in that session's scratch root
+# (gated_runner_scratch_root_create in team/scripts/lib/gated_runner_lint.sh).
+# Each pytest launch gets PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and
+# PGAI_TEST_TEMP_PARENT naming it, so every fixture folder, tmp_path, mktemp
+# file and fixture kanban root with no [paths] (or tmp_root = /tmp) lands
+# there, never in the live temp root's other entries
 # (team/scripts/lib/temp.sh, "Test scratch root"). The fake-crontab seam
 # lives there too. Everything this script writes for its readers stays at
 # the live temp root: the *.exit files, lint/*.json, the findings file and
 # its .runid, the green ledger, durations, coverage and the pre-suite
 # snapshots. The scratch root is removed when the run exits 0 and kept
 # when it exits non-zero, with one "[gated-runner] scratch root kept for
-# inspection" line naming it and the command that removes it. A green
+# inspection" line naming it and the command that removes it; the temp
+# purge removes a kept one once it is old and unused. A green
 # run's "Replay this exact run:" line names a scratch root that is gone
 # (pytest recreates its basetemp, but not the crontab seam); a red run's
 # replays in place. When the scratch root cannot be made the run stops
@@ -583,13 +585,14 @@ run's own; files from earlier runs are never read. --files, --pre-merge
 and --help remove nothing.
 
 Scratch root: every run that starts pytest makes its own
-pgai-test-run.XXXXXX in /tmp (inside PGAI_TEST_TEMP_PARENT when that names
-a folder outside the live temp root), outside <temp-root>, and starts
-pytest with PGAI_AGENT_KANBAN_TEMP_DIR, TMPDIR and PGAI_TEST_TEMP_PARENT
-naming it; the pytest basetemp and the fake-crontab seam live there. The
-runner's own outputs (the *.exit files, lint/*.json, the findings file,
-the green ledger) stay at <temp-root>. The scratch root is removed when
-the run exits 0 and kept, and named, when it does not.
+pgai-test-run.XXXXXX in <temp-root>/test-runs/ (inside
+PGAI_TEST_TEMP_PARENT when that names a folder outside <temp-root> or
+inside its test-runs/), and starts pytest with PGAI_AGENT_KANBAN_TEMP_DIR,
+TMPDIR and PGAI_TEST_TEMP_PARENT naming it; the pytest basetemp and the
+fake-crontab seam live there. The runner's own outputs (the *.exit files,
+lint/*.json, the findings file, the green ledger) stay at <temp-root>. The
+scratch root is removed when the run exits 0 and kept, and named, when it
+does not; the temp purge removes a kept one once it is old and unused.
 
 Live temp check: <temp-root>'s top level and projects/ are listed before
 and after the suite, and each new entry no wake, dashboard or cron makes
@@ -971,8 +974,8 @@ fi
 # --- end of fatal pre-flight gates ---
 
 # --- Make this run's scratch root ---
-# Everything pytest and the processes it starts write goes here, outside
-# the live temp root (header, "Scratch root"); the exit hook registered
+# Everything pytest and the processes it starts write goes here, in the
+# live temp root's test-runs/ folder (header, "Scratch root"); the exit hook registered
 # above removes it when the run exits 0 and keeps it otherwise.
 # PGAI_AGENT_KANBAN_TEMP_DIR stays the live temp root for this script
 # itself, so every output its readers look for lands where it always has;
@@ -988,8 +991,8 @@ if ! _RU_SCRATCH_ROOT="$(gated_runner_scratch_root_create "$_RU_LIVE_TEMP_ROOT")
   # suite would write the live temp root wakes and the dashboard use.
   # CENSUS-ANCHOR: run-unit-tests-scratch-root-01
   pgai_emit_error_contract "run-unit-tests.scratch-root-unavailable" \
-    "could not make the per-run scratch root (pgai-test-run.XXXXXX) under ${PGAI_TEST_TEMP_PARENT:-${_PGAI_TEMP_DEFAULT_PARENT}}; the reason is printed above. The unit suite is not started without one." \
-    "df -h -- ${_PGAI_TEMP_DEFAULT_PARENT} && ls -ld -- ${_PGAI_TEMP_DEFAULT_PARENT}"
+    "could not make the per-run scratch root (pgai-test-run.XXXXXX) under ${_RU_LIVE_TEMP_ROOT%/}/test-runs${PGAI_TEST_TEMP_PARENT:+ (or the folder PGAI_TEST_TEMP_PARENT names, ${PGAI_TEST_TEMP_PARENT})}; the reason is printed above. The unit suite is not started without one." \
+    "df -h -- ${_RU_LIVE_TEMP_ROOT} && ls -ld -- ${_RU_LIVE_TEMP_ROOT} && mkdir -p -- ${_RU_LIVE_TEMP_ROOT%/}/test-runs"
   exit 2
 fi
 echo "Scratch root for this run: ${_RU_SCRATCH_ROOT} (removed after a green run, kept after a red one)"

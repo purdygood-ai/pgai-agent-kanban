@@ -60,7 +60,7 @@
 #      pgai_agent_kanban.cleanup.temp_plan from the temp name list
 #      (pgai_agent_kanban/lib/temp_names.py): a listed name once older than
 #      its age rule (default 1 day), a container's entries (worktrees/,
-#      wakeup/, token_capture/, detached/) by that container's rule, agent
+#      wakeup/, token_capture/, detached/, test-runs/) by that container's rule, agent
 #      scratch (an unlisted name in a project subtree) once older than
 #      [cleanup] scratch_max_days. Unlisted install-wide names, provider
 #      session folders, keep names (api, doc, projects), a WORKING, BLOCKED or

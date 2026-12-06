@@ -64,7 +64,9 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -194,32 +196,52 @@ def _scratch_env(tmp_path: pathlib.Path, parent: pathlib.Path | str) -> dict[str
 
 def _system_parent_snippet(tmp_path: pathlib.Path, body: str) -> str:
     """*body* run with temp.sh's system temp folder pointed at a tmp_path
-    folder, so a fallback never makes anything in the host's own."""
+    folder, so a scratch root wrongly made there is seen and never lands in
+    the host's own."""
     system = tmp_path / "system_tmp"
     system.mkdir(exist_ok=True)
     return _source_both(f'_PGAI_TEMP_DEFAULT_PARENT="{system}"\n{body}')
 
 
-def test_scratch_root_nests_in_the_test_temp_parent_outside_the_live_root(tmp_path: pathlib.Path) -> None:
-    parent = tmp_path / "outer_scratch"
-    parent.mkdir()
-    env = _scratch_env(tmp_path, parent)
-    live = env["PGAI_AGENT_KANBAN_TEMP_DIR"]
-    path = _claim_lines(
-        run_bash(
-            tmp_path,
-            _system_parent_snippet(tmp_path, f'gated_runner_scratch_root_create "{live}"\n'),
-            extra_env=env,
-            cwd=_TEAM_DIR,
-        )
-    )[0]
+def _create_scratch_root(tmp_path: pathlib.Path, env: dict[str, str], live: pathlib.Path | str) -> pathlib.Path:
+    return pathlib.Path(
+        _claim_lines(
+            run_bash(
+                tmp_path,
+                _system_parent_snippet(tmp_path, f'gated_runner_scratch_root_create "{live}"\n'),
+                extra_env=env,
+                cwd=_TEAM_DIR,
+            )
+        )[0]
+    )
 
-    assert pathlib.Path(path).parent == parent and pathlib.Path(path).is_dir(), path
-    assert re.fullmatch(r"pgai-test-run\.[A-Za-z0-9]{6}", pathlib.Path(path).name), path
+
+@pytest.mark.parametrize("outer", ["outside-live-root", "in-test-runs"])
+def test_scratch_root_nests_in_the_test_temp_parent_of_an_outer_run(tmp_path: pathlib.Path, outer: str) -> None:
+    """A run started inside another run's test session nests in that
+    session's scratch root, whether it sits outside the live temp root or
+    in the live root's test-runs/ folder."""
+    env = _temp_env(tmp_path)
+    live = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"])
+    if outer == "outside-live-root":
+        parent = tmp_path / "outer_scratch"
+    else:
+        parent = live / "test-runs" / "pgai-test-run.Outer1"
+    parent.mkdir(parents=True)
+    env["PGAI_TEST_TEMP_PARENT"] = str(parent)
+
+    path = _create_scratch_root(tmp_path, env, live)
+
+    assert path.parent == parent and path.is_dir(), path
+    assert re.fullmatch(r"pgai-test-run\.[A-Za-z0-9]{6}", path.name), path
 
 
 @pytest.mark.parametrize("parent", ["", "inside-live", "missing"], ids=["unset", "inside-live-root", "absent"])
-def test_scratch_root_falls_back_to_the_system_temp_folder(tmp_path: pathlib.Path, parent: str) -> None:
+def test_scratch_root_is_made_in_the_live_temp_roots_test_runs_folder(tmp_path: pathlib.Path, parent: str) -> None:
+    """With no outer run to nest in -- PGAI_TEST_TEMP_PARENT unset, naming a
+    folder of the live root outside test-runs/, or naming nothing on disk --
+    the scratch root goes in <live temp root>/test-runs/, made when missing,
+    and nothing is made in the system temp folder."""
     env = _temp_env(tmp_path)
     live = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"])
     if parent == "inside-live":
@@ -229,30 +251,45 @@ def test_scratch_root_falls_back_to_the_system_temp_folder(tmp_path: pathlib.Pat
         env["PGAI_TEST_TEMP_PARENT"] = str(tmp_path / "no-such-folder")
     else:
         env["PGAI_TEST_TEMP_PARENT"] = ""
-    path = _claim_lines(
-        run_bash(
-            tmp_path,
-            _system_parent_snippet(tmp_path, f'gated_runner_scratch_root_create "{live}"\n'),
-            extra_env=env,
-            cwd=_TEAM_DIR,
-        )
-    )[0]
+    assert not (live / "test-runs").exists()
 
-    assert pathlib.Path(path).parent == tmp_path / "system_tmp", path
+    path = _create_scratch_root(tmp_path, env, f"{live}/")
+
+    assert path.parent == live / "test-runs" and path.is_dir(), path
+    assert list((tmp_path / "system_tmp").iterdir()) == [], "nothing may be made in the system temp folder"
+
+
+def test_scratch_root_create_refuses_an_empty_live_temp_root(tmp_path: pathlib.Path) -> None:
+    env = _temp_env(tmp_path)
+    env["PGAI_TEST_TEMP_PARENT"] = ""
+    result = run_bash(
+        tmp_path,
+        _system_parent_snippet(tmp_path, 'gated_runner_scratch_root_create "" || echo "rc=$?"\n'),
+        extra_env=env,
+        cwd=_TEAM_DIR,
+    )
+
+    assert _claim_lines(result) == ["rc=1"], result.stdout
+    assert "needs the live temp root as its argument" in result.stderr
+    assert list((tmp_path / "system_tmp").iterdir()) == []
 
 
 @pytest.mark.parametrize(("exit_code", "kept"), [(0, False), (1, True), (2, True)])
 def test_scratch_root_is_removed_after_a_green_exit_and_kept_after_a_red_one(
     tmp_path: pathlib.Path, exit_code: int, kept: bool
 ) -> None:
-    env = _scratch_env(tmp_path, tmp_path)
+    """With default settings the scratch root sits in <live temp root>/test-runs/;
+    a green exit removes it and a red one keeps it, the kept line naming it."""
+    env = _scratch_env(tmp_path, "")
+    live = pathlib.Path(env["PGAI_AGENT_KANBAN_TEMP_DIR"])
     result = run_bash(
         tmp_path,
-        _source_both(
-            f'r="$(gated_runner_scratch_root_create "{env["PGAI_AGENT_KANBAN_TEMP_DIR"]}")"\n'
+        _system_parent_snippet(
+            tmp_path,
+            f'r="$(gated_runner_scratch_root_create "{live}")"\n'
             'mkdir -p "$r/pytest/ro"; chmod 0555 "$r/pytest/ro"\n'
             f'gated_runner_scratch_root_release "$r" {exit_code}; echo "rc=$?"\n'
-            'echo "$r"\n'
+            'echo "$r"\n',
         ),
         extra_env=env,
         cwd=_TEAM_DIR,
@@ -261,12 +298,15 @@ def test_scratch_root_is_removed_after_a_green_exit_and_kept_after_a_red_one(
     rc_line, path = lines[-2], lines[-1]
 
     assert rc_line == "rc=0", "releasing scratch never changes the caller's exit code"
+    assert pathlib.Path(path).parent == live / "test-runs", path
     assert pathlib.Path(path).exists() is kept, result.stderr
+    assert list((tmp_path / "system_tmp").iterdir()) == [], "nothing may be made in the system temp folder"
     if kept:
         assert f"scratch root kept for inspection (exit {exit_code}): {path}" in result.stderr
         (pathlib.Path(path) / "pytest" / "ro").chmod(0o755)
     else:
         assert f"scratch root removed: {path}" in result.stdout
+        assert list((live / "test-runs").iterdir()) == []
 
 
 def test_scratch_root_release_removes_only_a_pgai_test_run_folder(tmp_path: pathlib.Path) -> None:
@@ -282,6 +322,112 @@ def test_scratch_root_release_removes_only_a_pgai_test_run_folder(tmp_path: path
     assert _claim_lines(result) == ["rc=0"]
     assert other.is_dir(), "a folder not named pgai-test-run.* must be left in place"
     assert "only a pgai-test-run.* folder is ever removed" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# A live run's basetemp survives the temp sweeps
+# ---------------------------------------------------------------------------
+
+# Two days: past both sweeps' age rules (60 minutes for test-cleanup.sh, one
+# day for the temp purge's test-runs/ entries).
+_SWEEP_OLD_S = 2 * 24 * 60 * 60
+
+_TEST_CLEANUP_SH = _TEAM_DIR / "scripts" / "cleanup" / "test-cleanup.sh"
+
+
+def _age_tree(top: pathlib.Path, seconds: float) -> None:
+    """Set the modification time of *top* and everything under it *seconds* back."""
+    then = time.time() - seconds
+    for path in sorted(top.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        os.utime(path, (then, then), follow_symlinks=False)
+    os.utime(top, (then, then))
+
+
+def _sweep_env(tmp_path: pathlib.Path, live: pathlib.Path) -> dict[str, str]:
+    """The environment a test session hands a subprocess, its temp root and
+    system temp folder both naming the throwaway *live* root that holds the
+    other run, and a throwaway kanban root holding no wake lock."""
+    kanban = tmp_path / "kanban_root"
+    kanban.mkdir(exist_ok=True)
+    return {
+        "PGAI_AGENT_KANBAN_TEMP_DIR": str(live),
+        "TMPDIR": str(live),
+        "PGAI_TEST_TEMP_PARENT": "",
+        "PGAI_AGENT_KANBAN_ROOT_PATH": str(kanban),
+        "KANBAN_ROOT": str(kanban),
+        "PGAI_TASK_ID": "",
+    }
+
+
+def _sweep(tmp_path: pathlib.Path, live: pathlib.Path):
+    """Run both temp sweeps over *live*: test-cleanup.sh --delete, then the
+    temp purge's plan of the install-wide root."""
+    env = _sweep_env(tmp_path, live)
+    cleanup = run_bash(tmp_path, f'bash "{_TEST_CLEANUP_SH}" --delete', extra_env=env, cwd=_TEAM_DIR, timeout=60)
+    plan = run_bash(
+        tmp_path,
+        f'"{sys.executable}" -m pgai_agent_kanban.cleanup.temp_plan --scope install --dir "{live}" --temp-root "{live}"',
+        extra_env=env,
+        cwd=_TEAM_DIR,
+        timeout=60,
+    )
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert plan.returncode == 0, plan.stderr
+    return cleanup, plan
+
+
+def test_a_live_runs_basetemp_survives_the_temp_sweeps_run_with_a_test_sessions_environment(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A runner-shaped shell makes its scratch root in the live root's
+    test-runs/ folder, claims its basetemp there and keeps running; its
+    worker folder is aged past both sweeps' rules. test-cleanup.sh --delete
+    and the temp purge, run with the temp root a test session inherits,
+    leave the worker folder in place while the runner lives, and remove the
+    scratch root once the runner has exited."""
+    live = tmp_path / "live_temp"
+    live.mkdir()
+    runner = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            _source_both(
+                f'r="$(gated_runner_scratch_root_create "{live}")"\n'
+                'b="$(gated_runner_pytest_basetemp unit "$r")"\n'
+                'mkdir -p "$b/popen-gw0/test_in_flight0"\n'
+                'echo in-use > "$b/popen-gw0/test_in_flight0/fixture.txt"\n'
+                'printf \'%s\\n%s\\n\' "$r" "$b"\n'
+                "read -r -t 60 _ || true\n"
+            ),
+        ],
+        cwd=_TEAM_DIR,
+        env={**os.environ, **_scratch_env(tmp_path, "")},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        scratch = pathlib.Path(runner.stdout.readline().strip())
+        worker = pathlib.Path(runner.stdout.readline().strip()) / "popen-gw0"
+        assert scratch.parent == live / "test-runs" and worker.is_dir(), (scratch, worker, runner.stderr)
+        _age_tree(scratch, _SWEEP_OLD_S)
+
+        cleanup, plan = _sweep(tmp_path, live)
+
+        assert (worker / "test_in_flight0" / "fixture.txt").read_text(encoding="utf-8") == "in-use\n", (
+            f"a sweep removed the live run's worker folder\ncleanup:\n{cleanup.stdout}\nplan:\n{plan.stdout}"
+        )
+        assert f"Kept {scratch}: the test run using it is still running" in cleanup.stdout, cleanup.stdout
+        assert f"keep\tlive-test-run: its runner is still running (holder=bash pid={runner.pid} " in plan.stdout, (
+            plan.stdout
+        )
+    finally:
+        runner.communicate(input="\n", timeout=60)
+
+    cleanup, plan = _sweep(tmp_path, live)
+
+    assert not scratch.exists(), f"once its runner has exited the old scratch root is removed\n{cleanup.stdout}"
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,8 @@ script decides, so the script itself only parses flags, gates and runs:
   ``build [--no-cache] -f <repo>/docker/<flavor>/Dockerfile
   --build-arg CLAUDE_CODE_VERSION=... --build-arg CODEX_VERSION=...
   [--build-arg KANBAN_UID=N] [--build-arg KANBAN_GID=N]
-  -t pgai-kanban:<flavor> -t pgai-kanban:<tag> <repo>``. The user and group
+  -t pgai-kanban:<flavor> [-t pgai-kanban:<tag>] <repo>``, the second ``-t``
+  left out when the tag equals the flavor. The user and group
   id arguments appear only when asked for; without them every Dockerfile
   creates its user at its default id (1000). The build context
   is always the repository root, as an absolute path, so the command is the
@@ -123,8 +124,13 @@ def dockerfile_flavors(repo_root: pathlib.Path | str | None = None) -> list[str]
 
 
 def image_tags(flavor: str, tag: str = DEFAULT_EXTRA_TAG) -> list[str]:
-    """Return the two image references a build of *flavor* is tagged with."""
-    return [f"{IMAGE_REPOSITORY}:{flavor}", f"{IMAGE_REPOSITORY}:{tag}"]
+    """Return the image references a build of *flavor* is tagged with:
+    ``pgai-kanban:<flavor>`` and ``pgai-kanban:<tag>``, or the flavor's
+    reference alone when *tag* equals *flavor*."""
+    refs = [f"{IMAGE_REPOSITORY}:{flavor}"]
+    if tag != flavor:
+        refs.append(f"{IMAGE_REPOSITORY}:{tag}")
+    return refs
 
 
 def valid_tag(tag: str) -> bool:
@@ -231,7 +237,8 @@ def _parser() -> argparse.ArgumentParser:
         help="print the build argv for one flavor",
         description=(
             "Print the engine argv after the engine name, one argument per line: the Dockerfile, "
-            "the pinned --build-arg pairs from docker/cli-versions.env, both tags and the repository root as context."
+            "the pinned --build-arg pairs from docker/cli-versions.env, the tags (one when --tag equals the flavor) "
+            "and the repository root as context."
         ),
     )
     p.add_argument("flavor", help="a docker/<flavor>/ directory name, e.g. rocky9")

@@ -96,7 +96,7 @@ The flag declares the width every board column is drawn at: `input` for the thre
 
 ## Window 2 — visibility
 
-A grid of nine narrow columns: three input streams on the left (bugs, priorities, requirements), five agent queues on the right (pm / coder / writer / tester / cm), and a one-row legend at the bottom. Whenever a bugs, priorities or agent column shows fewer of a project's items than it has, cut by the project's `max_rows` or by the column's height, the last row of that project's block reads `... and N more`, N being the items not shown; running and blocked items are kept first. In tmux, each column runs under its own `cadence-loop.sh` loop, which keeps its 24-bit ANSI color and redraws it when the board changes; standalone, each script renders once and exits.
+A grid of eight narrow columns: three input streams on the left (bugs, priorities, requirements), five agent queues on the right (pm / coder / writer / tester / cm), and a one-row legend at the bottom. Whenever a bugs, priorities or agent column shows fewer of a project's items than it has, cut by the project's `max_rows` or by the column's height, the last row of that project's block reads `... and N more`, N being the items not shown; running and blocked items are kept first. In tmux, each column runs under its own `cadence-loop.sh` loop, which keeps its 24-bit ANSI color and redraws it when the board changes; standalone, each script renders once and exits.
 
 <!-- CENSUS-GENERATED:BEGIN window=2 variant=- -->
 | Pane position | Populating script | Standalone command | Redraw |

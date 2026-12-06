@@ -7,9 +7,12 @@
 # script starts the container side:
 #
 #   1. Refuses (exit 1, before any engine call) when the invoking user's
-#      crontab carries a kanban wake line -- cron already drives this board,
-#      and a container scheduler would be a second heartbeat on it. There is
-#      no override flag; the refusal's remedy removes the wake lines.
+#      crontab carries a wake line of this kanban root -- cron already
+#      drives this board, and a container scheduler would be a second
+#      heartbeat on it. Another root's wake lines do not count. There is no
+#      override flag; the refusal's remedy removes this root's kanban job
+#      lines -- its wake, overwatch-sweep and cleanup jobs, which the
+#      container's pseudocron runs instead -- and keeps every other line.
 #   2. Runs the image -- kanban.cfg [docker] image (default
 #      pgai-kanban:latest), --image-tag, or --flavor FLAVOR (short for
 #      --image-tag pgai-kanban:FLAVOR) -- detached as the container named
@@ -58,8 +61,8 @@
 # flag needs the engine's init binary (catatonit) on the host; a run that
 # fails for lack of it is refused like any other engine failure (exit 1).
 #
-# Container state, the scheduler's process, the heartbeat and the crontab
-# wake lines are read by pgai_agent_kanban.container.lifecycle (through
+# Container state, the scheduler's process, the heartbeat, the crontab
+# wake lines and the remedy's crontab pattern are read by pgai_agent_kanban.container.lifecycle (through
 # pp_run_ops); every engine call goes through pgai_docker
 # (lib/docker_use.sh) inside one docker-use session, so the docker-use log
 # records the run. Starting a container is container-tier work and
@@ -79,7 +82,7 @@
 #   0  the container runs with a confirmed scheduler heartbeat; it was
 #      already running with a live scheduler; or the run was SKIPPED
 #      (inside an agent wake)
-#   1  the host crontab carries kanban wake lines; the kanban root or HOME
+#   1  the host crontab carries this root's wake lines; the kanban root or HOME
 #      is missing, or the temp root cannot be created; the image is missing
 #      (without --build), cannot be built (not a kanban image name, or its
 #      build failed) or is not a kanban image (its entrypoint is not
@@ -128,9 +131,6 @@ _DEFAULT_IMAGE="pgai-kanban:latest"
 _DEFAULT_HEARTBEAT_TIMEOUT=120
 _HEARTBEAT_POLL_SECONDS=2
 _SCHEDULER_SESSION="pseudocron"
-# What the crontab-removal remedy filters out: every kanban wake entry point
-# under scripts/ (a superset of the lines the lifecycle module detects).
-_WAKE_LINE_ERE='scripts/wake(-batch|-now)?\.sh'
 
 _USAGE_TEXT="$(cat <<EOF
 Usage: ${_SCRIPT_NAME} [OPTIONS]
@@ -140,8 +140,9 @@ Run the kanban detached in one named container and start its scheduler
 first heartbeat. Already running with a live scheduler: says so, exits 0.
 A stopped container of that name is removed and recreated.
 
-Refuses (status 1) while the host crontab carries kanban wake lines: the
-host runs on cron or the container runs on pseudocron, never both.
+Refuses (status 1) while the host crontab carries this kanban root's wake
+lines: the host runs on cron or the container runs on pseudocron, never
+both. Another root's lines do not count.
 
 Options:
   -t, --image-tag TAG         Image to run: a kanban image (pgai-kanban:TAG),
@@ -206,7 +207,7 @@ scheduler is started in it; the remedy is ${_SCRIPT_NAME} --flavor FLAVOR
 declared flavor.
 
 Exit codes: 0 running with a confirmed heartbeat, already running, or
-skipped; 1 refused (host cron wake lines, missing kanban root or HOME, temp
+skipped; 1 refused (this root's host cron wake lines, missing kanban root or HOME, temp
 root not creatable, missing image, image not buildable, build failed, not a
 kanban image, engine failure) or no heartbeat within the timeout; 2 usage
 error.
@@ -334,18 +335,34 @@ container_tier_require_outside_wake "${_SCRIPT_PATH}" ${_ORIGINAL_ARGS[@]+"${_OR
 
 # ---------------------------------------------------------------------------
 # Cron XOR pseudocron: refuse, before any engine call, while the invoking
-# user's crontab carries a kanban wake line. A missing crontab binary, or
-# "no crontab for USER", is a crontab with no wake lines.
+# user's crontab carries a wake line of this kanban root (env_bootstrap.sh
+# has set PGAI_AGENT_KANBAN_ROOT_PATH from --kanban-root or the
+# environment); another root's lines do not count. A missing crontab
+# binary, or "no crontab for USER", is a crontab with no wake lines. The
+# remedy's grep -E pattern comes from the lifecycle module: this root's
+# wake, overwatch-sweep and cleanup job lines, the jobs the container's
+# pseudocron runs instead.
 # ---------------------------------------------------------------------------
+_CRON_ROOT="${PGAI_AGENT_KANBAN_ROOT_PATH:-}"
 _crontab_text=""
 if command -v crontab >/dev/null 2>&1; then
     _crontab_text="$(crontab -l 2>/dev/null)" || _crontab_text=""
 fi
+_cron_verb="crontab-wake-lines"
 _wake_rc=0
-_wake_lines="$(printf '%s\n' "${_crontab_text}" | pp_run_ops "${_MODULE}" crontab-wake-lines 2>/dev/null)" || _wake_rc=$?
+_wake_lines="$(printf '%s\n' "${_crontab_text}" \
+    | pp_run_ops "${_MODULE}" crontab-wake-lines --kanban-root "${_CRON_ROOT}" 2>/dev/null)" || _wake_rc=$?
+_removal_pattern=""
+if [[ "${_wake_rc}" -eq 0 ]]; then
+    _cron_verb="crontab-removal-pattern"
+    _removal_pattern="$(printf '%s\n' "${_crontab_text}" \
+        | pp_run_ops "${_MODULE}" crontab-removal-pattern --kanban-root "${_CRON_ROOT}" 2>/dev/null)" || _wake_rc=$?
+    [[ "${_wake_rc}" -ne 0 || -n "${_removal_pattern}" ]] || _wake_rc=1
+fi
 if [[ "${_wake_rc}" -ne 0 && "${_wake_rc}" -ne 3 ]]; then
-    _message="${_SCRIPT_NAME} refused: the host crontab could not be checked for kanban wake lines (${_MODULE} crontab-wake-lines exited ${_wake_rc}), so starting a second scheduler cannot be ruled out. Nothing was started."
-    _remedy="$(printf 'crontab -l | PYTHONPATH=%q python3 -P -m %s crontab-wake-lines' "$(pp_pythonpath)" "${_MODULE}")"
+    _message="${_SCRIPT_NAME} refused: the host crontab could not be checked for this kanban's wake lines (${_MODULE} ${_cron_verb} exited ${_wake_rc}), so starting a second scheduler cannot be ruled out. Nothing was started."
+    _remedy="$(printf 'crontab -l | PYTHONPATH=%q python3 -P -m %s %s --kanban-root %q' \
+        "$(pp_pythonpath)" "${_MODULE}" "${_cron_verb}" "${_CRON_ROOT}")"
     # BLOCK-WORTHY: invariant by design -- cron XOR pseudocron cannot be verified, so nothing starts.
     pgai_emit_error_contract "container_up.crontab_check_failed" "${_message}" "${_remedy}"
     # CENSUS-ANCHOR: container-up-crontab-check-01
@@ -359,8 +376,10 @@ if [[ "${_wake_rc}" -eq 0 ]]; then
     _backup="${HOME}/crontab-before-container-up.bak"
     # The wake lines are counted, never echoed: a crontab line may carry an
     # operator's environment assignments.
-    _message="${_SCRIPT_NAME} refused: the crontab of user ${USER:-$(id -un 2>/dev/null || echo unknown)} carries ${_wake_count} kanban wake line(s) (scripts/wake-batch.sh), so cron already drives this kanban and a container scheduler would be a second heartbeat on the same board (cron XOR pseudocron). Nothing was started. The remedy saves the crontab to ${_backup}, then reinstalls it without the wake lines; run container-up.sh again afterwards. A plain upgrade.sh run does not put them back (it changes the crontab only to repair its PATH line); only upgrade.sh --wake-tier small, medium or large or install-crontab.sh reinstalls them."
-    _remedy="$(printf 'crontab -l > %q && crontab -l | grep -Ev %s | crontab -' "${_backup}" "'${_WAKE_LINE_ERE}'")"
+    _message="${_SCRIPT_NAME} refused: the crontab of user ${USER:-$(id -un 2>/dev/null || echo unknown)} carries ${_wake_count} kanban wake line(s) of this kanban root (${_CRON_ROOT}/scripts/wake-batch.sh), so cron already drives this kanban and a container scheduler would be a second heartbeat on the same board (cron XOR pseudocron). Nothing was started. The remedy saves the crontab to ${_backup}, then reinstalls it without this kanban's job lines -- its wake, scripts/overwatch-sweep.sh and scripts/cleanup/ jobs, which the container's pseudocron runs instead -- keeping another kanban root's lines and every other line; run container-up.sh again afterwards. A plain upgrade.sh run does not put them back (it changes the crontab only to repair its PATH line); only upgrade.sh --wake-tier small, medium or large or install-crontab.sh reinstalls them."
+    # The pattern is single-quoted for the shell, each quote it holds as '\''.
+    _quoted_pattern="'${_removal_pattern//\'/\'\\\'\'}'"
+    _remedy="$(printf 'crontab -l > %q && crontab -l | grep -Ev %s | crontab -' "${_backup}" "${_quoted_pattern}")"
     # BLOCK-WORTHY: invariant by design -- one board, one scheduler; no override flag.
     pgai_emit_error_contract "container_up.host_cron_wake_lines" "${_message}" "${_remedy}"
     # CENSUS-ANCHOR: container-up-host-cron-01

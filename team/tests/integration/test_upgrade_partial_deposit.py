@@ -161,10 +161,16 @@ class TestFullDepositStampsAndMigrates:
         result = sandbox.run_upgrade_phase2()
 
         assert result.returncode == 0, diagnostic(result)
-        rebuild = [ln.strip() for ln in result.stdout.splitlines() if "container-build.sh" in ln]
-        assert rebuild == [
-            f"Container images:  rebuild with {sandbox.root}/scripts/container-build.sh --all"
+        lines = result.stdout.splitlines()
+        rebuild = [i for i, ln in enumerate(lines) if "container-build.sh" in ln]
+        assert [lines[i].strip() for i in rebuild] == [
+            f"Container images:  rebuild with '{sandbox.root}/scripts/container-build.sh' "
+            f"--all --latest FLAVOR --dev-tree '{REPO_ROOT}'"
         ], diagnostic(result)
+        # The checkout the line names outlives the upgrade, and the line after it says what FLAVOR is.
+        assert REPO_ROOT.is_dir(), diagnostic(result)
+        hint = lines[rebuild[0] + 1].strip()
+        assert hint.startswith("(FLAVOR:") and "--list" in hint, diagnostic(result)
 
     def test_migrations_come_from_the_source_tree_runner(self, tmp_path: pathlib.Path) -> None:
         sandbox = _deposited_sandbox(tmp_path)

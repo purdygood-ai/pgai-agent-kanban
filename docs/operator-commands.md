@@ -2806,7 +2806,9 @@ Usage: container-shell.sh [OPTIONS]
   `scripts/container-build.sh` first, then start it: `pgai-kanban:FLAVOR` from
   that flavor; `pgai-kanban:latest` from the first declared flavor, which then
   holds the tag. A present image is not rebuilt, and only a `pgai-kanban`
-  image is ever built.
+  image is ever built. The build reads its checkout from `PGAI_DEV_TREE_PATH`,
+  else `kanban.cfg [paths] dev_tree_path`, and is refused
+  (`container_build.no_checkout`) when neither names one.
 - `--rebuild` — as `--build`, but build even when the image is present.
 - `--mount` — an extra bind mount for a temporary container; repeat it for
   more than one.
@@ -2882,7 +2884,7 @@ or the image listing failed; `2` usage error or unknown flavor. `--help` and
 `--dry-run` start no engine command.
 
 ```bash
-$KANBAN_ROOT/scripts/container-build.sh --all     # every declared flavor: the rebuild after an upgrade
+$KANBAN_ROOT/scripts/container-build.sh --all --latest debian   # every declared flavor, default tag kept on the flavor the container runs: the rebuild after an upgrade
 $KANBAN_ROOT/scripts/container-build.sh claude-abliterated --latest claude-abliterated
 $KANBAN_ROOT/scripts/container-build.sh --list
 ```
@@ -2893,8 +2895,8 @@ Starts the kanban detached in one named container, starts the scheduler (the
 tmux session `pseudocron`) inside it, and waits for the scheduler's first
 heartbeat. A container already running with a live scheduler is reported and
 left alone; a stopped one of that name is removed and recreated. It refuses
-while the invoking user's crontab carries kanban wake lines: the host runs on
-cron or the container on pseudocron, never both. Operator-only: inside an agent
+while the invoking user's crontab carries wake lines of this kanban root: the
+host runs on cron or the container on pseudocron, never both. Operator-only: inside an agent
 wake it prints one `SKIPPED` line and exits 0. See `docker.md`, "Bring
 it up".
 
@@ -2910,8 +2912,11 @@ Usage: container-up.sh [OPTIONS]
   `scripts/container-build.sh` first, then start it: `pgai-kanban:FLAVOR` from
   that flavor; `pgai-kanban:latest` from the first declared flavor, which then
   holds the tag. A present image is not rebuilt, and only a `pgai-kanban`
-  image is ever built. Without it nothing is built or pulled, and a missing
-  image's remedy is the same command with `--build`.
+  image is ever built. The build reads its checkout from `PGAI_DEV_TREE_PATH`,
+  else `kanban.cfg [paths] dev_tree_path`, and is refused
+  (`container_build.no_checkout`) when neither names one. Without it nothing
+  is built or pulled, and a missing image's remedy is the same command with
+  `--build`.
 - `--rebuild` — as `--build`, but build even when the image is present.
 - `--name NAME` — the container name.
 - `--mount HOST:CONTAINER` — an extra bind mount; repeatable.
@@ -2920,7 +2925,7 @@ Usage: container-up.sh [OPTIONS]
 - `--operator-approved` — accepted and ignored.
 
 Exit codes: `0` running with a confirmed heartbeat, already running, or
-skipped; `1` refused (host cron wake lines, missing kanban root or `$HOME`,
+skipped; `1` refused (this root's host cron wake lines, missing kanban root or `$HOME`,
 temp root not creatable, missing image, image not buildable, build failed, not
 a kanban image, engine failure) or no heartbeat within the timeout; `2` usage
 error.
@@ -2965,8 +2970,9 @@ $KANBAN_ROOT/scripts/container-down.sh
 Prints one block: the container's state (running, stopped or absent), image,
 uptime, the kanban's temp root and whether the container mounts it, whether
 the scheduler runs, the age of its last heartbeat, the agent
-sessions running in it, and whether the host crontab carries kanban wake
-lines — an `ERROR` line when it does while the container runs. It changes
+sessions running in it, and whether the host crontab carries this kanban
+root's wake lines — an `ERROR` line when it does while the container runs;
+another kanban root's wake lines are not counted. It changes
 nothing and runs anywhere, inside an agent wake included. A container started
 by an earlier version shows its temp root `not mounted` until restarted with
 `container-down.sh`, then `container-up.sh`. See `docker.md`, "Check it".
@@ -3566,7 +3572,7 @@ before merging.
 | Script | What it does | Who runs it |
 |---|---|---|
 | cm/promote_bundled_items.py | Moves each bug or priority file a shipped bundle lists from `running` to `done`, but only when a DONE task claims its fix. | CM's release, and the document workflow's finalize step. |
-| `cleanup/test-cleanup.sh` | Lists folders older than 60 minutes and owned by you that the kanban's tests may have leaked: `pgai-test-run.*` scratch roots in the system temp folder or the kanban temp root, and `tmp.*` folders directly in the kanban temp root; removes them with `--delete`. Never removed: another program's `/tmp/tmp.*`, another user's folders, anything newer than 60 minutes, and — while any wake lock is held (`locks/repo-wake-*.lock` or `locks/wake-batch-*.lock` naming a running holder) — every listed folder, since a running task may own it; it says how many it left and why, and a later run removes them. Lock files are only read. | On demand, after interrupted test runs. |
+| `cleanup/test-cleanup.sh` | Lists folders older than 60 minutes and owned by you that the kanban's tests may have leaked: `pgai-test-run.*` scratch roots in `test-runs/` under the kanban temp root, where the unit runner makes them, and directly in the system temp folder or the kanban temp root, where earlier versions made them; and `tmp.*` folders directly in the kanban temp root; removes them with `--delete`. The scheduled temp purge (`cleanup/cleanup.sh`) also removes a `test-runs/pgai-test-run.*` scratch root older than one day that no process works in. Never removed: another program's `/tmp/tmp.*`, another user's folders, anything newer than 60 minutes, a `pgai-test-run.*` scratch root whose runner (named in its `.runner-record`) is still running, and — while any wake lock is held (`locks/repo-wake-*.lock` or `locks/wake-batch-*.lock` naming a running holder) — every listed folder, since a running task may own it; it says how many it left and why, and a later run removes them. Lock files are only read. | On demand, after interrupted test runs. |
 | `cleanup/test-stale-artifact-branches.sh` | Smoke tests for `cleanup-stale-artifact-only-branches.sh`. | On demand. |
 | `migrations/migrate_v2.22.5_to_v2.23.0.sh` | Seeds the commented `overwatch_resolve` key into every existing project's `project.cfg`. | `upgrade.sh`, through `migrations/run-migrations.sh`, when an upgrade crosses that version. |
 | `migrations/migrate_v2.24.7_to_v2.24.8.sh` | Seeds the OVERWATCH queue file into every existing project. | `upgrade.sh`, through `migrations/run-migrations.sh`, when an upgrade crosses that version. |
@@ -4066,14 +4072,15 @@ Usage: release-locks.sh [OPTIONS]
 List every advisory lock under the kanban root's locks/ directory and each project's locks/ folder with its provenance, or release one named lock.
 
 Options:
-  --force            Override safety guards
-  --kanban-root DIR  Kanban root to act on, anywhere on the command line (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)
-  --help, -h         Show this help and exit
-
+  --release NAME     Release the named lock (see Behavior)
          value: a lock's name (its lock-file basename with the
                 trailing .lock stripped), or an unambiguous prefix of
                 one. Ambiguous or unmatched names refuse rather than
                 guessing.
+  --force            Override safety guards
+  --kanban-root DIR  Kanban root to act on, anywhere on the command line (default: $PGAI_AGENT_KANBAN_ROOT_PATH, else this install's shell-env)
+  --help, -h         Show this help and exit
+
   (--force overrides the refusal to release a lock whose recorded
    holder pid is still alive: the holder is sent SIGTERM so its own
    exit path releases the lock, and this script waits up to twice

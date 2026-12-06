@@ -8,11 +8,13 @@ Tests cover the acceptance criteria from the task README:
      Fixed:None with BUG items present is impossible.
   2. Disclosure scope positive/negative — bug affecting published version discloses;
      born-and-fixed between published versions does not; empty PUBLISHED discloses
-     nothing; absent PUBLISHED is treated as empty (no FileNotFoundError).
+     nothing; absent PUBLISHED is treated as empty (no FileNotFoundError); a bug
+     closed as a duplicate is never disclosed and its file is never rewritten.
   3. Retroactive update — adding Fixed In to open disclosed bug flips rendering;
      idempotence (two runs byte-identical).
   4. Coordinate translation — unpublished internal fix renders 'fix pending next
-     release'; publishing the version renders 'fixed in <version>'.
+     release'; publishing the version renders 'fixed in <version>'; the affects
+     clause names the earliest published version at or after ## Affects.
   6. Structural conformance — one ## vX.Y.Z heading per release, ### content
      headings, Breaking/Upgrade/Deprecations omitted when empty, Known Issues always
      present.
@@ -187,6 +189,15 @@ def _make_minimal_repo(
         _make_bug_file(bugs_dir, **bug_spec)
 
     return repo_root, bugs_dir, versions_newest_first
+
+
+def _known_issues_of(content: str, version: str) -> list[str]:
+    """The Known Issues lines of the ``## <version>`` entry in a rendered CHANGELOG."""
+    entry = re.search(rf"^## {re.escape(version)} .*?(?=^## v|\Z)", content, re.MULTILINE | re.DOTALL)
+    assert entry, f"no ## {version} entry in the render"
+    section = re.search(r"^### Known Issues\n(.*?)(?=\n\n|\Z)", entry.group(0), re.MULTILINE | re.DOTALL)
+    assert section, f"no Known Issues section under ## {version}"
+    return [line for line in section.group(1).splitlines() if line.startswith("KI-")]
 
 
 # ===========================================================================
@@ -457,6 +468,91 @@ class TestDisclosureScope:
         ), "Known Issues section must say 'None' when no versions are published"
 
 
+    @pytest.mark.parametrize("status", ["duplicate", "Duplicate of the original report", "duplicate: see original"])
+    def test_duplicate_bug_is_not_a_known_issue_and_its_file_is_untouched(
+        self, tmp_path: pathlib.Path, status: str
+    ) -> None:
+        """A bug closed as a duplicate is never projected and its file is never rewritten."""
+        repo_root, bugs_dir, versions = _make_minimal_repo(
+            tmp_path,
+            versions_newest_first=["v2.0.0", "v1.5.0", "v1.0.0"],
+            published_versions=["v1.0.0", "v2.0.0"],
+            bugs=[
+                {
+                    "bug_num": 1,
+                    "slug": "export-hang",
+                    "symptom": "Export hangs on a large project",
+                    "status": status,
+                    "affects": "v1.5.0",
+                }
+            ],
+        )
+        bug_path = next(bugs_dir.glob("BUG-0001-*.md"))
+        before = bug_path.read_bytes()
+
+        content = regenerate(repo_root, versions, ["v1.0.0", "v2.0.0"], bugs_dir)
+
+        assert "KI-" not in content
+        assert "Export hangs on a large project" not in content
+        assert bug_path.read_bytes() == before, "a render must not rewrite a duplicate's file"
+
+    def test_open_bug_with_the_duplicate_layout_is_listed_under_the_next_published_version(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """The same bug left open is a Known Issue of the first published version at or after Affects."""
+        repo_root, bugs_dir, versions = _make_minimal_repo(
+            tmp_path,
+            versions_newest_first=["v2.0.0", "v1.5.0", "v1.0.0"],
+            published_versions=["v1.0.0", "v2.0.0"],
+            bugs=[
+                {
+                    "bug_num": 1,
+                    "slug": "export-hang",
+                    "symptom": "Export hangs on a large project",
+                    "status": "open",
+                    "affects": "v1.5.0",
+                }
+            ],
+        )
+
+        content = regenerate(repo_root, versions, ["v1.0.0", "v2.0.0"], bugs_dir)
+
+        assert _known_issues_of(content, "v2.0.0") == [
+            "KI-2.0.0.1 — Export hangs on a large project; affects v2.0.0 · open"
+        ]
+        assert _known_issues_of(content, "v1.0.0") == []
+
+    def test_published_line_of_a_bug_later_closed_as_duplicate_is_kept(self, tmp_path: pathlib.Path) -> None:
+        """A Known Issue already published stays as history when its bug becomes a duplicate."""
+        repo_root, bugs_dir, versions = _make_minimal_repo(
+            tmp_path,
+            versions_newest_first=["v2.0.0", "v1.0.0"],
+            published_versions=["v1.0.0", "v2.0.0"],
+            bugs=[
+                {
+                    "bug_num": 1,
+                    "slug": "export-hang",
+                    "symptom": "Export hangs on a large project",
+                    "status": "open",
+                    "affects": "v1.0.0",
+                }
+            ],
+        )
+        published = regenerate(repo_root, versions, ["v1.0.0", "v2.0.0"], bugs_dir)
+        (repo_root / "CHANGELOG.md").write_text(published, encoding="utf-8")
+        bug_path = next(bugs_dir.glob("BUG-0001-*.md"))
+        bug_path.write_text(
+            re.sub(r"## Status\nopen", "## Status\nduplicate", bug_path.read_text(encoding="utf-8")),
+            encoding="utf-8",
+        )
+        before = bug_path.read_bytes()
+
+        content = regenerate(repo_root, versions, ["v1.0.0", "v2.0.0"], bugs_dir)
+
+        assert _known_issues_of(content, "v1.0.0") == _known_issues_of(published, "v1.0.0")
+        assert bug_path.read_bytes() == before
+
+
 # ===========================================================================
 # Criterion 3: Retroactive update / idempotence
 # ===========================================================================
@@ -660,6 +756,39 @@ class TestCoordinateTranslation:
         assert "Still open symptom" in content
         assert "fixed in" not in content
         assert "fix pending" not in content
+
+
+    @pytest.mark.parametrize(
+        ("affects", "anchor", "expected_line"),
+        [
+            ("v1.5.0", "v2.0.0", "KI-2.0.0.1 — Export hangs on a large project; affects v2.0.0 · open"),
+            ("v1.0.0", "v1.0.0", "KI-1.0.0.1 — Export hangs on a large project; affects v1.0.0 · open"),
+            ("v2.0.0", "v2.0.0", "KI-2.0.0.1 — Export hangs on a large project; affects v2.0.0 · open"),
+        ],
+    )
+    def test_affects_clause_names_the_earliest_published_version_at_or_after_affects(
+        self, tmp_path: pathlib.Path, affects: str, anchor: str, expected_line: str
+    ) -> None:
+        """An unpublished Affects value renders as the next published version; a published one is unchanged."""
+        repo_root, bugs_dir, versions = _make_minimal_repo(
+            tmp_path,
+            versions_newest_first=["v2.0.0", "v1.5.0", "v1.0.0"],
+            published_versions=["v1.0.0", "v2.0.0"],
+            bugs=[
+                {
+                    "bug_num": 1,
+                    "slug": "export-hang",
+                    "symptom": "Export hangs on a large project",
+                    "status": "open",
+                    "affects": affects,
+                }
+            ],
+        )
+
+        content = regenerate(repo_root, versions, ["v1.0.0", "v2.0.0"], bugs_dir)
+
+        assert _known_issues_of(content, anchor) == [expected_line]
+        assert "affects v1.5.0" not in content
 
 
 # ===========================================================================

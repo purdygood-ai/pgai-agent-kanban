@@ -62,9 +62,18 @@ max_rows_per_project = 8
 
 # Global fallback for the per-project "items shown per column" cap. The
 # corresponding per-project override lives in projects.cfg [project:NAME].
-# Whenever a column shows fewer of a project's items than it has, cut by
-# this cap or by the column's height, the last visible row reads
-# "... and N more", N being the items not shown.
+# Whenever a bugs, priorities or agent column shows fewer of a project's
+# items than it has, cut by this cap or by the column's height, the last
+# visible row reads "... and N more", N being the items not shown. The
+# requirements column differs by renderer. The mixed-project board does
+# not cap it by this value: when its items outrun the column's height it
+# marks the hidden ones with "... (N more above)" and "... (N more below)"
+# rows. The single-project input renderer, when its files outrun the
+# column's height, marks the hidden ones that way only around a requirement
+# targeting the active RC; with no active requirement it shows the newest
+# files that fit the height, without a marker. When its files fit the
+# height and exceed this value it cuts the column to this value with a
+# "... and N more" row.
 # Default: 20
 max_rows = 20
 
@@ -337,7 +346,8 @@ active = claude
 
 # Providers install.sh and upgrade.sh walk when deploying the agent
 # definitions under subagents/ (to $CLAUDE_CONFIG_DIR/agents/ for claude,
-# ~/.<provider>/agents/ otherwise) and the shipped skills. A listed provider
+# default ~/.claude/agents/; to $CODEX_HOME/agents/ for codex, default
+# ~/.codex/agents/) and the shipped skills. A listed provider
 # gets nothing unless its --add-<provider>-agents / --add-<provider>-skills
 # flag is passed, and a flag deploys its provider even when this list does
 # not name it, with a notice. The role files under roles/ are shared by every

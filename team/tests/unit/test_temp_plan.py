@@ -30,7 +30,14 @@ The temp purge planner (team/pgai_agent_kanban/cleanup/temp_plan.py):
      the time started records. A detached/<task>/ folder is kept while it
      holds a job folder and goes by age once empty.
   6. Planning removes nothing.
-  7. The module, run with -m and by file path, prints one tab-separated line
+  8. A test-runs/pgai-test-run.* scratch root older than the container's
+     rule goes, and is kept while a process (a short sleep) has its working
+     directory inside it, while the runner its .runner-record names is the
+     same live process (this test process, with its real /proc start time),
+     or when /proc cannot be listed; a record naming a process that has
+     ended keeps nothing. test-runs/ itself and its other entries are kept
+     at the install-wide root.
+  9. The module, run with -m and by file path, prints one tab-separated line
      per entry that bash reads line by line; --help names every input.
 
 Ages are set on the entry and on everything inside it (os.utime), against
@@ -58,6 +65,7 @@ from pgai_agent_kanban.cleanup.temp_plan import (
     plan_directory,
     task_state,
 )
+from pgai_agent_kanban.lib import process_reap
 from pgai_agent_kanban.lib.temp_names import lookup
 from tests.fixtures.process_progress import proc_start_time, require_procfs
 from tests.fixtures.scrubbed_subprocess_env import build_scrubbed_env
@@ -144,6 +152,7 @@ _RULED_ENTRIES = [
     pytest.param("wakeup/notes", "wakeup", id="wakeup-container-entry"),
     pytest.param("token_capture/raw_output.abc", "token_capture", id="token-capture-container-entry"),
     pytest.param("detached/CODER-20261118-001-finished/r1", "detached", id="detached-job-folder-without-records"),
+    pytest.param("test-runs/pgai-test-run.Ab12Cd", "test-runs", id="test-runs-scratch-root"),
 ]
 
 
@@ -681,7 +690,113 @@ def test_every_reason_a_plan_gives_is_documented(sandbox: Sandbox) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Command line
+# 8. Unit-test scratch roots under test-runs/
+# ---------------------------------------------------------------------------
+
+
+def _test_run(sandbox: Sandbox, name: str, seconds: float) -> pathlib.Path:
+    """A test-runs/<name> scratch root at the install-wide root, aged *seconds*, test-runs/ aged 400 days."""
+    root = _make(sandbox.temp_root / "test-runs" / name)
+    _age(root, seconds)
+    os.utime(root.parent, (_NOW - 400 * _DAY, _NOW - 400 * _DAY))
+    return root
+
+
+@pytest.mark.parametrize(
+    "seconds, expected, reason",
+    [(_DAY + _MINUTE, REMOVE, "old"), (_DAY - _MINUTE, KEEP, "young")],
+    ids=["older-than-a-day-removed", "younger-than-a-day-kept"],
+)
+def test_a_test_run_root_with_no_process_inside_follows_the_one_day_rule(
+    sandbox: Sandbox, seconds: float, expected: str, reason: str
+) -> None:
+    root = _test_run(sandbox, "pgai-test-run.Ab12Cd", seconds)
+
+    plan = sandbox.plan(INSTALL_SCOPE)
+
+    assert _decision(plan, root) == expected, plan[str(root)].line()
+    assert plan[str(root)].reason == reason
+    assert _decision(plan, root.parent) == KEEP and plan[str(root.parent)].reason == "container"
+
+
+def test_an_old_test_run_root_a_process_works_in_is_kept(sandbox: Sandbox) -> None:
+    require_procfs("a process working in a test-run scratch root")
+    root = _test_run(sandbox, "pgai-test-run.Live01", 400 * _DAY)
+    idle = _test_run(sandbox, "pgai-test-run.Idle01", 400 * _DAY)
+    proc = subprocess.Popen(["sleep", "30"], cwd=str(root))
+    try:
+        _age(root, 400 * _DAY)
+        plan = sandbox.plan(INSTALL_SCOPE)
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+
+    assert _decision(plan, root) == KEEP, plan[str(root)].line()
+    assert plan[str(root)].reason == "live-test-run"
+    assert f"pid {proc.pid} " in plan[str(root)].detail
+    assert _decision(plan, idle) == REMOVE, plan[str(idle)].line()
+
+
+def _runner_record(root: pathlib.Path, pid: int, pid_start: str | None) -> None:
+    """Write *root*'s runner record as gated_runner_scratch_root_create does."""
+    lines = ["holder=run-unit-tests.sh", f"pid={pid}", "op=unit-test-scratch-root", "task=none"]
+    if pid_start:
+        lines.append(f"pid_start={pid_start}")
+    (root / ".runner-record").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "runner, expected, reason",
+    [("live", KEEP, "live-test-run"), ("ended", REMOVE, "old"), ("reused-pid", REMOVE, "old")],
+    ids=["runner-running-kept", "runner-ended-removed", "pid-reused-removed"],
+)
+def test_an_old_test_run_root_is_kept_while_its_recorded_runner_runs(
+    sandbox: Sandbox, runner: str, expected: str, reason: str
+) -> None:
+    require_procfs("the runner record's pid start time")
+    root = _test_run(sandbox, "pgai-test-run.Rec001", 400 * _DAY)
+    own_start = proc_start_time(os.getpid())
+    if runner == "live":
+        _runner_record(root, os.getpid(), own_start)
+    elif runner == "ended":
+        _runner_record(root, 999_999_999, "")
+    else:
+        _runner_record(root, os.getpid(), str(int(own_start) + 1))
+    _age(root, 400 * _DAY)
+
+    plan = sandbox.plan(INSTALL_SCOPE)
+
+    assert _decision(plan, root) == expected, plan[str(root)].line()
+    assert plan[str(root)].reason == reason
+    if runner == "live":
+        assert f"its runner is still running (holder=run-unit-tests.sh pid={os.getpid()} " in plan[str(root)].detail
+
+
+def test_an_old_test_run_root_is_kept_when_proc_cannot_be_listed(
+    sandbox: Sandbox, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _test_run(sandbox, "pgai-test-run.Ab12Cd", 400 * _DAY)
+    monkeypatch.setattr(process_reap, "_PROC", tmp_path / "no-proc")
+
+    plan = sandbox.plan(INSTALL_SCOPE)
+
+    assert _decision(plan, root) == KEEP, plan[str(root)].line()
+    assert plan[str(root)].reason == "unreadable"
+
+
+def test_other_test_runs_entries_and_the_folder_itself_are_kept_at_the_install_wide_root(sandbox: Sandbox) -> None:
+    other = _test_run(sandbox, "operator-notes", 400 * _DAY)
+    stray = _test_run(sandbox, "tmp.Ab12Cd", 400 * _DAY)
+
+    plan = sandbox.plan(INSTALL_SCOPE)
+
+    assert {_decision(plan, other), _decision(plan, stray)} == {KEEP}
+    assert plan[str(other)].reason == plan[str(stray)].reason == "unlisted"
+    assert _decision(plan, other.parent) == KEEP and plan[str(other.parent)].reason == "container"
+
+
+# ---------------------------------------------------------------------------
+# 9. Command line
 # ---------------------------------------------------------------------------
 
 

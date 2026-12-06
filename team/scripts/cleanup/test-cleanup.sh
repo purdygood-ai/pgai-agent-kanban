@@ -7,14 +7,25 @@
 # process was SIGKILLed) may leave its scratch folders behind. This script
 # finds folders older than 60 minutes, owned by the current user, that the
 # kanban's tests made:
-#   - pgai-test-run.* -- a gated runner's per-run scratch root -- in the
-#     system temp folder (${TMPDIR:-/tmp}) or in the kanban temp root;
+#   - pgai-test-run.* -- the unit runner's per-run scratch root -- in the
+#     kanban temp root's test-runs/ folder, where the runner makes it, and
+#     directly in the system temp folder (${TMPDIR:-/tmp}) or the kanban
+#     temp root, where earlier versions made it;
 #   - tmp.* (a bare mktemp -d) directly in the kanban temp root
 #     (PGAI_AGENT_KANBAN_TEMP_DIR, default /tmp/pgai_kanban_tmp).
 # A tmp.* folder directly in the system temp folder may belong to any
 # program and is never listed or removed; neither is a folder another user
 # owns. When the kanban temp root is the system temp folder itself, only
-# pgai-test-run.* folders are looked for there.
+# pgai-test-run.* folders are looked for there. The scheduled temp purge
+# (cleanup/cleanup.sh) also removes an old test-runs/pgai-test-run.* folder
+# no process works in; this script is the manual sweep of all three places.
+#
+# A pgai-test-run.* folder whose runner is still running is never listed for
+# removal, however old it looks: the runner record it holds (.runner-record,
+# written by gated_runner_scratch_root_create) names a pid that is still the
+# same live process. One line names the folder and the run. A long run can
+# leave its scratch root's own timestamp untouched for over an hour while
+# its pytest basetemp inside is in use.
 #
 # Every wake and agent runs with TMPDIR set to the kanban temp root, so a
 # running task can own a tmp.* folder there. While any wake lock of the
@@ -123,6 +134,7 @@ _stale_test_dirs() {
 
 STALE_DIRS=()
 mapfile -d '' -t STALE_DIRS < <(_stale_test_dirs "$SYSTEM_TMP" 'pgai-test-run.*')
+mapfile -d '' -t -O "${#STALE_DIRS[@]}" STALE_DIRS < <(_stale_test_dirs "${KANBAN_TMP%/}/test-runs" 'pgai-test-run.*')
 if [[ "$(realpath -m -- "$KANBAN_TMP")" != "$(realpath -m -- "$SYSTEM_TMP")" ]]; then
     mapfile -d '' -t -O "${#STALE_DIRS[@]}" STALE_DIRS < <(_stale_test_dirs "$KANBAN_TMP" 'tmp.*' 'pgai-test-run.*')
 fi
@@ -142,7 +154,27 @@ if [[ ${#FOREIGN_LINES[@]} -gt 0 ]]; then
     printf '%s\n' "${FOREIGN_LINES[@]}"
 fi
 
-WHERE="in ${SYSTEM_TMP} or ${KANBAN_TMP}"
+# Leave out every scratch root whose runner is still running, one line each:
+# its pytest basetemp is in use whatever the folder's own timestamp says.
+LIVE_RUN_LINES=()
+IDLE_DIRS=()
+for stale in ${STALE_DIRS[@]+"${STALE_DIRS[@]}"}; do
+    record=""
+    if [[ "${stale##*/}" == pgai-test-run.* && -f "${stale}/.runner-record" ]]; then
+        record="$(pgai_lock_read_provenance "${stale}/.runner-record")"
+    fi
+    if [[ -n "$record" && "$(pgai_lock_pid_liveness_verdict "$record")" == "held" ]]; then
+        LIVE_RUN_LINES+=("Kept ${stale}: the test run using it is still running ($(pgai_lock_describe_provenance "$record")).")
+    else
+        IDLE_DIRS+=("$stale")
+    fi
+done
+STALE_DIRS=(${IDLE_DIRS[@]+"${IDLE_DIRS[@]}"})
+if [[ ${#LIVE_RUN_LINES[@]} -gt 0 ]]; then
+    printf '%s\n' "${LIVE_RUN_LINES[@]}"
+fi
+
+WHERE="in ${SYSTEM_TMP}, ${KANBAN_TMP} or ${KANBAN_TMP%/}/test-runs"
 if [[ ${#STALE_DIRS[@]} -eq 0 ]]; then
     echo "No stale kanban test directories found ${WHERE} (older than 60 minutes)."
     exit 0

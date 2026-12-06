@@ -165,6 +165,7 @@ _SCENARIOS: dict[str, tuple[dict, list[str], dict]] = {
     "release-garbage-record": ({"locks/garbage.lock": _REC_GARBAGE}, ["--release", "garbage"], {}),
     "release-empty-value": ({"locks/repo-wake-alpha.lock": _REC_DEAD}, ["--release="], {}),
     "release-missing-value": ({"locks/repo-wake-alpha.lock": _REC_DEAD}, ["--release"], {}),
+    "release-missing-value-force": ({"locks/repo-wake-alpha.lock": _REC_DEAD}, ["--release", "--force"], {}),
     "help": ({}, ["--help"], {}),
     "help-short": ({}, ["-h"], {}),
     "unknown-flag": ({}, ["--bogus"], {}),
@@ -424,6 +425,27 @@ def test_cli_matches_the_recorded_behaviour(tmp_path, name):
 
 def test_every_scenario_is_recorded():
     assert set(_golden()["scenarios"]) == set(_SCENARIOS)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--release"], ["--release="], ["--release", "--force"], ["--force", "--release"], ["--release", ""]],
+    ids=["missing", "equals-empty", "missing-then-force", "force-then-missing", "empty-word"],
+)
+def test_release_without_a_name_is_a_usage_error_that_lists_and_releases_nothing(tmp_path, args):
+    board = _board(tmp_path, "board", {"repo-wake-alpha": _REC_DEAD})
+    lock = board / "locks" / "repo-wake-alpha.lock"
+
+    run = _run(tmp_path, board, args)
+
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert run.stdout == "", "a refused release must not fall through to the listing"
+    contract = parse_error_contract(run.stderr)
+    assert contract is not None, run.stderr
+    assert contract["error"] == "release_locks.release_required"
+    assert "--release" in contract["message"]
+    assert contract["remedy"] == installed_script_command(board, "release-locks.sh")
+    assert lock.read_text(encoding="utf-8") == _REC_DEAD, "nothing is released"
 
 
 # ---------------------------------------------------------------------------

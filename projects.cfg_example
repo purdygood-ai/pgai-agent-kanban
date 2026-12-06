@@ -64,10 +64,19 @@
 #
 #   dashboard_max_rows
 #     Integer. Maximum number of task rows displayed per visibility column
-#     for this project in the dashboard. Whenever a column shows fewer of
-#     the project's items than it has, cut by this cap or by the column's
-#     height, the last visible row reads '... and N more', N being the items
-#     not shown.
+#     for this project in the dashboard. Whenever a bugs, priorities or
+#     agent column shows fewer of the project's items than it has, cut by
+#     this cap or by the column's height, the last visible row reads
+#     '... and N more', N being the items not shown. The requirements column
+#     differs by renderer. The mixed-project board does not cap it by this
+#     value: when its items outrun the column's height it marks the hidden
+#     ones with '... (N more above)' and '... (N more below)' rows. The
+#     single-project input renderer, when its files outrun the column's
+#     height, marks the hidden ones that way only around a requirement
+#     targeting the active RC; with no active requirement it shows the
+#     newest files that fit the height, without a marker. When its files fit
+#     the height and exceed this value it cuts the column to this value with
+#     a '... and N more' row.
 #     Valid range: 5–100. Values outside this range are clamped (with a
 #     warning on the tmux dashboard); a non-integer value is ignored.
 #     Optional. Default: when absent, the DASHBOARD_MAX_ROWS environment

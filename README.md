@@ -228,9 +228,9 @@ figures below come from this project's own release history.
      generate_measured_pace_docs.py' (from the repo root) and
      commit the result instead. -->
 
-**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 448 RC(s), 3876 task(s), window = every rollup available at render time (v1.27.1 .. v3.35.4). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
+**Per-task wall time (measured):** 5.4–272.3 min, median 17.6 min. Sample: 451 RC(s), 3905 task(s), window = every rollup available at render time (v1.27.1 .. v4.0.1). This is an RC's own wall-clock duration spread evenly across its tasks (clock-to-clock, including wake-cadence idle time), not an isolated per-task stopwatch reading -- see this generator's module docstring for why.
 
-**Composed RC cost (estimate, not measured):** ~161 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
+**Composed RC cost (estimate, not measured):** ~162 min = 1.0×pm bookend + 4.2×coder + 1.3×writer + 1.0×tester + 1.7×cm bookend, each term the average tasks per RC for that role times the median per-task minutes above.
 
 <!-- MEASURED-PACE-GENERATED:END -->
 
@@ -463,7 +463,7 @@ the repository root.
 | [docs/operator-commands.md](docs/operator-commands.md) | Every operator command, flags, and examples |
 | [docs/public-contract.md](docs/public-contract.md) | The stable surface — what changes only with a major version |
 | [docs/pseudocron.md](docs/pseudocron.md) | Scheduling without cron (containers) |
-| [docs/docker.md](docs/docker.md) | Container workspace (Debian and Rocky Linux 9 flavors): build with `scripts/container-build.sh` → launch a shell → start pseudocron and the dashboard yourself |
+| [docs/docker.md](docs/docker.md) | Container workspace (Debian, Rocky Linux 9 and claude-abliterated flavors): build with `scripts/container-build.sh` → launch a shell → start pseudocron and the dashboard yourself |
 | [docs/dashboard.md](docs/dashboard.md), [docs/DASHBOARD-PANES.md](docs/DASHBOARD-PANES.md) | The tmux dashboard |
 | [docs/projects-cfg.md](docs/projects-cfg.md) | The project registry format |
 | [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md) | When something looks wrong |

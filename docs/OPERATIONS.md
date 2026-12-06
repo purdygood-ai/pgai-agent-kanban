@@ -5495,10 +5495,11 @@ status`, `codex login status`) and only the state and method are printed,
 never an account, email address or credential. It makes no model call and
 writes nothing.
 
-Exit 0 means the active provider is installed and logged in; exit 3 means it
-is not (not installed, logged out, or login unknown), so the command works as
-a check. `why.sh --details` carries the same facts as one line per provider
-under `== providers ==`, and `GET /providers` returns the `--json` object.
+Exit 0 means the active provider is installed, logged in and on the
+scheduler's PATH; exit 3 means it is not (not installed, logged out, login
+unknown, or not on the scheduler's PATH), so the command works as a check.
+`why.sh --details` carries the same facts as one line per provider under
+`== providers ==`, and `GET /providers` returns the `--json` object.
 
 ### Redeploying agent files: `install-agents.sh`
 

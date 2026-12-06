@@ -51,6 +51,15 @@ Containers
       it holds an entry, each judged on its own, and follows the rule by
       age once empty. Any other entry follows the rule by age.
     - ``token_capture/`` entries follow the rule.
+    - ``test-runs/pgai-test-run.*`` (a unit-test scratch root): kept at any
+      age while the runner its ``.runner-record`` names is still the same
+      live process (:func:`pgai_agent_kanban.ops.locks.pid_liveness_verdict`),
+      or while a process has its working directory inside it, by the
+      purge's process scan (:func:`pgai_agent_kanban.lib.process_reap.find_by_cwd`,
+      one scan of ``test-runs/`` per plan, made only once an entry is old;
+      when ``/proc`` cannot be listed an old entry is kept); otherwise it
+      follows the rule. Any other ``test-runs/`` entry is judged as an
+      unlisted name.
 Unlisted names
     In a project subtree an unlisted entry is agent scratch: removed once
     older than ``--scratch-max-days``, and kept at any age when that is 0.
@@ -132,9 +141,10 @@ if not __package__:
         sys.path.insert(0, _OWN_PACKAGE_ROOT)
 
 from pgai_agent_kanban.cleanup import quarantine_notice  # noqa: E402
-from pgai_agent_kanban.lib import detached_run, temp_names  # noqa: E402
+from pgai_agent_kanban.lib import detached_run, process_reap, temp_names  # noqa: E402
 from pgai_agent_kanban.lib.temp_names import TEMP_NAMES, TempName  # noqa: E402
 from pgai_agent_kanban.lib.temp_root import resolve_temp_root  # noqa: E402
+from pgai_agent_kanban.ops import locks  # noqa: E402
 from pgai_agent_kanban.task_status import first_value_line, read_section, read_state  # noqa: E402
 
 __all__ = [
@@ -182,6 +192,8 @@ REASONS = {
     "live-task": "the worktree of a WORKING, BLOCKED or TESTING task",
     "job-folders": "a detached/<task> folder holding entries: kept, its job folders are judged one by one",
     "live-job": "a detached job folder whose supervisor or job group leader is alive",
+    "live-test-run": "a test-runs/ scratch root whose runner is still running, or a running process has its working "
+    "directory in",
     "unlisted": "a name the temp name list does not hold, outside a project subtree",
     "scratch-kept": "agent scratch while scratch_max_days is 0",
     "stop-file": "the operator stop file",
@@ -198,6 +210,12 @@ _DAY_SECONDS = 86400
 _WAKEUP = "wakeup"
 _DETACHED = "detached"
 _WORKTREES = "worktrees"
+_TEST_RUNS = "test-runs"
+#: The entries of test-runs/ the purge may remove: the unit-test scratch roots.
+_TEST_RUN_PATTERN = "pgai-test-run.*"
+#: The runner record inside a scratch root (gated_runner_scratch_root_create,
+#: team/scripts/lib/gated_runner_lint.sh, GATED_RUNNER_SCRATCH_RECORD_NAME).
+_TEST_RUN_RECORD = ".runner-record"
 _WAKEUP_STOP = "stop"
 _POLLUTION = "pollution"
 _STATUS_FILE = "status.md"
@@ -358,6 +376,7 @@ class _Planner:
         self.excluded = tuple(form for path in excluded for form in _forms(path))
         self.now = now
         self.names = names
+        self._processes: dict[str, list[process_reap.ProcessRecord] | None] = {}
 
     # -- one entry ----------------------------------------------------------
 
@@ -538,7 +557,43 @@ class _Planner:
                 return self.detached_task(path, listed.age_days, rule_name)
 
             return task_folder
+        if listed.pattern == _TEST_RUNS:
+
+            def test_run(path: str, name: str) -> list[Decision]:
+                if not temp_names.pattern_matches(_TEST_RUN_PATTERN, name):
+                    return [self.unlisted(path, name)]
+                return [self.test_run_root(path, listed.age_days, rule_name)]
+
+            return test_run
         return by_age
+
+    def processes_under(self, directory: str) -> list[process_reap.ProcessRecord] | None:
+        """The processes working in *directory* or below it, scanned once per plan; None when /proc is unlistable."""
+        if directory not in self._processes:
+            process_reap.reset_read_failures()
+            found = process_reap.find_by_cwd(directory)
+            self._processes[directory] = None if process_reap.read_failures().listing else found
+        return self._processes[directory]
+
+    def test_run_root(self, path: str, rule_days: int, rule_name: str) -> Decision:
+        """A unit-test scratch root: by the age rule, but kept while its runner lives or a process works inside it."""
+        planned = self.age_decision(path, rule_days, rule_name)
+        if not planned.removes:
+            return planned
+        record = locks.read_provenance(os.path.join(path, _TEST_RUN_RECORD))
+        if record and locks.pid_liveness_verdict(record) == "held":
+            runner = locks.describe_provenance(record)
+            return Decision(KEEP, "live-test-run", path, f"its runner is still running ({runner})")
+        processes = self.processes_under(os.path.dirname(path))
+        if processes is None:
+            return Decision(KEEP, "unreadable", path, "the process scan could not list /proc")
+        real = os.path.realpath(path)
+        inside = [p for p in processes if p.cwd == real or p.cwd.startswith(real.rstrip(os.sep) + os.sep)]
+        if inside:
+            first = inside[0]
+            more = f" and {len(inside) - 1} more" if len(inside) > 1 else ""
+            return Decision(KEEP, "live-test-run", path, f"pid {first.pid} ({first.command}){more} works in it")
+        return planned
 
     def detached_task(self, path: str, rule_days: int, rule_name: str) -> list[Decision]:
         """A ``detached/<task>`` folder: kept with one judgement per job folder; by age once empty."""
@@ -692,8 +747,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "kept at any age; a container is never removed, only its entries: worktrees/<task> is kept while "
             "the task is WORKING, BLOCKED or TESTING in any --tasks-dir, wakeup/stop is kept, and a detached/<task>/<name>/ job "
             "folder is kept while its supervisor or job group leader is alive, then removed once the rule has "
-            "passed since its exit file or, with no exit, since its started time. pollution/ is kept while its "
-            "operator-inbox notice is open. In a project subtree an unlisted "
+            "passed since its exit file or, with no exit, since its started time, and a test-runs/pgai-test-run.* "
+            "scratch root is kept while its runner is running or a process works inside it. pollution/ is kept "
+            "while its operator-inbox notice is open. In a project subtree an unlisted "
             "entry is agent scratch, removed once older than --scratch-max-days; at the install-wide root an "
             "unlisted entry is kept. The stop file and <temp root>/wakeup/stop are never planned for removal. "
             "Exit 0 with a plan (nothing when the directory does not exist), 2 on bad arguments."

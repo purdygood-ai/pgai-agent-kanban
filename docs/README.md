@@ -18,7 +18,7 @@ front of you.
 | [tutorial-first-workflow.md](tutorial-first-workflow.md) | The worked companion to `creating-a-workflow.md`: build and run a throwaway workflow type once. |
 | [read-order-manifests.md](read-order-manifests.md) | The per-role governance manifests (`read-order/<role>.txt`): format, resolution, the composer contract, the byte budgets, and how to add or remove a document from a role's wake. |
 | [pseudocron.md](pseudocron.md) | Run the chain on a host where cron is unavailable or unwanted. |
-| [docker.md](docker.md) | Run the kanban in a container workspace (Debian and Rocky Linux 9 flavors), and what the container does and does not isolate. |
+| [docker.md](docker.md) | Run the kanban in a container workspace (Debian, Rocky Linux 9 and claude-abliterated flavors), and what the container does and does not isolate. |
 | [codex-known-issues.md](codex-known-issues.md) | Rough edges in the experimental Codex/OpenAI lane. |
 | [po-briefs.md](po-briefs.md) | The PO agent's operator guide — briefs, draft mode, batch workflow. |
 | [overwatch.md](overwatch.md) | OVERWATCH condensed: the decision wake (verb, inbox, runaway, none), the operator inbox, the runaway detector, HALT provenance and chain-HALT clearing. |
